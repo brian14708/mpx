@@ -1,5 +1,12 @@
-mod codec;
+mod adapter;
+mod policy;
 mod stream;
 mod wire;
 
-pub(crate) use codec::MessagesCodec;
+pub(crate) use adapter::{
+    MessagesAdapter, body_session_ids, count_tokens_request, prepare_continuation,
+    take_cache_writes,
+};
+
+#[cfg(test)]
+mod tests;

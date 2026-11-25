@@ -23,11 +23,13 @@
 
 mod alias_trie;
 mod builtin_rules;
+mod exposed_outputs;
 mod matcher;
 mod prepared_aliases;
 mod replacement;
 mod replacement_map;
 mod replacement_template;
+mod reserved_filter;
 mod restorer;
 mod rules;
 mod session;

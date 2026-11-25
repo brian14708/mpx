@@ -1,14 +1,15 @@
-use http::{HeaderName, HeaderValue, header};
-use mpx_protocol::{
-    ClientContext, Codec, Endpoint, Extra, Protocol, Response, ResponseBody, StreamEvent,
-};
+use mpx_protocol::RequestExt as _;
+
+use bytes::Bytes;
+use http::{HeaderName, HeaderValue, Request, Response, StatusCode, header};
+use mpx_protocol::{ClientContext, Endpoint, Error, Protocol, Translator};
 use serde_json::{Value, json};
 
-use super::{body, collect_body, request, sse_data};
+use super::{body, collect_body, request};
 
 #[tokio::test]
 async fn session_id_is_decoded_from_the_header() {
-    let codec = Codec::default();
+    let translator = Translator::default();
     let input = json!({"model":"gpt-5","input":"hello"});
     let raw = || request("/v1/responses", &input);
     let mut with_session = raw();
@@ -16,22 +17,24 @@ async fn session_id_is_decoded_from_the_header() {
         .headers_mut()
         .insert("X-Session-Id", HeaderValue::from_static("session-123"));
 
-    let decoded = codec.decode_request(with_session).expect("request decodes");
+    let decoded = translator
+        .decode_request(with_session)
+        .expect("request decodes");
     assert_eq!(decoded.body().session_id.as_deref(), Some("session-123"));
-    let normalized = serde_json::to_value(decoded.body()).expect("normalized request serializes");
+    let normalized = serde_json::to_value(decoded.body()).expect("model request serializes");
     assert_eq!(normalized["session_id"], "session-123");
-    let encoded = codec
+    let encoded = translator
         .encode_request(&decoded, Protocol::Responses)
         .expect("request encodes");
-    assert!(!encoded.headers().contains_key("x-session-id"));
-    let encoded: Value = serde_json::from_slice(&collect_body(encoded.into_body()).await)
-        .expect("request body is JSON");
+    assert!(!encoded.wire.headers().contains_key("x-session-id"));
+    let encoded: Value =
+        serde_json::from_slice(&encoded.wire.into_body()).expect("request body is JSON");
     assert_eq!(encoded["metadata"]["session_id"], "session-123");
     assert_eq!(encoded["input"], "hello");
 
-    let decoded = codec.decode_request(raw()).expect("request decodes");
+    let decoded = translator.decode_request(raw()).expect("request decodes");
     assert!(decoded.body().session_id.is_none());
-    let normalized = serde_json::to_value(decoded.body()).expect("normalized request serializes");
+    let normalized = serde_json::to_value(decoded.body()).expect("model request serializes");
     assert!(normalized.get("session_id").is_none());
 
     for value in [b"".as_slice(), b"   ".as_slice(), b"\xff".as_slice()] {
@@ -40,7 +43,7 @@ async fn session_id_is_decoded_from_the_header() {
             "x-session-id",
             HeaderValue::from_bytes(value).expect("valid HTTP header value"),
         );
-        let decoded = codec
+        let decoded = translator
             .decode_request(with_unusable_session)
             .expect("request decodes");
         assert!(decoded.body().session_id.is_none());
@@ -49,7 +52,7 @@ async fn session_id_is_decoded_from_the_header() {
 
 #[test]
 fn session_id_is_decoded_from_native_headers() {
-    let codec = Codec::default();
+    let translator = Translator::default();
     for (path, input, names) in [
         (
             "/v1/responses",
@@ -73,7 +76,9 @@ fn session_id_is_decoded_from_native_headers() {
                 .insert("x-session-id", HeaderValue::from_static(" "));
             raw.headers_mut()
                 .insert(name, HeaderValue::from_static(" native-id "));
-            let decoded = codec.decode_request(raw.clone()).expect("request decodes");
+            let decoded = translator
+                .decode_request(raw.clone())
+                .expect("request decodes");
             assert_eq!(
                 decoded.body().session_id.as_deref(),
                 Some("native-id"),
@@ -82,38 +87,33 @@ fn session_id_is_decoded_from_native_headers() {
 
             raw.headers_mut()
                 .append("x-session-id", HeaderValue::from_static("explicit-id"));
-            let decoded = codec.decode_request(raw).expect("request decodes");
-            assert_eq!(
-                decoded.body().session_id.as_deref(),
-                Some("explicit-id"),
-                "{name}"
-            );
+            assert!(translator.decode_request(raw).is_err(), "{name}");
         }
     }
 }
 
 #[tokio::test]
 async fn session_id_is_decoded_from_native_body_context() {
-    let codec = Codec::default();
+    let translator = Translator::default();
     let mut responses = request(
         "/v1/responses",
         &json!({"model":"m","input":"hello","client_metadata":{"session_id":"codex"}}),
     );
     responses
         .headers_mut()
-        .insert("thread-id", HeaderValue::from_static("thread"));
-    let decoded = codec
+        .insert("thread-id", HeaderValue::from_static("codex"));
+    let decoded = translator
         .decode_request(responses.clone())
         .expect("request decodes");
     assert_eq!(decoded.body().session_id.as_deref(), Some("codex"));
-    let encoded = codec
+    let encoded = translator
         .encode_request(&decoded, Protocol::Responses)
         .expect("request encodes");
-    assert_eq!(collect_body(encoded.into_body()).await, *responses.body());
+    assert_eq!(encoded.wire.into_body(), *responses.body());
 
     for (metadata, expected) in [
         (
-            json!({"session_id":"direct","user_id":"user_device_session_legacy"}),
+            json!({"session_id":"direct","user_id":"user_device_session_direct"}),
             Some("direct"),
         ),
         (
@@ -134,18 +134,222 @@ async fn session_id_is_decoded_from_native_body_context() {
             "/v1/messages",
             &json!({"model":"m","max_tokens":8,"messages":[],"metadata":metadata}),
         );
-        let decoded = codec.decode_request(raw.clone()).expect("request decodes");
+        let decoded = translator
+            .decode_request(raw.clone())
+            .expect("request decodes");
         assert_eq!(decoded.body().session_id.as_deref(), expected);
-        let encoded = codec
+        let encoded = translator
             .encode_request(&decoded, Protocol::Messages)
             .expect("request encodes");
-        assert_eq!(collect_body(encoded.into_body()).await, *raw.body());
+        assert_eq!(encoded.wire.into_body(), *raw.body());
     }
+}
+
+#[test]
+fn session_sources_are_reconciled_and_forwarded() {
+    let translator = Translator::builder()
+        .forward_headers(vec![HeaderName::from_static("x-session-id")])
+        .build();
+    let responses = |extra| session_request(Protocol::Responses, extra);
+    let messages = |extra| session_request(Protocol::Messages, extra);
+    let chat = |extra| session_request(Protocol::ChatCompletions, extra);
+    let gemini = |extra| session_request(Protocol::GenerateContent, extra);
+    let cases: [(_, &[(&str, &str)], _); 16] = [
+        (
+            responses(&json!({"client_metadata": {"session_id": "a"}})),
+            &[],
+            Some("a"),
+        ),
+        (responses(&json!({"session_id": "  a  "})), &[], Some("a")),
+        (responses(&json!({"session_id": "  "})), &[], None),
+        (responses(&json!({"session_id": 7})), &[], None),
+        (
+            responses(&json!({"metadata": {"session_id": "a"}, "session_id": "a"})),
+            &[],
+            Some("a"),
+        ),
+        (
+            responses(&json!({"session_id": "a"})),
+            &[("session_id", "a")],
+            Some("a"),
+        ),
+        (
+            responses(&json!({})),
+            &[("x-claude-code-session-id", "c")],
+            None,
+        ),
+        (
+            responses(&json!({"metadata": {"session_id": "x"}})),
+            &[("x-session-id", "x"), ("x-session-affinity", "x")],
+            Some("x"),
+        ),
+        (
+            messages(&json!({"metadata": {"user_id": {"session_id": "s1"}}})),
+            &[],
+            Some("s1"),
+        ),
+        (
+            messages(&json!({"metadata": {"user_id": "user_u_session_s1"}})),
+            &[("claude-code-session-id", "s1")],
+            Some("s1"),
+        ),
+        (messages(&json!({})), &[("session_id", "other")], None),
+        (messages(&json!({})), &[("thread-id", "other")], None),
+        (
+            chat(&json!({"metadata": {"session_id": "c"}})),
+            &[("session-id", "c")],
+            Some("c"),
+        ),
+        (
+            chat(&json!({"session_id": "top"})),
+            &[("thread-id", "t")],
+            None,
+        ),
+        (
+            gemini(&json!({"labels": {"session_id": "g"}})),
+            &[("x-session-id", "g")],
+            Some("g"),
+        ),
+        (
+            gemini(&json!({"labels": {"session_id": "h"}})),
+            &[("session_id", "g")],
+            Some("h"),
+        ),
+    ];
+    for (mut raw, headers, expected) in cases {
+        for &(name, value) in headers {
+            raw.headers_mut()
+                .append(name, HeaderValue::from_static(value));
+        }
+        let path = raw.uri().clone();
+        let decoded = translator.decode_request(raw).unwrap();
+        assert_eq!(
+            decoded.body().session_id.as_deref(),
+            expected,
+            "{path} {headers:?}"
+        );
+        let client = decoded
+            .context()
+            .unwrap()
+            .client_context()
+            .unwrap()
+            .endpoint()
+            .protocol();
+        for upstream in [client, Protocol::ChatCompletions, Protocol::Messages] {
+            let wire = translator.encode_request(&decoded, upstream).unwrap().wire;
+            let forwarded = wire
+                .headers()
+                .get("x-session-id")
+                .map(|value| value.to_str().unwrap());
+            assert_eq!(forwarded, expected, "{path} {headers:?}");
+        }
+    }
+}
+
+#[test]
+fn conflicting_session_sources_are_rejected() {
+    let translator = Translator::default();
+    let responses = |extra| session_request(Protocol::Responses, extra);
+    let messages = |extra| session_request(Protocol::Messages, extra);
+    let chat = |extra| session_request(Protocol::ChatCompletions, extra);
+    let cases: [(_, &[(&str, &str)], _); 9] = [
+        (
+            responses(
+                &json!({"client_metadata": {"session_id": "b"}, "metadata": {"session_id": "a"}}),
+            ),
+            &[],
+            Protocol::Responses,
+        ),
+        (
+            responses(&json!({"metadata": {"session_id": "a"}, "session_id": "b"})),
+            &[],
+            Protocol::Responses,
+        ),
+        (
+            responses(&json!({"client_metadata": {"session_id": "a"}, "session_id": "b"})),
+            &[],
+            Protocol::Responses,
+        ),
+        (
+            responses(&json!({"session_id": "a"})),
+            &[("session_id", "b")],
+            Protocol::Responses,
+        ),
+        (
+            responses(&json!({})),
+            &[("thread-id", "t"), ("session_id", "s")],
+            Protocol::Responses,
+        ),
+        (
+            responses(&json!({"metadata": {"session_id": "x"}})),
+            &[("x-deepseek-harness-session-id", "d")],
+            Protocol::Responses,
+        ),
+        (
+            messages(&json!({"metadata": {"session_id": "s0", "user_id": "user_u_session_s1"}})),
+            &[],
+            Protocol::Messages,
+        ),
+        (
+            messages(&json!({"metadata": {"user_id": "user_u_session_s1"}})),
+            &[("x-claude-code-session-id", "s2")],
+            Protocol::Messages,
+        ),
+        (
+            chat(&json!({"metadata": {"session_id": "c"}})),
+            &[("session-id", "d")],
+            Protocol::ChatCompletions,
+        ),
+    ];
+    for (mut raw, headers, expected_protocol) in cases {
+        for &(name, value) in headers {
+            raw.headers_mut()
+                .append(name, HeaderValue::from_static(value));
+        }
+        let result = translator.decode_request(raw);
+        assert!(
+            matches!(
+                &result,
+                Err(Error::InvalidRequest { protocol, message })
+                    if protocol == &expected_protocol && message == "conflicting session identifiers"
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+fn session_request(protocol: Protocol, fields: &Value) -> Request<Bytes> {
+    let (path, mut body) = match protocol {
+        Protocol::Responses => ("/v1/responses", json!({"model": "m", "input": "hi"})),
+        Protocol::Messages => (
+            "/v1/messages",
+            json!({
+                "model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}],
+            }),
+        ),
+        Protocol::ChatCompletions => (
+            "/v1/chat/completions",
+            json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+            }),
+        ),
+        Protocol::GenerateContent => (
+            "/v1beta/models/g:generateContent",
+            json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            }),
+        ),
+        _ => unreachable!("unsupported session test protocol"),
+    };
+    body.as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    request(path, &body)
 }
 
 #[tokio::test]
 async fn session_ids_round_trip_through_provider_bodies() {
-    let codec = Codec::default();
+    let translator = Translator::default();
     for (protocol, path, pointer, input) in [
         (
             Protocol::ChatCompletions,
@@ -173,35 +377,41 @@ async fn session_ids_round_trip_through_provider_bodies() {
         ),
     ] {
         let raw = || request(path, &input);
-        let decoded = codec.decode_request(raw()).expect("request decodes");
+        let decoded = translator.decode_request(raw()).expect("request decodes");
         assert_eq!(decoded.body().session_id.as_deref(), Some("wire-id"));
-        let unchanged = codec
+        let unchanged = translator
             .encode_request(&decoded, protocol)
             .expect("request encodes");
-        assert_eq!(collect_body(unchanged.into_body()).await, *raw().body());
+        assert_eq!(unchanged.wire.into_body(), *raw().body());
 
         let mut with_header = raw();
         with_header
             .headers_mut()
             .insert("x-session-id", HeaderValue::from_static("header-id"));
-        let mut decoded = codec.decode_request(with_header).expect("request decodes");
-        assert_eq!(decoded.body().session_id.as_deref(), Some("header-id"));
+        assert!(translator.decode_request(with_header.clone()).is_err());
+        with_header
+            .headers_mut()
+            .insert("x-session-id", HeaderValue::from_static("wire-id"));
+        let mut decoded = translator
+            .decode_request(with_header)
+            .expect("matching session IDs");
+        decoded.body_mut().session_id = Some("header-id".to_owned());
 
-        let encoded = codec
+        let encoded = translator
             .encode_request(&decoded, protocol)
             .expect("request encodes");
-        let encoded: Value = serde_json::from_slice(&collect_body(encoded.into_body()).await)
-            .expect("request body is JSON");
+        let encoded: Value =
+            serde_json::from_slice(&encoded.wire.into_body()).expect("request body is JSON");
         let metadata = encoded.pointer(pointer).expect("wire carries metadata");
         assert_eq!(metadata["session_id"], "header-id");
         assert_eq!(metadata["other"], "keep");
 
         decoded.body_mut().session_id = None;
-        let encoded = codec
+        let encoded = translator
             .encode_request(&decoded, protocol)
             .expect("request encodes");
-        let encoded: Value = serde_json::from_slice(&collect_body(encoded.into_body()).await)
-            .expect("request body is JSON");
+        let encoded: Value =
+            serde_json::from_slice(&encoded.wire.into_body()).expect("request body is JSON");
         let metadata = encoded.pointer(pointer).expect("wire carries metadata");
         assert_eq!(metadata, &json!({"other":"keep"}));
     }
@@ -210,38 +420,40 @@ async fn session_ids_round_trip_through_provider_bodies() {
 #[tokio::test]
 async fn configured_session_header_uses_the_normalized_id() {
     let name = HeaderName::from_static("x-session-id");
-    let codec = Codec::builder().forward_header(name.clone()).build();
+    let translator = Translator::builder()
+        .forward_headers(vec![name.clone()])
+        .build();
     let raw = request(
         "/v1/responses",
         &json!({"model":"m","input":"hello","metadata":{"session_id":"wire-id"}}),
     );
-    let mut decoded = codec.decode_request(raw).expect("request decodes");
-    let encoded = codec
+    let mut decoded = translator.decode_request(raw).expect("request decodes");
+    let encoded = translator
         .encode_request(&decoded, Protocol::GenerateContent)
         .expect("Gemini request encodes");
-    assert_eq!(encoded.headers()[&name], "wire-id");
-    let encoded: Value = serde_json::from_slice(&collect_body(encoded.into_body()).await)
-        .expect("request body is JSON");
+    assert_eq!(encoded.wire.headers()[&name], "wire-id");
+    let encoded: Value =
+        serde_json::from_slice(&encoded.wire.into_body()).expect("request body is JSON");
     assert_eq!(encoded["labels"]["session_id"], "wire-id");
 
-    let encoded = codec
+    let encoded = translator
         .encode_request(&decoded, Protocol::Messages)
         .expect("request encodes");
-    assert_eq!(encoded.headers()[&name], "wire-id");
-    let encoded: Value = serde_json::from_slice(&collect_body(encoded.into_body()).await)
-        .expect("request body is JSON");
+    assert_eq!(encoded.wire.headers()[&name], "wire-id");
+    let encoded: Value =
+        serde_json::from_slice(&encoded.wire.into_body()).expect("request body is JSON");
     assert!(encoded.get("metadata").is_none());
 
     decoded.body_mut().session_id = None;
-    let encoded = codec
+    let encoded = translator
         .encode_request(&decoded, Protocol::Messages)
         .expect("request encodes");
-    assert!(!encoded.headers().contains_key(name));
+    assert!(!encoded.wire.headers().contains_key(name));
 }
 
 #[tokio::test]
 async fn encoded_requests_strip_credentials_queries_and_hop_by_hop_headers() {
-    let codec = Codec::default();
+    let translator = Translator::default();
     let mut raw = request(
         "/v1beta/models/gemini-2:streamGenerateContent?key=secret",
         &json!({"contents":[{"role":"user","parts":[{"text":"hello"}]}]}),
@@ -256,122 +468,22 @@ async fn encoded_requests_strip_credentials_queries_and_hop_by_hop_headers() {
         .insert("cookie", HeaderValue::from_static("session=secret"));
     raw.headers_mut()
         .insert("connection", HeaderValue::from_static("keep-alive"));
-    let decoded = codec.decode_request(raw).expect("request decodes");
-    let encoded = codec
+    let decoded = translator.decode_request(raw).expect("request decodes");
+    let encoded = translator
         .encode_request(&decoded, Protocol::GenerateContent)
         .expect("request encodes");
-    assert_eq!(encoded.uri().query(), Some("alt=sse"));
-    assert!(encoded.headers().get("authorization").is_none());
-    assert!(encoded.headers().get("x-api-key").is_none());
-    assert!(encoded.headers().get("x-goog-api-key").is_none());
-    assert!(encoded.headers().get("cookie").is_none());
-    assert!(encoded.headers().get("connection").is_none());
-}
-
-#[tokio::test]
-async fn response_echo_and_same_protocol_extra_fields_survive() {
-    let codec = Codec::default();
-    let decoded = codec
-        .decode_request(request(
-            "/v1/responses",
-            &json!({"model":"gpt-5","instructions":"be concise","input":"hello","metadata":{"tenant":"a"}}),
-        ))
-        .expect("request decodes");
-    let client = decoded
-        .extensions()
-        .get::<ClientContext>()
-        .cloned()
-        .expect("client context is captured");
-    let complete = Response::builder()
-        .id("resp")
-        .model("m")
-        .content(vec![mpx_protocol::ContentBlock::text("hello")])
-        .stop_reason(mpx_protocol::StopReason::EndTurn)
-        .extra(Extra::with_fields(
-            Protocol::Responses,
-            std::iter::once(("custom".to_owned(), json!(true))).collect(),
-        ))
-        .build();
-    let response = http::Response::new(ResponseBody::Complete(complete));
-    let encoded = codec
-        .encode_response(response, &client)
-        .await
-        .expect("response encodes");
-    let value: Value =
-        serde_json::from_slice(&collect_body(encoded.into_body()).await).expect("response is JSON");
-    assert_eq!(value["instructions"], "be concise");
-    assert_eq!(value["metadata"]["tenant"], "a");
-    assert_eq!(value["custom"], true);
-}
-
-#[tokio::test]
-async fn complete_responses_reject_lossy_streams_before_the_body_starts() {
-    let codec = Codec::builder()
-        .loss_policy(mpx_protocol::LossPolicy::Reject)
-        .build();
-    let upstream = http::Response::builder()
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body(
-            json!({"id":"int_1","object":"interaction","status":"unknown_status","steps":[]})
-                .to_string(),
-        ))
-        .unwrap();
-    let decoded = codec
-        .decode_response(upstream, Protocol::Interactions)
-        .await
-        .expect("response decodes");
-    let client = ClientContext::new(
-        Endpoint::builder(Protocol::Interactions)
-            .stream(true)
-            .build(),
-    );
-    // The streamed status is approximated, so encoding fails instead of the body.
-    let error = codec.encode_response(decoded, &client).await.unwrap_err();
-    assert!(
-        matches!(error, mpx_protocol::Error::LossPolicy { .. }),
-        "{error:?}"
-    );
-}
-
-#[tokio::test]
-async fn nested_gemini_fields_named_like_response_fields_reencode_without_duplicates() {
-    let codec = Codec::default();
-    let upstream = http::Response::builder()
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body(
-            json!({
-                "candidates": [{"index": 0, "candidates": [], "usageMetadata": {}, "custom": 1}],
-                "promptFeedback": {"responseId": "x"},
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    let mut decoded = codec
-        .decode_response(upstream, Protocol::GenerateContent)
-        .await
-        .expect("response decodes");
-    Codec::disable_response_replay(&mut decoded);
-    let encoded = codec
-        .encode_response(decoded, &ClientContext::new(Protocol::GenerateContent))
-        .await
-        .expect("response encodes");
-    let bytes = collect_body(encoded.into_body()).await;
-    let reencoded = http::Response::builder()
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body(bytes.clone()))
-        .unwrap();
-    codec
-        .decode_response(reencoded, Protocol::GenerateContent)
-        .await
-        .expect("re-encoded response has no duplicate fields");
-    let value: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(value["custom"], 1);
+    assert_eq!(encoded.wire.uri().query(), Some("alt=sse"));
+    assert!(encoded.wire.headers().get("authorization").is_none());
+    assert!(encoded.wire.headers().get("x-api-key").is_none());
+    assert!(encoded.wire.headers().get("x-goog-api-key").is_none());
+    assert!(encoded.wire.headers().get("cookie").is_none());
+    assert!(encoded.wire.headers().get("connection").is_none());
 }
 
 #[tokio::test]
 async fn regenerated_sse_discards_original_body_and_connection_headers() {
-    let codec = Codec::default();
-    let client = ClientContext::new(Endpoint::builder(Protocol::Responses).stream(true).build());
+    let translator = Translator::default();
+    let client = ClientContext::new(Endpoint::from(Protocol::Responses).with_stream(true));
     for upstream_is_stream in [false, true] {
         let wire_body = if upstream_is_stream {
             body(
@@ -387,7 +499,7 @@ async fn regenerated_sse_discards_original_body_and_connection_headers() {
         } else {
             "application/json"
         };
-        let wire = http::Response::builder()
+        let wire = Response::builder()
             .header(header::CONTENT_TYPE, encoding)
             .header(header::CONTENT_LENGTH, 1)
             .header(header::ETAG, "\"upstream\"")
@@ -396,11 +508,11 @@ async fn regenerated_sse_discards_original_body_and_connection_headers() {
             .header("x-request-id", "request-123")
             .body(wire_body)
             .expect("test response is valid");
-        let decoded = codec
+        let decoded = translator
             .decode_response(wire, Protocol::ChatCompletions)
             .await
             .expect("upstream response decodes");
-        let encoded = codec
+        let encoded = translator
             .encode_response(decoded, &client)
             .await
             .expect("response encodes");
@@ -421,64 +533,292 @@ async fn regenerated_sse_discards_original_body_and_connection_headers() {
     }
 }
 
-#[tokio::test]
-async fn responses_sse_errors_survive_streaming_and_buffering() {
-    let codec = Codec::default();
-    for value in [
-        json!({"type":"error","code":"server_error","message":"oops"}),
-        json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"oops"}}}),
+#[test]
+fn forwarding_excludes_connection_fields_and_keeps_encoder_headers() {
+    let translator = Translator::builder()
+        .forward_headers(vec![
+            HeaderName::from_static("x-trace"),
+            HeaderName::from_static("x-session-id"),
+            header::ACCEPT,
+            header::CONTENT_TYPE,
+        ])
+        .build();
+    let raw = Request::post("/v1/chat/completions")
+        .header(header::CONNECTION, "X-Trace, content-type")
+        .header(header::CONNECTION, "x-session-id")
+        .header(header::CONTENT_TYPE, "text/plain")
+        .header(header::ACCEPT, "text/plain")
+        .header("x-trace", "only-this-hop")
+        .header("x-session-id", "only-this-hop")
+        .body(Bytes::from_static(
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .unwrap();
+    let decoded = translator.decode_request(raw).unwrap();
+    let wire = translator
+        .encode_request(&decoded, Protocol::ChatCompletions)
+        .unwrap()
+        .wire;
+    assert_eq!(wire.headers()[header::CONTENT_TYPE], "application/json");
+    assert_eq!(wire.headers()[header::ACCEPT], "application/json");
+    assert!(!wire.headers().contains_key("x-trace"));
+    assert!(!wire.headers().contains_key("x-session-id"));
+    assert!(decoded.body().session_id.is_none());
+}
+
+const CHAT_RESPONSE: &[u8] = br#"{"id":"c","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+
+fn upstream_headers() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("x-request-id", "req_1"),
+        ("request-id", "req_2"),
+        ("anthropic-ratelimit-requests-remaining", "9"),
+        ("x-ratelimit-remaining-tokens", "100"),
+        ("retry-after-ms", "5"),
+        ("set-cookie", "session=secret"),
+        ("alt-svc", "h3=\":443\""),
+        ("strict-transport-security", "max-age=1"),
+        ("access-control-allow-origin", "*"),
+        ("www-authenticate", "Bearer"),
+        ("server", "upstream"),
+        ("via", "1.1 proxy"),
+        ("content-length", "999"),
+        ("content-encoding", "gzip"),
+        ("x-internal", "hidden"),
+    ]
+}
+
+fn assert_forwarded(headers: &http::HeaderMap, context: &str) {
+    for name in [
+        "x-request-id",
+        "request-id",
+        "anthropic-ratelimit-requests-remaining",
+        "x-ratelimit-remaining-tokens",
+        "retry-after-ms",
     ] {
-        let kind = value["type"].as_str().expect("event type is a string");
-        let wire = || {
-            http::Response::builder()
-                .header(header::CONTENT_TYPE, "text/event-stream")
-                .body(body(format!("event: {kind}\ndata: {value}\n\n")))
-                .expect("test response is valid")
-        };
-        let decoded = codec
-            .decode_response(wire(), Protocol::Responses)
-            .await
-            .expect("upstream response decodes");
-        let ResponseBody::Stream(events) = decoded.into_body() else {
-            panic!("expected stream");
-        };
-        let events = events.into_events().await.expect("events decode");
-        assert!(matches!(
-            events.as_slice(),
-            [StreamEvent::Error { error }] if error.message == "oops"
-        ));
+        assert!(headers.contains_key(name), "{context}: {name} is forwarded");
+    }
+    for name in [
+        "set-cookie",
+        "alt-svc",
+        "strict-transport-security",
+        "access-control-allow-origin",
+        "www-authenticate",
+        "server",
+        "via",
+        "content-length",
+        "content-encoding",
+        "x-internal",
+    ] {
+        assert!(!headers.contains_key(name), "{context}: {name} is withheld");
+    }
+}
 
-        let decoded = codec
-            .decode_response(wire(), Protocol::Responses)
-            .await
-            .expect("upstream response decodes");
-        let client = ClientContext::new(Protocol::ChatCompletions);
-        let encoded = codec
-            .encode_response(decoded, &client)
-            .await
-            .expect("response encodes");
-        assert_eq!(encoded.status(), http::StatusCode::BAD_GATEWAY);
-        let output: Value = serde_json::from_slice(&collect_body(encoded.into_body()).await)
-            .expect("encoded error is JSON");
-        assert_eq!(output["error"]["message"], "oops");
-
-        for protocol in [Protocol::ChatCompletions, Protocol::Messages] {
-            let decoded = codec
-                .decode_response(wire(), Protocol::Responses)
+#[tokio::test]
+async fn model_responses_share_one_header_allowlist() {
+    let translator = Translator::default();
+    let cases: [(&[u8], &str, StatusCode, bool); 4] = [
+        (CHAT_RESPONSE, "application/json", StatusCode::OK, false),
+        (CHAT_RESPONSE, "application/json", StatusCode::OK, true),
+        (
+            b"data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            "text/event-stream",
+            StatusCode::OK,
+            true,
+        ),
+        (
+            br#"{"error":{"message":"slow down","type":"rate_limit_error"}}"#,
+            "application/json",
+            StatusCode::TOO_MANY_REQUESTS,
+            false,
+        ),
+    ];
+    for (payload, content_type, status, stream) in cases {
+        for client_protocol in [Protocol::ChatCompletions, Protocol::Messages] {
+            let mut upstream = Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CONNECTION, "X-RateLimit-Limit-Tokens")
+                .header("x-ratelimit-limit-tokens", "200");
+            for (name, value) in upstream_headers() {
+                upstream = upstream.header(name, value);
+            }
+            let upstream = upstream.body(body(Bytes::from_static(payload))).unwrap();
+            let decoded = translator
+                .decode_response(upstream, Protocol::ChatCompletions)
                 .await
-                .expect("upstream response decodes");
-            let client = ClientContext::new(Endpoint::builder(protocol).stream(true).build());
-            let encoded = codec
-                .encode_response(decoded, &client)
-                .await
-                .expect("response encodes");
-            let bytes = collect_body(encoded.into_body()).await;
-            let events = sse_data(&bytes).await;
-            let [data] = events.as_slice() else {
-                panic!("expected one error event: {events:?}");
-            };
-            let error: Value = serde_json::from_str(data).expect("error event data is JSON");
-            assert_eq!(error["error"]["message"], "oops");
+                .unwrap();
+            let client = ClientContext::new(Endpoint::from(client_protocol).with_stream(stream));
+            let encoded = translator.encode_response(decoded, &client).await.unwrap();
+            let context = format!("{client_protocol} {status} stream={stream}");
+            assert_forwarded(encoded.headers(), &context);
+            assert!(
+                !encoded.headers().contains_key("x-ratelimit-limit-tokens"),
+                "{context}"
+            );
+            assert!(
+                encoded.headers().contains_key(header::CONTENT_TYPE),
+                "{context}"
+            );
         }
     }
+}
+
+#[tokio::test]
+async fn passthrough_responses_withhold_the_never_list() {
+    let translator = Translator::default();
+    let mut upstream = Response::builder().header(header::CONTENT_TYPE, "application/octet-stream");
+    for (name, value) in upstream_headers() {
+        upstream = upstream.header(name, value);
+    }
+    let upstream = upstream.body(body(Bytes::from_static(b"raw"))).unwrap();
+    let decoded = translator
+        .decode_response(upstream, Protocol::Passthrough)
+        .await
+        .unwrap();
+    let encoded = translator
+        .encode_response(decoded, &ClientContext::new(Protocol::Passthrough))
+        .await
+        .unwrap();
+    let headers = encoded.headers();
+    for name in ["x-request-id", "x-internal", "content-encoding"] {
+        assert!(headers.contains_key(name), "{name} passes through");
+    }
+    for name in [
+        "set-cookie",
+        "alt-svc",
+        "strict-transport-security",
+        "access-control-allow-origin",
+        "www-authenticate",
+        "server",
+        "via",
+    ] {
+        assert!(!headers.contains_key(name), "{name} is withheld");
+    }
+}
+
+#[test]
+fn passthrough_requests_drop_credentials_and_client_identity() {
+    let translator = Translator::default();
+    let mut raw = Request::post("/v1/files/upload?key=secret&alt=sse&%6Bey=also")
+        .body(Bytes::from_static(b"{}"))
+        .unwrap();
+    for (name, value) in [
+        ("authorization", "Bearer client"),
+        ("api-key", "azure"),
+        ("x-api-key", "anthropic"),
+        ("x-goog-api-key", "gemini"),
+        ("cookie", "c=1"),
+        ("proxy-authorization", "p"),
+        ("x-forwarded-for", "10.0.0.1"),
+        ("forwarded", "for=10.0.0.1"),
+        ("x-real-ip", "10.0.0.1"),
+        ("cf-connecting-ip", "10.0.0.1"),
+        ("origin", "https://site.example"),
+        ("referer", "https://site.example/page"),
+        ("x-custom", "kept"),
+    ] {
+        raw.headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
+    let decoded = translator.decode_request(raw).unwrap();
+    let encoded = translator
+        .encode_request(&decoded, Protocol::Passthrough)
+        .unwrap();
+    assert_eq!(
+        encoded.wire.uri().path_and_query().unwrap().as_str(),
+        "/v1/files/upload?alt=sse"
+    );
+    let headers = encoded.wire.headers();
+    assert_eq!(headers["x-custom"], "kept");
+    for name in [
+        "authorization",
+        "api-key",
+        "x-api-key",
+        "x-goog-api-key",
+        "cookie",
+        "proxy-authorization",
+        "x-forwarded-for",
+        "forwarded",
+        "x-real-ip",
+        "cf-connecting-ip",
+        "origin",
+        "referer",
+    ] {
+        assert!(!headers.contains_key(name), "{name} is dropped");
+    }
+}
+
+#[test]
+fn model_requests_never_forward_azure_api_keys() {
+    let translator = Translator::builder()
+        .forward_headers(vec![
+            HeaderName::from_static("api-key"),
+            HeaderName::from_static("x-trace"),
+        ])
+        .build();
+    let mut raw = request(
+        "/v1/chat/completions",
+        &json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
+    );
+    raw.headers_mut()
+        .insert("api-key", HeaderValue::from_static("azure"));
+    raw.headers_mut()
+        .insert("x-trace", HeaderValue::from_static("t"));
+    let decoded = translator.decode_request(raw).unwrap();
+    let encoded = translator
+        .encode_request(&decoded, Protocol::ChatCompletions)
+        .unwrap();
+    assert!(!encoded.wire.headers().contains_key("api-key"));
+    assert_eq!(encoded.wire.headers()["x-trace"], "t");
+}
+
+#[test]
+fn anthropic_oauth_betas_are_not_forwarded() {
+    let translator = Translator::default();
+    let mut raw = request(
+        "/v1/messages",
+        &json!({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}),
+    );
+    raw.headers_mut().insert(
+        "anthropic-beta",
+        HeaderValue::from_static("oauth-2025-04-20, context-1m-2025-08-07"),
+    );
+    let decoded = translator.decode_request(raw).unwrap();
+    let encoded = translator
+        .encode_request(&decoded, Protocol::Messages)
+        .unwrap();
+    assert_eq!(
+        encoded.wire.headers()["anthropic-beta"],
+        "context-1m-2025-08-07"
+    );
+
+    let mut raw = request(
+        "/v1/messages",
+        &json!({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}),
+    );
+    raw.headers_mut().insert(
+        "anthropic-beta",
+        HeaderValue::from_static("oauth-2025-04-20"),
+    );
+    let decoded = translator.decode_request(raw).unwrap();
+    let encoded = translator
+        .encode_request(&decoded, Protocol::Messages)
+        .unwrap();
+    assert!(!encoded.wire.headers().contains_key("anthropic-beta"));
+}
+
+#[test]
+fn disabling_model_replay_preserves_the_passthrough_body() {
+    let translator = Translator::default();
+    let bytes = Bytes::from_static(&[0, 255]);
+    let mut request = translator
+        .decode_request(Request::post("/files").body(bytes.clone()).unwrap())
+        .unwrap();
+    request.context_mut().disable_replay();
+
+    let encoded = translator
+        .encode_request(&request, Protocol::Messages)
+        .unwrap();
+    assert_eq!(encoded.wire.into_body(), bytes);
 }

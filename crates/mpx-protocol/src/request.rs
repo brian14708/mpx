@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
-    ContentBlock, Extra, Message, OutputFormat, ReasoningParams, Response, SamplingParams, Tool,
-    ToolChoice, json::nonempty,
+    ContentBlock, Extra, Message, ModelResponse, OutputFormat, ReasoningParams, Role,
+    SamplingParams, Tool, ToolChoice, json::nonempty,
 };
 
 pub(crate) fn session_id_field(fields: &Map<String, Value>) -> Option<String> {
@@ -18,7 +18,7 @@ pub(crate) fn take_session_id(fields: &mut Map<String, Value>) -> Option<String>
 }
 
 /// A provider response identifier used for server-side continuation.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ResponseId(String);
 
@@ -67,7 +67,7 @@ impl std::fmt::Display for ResponseId {
 
 /// Server-side continuation state supplied by a model API client.
 #[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Builder, Serialize, Deserialize)]
 pub struct Continuation {
     /// Previous provider response to continue.
     pub previous_response_id: ResponseId,
@@ -75,16 +75,54 @@ pub struct Continuation {
     pub store: Option<bool>,
 }
 
+/// Which portion of the final assistant message the model should extend.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantPrefill {
+    /// Continue the visible answer.
+    Answer,
+    /// Continue reasoning before generating the answer.
+    Reasoning,
+}
+
+impl AssistantPrefill {
+    pub(crate) fn infer(messages: &[Message]) -> Option<Self> {
+        let message = messages
+            .last()
+            .filter(|message| message.role == Role::Assistant)?;
+        if message.content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. }
+            )
+        }) {
+            return None;
+        }
+        if message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Text { text, .. } if !text.is_empty()))
+        {
+            return Some(Self::Answer);
+        }
+        message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Reasoning { text, .. } if !text.is_empty()))
+            .then_some(Self::Reasoning)
+    }
+}
+
 /// An editable, protocol-independent model request.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
-pub struct Request {
+pub struct ModelRequest {
     /// Provider model identifier.
     #[builder(into)]
     pub model: String,
     /// Client session identifier, extracted from recognized headers or provider fields.
-    /// `x-session-id` takes precedence over native session headers and body fields.
-    /// `thread-id` is a fallback on Responses requests.
+    /// Recognized nonempty values must agree across headers and body fields.
     #[builder(into)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -94,6 +132,9 @@ pub struct Request {
     /// Conversation history and current input.
     #[builder(default)]
     pub messages: Vec<Message>,
+    /// Extend the final assistant message as part of the next generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_prefill: Option<AssistantPrefill>,
     /// Tools available to the model.
     #[builder(default)]
     pub tools: Vec<Tool>,
@@ -106,6 +147,9 @@ pub struct Request {
     pub reasoning: Option<ReasoningParams>,
     /// Structured-output requirements.
     pub output_format: Option<OutputFormat>,
+    /// Requested token log probabilities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<crate::Logprobs>,
     /// Whether parallel calls are permitted, if explicitly supplied.
     pub parallel_tool_calls: Option<bool>,
     /// Whether the client requested a stream.
@@ -114,19 +158,83 @@ pub struct Request {
     /// Client metadata retained for the origin protocol.
     #[builder(default)]
     pub metadata: Map<String, Value>,
+    /// Key grouping requests that share a prompt cache (`prompt_cache_key`).
+    #[builder(into)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+    /// How long a provider keeps the prompt cache, such as `in_memory` or
+    /// `24h` (`prompt_cache_retention`).
+    #[builder(into)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_retention: Option<String>,
+    /// Stable, hashed end-user identifier for abuse detection (`safety_identifier`).
+    #[builder(into)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_identifier: Option<String>,
+    /// Legacy end-user identifier (`user`).
+    #[builder(into)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Requested processing tier, such as `auto`, `default`, `flex`, or `priority`.
+    #[builder(into)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     /// Optional server-side continuation.
     pub continuation: Option<Continuation>,
     /// Unmodeled request fields.
     pub extra: Option<Extra>,
-    #[builder(skip)]
-    #[serde(skip)]
-    pub(crate) client_include_usage: bool,
-    #[builder(skip)]
-    #[serde(skip)]
-    pub(crate) messages_max_tokens: bool,
 }
 
-impl Request {
+impl ModelRequest {
+    /// Fields shared by Chat Completions and Responses, by wire name.
+    const OPENAI_SHARED: [&'static str; 5] = [
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "safety_identifier",
+        "user",
+        "service_tier",
+    ];
+
+    const fn openai_shared_mut(&mut self) -> [&mut Option<String>; 5] {
+        [
+            &mut self.prompt_cache_key,
+            &mut self.prompt_cache_retention,
+            &mut self.safety_identifier,
+            &mut self.user,
+            &mut self.service_tier,
+        ]
+    }
+
+    /// Moves the string fields Chat Completions and Responses share out of
+    /// a decoded body's unmodeled fields.
+    pub(crate) fn take_openai_shared(&mut self, fields: &mut Map<String, Value>) {
+        for (name, slot) in Self::OPENAI_SHARED
+            .into_iter()
+            .zip(self.openai_shared_mut())
+        {
+            if let Some(Value::String(value)) = fields.get(name) {
+                *slot = Some(value.clone());
+                fields.remove(name);
+            }
+        }
+    }
+
+    /// Writes the fields Chat Completions and Responses share into a body.
+    pub(crate) fn put_openai_shared(&self, fields: &mut Map<String, Value>) {
+        let values = [
+            &self.prompt_cache_key,
+            &self.prompt_cache_retention,
+            &self.safety_identifier,
+            &self.user,
+            &self.service_tier,
+        ];
+        for (name, value) in Self::OPENAI_SHARED.into_iter().zip(values) {
+            if let Some(value) = value {
+                fields.insert(name.to_owned(), Value::String(value.clone()));
+            }
+        }
+    }
+
     pub(crate) fn openai_metadata(&self) -> Option<Map<String, Value>> {
         let mut metadata = self.metadata.clone();
         // OpenAI allows at most 16 entries and 512 characters per value.
@@ -144,7 +252,7 @@ impl Request {
     ///
     /// Blocks are cloned without altering seals, extension data, or exact tool
     /// argument text, making same-protocol continuation cache-friendly.
-    pub fn append_response(&mut self, response: &Response) {
+    pub fn append_response(&mut self, response: &ModelResponse) {
         self.messages.push(response.to_message());
     }
 

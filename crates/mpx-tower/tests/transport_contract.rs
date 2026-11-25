@@ -1,0 +1,779 @@
+// Integration tests expose no library API, so item-level documentation would
+// add noise without improving the public documentation.
+#![allow(missing_docs)]
+
+use std::sync::{
+    Arc, Mutex as StdMutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::{
+    convert::Infallible,
+    future::{Future, Ready, ready},
+    pin::Pin,
+    task::{Context, Poll, Waker},
+};
+
+use bytes::Bytes;
+use http::{Request as HttpRequest, Response as HttpResponse, StatusCode, Uri, header};
+use http_body::{Body as HttpBody, Frame};
+use http_body_util::{BodyExt, Full};
+use mpx_protocol::{
+    Body, ContentBlock, DiagnosticKind, Diagnostics, ModelRequest, ModelResponseBody, Protocol,
+    Role, Translator,
+};
+use mpx_tower::{
+    ClientConfig, ClientLayer, ContinuationOrigin, IngressLayer, ServiceError, Upstream,
+    UpstreamIdentity, UpstreamService,
+};
+use tower::{Layer, Service, ServiceExt, buffer::Buffer, limit::ConcurrencyLimit, service_fn};
+
+const MESSAGES_SUCCESS: &[u8] = br#"{"id":"msg-done","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":7}}"#;
+
+struct CountingModelService {
+    calls: usize,
+}
+
+#[derive(Clone)]
+struct ReadinessProbe {
+    polls: Arc<AtomicUsize>,
+}
+
+struct GateBody {
+    gate: Arc<Gate>,
+    body: Option<Bytes>,
+}
+
+struct Gate {
+    released: AtomicBool,
+    waker: StdMutex<Option<Waker>>,
+}
+
+impl Service<HttpRequest<ModelRequest>> for CountingModelService {
+    type Response = HttpResponse<ModelResponseBody>;
+    type Error = mpx_protocol::BoxError;
+    type Future = Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _request: HttpRequest<ModelRequest>) -> Self::Future {
+        self.calls += 1;
+        ready(Ok(HttpResponse::new(ModelResponseBody::Complete(
+            mpx_protocol::ModelResponse::builder()
+                .id("count")
+                .model("gpt-5")
+                .content(vec![ContentBlock::text(format!("call-{}", self.calls))])
+                .build(),
+        ))))
+    }
+}
+
+impl ReadinessProbe {
+    const fn new(polls: Arc<AtomicUsize>) -> Self {
+        Self { polls }
+    }
+}
+
+impl Service<HttpRequest<ModelRequest>> for ReadinessProbe {
+    type Response = HttpResponse<ModelResponseBody>;
+    type Error = mpx_protocol::BoxError;
+    type Future = Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.polls.fetch_add(1, Ordering::Relaxed);
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _request: HttpRequest<ModelRequest>) -> Self::Future {
+        ready(Ok(HttpResponse::new(ModelResponseBody::Complete(
+            mpx_protocol::ModelResponse::builder()
+                .id("probe")
+                .model("gpt-5")
+                .content(vec![ContentBlock::text("ok")])
+                .build(),
+        ))))
+    }
+}
+
+impl GateBody {
+    fn new(body: Bytes) -> (Self, Arc<Gate>) {
+        let gate = Arc::new(Gate {
+            released: AtomicBool::new(false),
+            waker: StdMutex::new(None),
+        });
+        (
+            Self {
+                gate: Arc::clone(&gate),
+                body: Some(body),
+            },
+            gate,
+        )
+    }
+}
+
+impl Gate {
+    fn release(&self) {
+        self.released.store(true, Ordering::Release);
+        let waker = self.waker.lock().expect("waker lock is valid").take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+impl HttpBody for GateBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if !this.gate.released.load(Ordering::Acquire) {
+            *this.gate.waker.lock().expect("waker lock is valid") = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        Poll::Ready(this.body.take().map(|body| Ok(Frame::data(body))))
+    }
+}
+
+/// Model service whose readiness requires two callers to be polling at once.
+#[derive(Clone)]
+struct ReadinessBarrier {
+    state: Arc<StdMutex<BarrierState>>,
+    arrived: bool,
+}
+
+#[derive(Default)]
+struct BarrierState {
+    arrived: usize,
+    wakers: Vec<Waker>,
+}
+
+impl ReadinessBarrier {
+    fn new() -> Self {
+        Self {
+            state: Arc::default(),
+            arrived: false,
+        }
+    }
+}
+
+impl Service<HttpRequest<ModelRequest>> for ReadinessBarrier {
+    type Response = HttpResponse<ModelResponseBody>;
+    type Error = mpx_protocol::BoxError;
+    type Future = Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        let mut state = self.state.lock().expect("barrier lock is valid");
+        if !self.arrived {
+            self.arrived = true;
+            state.arrived += 1;
+        }
+        if state.arrived >= 2 {
+            state.wakers.drain(..).for_each(Waker::wake);
+            return Poll::Ready(Ok(()));
+        }
+        state.wakers.push(cx.waker().clone());
+        Poll::Pending
+    }
+
+    fn call(&mut self, _request: HttpRequest<ModelRequest>) -> Self::Future {
+        ready(Ok(HttpResponse::new(ModelResponseBody::Complete(
+            mpx_protocol::ModelResponse::builder()
+                .id("barrier")
+                .model("gpt-5")
+                .content(vec![ContentBlock::text("ok")])
+                .build(),
+        ))))
+    }
+}
+
+#[tokio::test]
+async fn client_retries_transient_http_errors_and_preserves_terminal_errors() {
+    for (status, retry_after, repeats, expected_attempts, expected_status) in [
+        (429, "0", false, 2, StatusCode::OK),
+        (
+            503,
+            "Thu, 01 Jan 1970 00:00:00 GMT",
+            true,
+            2,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (529, "0", false, 2, StatusCode::OK),
+        (401, "0", true, 1, StatusCode::UNAUTHORIZED),
+        (429, "120", true, 1, StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let transport = service_fn({
+            let attempts = Arc::clone(&attempts);
+            move |request: HttpRequest<Body>| {
+                assert_eq!(request.uri(), "https://upstream.example/v1/messages");
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    let response = if attempt == 0 || repeats {
+                        HttpResponse::builder()
+                            .status(status)
+                            .header(header::RETRY_AFTER, retry_after)
+                            .body(Full::new(Bytes::from_static(
+                                br#"{"type":"error","error":{"type":"api_error","message":"original error"}}"#,
+                            )))
+                            .unwrap()
+                    } else {
+                        HttpResponse::new(Full::new(Bytes::from_static(MESSAGES_SUCCESS)))
+                    };
+                    Ok::<_, mpx_protocol::BoxError>(response)
+                }
+            }
+        });
+        let client = ClientLayer::new()
+            .default_upstream(Upstream::new(
+                Protocol::Messages,
+                Uri::from_static("https://upstream.example"),
+            ))
+            .with_config(ClientConfig {
+                retry_limit: 1,
+                ..ClientConfig::default()
+            })
+            .layer(ConcurrencyLimit::new(transport, 1));
+        let request = HttpRequest::new(ModelRequest::builder().model("claude").build());
+        let response = client.oneshot(request).await.unwrap();
+        assert_eq!(attempts.load(Ordering::Relaxed), expected_attempts);
+        assert_eq!(response.status(), expected_status);
+        if let ModelResponseBody::Error(error) = response.body() {
+            assert_eq!(error.message, "original error");
+            assert_eq!(response.headers()[header::RETRY_AFTER], retry_after);
+            for protocol in [Protocol::Messages, Protocol::ChatCompletions] {
+                let mut error_response = HttpResponse::new(ModelResponseBody::Error(error.clone()));
+                *error_response.status_mut() = response.status();
+                error_response.headers_mut().clone_from(response.headers());
+                error_response
+                    .extensions_mut()
+                    .clone_from(response.extensions());
+                let encoded = Translator::default()
+                    .encode_response(error_response, &mpx_protocol::ClientContext::new(protocol))
+                    .await
+                    .unwrap();
+                assert_eq!(encoded.status(), expected_status);
+                assert_eq!(encoded.headers()[header::RETRY_AFTER], retry_after);
+            }
+        } else {
+            assert!(matches!(response.body(), ModelResponseBody::Complete(_)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_gemini_streams_continue_and_return_the_final_status() {
+    for (protocol, path, paused, resumed) in [
+        (
+            Protocol::GenerateContent,
+            "/v1beta/models/gemini:streamGenerateContent?alt=sse",
+            r#"{"candidates":[{"content":{"parts":[{"text":"one"}]}}]}
+{"candidates":[{"finishReason":"CONTINUATION","continuationToken":"resume+/="}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":" two"}]},"finishReason":"STOP"}]}"#,
+        ),
+        (
+            Protocol::Interactions,
+            "/v1/interactions",
+            r#"{"event_type":"interaction.created","interaction":{"id":"int_first","model":"gemini","status":"in_progress"}}
+{"event_type":"step.start","index":0,"step":{"type":"model_output","content":[{"type":"text","text":"one"}]}}
+{"event_type":"interaction.status_update","interaction_id":"int_first","status":"requires_continuation","continuation_token":"resume+/="}"#,
+            r#"{"event_type":"interaction.created","interaction":{"id":"int_resumed","model":"gemini","status":"in_progress"}}
+{"event_type":"interaction.completed","interaction":{"id":"int_last","status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":" two"}]}]}}"#,
+        ),
+    ] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let transport = service_fn({
+            let attempts = Arc::clone(&attempts);
+            let interactions = protocol == Protocol::Interactions;
+            move |request: HttpRequest<Body>| {
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    assert_eq!(request.uri().path_and_query().unwrap().as_str(), path);
+                    let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                    let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    let response = match attempt {
+                        0 => paused,
+                        1 => {
+                            if interactions {
+                                assert_eq!(request["continuation_token"], "resume+/=");
+                                assert_eq!(request["store"], true);
+                                assert_eq!(request["stream"], true);
+                                assert!(request.get("input").is_none());
+                                assert!(request.get("previous_interaction_id").is_none());
+                            } else {
+                                assert_eq!(request["continuationToken"], "resume+/=");
+                                assert_eq!(request["contents"][0]["parts"][0]["text"], "go");
+                            }
+                            resumed
+                        }
+                        _ => panic!("unexpected continuation attempt"),
+                    };
+                    let mut sse = String::new();
+                    for line in response.lines() {
+                        sse.push_str("id: upstream-cursor\ndata: ");
+                        sse.push_str(line);
+                        sse.push_str("\n\n");
+                    }
+                    Ok::<_, mpx_protocol::BoxError>(
+                        HttpResponse::builder()
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Full::new(Bytes::from(sse)))
+                            .unwrap(),
+                    )
+                }
+            }
+        });
+        let translator = Translator::default();
+        let client = ClientLayer::new()
+            .default_upstream(Upstream::new(
+                protocol,
+                Uri::from_static("https://upstream.example"),
+            ))
+            .layer(transport);
+        let service = IngressLayer::new(translator).layer(client);
+        let body: &[u8] = if protocol == Protocol::Interactions {
+            br#"{"model":"gemini","input":"go","stream":true,"previous_interaction_id":"int_parent","store":true}"#
+        } else {
+            br#"{"contents":[{"parts":[{"text":"go"}]}]}"#
+        };
+        let request = HttpRequest::post(path)
+            .body(Full::new(Bytes::from_static(body)))
+            .unwrap();
+        let response = service.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert!(wire.contains("\"text\":\"one\""));
+        assert!(wire.contains("\"text\":\" two\""));
+        assert!(!wire.contains("resume+/="));
+        assert!(!wire.contains("upstream-cursor"));
+        if protocol == Protocol::Interactions {
+            assert_eq!(wire.matches("event: interaction.created").count(), 1);
+            assert_eq!(wire.matches("event: interaction.completed").count(), 1);
+            assert!(wire.contains("\"id\":\"int_last\""));
+            assert!(wire.contains("\"status\":\"completed\""));
+        } else {
+            assert!(wire.contains("\"finishReason\":\"STOP\""));
+        }
+    }
+}
+
+#[tokio::test]
+async fn upstream_service_rewrites_uri_and_decodes_transport_response() {
+    let transport = service_fn(|request: HttpRequest<Body>| async move {
+        assert_eq!(request.uri(), "https://upstream.example/base/v1/messages");
+        Ok::<_, mpx_protocol::BoxError>(HttpResponse::new(Full::new(Bytes::from_static(
+            br#"{"id":"msg-1","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"pong"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        ))))
+    });
+    let client = UpstreamService::new(ConcurrencyLimit::new(transport, 1), Translator::default())
+        .default_upstream(Upstream::new(
+            Protocol::Messages,
+            Uri::from_static("https://upstream.example/base"),
+        ));
+    let request = HttpRequest::new(ModelRequest::builder().model("claude").build());
+    let response = client.oneshot(request).await.expect("transport succeeds");
+    let diagnostics = response.extensions().get::<Diagnostics>().unwrap();
+    assert!(
+        diagnostics.entries().iter().any(|entry| {
+            entry.kind == DiagnosticKind::Synthesized && entry.path == "max_tokens"
+        })
+    );
+    let ModelResponseBody::Complete(response) = response.into_body() else {
+        panic!("expected complete response");
+    };
+    assert_eq!(response.content, vec![ContentBlock::text("pong")]);
+}
+
+#[tokio::test]
+async fn upstream_service_releases_transport_capacity_when_a_request_fails_before_dispatch() {
+    use std::task::{Context, Poll, Waker};
+
+    let transport = service_fn(|_: HttpRequest<Body>| async {
+        Ok::<_, mpx_protocol::BoxError>(HttpResponse::new(Full::new(Bytes::new())))
+    });
+    let mut service =
+        UpstreamService::new(ConcurrencyLimit::new(transport, 1), Translator::default());
+    let mut sibling = service.clone();
+    let request = HttpRequest::new(ModelRequest::builder().model("claude").build());
+    let error = service
+        .ready()
+        .await
+        .expect("transport has capacity")
+        .call(request)
+        .await
+        .expect_err("request is missing an upstream");
+    assert!(matches!(error, ServiceError::MissingUpstream));
+
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(sibling.poll_ready(&mut cx), Poll::Ready(Ok(()))));
+    // Keep the failed service alive while checking the sibling's readiness.
+    drop((service, sibling));
+}
+
+#[tokio::test]
+async fn upstream_service_preserves_the_transport_error_source() {
+    use std::io;
+
+    let transport = service_fn(|_: HttpRequest<Body>| async {
+        Err::<HttpResponse<Full<Bytes>>, _>(io::Error::from(io::ErrorKind::TimedOut))
+    });
+    let service =
+        UpstreamService::new(transport, Translator::default()).default_upstream(Upstream::new(
+            Protocol::Messages,
+            Uri::from_static("https://upstream.example"),
+        ));
+    let request = HttpRequest::new(ModelRequest::builder().model("claude").build());
+    let error = service
+        .oneshot(request)
+        .await
+        .expect_err("transport times out");
+    let source = std::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<io::Error>())
+        .expect("typed transport error is preserved");
+    assert_eq!(source.kind(), io::ErrorKind::TimedOut);
+}
+
+#[tokio::test]
+async fn ingress_classifies_transport_failures_as_upstream_errors() {
+    let transport = service_fn(|_: HttpRequest<Body>| async {
+        Err::<HttpResponse<Full<Bytes>>, _>(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        ))
+    });
+    let client =
+        UpstreamService::new(transport, Translator::default()).default_upstream(Upstream::new(
+            Protocol::Messages,
+            Uri::from_static("https://upstream.example"),
+        ));
+    let service = IngressLayer::new(Translator::default()).layer(client);
+    let request = HttpRequest::post("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
+        )))
+        .expect("raw request is valid");
+    let response = service.oneshot(request).await.expect("error is encoded");
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let value: serde_json::Value = serde_json::from_slice(
+        &response
+            .into_body()
+            .collect()
+            .await
+            .expect("body is valid")
+            .to_bytes(),
+    )
+    .expect("error is JSON");
+    assert_eq!(value["error"]["type"], "server_error");
+}
+
+#[tokio::test]
+async fn ingress_classifies_timeout_transport_failures_as_gateway_timeout() {
+    let transport = service_fn(|_: HttpRequest<Body>| async {
+        Err::<HttpResponse<Full<Bytes>>, _>(std::io::Error::from(std::io::ErrorKind::TimedOut))
+    });
+    let client =
+        UpstreamService::new(transport, Translator::default()).default_upstream(Upstream::new(
+            Protocol::Messages,
+            Uri::from_static("https://upstream.example"),
+        ));
+    let service = IngressLayer::new(Translator::default()).layer(client);
+    let request = HttpRequest::post("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
+        )))
+        .expect("raw request is valid");
+    let response = service.oneshot(request).await.expect("error is encoded");
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    let value: serde_json::Value = serde_json::from_slice(
+        &response
+            .into_body()
+            .collect()
+            .await
+            .expect("body is valid")
+            .to_bytes(),
+    )
+    .expect("error is JSON");
+    assert_eq!(value["error"]["type"], "server_error");
+}
+
+#[tokio::test]
+async fn ingress_classifies_invalid_upstream_responses_as_bad_gateway() {
+    let transport = service_fn(|_: HttpRequest<Body>| async {
+        Ok::<_, mpx_protocol::BoxError>(HttpResponse::new(Full::new(Bytes::from_static(
+            b"not json",
+        ))))
+    });
+    let client =
+        UpstreamService::new(transport, Translator::default()).default_upstream(Upstream::new(
+            Protocol::Messages,
+            Uri::from_static("https://upstream.example"),
+        ));
+    let service = IngressLayer::new(Translator::default()).layer(client);
+    let request = HttpRequest::post("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
+        )))
+        .expect("raw request is valid");
+    let response = service.oneshot(request).await.expect("error is encoded");
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let value: serde_json::Value = serde_json::from_slice(
+        &response
+            .into_body()
+            .collect()
+            .await
+            .expect("body is valid")
+            .to_bytes(),
+    )
+    .expect("error is JSON");
+    assert_eq!(value["error"]["type"], "server_error");
+}
+
+#[tokio::test]
+async fn upstream_rejects_base_uri_queries_instead_of_dropping_them() {
+    let transport = service_fn(|_: HttpRequest<Body>| async {
+        Ok::<_, mpx_protocol::BoxError>(HttpResponse::new(Full::new(Bytes::new())))
+    });
+    let service =
+        UpstreamService::new(transport, Translator::default()).default_upstream(Upstream::new(
+            Protocol::Messages,
+            Uri::from_static("https://upstream.example/base?key=secret"),
+        ));
+    let request = HttpRequest::new(ModelRequest::builder().model("claude").build());
+    let error = service
+        .oneshot(request)
+        .await
+        .expect_err("base query is rejected");
+    assert!(
+        matches!(error, ServiceError::InvalidUpstreamUri(message) if message.contains("query"))
+    );
+}
+
+#[tokio::test]
+async fn ingress_translates_raw_client_http_through_model_service() {
+    let translator = Translator::default();
+    let inner = service_fn(|request: HttpRequest<ModelRequest>| async move {
+        assert_eq!(request.body().messages[0].role, Role::User);
+        Ok::<_, mpx_protocol::BoxError>(HttpResponse::new(ModelResponseBody::Complete(
+            mpx_protocol::ModelResponse::builder()
+                .id("resp")
+                .model("gpt-5")
+                .content(vec![ContentBlock::text("hello from model")])
+                .build(),
+        )))
+    });
+    let service = IngressLayer::new(translator).layer(ConcurrencyLimit::new(inner, 1));
+    let request = HttpRequest::post("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
+        )))
+        .expect("raw request is valid");
+    let response = service.oneshot(request).await.expect("ingress succeeds");
+    assert_eq!(response.status(), 200);
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("response body is valid")
+        .to_bytes();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).expect("response is JSON");
+    assert_eq!(
+        value["choices"][0]["message"]["content"],
+        "hello from model"
+    );
+}
+
+#[tokio::test]
+async fn ingress_enforces_body_limit_with_protocol_error_shape() {
+    let inner = service_fn(|_: HttpRequest<ModelRequest>| async move {
+        Ok::<_, mpx_protocol::BoxError>(HttpResponse::new(ModelResponseBody::Error(
+            mpx_protocol::ApiError::new(mpx_protocol::ApiErrorKind::Internal, "unused"),
+        )))
+    });
+    let service = IngressLayer::new(Translator::default())
+        .max_body_bytes(4)
+        .layer(inner);
+    let request = HttpRequest::post("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(b"too large")))
+        .expect("raw request is valid");
+    let response = service.oneshot(request).await.expect("limit is handled");
+    assert_eq!(response.status(), 413);
+    let value: serde_json::Value = serde_json::from_slice(
+        &response
+            .into_body()
+            .collect()
+            .await
+            .expect("body is valid")
+            .to_bytes(),
+    )
+    .expect("error is JSON");
+    assert_eq!(value["error"]["type"], "invalid_request_error");
+}
+
+#[tokio::test]
+async fn ingress_preserves_state_for_a_buffered_non_clone_model_service() {
+    let mut service = IngressLayer::new(Translator::default())
+        .layer(Buffer::new(CountingModelService { calls: 0 }, 1));
+    for expected in ["call-1", "call-2"] {
+        let request = HttpRequest::post("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(
+                br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
+            )))
+            .expect("raw request is valid");
+        let response = ServiceExt::<HttpRequest<Full<Bytes>>>::ready(&mut service)
+            .await
+            .expect("ingress is ready")
+            .call(request)
+            .await
+            .expect("ingress succeeds");
+        let value: serde_json::Value = serde_json::from_slice(
+            &response
+                .into_body()
+                .collect()
+                .await
+                .expect("response body is valid")
+                .to_bytes(),
+        )
+        .expect("response is JSON");
+        assert_eq!(value["choices"][0]["message"]["content"], expected);
+    }
+}
+
+#[tokio::test]
+async fn ingress_drives_inner_readiness_concurrently_across_requests() {
+    let service = IngressLayer::new(Translator::default()).layer(ReadinessBarrier::new());
+    let request = || {
+        HttpRequest::post("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(
+                br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
+            )))
+            .expect("raw request is valid")
+    };
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            service.clone().oneshot(request()),
+            service.clone().oneshot(request()),
+        )
+    })
+    .await
+    .expect("requests wait for readiness concurrently");
+    assert_eq!(first.expect("first request succeeds").status(), 200);
+    assert_eq!(second.expect("second request succeeds").status(), 200);
+}
+
+#[tokio::test]
+async fn ingress_waits_for_the_body_before_polling_the_inner_service() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (body, gate) = GateBody::new(Bytes::from_static(
+        br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
+    ));
+    let mut service =
+        IngressLayer::new(Translator::default()).layer(ReadinessProbe::new(Arc::clone(&polls)));
+    let request = HttpRequest::post("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .expect("raw request is valid");
+    let mut future = Box::pin(
+        ServiceExt::<HttpRequest<GateBody>>::ready(&mut service)
+            .await
+            .expect("ingress is ready")
+            .call(request),
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(polls.load(Ordering::Relaxed), 0);
+    gate.release();
+    future.await.expect("ingress succeeds");
+    assert_eq!(polls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn ingress_uses_a_custom_error_mapper_for_tower_errors() {
+    let inner = service_fn(|_: HttpRequest<ModelRequest>| async {
+        Err::<HttpResponse<ModelResponseBody>, _>(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        ))
+    });
+    let service = IngressLayer::new(Translator::default())
+        .with_error_mapper(|error| {
+            assert!(error.to_string().contains("connection reset"));
+            mpx_protocol::ApiError::new(mpx_protocol::ApiErrorKind::RateLimit, "try later")
+        })
+        .layer(inner);
+    let request = HttpRequest::post("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
+        )))
+        .expect("raw request is valid");
+    let response = service.oneshot(request).await.expect("error is encoded");
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let value: serde_json::Value = serde_json::from_slice(
+        &response
+            .into_body()
+            .collect()
+            .await
+            .expect("response body is valid")
+            .to_bytes(),
+    )
+    .expect("response is JSON");
+    assert_eq!(value["error"]["type"], "rate_limit_error");
+    assert_eq!(value["error"]["message"], "try later");
+}
+
+#[tokio::test]
+async fn native_continuation_requires_matching_provider_account() {
+    let translator = Translator::default();
+    let upstream = Upstream::new(Protocol::Responses, "https://example.test".parse().unwrap());
+    let transport = service_fn(|request: HttpRequest<Body>| async move {
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &request.into_body().collect().await.unwrap().to_bytes()
+            )
+            .unwrap()["previous_response_id"],
+            "resp_parent"
+        );
+        Ok::<_, Infallible>(HttpResponse::new(Full::new(Bytes::from_static(
+            br#"{"id":"resp_new","model":"m","status":"completed","output":[]}"#,
+        ))))
+    });
+    let client = ClientLayer::new()
+        .with_translator(translator.clone())
+        .default_upstream(upstream.clone())
+        .layer(transport);
+    let decode = || {
+        translator
+            .decode_request(
+                HttpRequest::post("/v1/responses")
+                    .body(Bytes::from_static(br#"{"model":"m","input":"follow-up","previous_response_id":"resp_parent"}"#))
+                    .unwrap(),
+            )
+            .unwrap()
+    };
+    assert!(client.clone().oneshot(decode()).await.is_err());
+    let mut request = decode();
+    request.extensions_mut().insert(ContinuationOrigin {
+        response_id: "resp_parent".into(),
+        upstream,
+        identity: UpstreamIdentity("account-a".to_owned()),
+    });
+    request
+        .extensions_mut()
+        .insert(UpstreamIdentity("account-b".to_owned()));
+    assert!(client.clone().oneshot(request.clone()).await.is_err());
+    request
+        .extensions_mut()
+        .insert(UpstreamIdentity("account-a".to_owned()));
+    assert!(client.oneshot(request).await.is_ok());
+}

@@ -8,14 +8,14 @@ use std::collections::BTreeMap;
 use arbitrary::{Arbitrary, Unstructured};
 use futures_util::{StreamExt, stream};
 use libfuzzer_sys::fuzz_target;
-use mpx_core::RedactionLayer;
 use mpx_fuzz::{block_on, split_str};
 use mpx_protocol::{
-    BlockDelta, BoxError, ContentBlock, EventStream, Extra, Message, OutputFormat,
-    OutputFormatKind, Protocol, ReasoningParams, Request, Response, ResponseAccumulator,
-    ResponseBody, Role, SearchResult, StreamEvent, Tool, ToolArguments,
+    BlockDelta, BoxError, ContentBlock, EventStream, Extra, Message, ModelRequest, ModelResponse,
+    ModelResponseBody, OutputFormat, OutputFormatKind, Protocol, ReasoningParams,
+    ResponseAccumulator, Role, SearchResult, StreamEvent, Tool, ToolArguments,
 };
 use mpx_redact::{Matcher, RedactionSession, Replacement, ReplacementMap, Rules};
+use mpx_tower::RedactionLayer;
 use serde_json::{Map, Value, json};
 use tower::{Layer, ServiceExt, service_fn};
 
@@ -123,9 +123,9 @@ fn extra(secret: &str) -> Option<Extra> {
     Some(Extra::with_fields(Protocol::Responses, fields))
 }
 
-fn build_request(input: &Input, secret: &str) -> Request {
+fn build_request(input: &Input, secret: &str) -> ModelRequest {
     let value = structured(secret);
-    let mut request = Request::builder().model("fuzz-model").build();
+    let mut request = ModelRequest::builder().model("fuzz-model").build();
     let mut blocks = Vec::new();
     for place in input.places.iter().take(24) {
         match place {
@@ -165,6 +165,7 @@ fn build_request(input: &Input, secret: &str) -> Request {
                 call_id: "call-1".into(),
                 name: Some("lookup".into()),
                 content: vec![ContentBlock::text(value.to_string())],
+                discovered_tools: None,
                 is_error: false,
                 extra: None,
             }),
@@ -283,7 +284,7 @@ fn delta_text(block: &mut ContentBlock) -> Option<(String, Delta)> {
 }
 
 /// Streams a response with deltas of different blocks interleaved.
-fn interleaved(response: Response, cuts: &[u16], close_blocks: bool) -> Vec<StreamEvent> {
+fn interleaved(response: ModelResponse, cuts: &[u16], close_blocks: bool) -> Vec<StreamEvent> {
     let mut events = vec![StreamEvent::MessageStart {
         id: response.id,
         model: response.model,
@@ -363,11 +364,21 @@ fn assert_partial(events: &[StreamEvent], expected: &[ContentBlock]) {
 fuzz_target!(|input: Input| {
     let secret = format!("secret:{}:末", input.secret);
     let request = build_request(&input, &secret);
-    let expected = Response::builder()
+    let mut expected = ModelResponse::builder()
         .id("echo")
         .model("fuzz-model")
         .content(request.messages[0].content.clone())
         .build();
+    // Streams run through the accumulator, which turns a completed turn with
+    // tool calls into a tool-use stop; a complete response passes unchanged.
+    if matches!(input.upstream, Upstream::Stream { .. })
+        && expected
+            .content
+            .iter()
+            .any(|block| matches!(block, mpx_protocol::ContentBlock::ToolCall { .. }))
+    {
+        expected.stop_reason = mpx_protocol::StopReason::ToolUse;
+    }
     let rules = Rules::new([(
         Matcher::literal(secret.clone()),
         Replacement::kind("SECRET").unwrap(),
@@ -384,7 +395,7 @@ fuzz_target!(|input: Input| {
     let cuts = input.cuts.clone();
     let upstream = std::sync::Arc::new(input.upstream);
     let service_upstream = upstream.clone();
-    let service = service_fn(move |request: http::Request<Request>| {
+    let service = service_fn(move |request: http::Request<ModelRequest>| {
         let secret = upstream_secret.clone();
         let cuts = cuts.clone();
         let upstream = service_upstream.clone();
@@ -397,14 +408,14 @@ fuzz_target!(|input: Input| {
                     "secret reached upstream in {value:?}"
                 );
             }
-            let response = Response::builder()
+            let response = ModelResponse::builder()
                 .id("echo")
                 .model("fuzz-model")
                 .content(request.body().messages[0].content.clone())
                 .build();
             let body = match *upstream {
-                Upstream::Complete => ResponseBody::Complete(response),
-                Upstream::Stream { close_blocks } => ResponseBody::Stream(
+                Upstream::Complete => ModelResponseBody::Complete(response),
+                Upstream::Stream { close_blocks } => ModelResponseBody::Stream(
                     EventStream::from_events(interleaved(response, &cuts, close_blocks)),
                 ),
                 Upstream::StreamError(at) => {
@@ -416,7 +427,7 @@ fuzz_target!(|input: Input| {
                     events.push(Err(mpx_protocol::Error::Body {
                         message: "upstream failed".to_owned(),
                     }));
-                    ResponseBody::Stream(EventStream::from_stream(stream::iter(events)))
+                    ModelResponseBody::Stream(EventStream::from_stream(stream::iter(events)))
                 }
                 Upstream::Fails => return Err::<_, BoxError>("upstream failed".into()),
             };
@@ -454,8 +465,8 @@ fuzz_target!(|input: Input| {
         );
     }
     let actual = match response.into_body() {
-        ResponseBody::Complete(response) => response,
-        ResponseBody::Stream(mut events) => {
+        ModelResponseBody::Complete(response) => response,
+        ModelResponseBody::Stream(mut events) => {
             let mut collected = Vec::new();
             let mut failed = false;
             while let Some(event) = block_on(events.next()) {

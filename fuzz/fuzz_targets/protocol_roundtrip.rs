@@ -1,13 +1,15 @@
-//! Generates supported IR and checks protocol translation, replay, and SSE semantics.
+//! Generates model requests and responses and checks protocol translation, replay, and SSE semantics.
 #![no_main]
 
 use bytes::Bytes;
 use http_body_util::Full;
 use libfuzzer_sys::fuzz_target;
-use mpx_fuzz::{block_on, codec, collect, flags, protocol, protocol_input::RoundtripInput};
+use mpx_fuzz::{
+    block_on, collect, flags, protocol, protocol_input::RoundtripInput, translator_from_flags,
+};
 use mpx_protocol::{
-    ClientContext, Codec, ContentBlock, Endpoint, Message, Protocol, Request, Response,
-    ResponseAccumulator, ResponseBody, Role, StopReason, Usage,
+    ClientContext, ContentBlock, Endpoint, Message, ModelRequest, ModelResponse, ModelResponseBody,
+    Protocol, RequestContext, ResponseAccumulator, Role, StopReason, Usage, prelude::*,
 };
 use serde_json::{Value, json};
 
@@ -21,13 +23,15 @@ fn text(blocks: &[ContentBlock]) -> String {
         .collect()
 }
 
-fn assert_response(actual: &Response, expected: &Response, native: bool) {
-    assert_eq!(actual.id, expected.id);
+fn assert_response(actual: &ModelResponse, expected: &ModelResponse, native: bool) {
+    // Messages rewrites foreign response ids to its `msg_` form.
+    let bare = |id: &str| id.strip_prefix("msg_").unwrap_or(id).to_owned();
+    assert_eq!(bare(&actual.id), bare(&expected.id));
     assert_eq!(actual.model, expected.model);
     assert_eq!(actual.stop_reason, expected.stop_reason);
     assert_eq!(actual.usage.input_tokens, expected.usage.input_tokens);
     assert_eq!(actual.usage.output_tokens, expected.usage.output_tokens);
-    let blocks = |response: &Response| -> Vec<(u8, String, Option<Value>)> {
+    let blocks = |response: &ModelResponse| -> Vec<(u8, String, Option<Value>)> {
         response
             .content
             .iter()
@@ -46,7 +50,7 @@ fn assert_response(actual: &Response, expected: &Response, native: bool) {
     };
     assert_eq!(blocks(actual), blocks(expected));
     if native {
-        let tool_ids = |response: &Response| -> Vec<String> {
+        let tool_ids = |response: &ModelResponse| -> Vec<String> {
             response
                 .content
                 .iter()
@@ -63,10 +67,10 @@ fn assert_response(actual: &Response, expected: &Response, native: bool) {
 fuzz_target!(|input: RoundtripInput| {
     let origin = protocol(input.origin);
     let target = protocol(input.target);
-    let codec = codec(input.flags);
+    let translator = translator_from_flags(input.flags);
     let roundtrip_flags = flags::RoundtripFlags::from_bits_retain(input.flags);
     let value = String::from_utf8_lossy(&input.text);
-    let mut request = Request::builder()
+    let mut request = ModelRequest::builder()
         .model("fuzz-model")
         .instructions(vec![ContentBlock::text(format!("instruction {value}"))])
         .messages(vec![
@@ -77,31 +81,35 @@ fuzz_target!(|input: RoundtripInput| {
         .stream(roundtrip_flags.contains(flags::RoundtripFlags::STREAM_REQUEST))
         .build();
     request.sampling.max_output_tokens = Some(128);
-    let encoded = codec
-        .encode_request(&http::Request::new(request.clone()), origin)
-        .expect("supported IR request encodes");
-    let (mut parts, body) = encoded.into_parts();
+    let source = http::Request::builder()
+        .extension(RequestContext::new(ClientContext::new(origin)))
+        .body(request.clone())
+        .unwrap();
+    let encoded = translator
+        .encode_request(&source, origin)
+        .expect("model request encodes");
+    let (mut parts, body) = encoded.wire.into_parts();
     parts.extensions.clear();
-    let mut wire: Value = serde_json::from_slice(&collect(body).unwrap()).unwrap();
+    let mut wire: Value = serde_json::from_slice(&body).unwrap();
     wire["fuzz_vendor_field"] = json!({"text": value});
     let wire = Bytes::from(wire.to_string());
-    let mut decoded = codec
+    let mut decoded = translator
         .decode_request(http::Request::from_parts(parts, wire.clone()))
         .expect("generated wire request decodes");
-    let replay = codec
+    let replay = translator
         .encode_request(&decoded, origin)
         .expect("native request replays");
-    assert_eq!(collect(replay.into_body()).unwrap(), wire);
-    Codec::disable_request_replay(&mut decoded);
+    assert_eq!(replay.wire.into_body(), wire);
+    decoded.context_mut().disable_replay();
     // Unknown native fields are intentionally omitted from this supported-subset test.
     decoded.body_mut().extra = None;
-    let encoded = codec
+    let encoded = translator
         .encode_request(&decoded, target)
         .expect("supported request translates");
-    let (mut parts, body) = encoded.into_parts();
+    let (mut parts, body) = encoded.wire.into_parts();
     parts.extensions.clear();
-    let decoded = codec
-        .decode_request(http::Request::from_parts(parts, collect(body).unwrap()))
+    let decoded = translator
+        .decode_request(http::Request::from_parts(parts, body))
         .expect("translated request decodes");
     assert_eq!(decoded.body().model, request.model);
     assert_eq!(decoded.body().stream, request.stream);
@@ -116,7 +124,7 @@ fuzz_target!(|input: RoundtripInput| {
     }
     assert_eq!(decoded.body().sampling.max_output_tokens, Some(128));
 
-    let mut response = Response::builder()
+    let mut response = ModelResponse::builder()
         .id("fuzz-response")
         .model("fuzz-model")
         .content(vec![ContentBlock::text(format!("output {value}"))])
@@ -147,22 +155,22 @@ fuzz_target!(|input: RoundtripInput| {
     accumulator.extend(response.to_stream_events());
     assert_eq!(accumulator.finish(), response);
 
-    let native = block_on(codec.encode_response(
-        http::Response::new(ResponseBody::Complete(response.clone())),
+    let native = block_on(translator.encode_response(
+        http::Response::new(ModelResponseBody::Complete(response.clone())),
         &ClientContext::new(origin),
     ))
     .expect("supported response encodes");
     let (parts, body) = native.into_parts();
     let bytes = collect(body).unwrap();
     for streaming in [false, true] {
-        let mut decoded = block_on(codec.decode_response(
+        let mut decoded = block_on(translator.decode_response(
             http::Response::from_parts(parts.clone(), Full::new(bytes.clone())),
             origin,
         ))
         .expect("generated response decodes");
-        Codec::disable_response_replay(&mut decoded);
+        decoded.disable_replay();
         // Native envelope extensions are outside the shared supported subset.
-        if let ResponseBody::Complete(response) = decoded.body_mut() {
+        if let ModelResponseBody::Complete(response) = decoded.body_mut() {
             response.extra = None;
             response.usage.extra = None;
             response.visit_blocks_mut(&mut |block| match block {
@@ -172,19 +180,19 @@ fuzz_target!(|input: RoundtripInput| {
                 _ => {}
             });
         }
-        let mut client = ClientContext::new(Endpoint::builder(target).stream(streaming).build());
-        client.include_usage = true;
-        let encoded = block_on(codec.encode_response(decoded, &client))
+        let client = ClientContext::new(Endpoint::from(target).with_stream(streaming))
+            .with_include_usage(true);
+        let encoded = block_on(translator.encode_response(decoded, &client))
             .expect("supported response translates");
         let (parts, body) = encoded.into_parts();
-        let decoded = block_on(codec.decode_response(
+        let decoded = block_on(translator.decode_response(
             http::Response::from_parts(parts, Full::new(collect(body).unwrap())),
             target,
         ))
         .expect("translated response decodes");
         let actual = match decoded.into_body() {
-            ResponseBody::Complete(response) => response,
-            ResponseBody::Stream(events) => {
+            ModelResponseBody::Complete(response) => response,
+            ModelResponseBody::Stream(events) => {
                 let events = block_on(events.into_events()).expect("generated SSE events");
                 assert!(
                     !events

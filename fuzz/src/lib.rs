@@ -1,10 +1,10 @@
 //! Shared helpers for the mpx fuzz targets.
 
-use std::{future::Future, ops::Range};
+use std::ops::Range;
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use mpx_protocol::{Body, ClientContext, Codec, Endpoint, LossPolicy, Protocol};
+use mpx_protocol::{Body, ClientContext, Endpoint, LossPolicy, Protocol, Translator};
 
 pub mod protocol_input;
 pub mod redact;
@@ -25,7 +25,7 @@ pub mod flags {
 
     bitflags! {
         #[derive(Clone, Copy)]
-        pub struct CodecFlags: u8 {
+        pub struct TranslatorFlags: u8 {
             const REJECT_LOSS = 1;
             const DISABLE_HISTORY_REPAIR = 2;
             const DISABLE_REASONING_SEALS = 4;
@@ -69,11 +69,7 @@ pub const fn streams(selector: u8) -> bool {
 /// Builds the client context a selector byte describes.
 #[must_use]
 pub fn client_context(selector: u8) -> ClientContext {
-    ClientContext::new(
-        Endpoint::builder(protocol(selector))
-            .stream(streams(selector))
-            .build(),
-    )
+    ClientContext::new(Endpoint::from(protocol(selector)).with_stream(streams(selector)))
 }
 
 /// Builds a selector byte that picks `PROTOCOLS[index]` and keeps the `high` bits.
@@ -119,31 +115,44 @@ pub fn request_path(protocol: Protocol, stream: bool) -> &'static str {
     }
 }
 
-/// Builds a codec whose options are selected by the bits of `flags`.
+/// Builds a translator whose options are selected by the bits of `flags`.
 #[must_use]
-pub fn codec(flags: u8) -> Codec {
-    let flags = flags::CodecFlags::from_bits_retain(flags);
-    Codec::builder()
-        .loss_policy(if flags.contains(flags::CodecFlags::REJECT_LOSS) {
+pub fn translator_from_flags(flags: u8) -> Translator {
+    let flags = flags::TranslatorFlags::from_bits_retain(flags);
+    Translator::builder()
+        .loss_policy(if flags.contains(flags::TranslatorFlags::REJECT_LOSS) {
             LossPolicy::Reject
         } else {
             LossPolicy::Warn
         })
-        .repair_history(!flags.contains(flags::CodecFlags::DISABLE_HISTORY_REPAIR))
-        .seal_reasoning_in_tool_ids(!flags.contains(flags::CodecFlags::DISABLE_REASONING_SEALS))
-        .content_fallbacks(!flags.contains(flags::CodecFlags::DISABLE_CONTENT_FALLBACKS))
-        .max_sealed_id_bytes(if flags.contains(flags::CodecFlags::SMALL_SEALED_IDS) {
-            64
-        } else {
-            2048
-        })
-        .forward_header(http::HeaderName::from_static("x-session-id"))
+        .repair_history(!flags.contains(flags::TranslatorFlags::DISABLE_HISTORY_REPAIR))
+        .seal_reasoning_in_tool_ids(
+            !flags.contains(flags::TranslatorFlags::DISABLE_REASONING_SEALS),
+        )
+        .content_fallbacks(!flags.contains(flags::TranslatorFlags::DISABLE_CONTENT_FALLBACKS))
+        .max_sealed_id_bytes(
+            if flags.contains(flags::TranslatorFlags::SMALL_SEALED_IDS) {
+                64
+            } else {
+                2048
+            },
+        )
+        .forward_headers(vec![http::HeaderName::from_static("x-session-id")])
         .build()
 }
 
 /// Drives a future whose I/O is entirely in memory.
-pub fn block_on<F: Future>(future: F) -> F::Output {
-    pollster::block_on(future)
+pub use pollster::block_on;
+
+/// Finds the first occurrence of `needle` in `haystack`.
+#[must_use]
+pub fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 /// Collects an encoded body, preserving failures for the target's oracle.
@@ -162,6 +171,11 @@ pub fn assert_data_error(error: &mpx_protocol::Error) {
         ),
         "unexpected translation failure: {error}"
     );
+}
+
+/// Returns the success value, or asserts the failure is a data error and returns `None`.
+pub fn data_ok<T>(result: mpx_protocol::Result<T>) -> Option<T> {
+    result.inspect_err(assert_data_error).ok()
 }
 
 /// Splits bytes at offsets spanning the entire input, including empty chunks.

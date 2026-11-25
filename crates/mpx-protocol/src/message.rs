@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Extra, Protocol, ReasoningSeal};
 
 /// A stable identifier joining a tool call to its result.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ToolCallId(String);
 
@@ -53,62 +53,98 @@ impl AsRef<str> for ToolCallId {
     }
 }
 
-/// Exact JSON text of a tool call's arguments.
+/// Exact payload of a function or free-form tool call.
 ///
 /// Keeping the original text avoids re-escaping arguments during replay and
 /// continuation. Use [`ToolArguments::value`] when structured access is needed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ToolArguments(String);
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum ToolArguments {
+    /// Function arguments in their original JSON spelling.
+    Json(String),
+    /// The exact input of a free-form tool.
+    Text(String),
+}
 
 impl ToolArguments {
     /// Creates arguments from their JSON representation.
     pub fn new(text: impl Into<String>) -> Self {
-        Self(text.into())
+        Self::Json(text.into())
     }
 
-    /// Returns the original JSON text.
+    /// Creates a free-form payload.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text(text.into())
+    }
+
+    /// Whether the call carries a free-form payload.
+    #[must_use]
+    pub const fn is_text(&self) -> bool {
+        matches!(self, Self::Text(_))
+    }
+
+    /// Returns the original payload text.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        match self {
+            Self::Json(text) | Self::Text(text) => text,
+        }
     }
 
     /// Parses the arguments as JSON.
     pub fn value(&self) -> serde_json::Result<serde_json::Value> {
-        serde_json::from_str(&self.0)
+        serde_json::from_str(self.as_str())
+    }
+
+    /// Parses the arguments, treating empty text as an empty object.
+    pub(crate) fn value_or_empty_object(&self) -> serde_json::Result<serde_json::Value> {
+        if self.as_str().is_empty() {
+            Ok(serde_json::Value::Object(serde_json::Map::new()))
+        } else {
+            self.value()
+        }
+    }
+
+    /// Whether the arguments carry nothing: empty text or `{}`.
+    pub(crate) fn is_trivial(&self) -> bool {
+        self.as_str().is_empty() || (!self.is_text() && self.as_str() == "{}")
     }
 
     /// Replaces the arguments with a JSON value's compact representation.
     pub fn set(&mut self, value: &serde_json::Value) {
-        self.0 = value.to_string();
+        *self = Self::Json(value.to_string());
     }
 
     pub(crate) const fn as_mut_string(&mut self) -> &mut String {
-        &mut self.0
+        match self {
+            Self::Json(text) | Self::Text(text) => text,
+        }
     }
 
     /// Consumes the newtype and returns the exact argument text.
     #[must_use]
     pub fn into_string(self) -> String {
-        self.0
+        match self {
+            Self::Json(text) | Self::Text(text) => text,
+        }
     }
 }
 
 impl Default for ToolArguments {
     fn default() -> Self {
-        Self("{}".to_owned())
+        Self::Json("{}".to_owned())
     }
 }
 
 impl From<String> for ToolArguments {
     fn from(value: String) -> Self {
-        Self(value)
+        Self::Json(value)
     }
 }
 
 impl From<&str> for ToolArguments {
     fn from(value: &str) -> Self {
-        Self(value.to_owned())
+        Self::Json(value.to_owned())
     }
 }
 
@@ -120,11 +156,11 @@ impl AsRef<str> for ToolArguments {
 
 impl fmt::Display for ToolArguments {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
-/// Conversation role in the canonical request history.
+/// Conversation role in the model request history.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -158,7 +194,9 @@ pub enum MediaSource {
         /// MIME type of the decoded bytes.
         media_type: String,
         /// Base64 payload without a data-URL prefix.
-        data: String,
+        ///
+        /// Shared so copies of a request carrying inline media stay cheap.
+        data: std::sync::Arc<str>,
     },
     /// A provider-hosted file reference.
     File {
@@ -166,7 +204,137 @@ pub enum MediaSource {
         file_id: String,
         /// MIME type when known.
         media_type: Option<String>,
+        /// Protocol whose provider stores the file, when known.
+        ///
+        /// Another provider cannot open the reference.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<Protocol>,
     },
+}
+
+/// Requested fidelity for an image input.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageDetail {
+    /// Low-resolution processing.
+    Low,
+    /// High-resolution processing.
+    High,
+    /// Provider-selected resolution.
+    Auto,
+    /// The image at its original resolution, as `OpenAI` Responses offers.
+    Original,
+}
+
+impl ImageDetail {
+    /// Returns the `OpenAI` wire spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::High => "high",
+            Self::Auto => "auto",
+            Self::Original => "original",
+        }
+    }
+
+    /// Parses an `OpenAI` wire spelling.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "low" => Some(Self::Low),
+            "high" => Some(Self::High),
+            "auto" => Some(Self::Auto),
+            "original" => Some(Self::Original),
+            _ => None,
+        }
+    }
+}
+
+impl MediaSource {
+    /// Rewrites inline URL-safe or unpadded base64 as standard, padded base64.
+    ///
+    /// Google's SDKs write inline bytes with the URL-safe alphabet, which
+    /// other providers reject. Applies to [`Self::Base64`] data and to
+    /// base64 `data:` URLs. Returns whether the source changed.
+    pub(crate) fn needs_base64_normalization(&self) -> bool {
+        match self {
+            Self::Base64 { data, .. } => base64_needs_fix(data),
+            Self::Url { url, .. } => data_url_payload(url).is_some_and(base64_needs_fix),
+            Self::File { .. } => false,
+        }
+    }
+
+    pub(crate) fn normalize_base64(&mut self) -> bool {
+        match self {
+            Self::Base64 { data, .. } => standard_base64(data)
+                .map(|fixed| *data = fixed.into())
+                .is_some(),
+            Self::Url { url, .. } => {
+                let Some((head, payload)) = url
+                    .strip_prefix("data:")
+                    .and_then(|rest| rest.split_once(','))
+                    .filter(|(head, _)| head.ends_with(";base64"))
+                else {
+                    return false;
+                };
+                let Some(fixed) = standard_base64(payload) else {
+                    return false;
+                };
+                *url = format!("data:{head},{fixed}");
+                true
+            }
+            Self::File { .. } => false,
+        }
+    }
+}
+
+/// The payload of a base64 `data:` URL.
+fn data_url_payload(url: &str) -> Option<&str> {
+    url.strip_prefix("data:")
+        .and_then(|rest| rest.split_once(','))
+        .filter(|(head, _)| head.ends_with(";base64"))
+        .map(|(_, payload)| payload)
+}
+
+/// Whether `data` uses the URL-safe alphabet or omits padding and can be
+/// rewritten as standard base64.
+fn base64_needs_fix(data: &str) -> bool {
+    // Inline media runs to megabytes: scan bytes with memchr, not chars.
+    let bytes = data.as_bytes();
+    let url_safe = memchr::memchr2(b'-', b'_', bytes).is_some();
+    if !url_safe && data.len() % 4 == 0 {
+        return false;
+    }
+    if url_safe && memchr::memchr2(b'+', b'/', bytes).is_some() {
+        return false;
+    }
+    let trimmed = data.trim_end_matches('=');
+    trimmed.len() % 4 != 1
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'+' | b'/'))
+}
+
+/// Returns `data` as standard, padded base64 when it uses the URL-safe
+/// alphabet or omits padding; `None` when it is already standard or is
+/// neither alphabet.
+pub(crate) fn standard_base64(data: &str) -> Option<String> {
+    if !base64_needs_fix(data) {
+        return None;
+    }
+    let trimmed = data.trim_end_matches('=');
+    let mut fixed = String::with_capacity(trimmed.len() + 3);
+    fixed.extend(trimmed.chars().map(|character| match character {
+        '-' => '+',
+        '_' => '/',
+        other => other,
+    }));
+    while fixed.len() % 4 != 0 {
+        fixed.push('=');
+    }
+    Some(fixed)
 }
 
 /// One item in normalized web-search output.
@@ -186,7 +354,26 @@ pub struct SearchResult {
     pub extra: Option<Extra>,
 }
 
-/// A canonical content block shared by requests, responses, and streams.
+/// Who executes a tool call and supplies its result.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolExecutor {
+    /// The client executes the tool and returns its result.
+    #[default]
+    Client,
+    /// The provider executes the tool.
+    Provider,
+}
+
+impl ToolExecutor {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes the field by reference.
+    const fn is_client(&self) -> bool {
+        matches!(self, Self::Client)
+    }
+}
+
+/// A content block shared by model requests, model responses, and streams.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -198,10 +385,20 @@ pub enum ContentBlock {
         /// Unmodeled fields on the original block.
         extra: Option<Extra>,
     },
+    /// Structured JSON content supplied by a tool or provider.
+    Json {
+        /// JSON content.
+        value: serde_json::Value,
+        /// Unmodeled fields on the original block.
+        extra: Option<Extra>,
+    },
     /// An image input or output.
     Image {
         /// Image location or bytes.
         source: MediaSource,
+        /// Requested processing fidelity, when supplied.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<ImageDetail>,
         /// Unmodeled fields on the original block.
         extra: Option<Extra>,
     },
@@ -234,14 +431,17 @@ pub enum ContentBlock {
         /// Unmodeled fields on the original block.
         extra: Option<Extra>,
     },
-    /// A model request to invoke a client tool.
+    /// A model request to invoke a tool.
     ToolCall {
         /// Identifier used by the subsequent result.
         id: ToolCallId,
         /// Tool name.
         name: String,
-        /// Exact JSON argument text.
+        /// Exact function arguments or free-form input.
         arguments: ToolArguments,
+        /// Who is responsible for executing the call.
+        #[serde(default, skip_serializing_if = "ToolExecutor::is_client")]
+        executor: ToolExecutor,
         /// Reasoning seal attached to this call by Gemini.
         seal: Option<ReasoningSeal>,
         /// Unmodeled fields on the original block.
@@ -255,6 +455,9 @@ pub enum ContentBlock {
         name: Option<String>,
         /// Result content.
         content: Vec<Self>,
+        /// Tool definitions introduced by this result, in discovery order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        discovered_tools: Option<Vec<crate::Tool>>,
         /// Whether execution failed.
         is_error: bool,
         /// Unmodeled fields on the original block.
@@ -286,6 +489,51 @@ pub enum ContentBlock {
 }
 
 impl ContentBlock {
+    /// Returns the original provider fields attached to this block, if present.
+    #[must_use]
+    pub const fn extra(&self) -> Option<&Extra> {
+        match self {
+            Self::Text { extra, .. }
+            | Self::Json { extra, .. }
+            | Self::Image { extra, .. }
+            | Self::File { extra, .. }
+            | Self::Audio { extra, .. }
+            | Self::Reasoning { extra, .. }
+            | Self::ToolCall { extra, .. }
+            | Self::ToolResult { extra, .. }
+            | Self::WebSearchResult { extra, .. }
+            | Self::Refusal { extra, .. } => extra.as_ref(),
+            Self::Native { .. } => None,
+        }
+    }
+
+    /// Returns mutable access to the original provider fields attached to this block.
+    pub const fn extra_mut(&mut self) -> Option<&mut Extra> {
+        match self {
+            Self::Text { extra, .. }
+            | Self::Json { extra, .. }
+            | Self::Image { extra, .. }
+            | Self::File { extra, .. }
+            | Self::Audio { extra, .. }
+            | Self::Reasoning { extra, .. }
+            | Self::ToolCall { extra, .. }
+            | Self::ToolResult { extra, .. }
+            | Self::WebSearchResult { extra, .. }
+            | Self::Refusal { extra, .. } => extra.as_mut(),
+            Self::Native { .. } => None,
+        }
+    }
+
+    /// Returns the media source of an image, file, or audio block.
+    pub(crate) const fn media_source_mut(&mut self) -> Option<&mut MediaSource> {
+        match self {
+            Self::Image { source, .. } | Self::File { source, .. } | Self::Audio { source, .. } => {
+                Some(source)
+            }
+            _ => None,
+        }
+    }
+
     /// Visits this block and every nested tool-result block.
     pub fn visit_mut(&mut self, visitor: &mut impl FnMut(&mut Self)) {
         crate::request::visit_slice(std::slice::from_mut(self), visitor);
@@ -321,9 +569,32 @@ impl ContentBlock {
             id: id.into(),
             name: name.into(),
             arguments: arguments.into(),
+            executor: ToolExecutor::Client,
             seal: None,
             extra: None,
         }
+    }
+
+    /// Returns the executor of a tool call.
+    #[must_use]
+    pub fn tool_executor(&self) -> Option<ToolExecutor> {
+        let Self::ToolCall {
+            executor, extra, ..
+        } = self
+        else {
+            return None;
+        };
+        // Older serialized blocks stored Anthropic's execution mode in Extra.
+        if *executor == ToolExecutor::Client
+            && extra.as_ref().is_some_and(|extra| {
+                extra.protocol == Protocol::Messages
+                    && extra.fields.get("type").and_then(serde_json::Value::as_str)
+                        == Some("server_tool_use")
+            })
+        {
+            return Some(ToolExecutor::Provider);
+        }
+        Some(*executor)
     }
 
     /// Returns a short content-kind name useful in diagnostics.
@@ -331,6 +602,7 @@ impl ContentBlock {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::Text { .. } => "text",
+            Self::Json { .. } => "json",
             Self::Image { .. } => "image",
             Self::File { .. } => "file",
             Self::Audio { .. } => "audio",
@@ -344,7 +616,7 @@ impl ContentBlock {
     }
 }
 
-/// One canonical conversation message.
+/// One conversation message.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Builder, Serialize, Deserialize)]
 pub struct Message {
@@ -397,5 +669,31 @@ impl Message {
                 extra: self.extra,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod base64_tests {
+    use super::{MediaSource, standard_base64};
+
+    #[test]
+    fn url_safe_and_unpadded_base64_become_standard() {
+        assert_eq!(standard_base64("ab-_cd").as_deref(), Some("ab+/cd=="));
+        assert_eq!(standard_base64("abc").as_deref(), Some("abc="));
+        assert_eq!(standard_base64("ab+/"), None);
+        assert_eq!(standard_base64("ab-/"), None);
+        assert_eq!(standard_base64("a"), None);
+        let mut source = MediaSource::Url {
+            url: "data:image/png;base64,_-8".to_owned(),
+            media_type: None,
+        };
+        assert!(source.normalize_base64());
+        assert_eq!(
+            source,
+            MediaSource::Url {
+                url: "data:image/png;base64,/+8=".to_owned(),
+                media_type: None,
+            }
+        );
     }
 }

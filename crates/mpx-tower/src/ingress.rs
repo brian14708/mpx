@@ -1,0 +1,373 @@
+use std::{
+    fmt,
+    future::{Future, poll_fn},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
+
+use bytes::Bytes;
+use http_body::Body as HttpBody;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
+use tower_layer::Layer;
+use tower_service::Service;
+
+use mpx_protocol::{
+    ApiError, ApiErrorKind, Body, BoxError, Error as ProtocolError, Protocol, ResponsesSocket,
+    ResponsesStore, Translator, prelude::*,
+};
+
+use crate::{ContinuationOrigin, ModelService, ServiceError};
+
+/// Tower layer that collects client bodies and translates raw HTTP to and from model requests and responses.
+///
+/// The wrapped model service must be [`Clone`]. Each request drives readiness on
+/// its own clone of the service after the body has been collected and decoded,
+/// which keeps slow client uploads from consuming model-service capacity and lets
+/// concurrent requests wait for readiness independently. Wrap a service that
+/// cannot be cloned in `tower::buffer::Buffer`.
+#[derive(Clone)]
+pub struct IngressLayer {
+    translator: Translator,
+    max_body_bytes: usize,
+    responses_store: Option<ResponsesStore>,
+    /// Custom mapper for inner-service errors; [`api_error`] when unset.
+    error_mapper: Option<ErrorMapper>,
+}
+
+type ErrorMapper = Arc<dyn Fn(&BoxError) -> ApiError + Send + Sync>;
+
+impl fmt::Debug for IngressLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IngressLayer")
+            .field("translator", &self.translator)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl IngressLayer {
+    /// Creates an ingress layer with a 16 MiB request-body limit.
+    #[must_use]
+    pub const fn new(translator: Translator) -> Self {
+        Self {
+            translator,
+            max_body_bytes: 16 * 1024 * 1024,
+            responses_store: None,
+            error_mapper: None,
+        }
+    }
+
+    /// Sets the maximum collected client request size.
+    #[must_use]
+    pub const fn max_body_bytes(mut self, limit: usize) -> Self {
+        self.max_body_bytes = limit;
+        self
+    }
+
+    /// Enables scoped retention and replay for Responses requests.
+    #[must_use]
+    pub fn with_responses_store(mut self, store: ResponsesStore) -> Self {
+        self.responses_store = Some(store);
+        self
+    }
+
+    /// Sets the mapper used for errors returned by the normalized service.
+    ///
+    /// The default mapper recognizes protocol and service errors and classifies
+    /// other errors as internal failures. The mapper runs after request body
+    /// collection and decoding, so it can classify errors from any Tower layer
+    /// used inside ingress.
+    #[must_use]
+    pub fn with_error_mapper<F>(mut self, mapper: F) -> Self
+    where
+        F: Fn(&BoxError) -> ApiError + Send + Sync + 'static,
+    {
+        self.error_mapper = Some(Arc::new(mapper));
+        self
+    }
+
+    fn map_error(&self, error: &BoxError) -> ApiError {
+        self.error_mapper
+            .as_ref()
+            .map_or_else(|| api_error(error), |mapper| mapper(error))
+    }
+}
+
+impl<S> Layer<S> for IngressLayer {
+    type Service = Ingress<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        Ingress {
+            inner,
+            layer: self.clone(),
+        }
+    }
+}
+
+/// Raw-HTTP ingress service produced by [`IngressLayer`].
+///
+/// [`Service::poll_ready`] always returns ready. Ingress may answer a request
+/// without calling the model service (local responses, decode errors, body
+/// limits), so it does not reserve inner-service capacity up front. Instead,
+/// each call clones the model service and waits for that clone to become ready
+/// once the request has been decoded, the documented Tower pattern for
+/// services that buffer their requests.
+#[derive(Clone)]
+pub struct Ingress<S> {
+    inner: S,
+    layer: IngressLayer,
+}
+
+impl<S: fmt::Debug> fmt::Debug for Ingress<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ingress")
+            .field("inner", &self.inner)
+            .field("translator", &self.layer.translator)
+            .field("max_body_bytes", &self.layer.max_body_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S, B> Service<http::Request<B>> for Ingress<S>
+where
+    S: ModelService + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    B: HttpBody<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    type Response = http::Response<Body>;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    /// Always ready; the model service's readiness is driven per request on a
+    /// clone, after the request body has been decoded.
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        let layer = self.layer.clone();
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            let translator = &layer.translator;
+            let (mut parts, body) = request.into_parts();
+            let protocol = match translator.detect(&parts) {
+                Ok(endpoint) => {
+                    let protocol = endpoint.protocol();
+                    if let Some(result) =
+                        endpoint.local_response(&parts, layer.responses_store.as_ref(), translator)
+                    {
+                        return Ok(result.unwrap_or_else(|error| {
+                            translator.encode_error(protocol, &error.to_api_error())
+                        }));
+                    }
+                    parts.extensions.insert(endpoint);
+                    protocol
+                }
+                Err(error) => {
+                    return Ok(
+                        translator.encode_error(Protocol::Passthrough, &error.to_api_error())
+                    );
+                }
+            };
+            let response = serve(&layer, inner, parts, body).await;
+            Ok(response.unwrap_or_else(|error| translator.encode_error(protocol, &error)))
+        })
+    }
+}
+
+/// Runs one request through decode, the inner service, and encode.
+async fn serve<S, B>(
+    layer: &IngressLayer,
+    mut inner: S,
+    mut parts: http::request::Parts,
+    body: B,
+) -> Result<http::Response<Body>, ApiError>
+where
+    S: ModelService + Send,
+    S::Future: Send + 'static,
+    B: HttpBody<Data = Bytes>,
+    B::Error: Into<BoxError>,
+{
+    let IngressLayer {
+        translator,
+        max_body_bytes: limit,
+        responses_store,
+        ..
+    } = layer;
+    let limit = *limit;
+    let bytes = Limited::new(body, limit)
+        .collect()
+        .await
+        .map_err(|error| {
+            if error.is::<LengthLimitError>() {
+                ProtocolError::BodyTooLarge { limit }.to_api_error()
+            } else {
+                ApiError::new(
+                    ApiErrorKind::InvalidRequest,
+                    format!("HTTP request body error: {error}"),
+                )
+            }
+        })?
+        .to_bytes();
+    let bytes = decode_content_encoding(&mut parts.headers, bytes, limit)?;
+    let mut decoded = translator
+        .decode_request(http::Request::from_parts(parts, bytes))
+        .map_err(|error| error.to_api_error())?;
+    let context = decoded
+        .context()
+        .expect("decoded request has translation context");
+    let client = context
+        .client_context()
+        .expect("decoded request has client context")
+        .clone();
+    let diagnostics = context.diagnostics().clone();
+    let retention = if let Some(store) = responses_store {
+        let has_provider_origin = decoded.extensions().get::<ContinuationOrigin>().is_some();
+        store.prepare_turn(&client, &mut decoded, has_provider_origin)?
+    } else {
+        None
+    };
+    let response = if let Some(response) = ResponsesSocket::warmup_response(&decoded) {
+        response
+    } else {
+        poll_fn(|cx| inner.poll_ready(cx)).await.map_err(|error| {
+            let error: BoxError = error.into();
+            layer.map_error(&error)
+        })?;
+        inner
+            .call(decoded)
+            .await
+            .map_err(|error| layer.map_error(&error.into()))?
+    };
+    let response = match retention {
+        Some(retention) => retention.retain(response),
+        None => response,
+    };
+    let (mut parts, body) = response.into_parts();
+    parts.extensions.insert(diagnostics);
+    translator
+        .encode_response(http::Response::from_parts(parts, body), &client)
+        .await
+        .map_err(|error| error.to_api_error())
+}
+
+fn api_error(error: &BoxError) -> ApiError {
+    if let Some(error) = error.downcast_ref::<ProtocolError>() {
+        return error.to_api_error();
+    }
+    if let Some(error) = error.downcast_ref::<ServiceError>() {
+        return error.to_api_error();
+    }
+    ApiError::new(ApiErrorKind::Internal, error.to_string())
+}
+
+/// Decodes a `gzip`, `deflate`, or `zstd` request body before JSON decoding.
+///
+/// Codex sends zstd-compressed requests. The body limit applies to the
+/// decompressed size as well as to the bytes received.
+fn decode_content_encoding(
+    headers: &mut http::HeaderMap,
+    bytes: Bytes,
+    limit: usize,
+) -> Result<Bytes, ApiError> {
+    use std::io::Read;
+
+    let codings = headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .map(|value| value.to_str().map(str::to_owned))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| unsupported_encoding("a non-ASCII value"))?;
+    let codings = codings
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(|coding| coding.trim().to_ascii_lowercase())
+        .filter(|coding| !coding.is_empty() && coding != "identity")
+        .collect::<Vec<_>>();
+    if codings.is_empty() {
+        return Ok(bytes);
+    }
+    let mut body = bytes;
+    // Codings are listed in the order they were applied.
+    for coding in codings.iter().rev() {
+        let read_limited = |reader: &mut dyn Read| -> Result<Vec<u8>, ApiError> {
+            let mut output = Vec::new();
+            reader
+                .take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
+                .read_to_end(&mut output)
+                .map_err(|error| {
+                    ApiError::new(
+                        ApiErrorKind::InvalidRequest,
+                        format!("request body is not valid {coding}: {error}"),
+                    )
+                })?;
+            if output.len() > limit {
+                return Err(ProtocolError::BodyTooLarge { limit }.to_api_error());
+            }
+            Ok(output)
+        };
+        let decoded = match coding.as_str() {
+            "gzip" | "x-gzip" => read_limited(&mut flate2::read::MultiGzDecoder::new(&body[..]))?,
+            "deflate" => {
+                // HTTP deflate is zlib-wrapped, but some clients send raw deflate.
+                read_limited(&mut flate2::read::ZlibDecoder::new(&body[..])).or_else(|error| {
+                    if error.kind == ApiErrorKind::BodyTooLarge {
+                        return Err(error);
+                    }
+                    read_limited(&mut flate2::read::DeflateDecoder::new(&body[..]))
+                })?
+            }
+            "zstd" => read_limited(&mut ZstdFrames::new(&body))?,
+            other => return Err(unsupported_encoding(other)),
+        };
+        body = Bytes::from(decoded);
+    }
+    headers.remove(http::header::CONTENT_ENCODING);
+    headers.remove(http::header::CONTENT_LENGTH);
+    Ok(body)
+}
+
+fn unsupported_encoding(coding: &str) -> ApiError {
+    ApiError::new(
+        ApiErrorKind::Unsupported,
+        format!("unsupported request Content-Encoding: {coding}"),
+    )
+}
+
+/// Reads every concatenated zstd frame of a body.
+struct ZstdFrames<'a> {
+    source: &'a [u8],
+    frame: Option<ruzstd::decoding::StreamingDecoder<&'a [u8], ruzstd::decoding::FrameDecoder>>,
+}
+
+impl<'a> ZstdFrames<'a> {
+    const fn new(source: &'a [u8]) -> Self {
+        Self {
+            source,
+            frame: None,
+        }
+    }
+}
+
+impl std::io::Read for ZstdFrames<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if let Some(frame) = &mut self.frame {
+                let read = frame.read(buf)?;
+                if read > 0 || buf.is_empty() {
+                    return Ok(read);
+                }
+                self.source = frame.get_ref();
+                self.frame = None;
+            }
+            if self.source.is_empty() {
+                return Ok(0);
+            }
+            let decoder = ruzstd::decoding::StreamingDecoder::new(self.source)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            self.frame = Some(decoder);
+        }
+    }
+}

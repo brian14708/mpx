@@ -1,16 +1,19 @@
 //! Gemini `generateContent` and `streamGenerateContent` protocol support.
 
-mod codec;
+pub(crate) mod compat;
+mod conversion;
 mod stream;
 mod wire;
 
 use bytes::Bytes;
-use http::{Method, StatusCode, header};
+pub(crate) use conversion::{CONTINUATION_TOKEN_FIELD, mark_legacy_schema, prepare_continuation};
+use http::{Method, StatusCode};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use serde_json::Value;
 
 use crate::{
-    ApiError, ClientContext, CodecContext, Endpoint, Error, Protocol, ProtocolCodec, Request,
-    Response, Result, StreamDecoder, StreamEncoder,
+    AdapterContext, ApiError, ClientContext, Endpoint, Error, ModelRequest, ModelResponse,
+    Protocol, ProtocolAdapter, Result, StreamDecoder, StreamEncoder,
 };
 
 const PATH_SEGMENT: &AsciiSet = &CONTROLS
@@ -32,15 +35,15 @@ const PATH_SEGMENT: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
-/// A synchronous, sans-IO codec for Gemini's `generateContent` API.
+/// A synchronous, sans-IO adapter for Gemini's `generateContent` API.
 ///
-/// The codec recognizes both the standard `/models/{model}` routes and Vertex
+/// The adapter recognizes both the standard `/models/{model}` routes and Vertex
 /// AI's longer publisher-model routes. It translates requests, complete
-/// responses, errors, and Gemini JSON SSE chunks to and from the canonical IR.
+/// responses, errors, and Gemini JSON SSE chunks to and from the model types.
 #[derive(Debug, Clone)]
-pub(crate) struct GenerateContentCodec;
+pub(crate) struct GenerateContentAdapter;
 
-impl ProtocolCodec for GenerateContentCodec {
+impl ProtocolAdapter for GenerateContentAdapter {
     fn protocol(&self) -> Protocol {
         Protocol::GenerateContent
     }
@@ -48,78 +51,69 @@ impl ProtocolCodec for GenerateContentCodec {
     fn decode_request(
         &self,
         endpoint: &Endpoint,
+        _parts: &http::request::Parts,
         body: &[u8],
-        cx: &CodecContext,
-    ) -> Result<Request> {
-        codec::decode_request(endpoint, body, cx)
+        cx: &AdapterContext,
+    ) -> Result<ModelRequest> {
+        conversion::decode_request(endpoint, body, cx)
     }
 
-    fn encode_request(&self, req: &Request, cx: &CodecContext) -> Result<http::Request<Bytes>> {
-        if req.model.is_empty() {
-            return Err(Error::InvalidRequest {
-                protocol: Protocol::GenerateContent,
-                message: "a model is required to construct the Gemini request path".to_owned(),
-            });
-        }
-        let body = codec::encode_request(req, cx)?;
-        let body = serde_json::to_vec(&body)
-            .map_err(|error| Error::json(Protocol::GenerateContent, error))?;
-        let model = utf8_percent_encode(&req.model, PATH_SEGMENT);
-        let operation = if req.stream {
-            "streamGenerateContent?alt=sse"
-        } else {
-            "generateContent"
-        };
-        let uri = format!("/v1beta/models/{model}:{operation}");
-        let accept = if req.stream {
-            "text/event-stream"
-        } else {
-            "application/json"
-        };
-        http::Request::builder()
-            .method(Method::POST)
-            .uri(uri)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ACCEPT, accept)
-            .body(Bytes::from(body))
-            .map_err(Error::http)
+    fn replay_request(
+        &self,
+        req: &ModelRequest,
+        body: Bytes,
+    ) -> Option<Result<http::Request<Bytes>>> {
+        Some(generate_content_request(req, body))
+    }
+
+    fn encode_request(
+        &self,
+        req: &ModelRequest,
+        client: Option<&ClientContext>,
+        cx: &AdapterContext,
+    ) -> Result<http::Request<Bytes>> {
+        require_model(req)?;
+        let portable = crate::media::portable_files(req, Protocol::GenerateContent, cx)?;
+        let body = conversion::encode_request(
+            portable.as_ref().unwrap_or(req),
+            client.is_some_and(|client| client.endpoint().protocol() != Protocol::GenerateContent),
+            cx,
+        )?;
+        let body = crate::json::to_bytes(Protocol::GenerateContent, &body)?;
+        generate_content_request(req, body)
     }
 
     fn decode_response(
         &self,
         _parts: &http::response::Parts,
         body: &[u8],
-        cx: &CodecContext,
-    ) -> Result<Response> {
-        codec::decode_response(body, cx)
+        cx: &AdapterContext,
+    ) -> Result<ModelResponse> {
+        conversion::decode_response(body, cx)
     }
 
     fn decode_error(&self, parts: &http::response::Parts, body: &[u8]) -> ApiError {
-        codec::decode_error(parts, body)
+        conversion::decode_error(parts, body)
     }
 
     fn encode_response(
         &self,
-        response: &Response,
+        response: &ModelResponse,
         _client: &ClientContext,
-        cx: &CodecContext,
+        cx: &AdapterContext,
     ) -> Result<http::Response<Bytes>> {
-        let body = codec::encode_response(response, cx)?;
-        let body = serde_json::to_vec(&body)
-            .map_err(|error| Error::json(Protocol::GenerateContent, error))?;
-        Ok(crate::codec::json_response(
-            StatusCode::OK,
-            Bytes::from(body),
-        ))
+        let body = conversion::encode_response(response, cx)?;
+        let body = crate::json::to_bytes(Protocol::GenerateContent, &body)?;
+        Ok(crate::translator::json_response(StatusCode::OK, body))
     }
 
     fn encode_error(&self, error: &ApiError) -> http::Response<Bytes> {
-        let body = codec::encode_error_value(error);
+        let body = conversion::encode_error_value(error);
         let body = serde_json::to_string(&body).unwrap_or_else(|_| {
             "{\"error\":{\"code\":500,\"message\":\"internal error\",\"status\":\"INTERNAL\"}}"
                 .to_owned()
         });
-        crate::codec::json_response(error.status(), Bytes::from(body))
+        crate::translator::json_response(error.status(), Bytes::from(body))
     }
 
     fn stream_decoder(&self) -> Box<dyn StreamDecoder> {
@@ -143,19 +137,89 @@ pub(crate) fn detect(parts: &http::request::Parts) -> Option<Endpoint> {
     } else {
         return None;
     };
+    let model = model_from_path(path, operation)?;
+    Some(
+        Endpoint::from(Protocol::GenerateContent)
+            .with_model_from_path(model)
+            .with_stream(stream),
+    )
+}
+
+/// Returns the percent-decoded model of a `.../models/{model}{operation}` path.
+pub(crate) fn model_from_path(path: &str, operation: &str) -> Option<String> {
     let prefix = path.strip_suffix(operation)?;
     let (_, encoded_model) = prefix.rsplit_once("/models/")?;
     if encoded_model.is_empty() || encoded_model.split('/').any(str::is_empty) {
         return None;
     }
-    let model = percent_decode_str(encoded_model)
+    percent_decode_str(encoded_model)
         .decode_utf8()
-        .ok()?
-        .into_owned();
-    Some(Endpoint {
-        protocol: Protocol::GenerateContent,
-        model_from_path: Some(model),
-        stream,
-        passthrough: None,
-    })
+        .ok()
+        .map(std::borrow::Cow::into_owned)
+}
+
+/// Names the count field of a `countTokens` reply.
+pub(crate) const COUNT_TOKENS_FIELD: &str = "totalTokens";
+
+/// Unwraps a `countTokens` body's `generateContentRequest`, when present.
+pub(crate) fn count_tokens_generation_body(body: &[u8]) -> Option<Bytes> {
+    let mut body = serde_json::from_slice::<serde_json::Map<String, Value>>(body).ok()?;
+    match body.remove("generateContentRequest") {
+        Some(Value::Object(request)) => Some(Bytes::from(Value::Object(request).to_string())),
+        _ => None,
+    }
+}
+
+/// Rewrites an encoded generation request as a `countTokens` request for `model`.
+pub(crate) fn count_tokens_request(
+    generation: http::Request<Bytes>,
+    model: &str,
+) -> Result<http::Request<Bytes>> {
+    let (mut parts, body) = generation.into_parts();
+    let mut body: serde_json::Map<String, Value> =
+        crate::json::from_slice(Protocol::GenerateContent, &body)?;
+    let path = parts.uri.path();
+    let path = path
+        .strip_suffix(":generateContent")
+        .or_else(|| path.strip_suffix(":streamGenerateContent"))
+        .unwrap_or(path);
+    parts.uri = format!("{path}:countTokens")
+        .parse()
+        .map_err(|error: http::uri::InvalidUri| Error::Http {
+            message: error.to_string(),
+        })?;
+    let model = model.strip_prefix("models/").unwrap_or(model);
+    body.insert("model".to_owned(), Value::String(format!("models/{model}")));
+    let wrapped = serde_json::json!({"generateContentRequest": body});
+    Ok(http::Request::from_parts(
+        parts,
+        Bytes::from(wrapped.to_string()),
+    ))
+}
+
+#[cfg(test)]
+mod tests;
+
+/// Rejects a request whose model cannot form the Gemini request path.
+fn require_model(req: &ModelRequest) -> Result<()> {
+    if req.model.is_empty() {
+        return Err(Error::InvalidRequest {
+            protocol: Protocol::GenerateContent,
+            message: "a model is required to construct the Gemini request path".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Wraps a `generateContent` body in its model-specific request head.
+fn generate_content_request(req: &ModelRequest, body: Bytes) -> Result<http::Request<Bytes>> {
+    require_model(req)?;
+    let model = utf8_percent_encode(&req.model, PATH_SEGMENT);
+    let operation = if req.stream {
+        "streamGenerateContent?alt=sse"
+    } else {
+        "generateContent"
+    };
+    let uri = format!("/v1beta/models/{model}:{operation}");
+    crate::translator::json_request(&uri, req.stream, body)
 }

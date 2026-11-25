@@ -1,7 +1,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::{
-    CodecContext, ContentBlock, DiagnosticKind, Error, Extra, MediaSource, ReasoningSeal, Result,
+    AdapterContext, ContentBlock, DiagnosticKind, Error, Extra, MediaSource, ReasoningSeal, Result,
     ToolArguments, json::insert_option,
 };
 
@@ -34,15 +34,16 @@ pub(super) fn decode_content(value: Value) -> Result<ContentBlock> {
             }
             let source = if let Some(data) = string(&mut fields, "data") {
                 let media_type = mime_type.unwrap_or_else(|| default_mime(&kind).to_owned());
-                MediaSource::Base64 { media_type, data }
-            } else {
-                MediaSource::Url {
-                    url: required_string(&mut fields, "uri")?,
-                    media_type: mime_type,
+                MediaSource::Base64 {
+                    media_type,
+                    data: data.into(),
                 }
+            } else {
+                crate::media::url_source(required_string(&mut fields, "uri")?, mime_type)
             };
             match kind.as_str() {
                 "image" => ContentBlock::Image {
+                    detail: None,
                     source,
                     extra: extra(fields),
                 },
@@ -85,6 +86,7 @@ pub(super) fn decode_step(value: Value) -> Result<Vec<ContentBlock>> {
             let seal =
                 string(&mut fields, "signature").map(|value| ReasoningSeal::new(PROTOCOL, value));
             ContentBlock::ToolCall {
+                executor: crate::ToolExecutor::Client,
                 id,
                 name,
                 arguments,
@@ -95,10 +97,7 @@ pub(super) fn decode_step(value: Value) -> Result<Vec<ContentBlock>> {
         "function_result" => {
             let call_id = required_string(&mut fields, "call_id")?.into();
             let name = string(&mut fields, "name");
-            let is_error = fields
-                .remove("is_error")
-                .and_then(|value| value.as_bool())
-                .unwrap_or_default();
+            let is_error = crate::json::take_bool(&mut fields, "is_error").unwrap_or_default();
             let content = match fields.remove("result").unwrap_or_default() {
                 Value::Object(map)
                     if !map.get("type").and_then(Value::as_str).is_some_and(|kind| {
@@ -117,6 +116,7 @@ pub(super) fn decode_step(value: Value) -> Result<Vec<ContentBlock>> {
                 name,
                 content,
                 is_error,
+                discovered_tools: None,
                 extra: extra(fields),
             }
         }
@@ -153,8 +153,17 @@ pub(super) fn decode_step(value: Value) -> Result<Vec<ContentBlock>> {
     Ok(vec![block])
 }
 
-pub(super) fn encode_content(block: &ContentBlock, cx: &CodecContext) -> Result<Option<Value>> {
+pub(super) fn encode_content(block: &ContentBlock, cx: &AdapterContext) -> Result<Option<Value>> {
     let (kind, source, extension) = match block {
+        ContentBlock::Json { value, extra } => {
+            return merge(
+                json!({"type": "text", "text": value.to_string()}),
+                extra.as_ref(),
+                cx,
+                "content",
+            )
+            .map(Some);
+        }
         ContentBlock::Text { text, extra } | ContentBlock::Refusal { text, extra } => {
             return merge(
                 json!({"type": "text", "text": text}),
@@ -164,7 +173,7 @@ pub(super) fn encode_content(block: &ContentBlock, cx: &CodecContext) -> Result<
             )
             .map(Some);
         }
-        ContentBlock::Image { source, extra } => ("image", source, extra),
+        ContentBlock::Image { source, extra, .. } => ("image", source, extra),
         ContentBlock::Audio { source, extra } => ("audio", source, extra),
         ContentBlock::File { source, extra, .. } => {
             let mime = match source {
@@ -212,6 +221,7 @@ pub(super) fn encode_content(block: &ContentBlock, cx: &CodecContext) -> Result<
         | MediaSource::File {
             file_id: url,
             media_type,
+            ..
         } => {
             value["uri"] = json!(url);
             if let Some(mime) = media_type {
@@ -222,22 +232,24 @@ pub(super) fn encode_content(block: &ContentBlock, cx: &CodecContext) -> Result<
     merge(value, extension.as_ref(), cx, "content").map(Some)
 }
 
-pub(super) fn encode_step(block: &ContentBlock, cx: &CodecContext) -> Result<Option<Value>> {
+pub(super) fn encode_step(block: &ContentBlock, cx: &AdapterContext) -> Result<Option<Value>> {
     let (mut value, extension, seal) = match block {
+        ContentBlock::ToolCall { .. }
+            if block.tool_executor() == Some(crate::ToolExecutor::Provider) =>
+        {
+            return Ok(None);
+        }
         ContentBlock::ToolCall {
             id,
             name,
             arguments,
             seal,
             extra,
+            ..
         } => {
-            let arguments = if arguments.as_str().is_empty() {
-                json!({})
-            } else {
-                arguments
-                    .value()
-                    .map_err(|error| Error::json(PROTOCOL, error))?
-            };
+            let arguments = arguments
+                .value_or_empty_object()
+                .map_err(|error| Error::json(PROTOCOL, error))?;
             if !arguments.is_object() {
                 return Err(invalid("function call arguments must be a JSON object"));
             }
@@ -253,6 +265,7 @@ pub(super) fn encode_step(block: &ContentBlock, cx: &CodecContext) -> Result<Opt
             content,
             is_error,
             extra,
+            ..
         } => {
             let result = encode_contents(content, cx)?;
             let mut value =
@@ -297,7 +310,8 @@ pub(super) fn encode_step(block: &ContentBlock, cx: &CodecContext) -> Result<Opt
         _ => return Ok(None),
     };
     if let Some(seal) = seal {
-        if seal.protocol == PROTOCOL {
+        // A generateContent thoughtSignature is the same Gemini signature.
+        if matches!(seal.protocol, PROTOCOL | crate::Protocol::GenerateContent) {
             value["signature"] = json!(seal.value);
         } else {
             cx.diagnose(
@@ -329,7 +343,7 @@ pub(super) fn is_step(block: &ContentBlock) -> bool {
     }
 }
 
-pub(super) fn encode_contents(blocks: &[ContentBlock], cx: &CodecContext) -> Result<Vec<Value>> {
+pub(super) fn encode_contents(blocks: &[ContentBlock], cx: &AdapterContext) -> Result<Vec<Value>> {
     blocks
         .iter()
         .filter_map(|block| encode_content(block, cx).transpose())
@@ -342,7 +356,7 @@ pub(super) fn extra(fields: Map<String, Value>) -> Option<Extra> {
 
 pub(super) fn fields(
     extra: Option<&Extra>,
-    cx: &CodecContext,
+    cx: &AdapterContext,
     path: &str,
 ) -> Result<Map<String, Value>> {
     Extra::fields_for(extra, PROTOCOL, cx, path)
@@ -351,18 +365,13 @@ pub(super) fn fields(
 pub(super) fn merge(
     value: Value,
     extra: Option<&Extra>,
-    cx: &CodecContext,
+    cx: &AdapterContext,
     path: &str,
 ) -> Result<Value> {
     Extra::merge_into(value, extra, PROTOCOL, cx, path)
 }
 
-pub(super) fn string(fields: &mut Map<String, Value>, key: &str) -> Option<String> {
-    match fields.remove(key) {
-        Some(Value::String(value)) => Some(value),
-        _ => None,
-    }
-}
+pub(super) use crate::json::take_str as string;
 
 fn required_string(fields: &mut Map<String, Value>, key: &str) -> Result<String> {
     string(fields, key).ok_or_else(|| invalid(format!("expected string field `{key}`")))

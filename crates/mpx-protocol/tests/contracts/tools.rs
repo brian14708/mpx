@@ -3,13 +3,13 @@ use std::{collections::BTreeMap, convert::Infallible, fmt::Write};
 use bytes::Bytes;
 use eventsource_stream::Eventsource;
 use futures_util::{FutureExt, StreamExt, stream};
-use http::header;
+use http::{Response, header};
 use http_body::Frame;
 use http_body_util::{BodyDataStream, StreamBody};
-use mpx_protocol::{ClientContext, Codec, Endpoint, Protocol};
+use mpx_protocol::{ClientContext, Endpoint, Protocol, Translator};
 use serde_json::{Value, json};
 
-use super::{body, collect_body, sse_data};
+use super::{body, collect_body, request, sse_data, sse_frames, sse_json, transcode_sse};
 
 fn interleaved_tools() -> String {
     let mut stream = String::new();
@@ -41,26 +41,20 @@ async fn interleaved_calls_keep_identity_and_exact_arguments() {
         ("call_read", "read_file", "{\"path\": \"a/b.rs\"}"),
         ("call_list", "list_dir", "{\"dir\":\"src/x\"}"),
     ];
-    let codec = Codec::default();
+    let translator = Translator::default();
     for (protocol, streaming) in [
         (Protocol::Responses, true),
         (Protocol::Messages, true),
         (Protocol::ChatCompletions, false),
     ] {
-        let upstream = http::Response::builder()
-            .header(header::CONTENT_TYPE, "text/event-stream")
-            .body(body(interleaved_tools()))
-            .expect("test response is valid");
-        let upstream = codec
-            .decode_response(upstream, Protocol::ChatCompletions)
-            .await
-            .expect("upstream decodes");
-        let client = ClientContext::new(Endpoint::builder(protocol).stream(streaming).build());
-        let response = codec
-            .encode_response(upstream, &client)
-            .await
-            .expect("response translates");
-        let bytes = collect_body(response.into_body()).await;
+        let bytes = transcode_sse(
+            &translator,
+            Protocol::ChatCompletions,
+            protocol,
+            interleaved_tools(),
+            streaming,
+        )
+        .await;
         if !streaming {
             let value: Value = serde_json::from_slice(&bytes).expect("response is JSON");
             let choice = &value["choices"][0];
@@ -189,17 +183,17 @@ async fn first_argument_delta_is_visible_before_more_upstream_data_arrives() {
         "data: {call}\n\n"
     ))))])
     .chain(stream::pending());
-    let upstream = http::Response::builder()
+    let upstream = Response::builder()
         .header(header::CONTENT_TYPE, "text/event-stream")
         .body(StreamBody::new(upstream))
         .expect("upstream is valid");
-    let codec = Codec::default();
-    let decoded = codec
+    let translator = Translator::default();
+    let decoded = translator
         .decode_response(upstream, Protocol::ChatCompletions)
         .await
         .expect("upstream decodes");
-    let client = ClientContext::new(Endpoint::builder(Protocol::Responses).stream(true).build());
-    let downstream = codec
+    let client = ClientContext::new(Endpoint::from(Protocol::Responses).with_stream(true));
+    let downstream = translator
         .encode_response(decoded, &client)
         .await
         .expect("response encodes");
@@ -214,4 +208,50 @@ async fn first_argument_delta_is_visible_before_more_upstream_data_arrives() {
         }
     }
     panic!("argument delta was buffered while the upstream was pending");
+}
+
+#[tokio::test]
+async fn namespaced_tools_round_trip_through_chat_streams() {
+    let translator = Translator::default();
+    let mut input = json!({"model":"m","input":"hi","stream":true,"tools":[
+        {"type":"namespace","name":"weather","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}
+    ]});
+    let decoded = translator
+        .decode_request(request("/v1/responses", &input))
+        .unwrap();
+    let prepared = translator
+        .encode_request(&decoded, Protocol::ChatCompletions)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+    assert_eq!(wire["tools"][0]["function"]["name"], "weather__lookup");
+
+    let frames = sse_frames(&[
+        json!({"id":"chat_1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[
+            {"index":0,"id":"call_1","type":"function","function":{"name":"weather__lookup","arguments":"{}"}}
+        ]},"finish_reason":"tool_calls"}]}),
+    ]);
+    let upstream = Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(body(frames))
+        .unwrap();
+    let response = prepared.reply.translate(upstream).await.unwrap();
+    let body = sse_json(&collect_body(response.into_body()).await).await;
+    let item = &body.last().unwrap()["response"]["output"][0];
+    assert_eq!(item["name"], "lookup");
+    assert_eq!(item["namespace"], "weather");
+    assert_eq!(item["arguments"], "{}");
+    input["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"function","name":"weather__lookup"}));
+    let request = translator
+        .decode_request(request("/v1/responses", &input))
+        .unwrap();
+    assert!(
+        translator
+            .encode_request(&request, Protocol::ChatCompletions)
+            .unwrap_err()
+            .to_string()
+            .contains("collide")
+    );
 }

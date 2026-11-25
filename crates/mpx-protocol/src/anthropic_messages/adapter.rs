@@ -1,0 +1,2205 @@
+use std::collections::HashMap;
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use bytes::Bytes;
+use http::StatusCode;
+use serde_json::{Map, Value, json};
+
+use crate::json::{insert_option, nonempty, take_object};
+use crate::{
+    AdapterContext, ApiError, ApiErrorKind, ClientContext, ContentBlock, DiagnosticKind, Endpoint,
+    Error, Extra, MediaSource, Message, ModelRequest, ModelResponse, OutputFormat,
+    OutputFormatKind, Protocol, ProtocolAdapter, ReasoningParams, ReasoningSeal, Result, Role,
+    SamplingParams, SearchResult, StopReason, StreamDecoder, StreamEncoder, Tool, ToolArguments,
+    ToolCallId, ToolChoice, Usage,
+    anthropic_messages::{
+        policy,
+        stream::{MessagesStreamDecoder, MessagesStreamEncoder},
+        wire::{self, MessagesRequest, MessagesResponse, WireMessage, WireUsage},
+    },
+    request::session_id_field,
+    response::normalize_tool_stop_reason,
+    tool::{
+        budget_of_effort, effort_of_budget, normalize_effort, summary_visible,
+        synthesized_tool_call_id, unique_tool_call_id,
+    },
+    translator::json_response,
+};
+
+/// Request marker: the client sent `max_tokens`; see [`Extra::mark`].
+const MAX_TOKENS: &str = "marker:max_tokens";
+
+/// Reasoning extension marking an effort read from an in-message `output_config`.
+///
+/// The effort stays in that message, so the encoder does not repeat it at the
+/// top level.
+const TURN_EFFORT: &str = "__mpx_turn_effort";
+
+/// Minimum thinking budget Anthropic accepts.
+const MIN_THINKING_BUDGET: u32 = 1024;
+
+/// Whether a block is encoded for an upstream request or a client response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// Conversation history sent to an Anthropic upstream.
+    Request,
+    /// Response content returned to an Anthropic client.
+    Response,
+}
+
+/// Sans-IO adapter for Anthropic Messages.
+#[derive(Debug, Clone)]
+pub(crate) struct MessagesAdapter;
+
+pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelResponse) -> bool {
+    if response.stop_reason != StopReason::PauseTurn {
+        return false;
+    }
+    let mut message = response.to_message();
+    // ModelResponse envelope fields such as stop_sequence do not belong in a history message.
+    message.extra = None;
+    request.messages.push(message);
+    true
+}
+
+/// Lists the session identifiers embedded in a decoded request's `metadata.user_id`.
+pub(crate) fn body_session_ids(request: &ModelRequest) -> Vec<String> {
+    request
+        .metadata
+        .get("user_id")
+        .and_then(claude_session_id)
+        .into_iter()
+        .collect()
+}
+
+/// Output budget used while encoding a prompt for token counting.
+///
+/// `count_tokens` takes no `max_tokens`; a large budget keeps the thinking
+/// budget the client's own rather than capped to fit an output limit.
+const COUNT_TOKENS_MAX_OUTPUT: u32 = 32_000;
+
+/// Rewrites an encoded Messages request as a `count_tokens` request.
+pub(crate) fn count_tokens_request(
+    generation: http::Request<Bytes>,
+) -> Result<http::Request<Bytes>> {
+    let (mut parts, body) = generation.into_parts();
+    let mut body: Map<String, Value> = crate::json::from_slice(Protocol::Messages, &body)?;
+    parts.uri = http::Uri::from_static("/v1/messages/count_tokens");
+    for field in [
+        "max_tokens",
+        "stream",
+        "temperature",
+        "top_p",
+        "top_k",
+        "stop_sequences",
+    ] {
+        body.remove(field);
+    }
+    // count_tokens accepts thinking only with a valid budget, which a replayed
+    // client body may lack.
+    if let Some(Value::Object(thinking)) = body.get_mut("thinking")
+        && thinking.get("type").and_then(Value::as_str) == Some("enabled")
+        && thinking
+            .get("budget_tokens")
+            .and_then(Value::as_u64)
+            .is_none_or(|budget| budget < u64::from(MIN_THINKING_BUDGET))
+    {
+        thinking.insert("budget_tokens".to_owned(), Value::from(MIN_THINKING_BUDGET));
+    }
+    Ok(http::Request::from_parts(
+        parts,
+        Bytes::from(Value::Object(body).to_string()),
+    ))
+}
+
+fn claude_session_id(user_id: &Value) -> Option<String> {
+    if let Some(fields) = user_id.as_object() {
+        return session_id_field(fields);
+    }
+    let user_id = user_id.as_str()?.trim();
+    if user_id.starts_with('{') {
+        let fields = serde_json::from_str(user_id).ok()?;
+        return session_id_field(&fields);
+    }
+    // Older Claude Code clients append the session ID to the user identifier.
+    let (user, session_id) = user_id.strip_prefix("user_")?.rsplit_once("_session_")?;
+    if user.is_empty() {
+        return None;
+    }
+    nonempty(session_id.trim())
+}
+
+impl ProtocolAdapter for MessagesAdapter {
+    fn protocol(&self) -> Protocol {
+        Protocol::Messages
+    }
+
+    fn can_replay_request(&self, request: &ModelRequest) -> bool {
+        Extra::has_marker(request.extra.as_ref(), Protocol::Messages, MAX_TOKENS)
+    }
+
+    fn decode_request(
+        &self,
+        _endpoint: &Endpoint,
+        _parts: &http::request::Parts,
+        body: &[u8],
+        cx: &AdapterContext,
+    ) -> Result<ModelRequest> {
+        let wire: MessagesRequest = crate::json::from_slice(Protocol::Messages, body)?;
+        let instructions = match wire.system {
+            Some(value) => decode_content(value, cx)?,
+            None => Vec::new(),
+        };
+        let mut messages = Vec::new();
+        for message in wire.messages {
+            let role = match message.role {
+                wire::WireRole::User | wire::WireRole::Unknown(_) => Role::User,
+                wire::WireRole::Assistant => Role::Assistant,
+                wire::WireRole::System => Role::System,
+                wire::WireRole::Developer => Role::Developer,
+            };
+            Message {
+                role,
+                content: decode_content(message.content, cx)?,
+                extra: wire::extra_fields(message.extra),
+            }
+            .split_tool_results(&mut messages);
+        }
+        let mut tools = Vec::new();
+        for tool in wire.tools.unwrap_or_default() {
+            tools.push(decode_tool(tool));
+        }
+        let (tool_choice, parallel_from_choice) = match wire.tool_choice {
+            Some(value) => decode_tool_choice(value),
+            None => (None, None),
+        };
+        let (mut reasoning, thinking_off) = decode_reasoning(wire.thinking);
+        let (output_format, effort, mut output_config) = decode_output_config(wire.output_config);
+        match &mut reasoning {
+            Some(reasoning) if thinking_off => {
+                reasoning.effort = Some("none".to_owned());
+                if let Some(effort) = effort {
+                    output_config.insert("effort".to_owned(), Value::String(effort));
+                }
+            }
+            Some(reasoning) => {
+                if let Some(effort) = effort {
+                    reasoning.effort = Some(effort);
+                } else if let Some(effort) = turn_effort(&messages) {
+                    reasoning.effort = Some(effort);
+                    Extra::get_or_insert_for(&mut reasoning.extra, Protocol::Messages)
+                        .fields
+                        .insert(TURN_EFFORT.to_owned(), Value::Bool(true));
+                }
+            }
+            // Effort without thinking (Claude Code's title requests) does not
+            // ask for reasoning; it stays a native output setting.
+            None => {
+                if let Some(effort) = effort {
+                    output_config.insert("effort".to_owned(), Value::String(effort));
+                }
+            }
+        }
+        let mut extra = wire.extra;
+        if !output_config.is_empty() {
+            extra.insert("output_config".to_owned(), Value::Object(output_config));
+        }
+        let metadata = wire.metadata.unwrap_or_default();
+        let session_id = session_id_field(&metadata)
+            .or_else(|| metadata.get("user_id").and_then(claude_session_id));
+        let assistant_prefill = crate::AssistantPrefill::infer(&messages)
+            .filter(|prefill| *prefill == crate::AssistantPrefill::Answer);
+        let mut extra = wire::extra_fields(extra);
+        if wire.max_tokens.is_some() {
+            Extra::mark(&mut extra, Protocol::Messages, MAX_TOKENS);
+        }
+        Ok(ModelRequest {
+            model: wire.model,
+            session_id,
+            instructions,
+            messages,
+            assistant_prefill,
+            tools,
+            tool_choice,
+            sampling: SamplingParams {
+                max_output_tokens: wire.max_tokens,
+                temperature: wire.temperature,
+                top_p: wire.top_p,
+                top_k: wire.top_k,
+                stop_sequences: wire.stop_sequences.unwrap_or_default(),
+                seed: None,
+                presence_penalty: None,
+                frequency_penalty: None,
+                extra: None,
+            },
+            reasoning,
+            output_format,
+            logprobs: None,
+            parallel_tool_calls: parallel_from_choice,
+            stream: wire.stream.unwrap_or(false),
+            metadata,
+            continuation: None,
+            extra,
+            ..ModelRequest::default()
+        })
+    }
+
+    fn replay_request(
+        &self,
+        req: &ModelRequest,
+        body: Bytes,
+    ) -> Option<Result<http::Request<Bytes>>> {
+        Some(messages_request(req.stream, body))
+    }
+
+    fn encode_request(
+        &self,
+        req: &ModelRequest,
+        client: Option<&ClientContext>,
+        cx: &AdapterContext,
+    ) -> Result<http::Request<Bytes>> {
+        let portable = crate::media::portable_files(req, Protocol::Messages, cx)?;
+        let req = portable.as_ref().unwrap_or(req);
+        encode_messages_request(req, client.map(|client| client.endpoint().protocol()), cx)
+    }
+
+    fn decode_response(
+        &self,
+        _parts: &http::response::Parts,
+        body: &[u8],
+        cx: &AdapterContext,
+    ) -> Result<ModelResponse> {
+        let mut wire: MessagesResponse = crate::json::from_slice(Protocol::Messages, body)?;
+        let service_tier = wire
+            .usage
+            .as_mut()
+            .and_then(|usage| crate::json::take_str(&mut usage.extra, "service_tier"));
+        let mut content = Vec::new();
+        for block in wire.content {
+            content.push(decode_block(block, cx)?);
+        }
+        let mut stop_reason = wire
+            .stop_reason
+            .as_ref()
+            .map(StopReason::from)
+            .unwrap_or_default();
+        stop_reason =
+            normalize_tool_stop_reason(stop_reason, crate::response::has_tool_calls(&content));
+        Ok(ModelResponse {
+            logprobs: std::collections::BTreeMap::new(),
+            id: wire.id,
+            model: wire.model,
+            service_tier,
+            content,
+            stop_reason,
+            usage: decode_usage(wire.usage.unwrap_or_default()),
+            safety: Vec::new(),
+            extra: wire::extra_fields(wire.extra),
+        })
+    }
+
+    fn decode_error(&self, parts: &http::response::Parts, body: &[u8]) -> ApiError {
+        let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let error = value.get("error").unwrap_or(&value);
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| fallback_error_message(parts.status), str::to_owned);
+        let code = error.get("type").and_then(Value::as_str).map(str::to_owned);
+        let kind = ApiErrorKind::classify(&value, ApiErrorKind::from_status(parts.status));
+        ApiError::new(kind, message)
+            .with_code(code)
+            .with_details(&value)
+    }
+
+    fn encode_response(
+        &self,
+        response: &ModelResponse,
+        _client: &ClientContext,
+        cx: &AdapterContext,
+    ) -> Result<http::Response<Bytes>> {
+        let mut content = Vec::new();
+        for block in &response.content {
+            content.extend(encode_blocks(block, Target::Response, cx)?);
+        }
+        let mut object = response_extra(response.extra.as_ref(), cx)?;
+        object.insert(
+            "id".to_owned(),
+            Value::String(policy::message_id(&response.id)),
+        );
+        object.insert("type".to_owned(), Value::String("message".to_owned()));
+        object.insert("role".to_owned(), Value::String("assistant".to_owned()));
+        object.insert("model".to_owned(), Value::String(response.model.clone()));
+        object.insert("content".to_owned(), Value::Array(content));
+        object.insert(
+            "stop_reason".to_owned(),
+            Value::String(
+                wire::StopReason::from(&response.stop_reason)
+                    .as_str()
+                    .to_owned(),
+            ),
+        );
+        object.insert(
+            "usage".to_owned(),
+            encode_usage(&response.usage, response.service_tier.as_deref()),
+        );
+        Ok(json_response(
+            StatusCode::OK,
+            Bytes::from(Value::Object(object).to_string()),
+        ))
+    }
+
+    fn encode_error(&self, error: &ApiError) -> http::Response<Bytes> {
+        json_response(
+            error.status(),
+            Bytes::from(policy::error_body(error).to_string()),
+        )
+    }
+
+    fn stream_decoder(&self) -> Box<dyn StreamDecoder> {
+        Box::new(MessagesStreamDecoder::new())
+    }
+
+    fn stream_encoder(&self, client: &ClientContext) -> Box<dyn StreamEncoder> {
+        Box::new(MessagesStreamEncoder::new(client))
+    }
+}
+
+fn encode_messages_request(
+    req: &ModelRequest,
+    source: Option<Protocol>,
+    cx: &AdapterContext,
+) -> Result<http::Request<Bytes>> {
+    if req.assistant_prefill.is_none()
+        && !cx.counts_tokens()
+        && crate::AssistantPrefill::infer(&req.messages) == Some(crate::AssistantPrefill::Answer)
+    {
+        cx.diagnose(
+            DiagnosticKind::Approximated,
+            Protocol::Messages,
+            "messages.assistant_prefill",
+            "Messages treats a final assistant answer as a prefill",
+        )?;
+    }
+    if req.continuation.is_some() {
+        return Err(Error::InvalidRequest {
+            protocol: Protocol::Messages,
+            message: "Messages does not support previous_response_id continuation".to_owned(),
+        });
+    }
+    let mut object = request_extra(req.extra.as_ref(), cx)?;
+    object.insert("model".to_owned(), Value::String(req.model.clone()));
+    let max_output_tokens = if cx.counts_tokens() && !cx.replay_baseline {
+        // The thinking budget is capped at `max_tokens` minus 1024 (and dropped
+        // when capped below 1024); leave room so the counted budget is the client's own.
+        let budget = req
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.budget_tokens)
+            .unwrap_or_default();
+        Some(budget.saturating_add(4096).max(COUNT_TOKENS_MAX_OUTPUT))
+    } else {
+        // Replay compares against the original limit so count-specific
+        // thinking and effort adjustments still reach the wire.
+        req.sampling.max_output_tokens
+    };
+    let explicit_max_tokens = max_output_tokens.is_some();
+    let max_tokens = if let Some(value) = max_output_tokens {
+        value
+    } else {
+        cx.diagnose(
+            DiagnosticKind::Synthesized,
+            Protocol::Messages,
+            "max_tokens",
+            "required max_tokens was missing; the configured default was used",
+        )?;
+        cx.options
+            .default_max_tokens
+            .unwrap_or_else(|| policy::default_max_tokens(&req.model))
+    };
+    let plan = encode_reasoning(
+        req.reasoning.as_ref(),
+        &req.model,
+        max_tokens,
+        explicit_max_tokens,
+        cx,
+    )?;
+    object.insert("max_tokens".to_owned(), json!(plan.max_tokens));
+    object.insert("stream".to_owned(), Value::Bool(req.stream));
+    encode_sampling(&mut object, req, plan.enabled, cx)?;
+    if !req.sampling.stop_sequences.is_empty() {
+        object.insert(
+            "stop_sequences".to_owned(),
+            json!(req.sampling.stop_sequences),
+        );
+    }
+    if let Some(metadata) = encode_metadata(&req.metadata, cx)? {
+        object.insert("metadata".to_owned(), Value::Object(metadata));
+    }
+
+    let mut encoded_tools: Vec<Value> = Vec::new();
+    for tool in &req.tools {
+        if let Some(tool) = encode_tool(tool, cx)? {
+            let duplicate_search =
+                is_web_search_tool(&tool) && encoded_tools.iter().any(is_web_search_tool);
+            if !duplicate_search {
+                encoded_tools.push(tool);
+            }
+        }
+    }
+    let stubbed = encoded_tools.is_empty() && {
+        let names = history_tool_names(req);
+        if !names.is_empty() {
+            cx.diagnose(
+                DiagnosticKind::Synthesized,
+                Protocol::Messages,
+                "tools",
+                "tools called in history were declared so the history is accepted",
+            )?;
+        }
+        for name in names {
+            encoded_tools.push(json!({
+                "name": name,
+                "description": policy::STUB_TOOL_DESCRIPTION,
+                "input_schema": {"type": "object"},
+            }));
+        }
+        !encoded_tools.is_empty()
+    };
+    let tool_choice = if stubbed {
+        Some(json!({"type":"none"}))
+    } else if encoded_tools.is_empty() {
+        if matches!(
+            req.tool_choice,
+            Some(ToolChoice::Required | ToolChoice::Named(_) | ToolChoice::Native { .. })
+        ) {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::Messages,
+                "tool_choice",
+                "tool_choice was omitted because the request declares no tools",
+            )?;
+        }
+        None
+    } else {
+        encode_tool_choice(req.tool_choice.as_ref(), req.parallel_tool_calls, cx)?
+    };
+    if !encoded_tools.is_empty() {
+        object.insert("tools".to_owned(), Value::Array(encoded_tools));
+    }
+    if let Some(choice) = tool_choice {
+        object.insert("tool_choice".to_owned(), choice);
+    }
+    if let Some(thinking) = plan.thinking {
+        object.insert("thinking".to_owned(), thinking);
+    }
+    if let Some(effort) = plan.effort {
+        let mut output = take_object(&mut object, "output_config");
+        output.insert("effort".to_owned(), Value::String(effort));
+        object.insert("output_config".to_owned(), Value::Object(output));
+    }
+    let mut format_instruction = None;
+    if let Some(format) = &req.output_format {
+        match encode_output_format(format, cx)? {
+            FormatPlan::Field(value) => {
+                let mut output = take_object(&mut object, "output_config");
+                output.insert("format".to_owned(), value);
+                object.insert("output_config".to_owned(), Value::Object(output));
+            }
+            FormatPlan::Instruction(text) => format_instruction = Some(text),
+            FormatPlan::None => {}
+        }
+    }
+
+    let mut system = Vec::new();
+    for block in &req.instructions {
+        system.extend(encode_blocks(block, Target::Request, cx)?);
+    }
+    if let Some(text) = format_instruction {
+        system.push(json!({"type":"text","text":text}));
+    }
+    if !system.is_empty() {
+        object.insert("system".to_owned(), Value::Array(system));
+    }
+    let messages = encode_messages(req, cx)?;
+    object.insert("messages".to_owned(), Value::Array(messages));
+    if source.is_some_and(|source| source != Protocol::Messages) {
+        policy::add_cache_breakpoints(&mut object);
+    }
+
+    let bytes = Bytes::from(Value::Object(object).to_string());
+    messages_request(req.stream, bytes)
+}
+
+/// Wraps a Messages body in the request head Anthropic expects.
+fn messages_request(stream: bool, body: Bytes) -> Result<http::Request<Bytes>> {
+    let mut request = crate::translator::json_request("/v1/messages", stream, body)?;
+    request.headers_mut().insert(
+        "anthropic-version",
+        http::HeaderValue::from_static("2023-06-01"),
+    );
+    Ok(request)
+}
+
+/// Encodes the sampling controls Anthropic accepts for the request.
+fn encode_sampling(
+    object: &mut Map<String, Value>,
+    req: &ModelRequest,
+    thinking: bool,
+    cx: &AdapterContext,
+) -> Result<()> {
+    let sampling = &req.sampling;
+    let requested =
+        sampling.temperature.is_some() || sampling.top_p.is_some() || sampling.top_k.is_some();
+    if thinking || policy::sampling_refused(&req.model) {
+        if requested {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::Messages,
+                "temperature",
+                if thinking {
+                    "temperature, top_p, and top_k are not accepted with extended thinking"
+                } else {
+                    "this model does not accept temperature, top_p, or top_k"
+                },
+            )?;
+        }
+        return Ok(());
+    }
+    if let Some(temperature) = sampling.temperature {
+        object.insert("temperature".to_owned(), Value::from(temperature));
+        if sampling.top_p.is_some() {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::Messages,
+                "top_p",
+                "Anthropic accepts only one of temperature and top_p; temperature was kept",
+            )?;
+        }
+    } else {
+        insert_option(object, "top_p", sampling.top_p.map(Value::from));
+    }
+    insert_option(object, "top_k", sampling.top_k.map(Value::from));
+    Ok(())
+}
+
+/// Returns the metadata fields Anthropic accepts: only `user_id`.
+fn encode_metadata(
+    metadata: &Map<String, Value>,
+    cx: &AdapterContext,
+) -> Result<Option<Map<String, Value>>> {
+    let mut encoded = Map::new();
+    let mut dropped = false;
+    for (key, value) in metadata {
+        match (key.as_str(), value) {
+            ("user_id", Value::String(_)) => {
+                encoded.insert(key.clone(), value.clone());
+            }
+            ("user_id", Value::Null) => {}
+            ("user_id", value) => {
+                encoded.insert(key.clone(), Value::String(value.to_string()));
+            }
+            _ => dropped = true,
+        }
+    }
+    if dropped {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            Protocol::Messages,
+            "metadata",
+            "Anthropic metadata accepts only user_id",
+        )?;
+    }
+    Ok((!encoded.is_empty()).then_some(encoded))
+}
+
+/// Names of client tools the history calls, in first-call order.
+fn history_tool_names(req: &ModelRequest) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for message in &req.messages {
+        for block in &message.content {
+            if let ContentBlock::ToolCall { name, .. } = block
+                && block.tool_executor() == Some(crate::ToolExecutor::Client)
+                && policy::valid_tool_name(name)
+                && !names.contains(name)
+            {
+                names.push(name.clone());
+            }
+        }
+    }
+    names
+}
+
+fn is_web_search_tool(tool: &Value) -> bool {
+    tool.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.starts_with("web_search_"))
+}
+
+/// Returns the effort a message-level `output_config` carries; the last wins.
+fn turn_effort(messages: &[Message]) -> Option<String> {
+    messages
+        .iter()
+        .rev()
+        .filter_map(|message| message.extra.as_ref())
+        .filter(|extra| extra.protocol == Protocol::Messages)
+        .filter_map(|extra| extra.fields.get("output_config"))
+        .filter_map(|config| config.get("effort").and_then(Value::as_str))
+        .find(|effort| normalize_effort(effort).is_some())
+        .map(str::to_owned)
+}
+
+pub(crate) fn decode_content(value: Value, cx: &AdapterContext) -> Result<Vec<ContentBlock>> {
+    match value {
+        Value::String(text) => Ok(vec![ContentBlock::text(text)]),
+        Value::Array(blocks) => blocks
+            .into_iter()
+            .map(|block| decode_block(block, cx))
+            .collect(),
+        Value::Null => Ok(Vec::new()),
+        other => Err(Error::Protocol {
+            protocol: Protocol::Messages,
+            message: format!("message content must be text or an array, got {other}"),
+        }),
+    }
+}
+
+pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentBlock> {
+    let Value::Object(mut map) = value else {
+        return Ok(ContentBlock::Native {
+            protocol: Protocol::Messages,
+            json: value,
+        });
+    };
+    let kind = wire::take_string(&mut map, "type").unwrap_or_default();
+    match kind.as_str() {
+        "text" => Ok(ContentBlock::Text {
+            text: wire::take_string(&mut map, "text").unwrap_or_default(),
+            extra: wire::extra_fields(map),
+        }),
+        "document" if document_text(&map).is_some() => {
+            let text = document_text(&map).unwrap_or_default();
+            // A text document's words are portable; the original block stays
+            // in the extension so Messages re-encodes it as a document.
+            map.insert("type".to_owned(), Value::String(kind));
+            Ok(ContentBlock::Text {
+                text,
+                extra: wire::extra_fields(map),
+            })
+        }
+        "tool_reference" => {
+            // Claude Code's ToolSearch result: other protocols read it as text.
+            let name = map
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            map.insert("type".to_owned(), Value::String(kind));
+            Ok(ContentBlock::Text {
+                text: format!("Tool {name} is loaded and can be called now."),
+                extra: wire::extra_fields(map),
+            })
+        }
+        "image" | "document" => {
+            let filename = if kind == "document" {
+                wire::take_string(&mut map, "title")
+            } else {
+                None
+            };
+            let source = decode_media_source(map.remove("source").unwrap_or(Value::Null));
+            let block = if kind == "image" {
+                ContentBlock::Image {
+                    source,
+                    detail: None,
+                    extra: wire::extra_fields(map),
+                }
+            } else {
+                ContentBlock::File {
+                    source,
+                    filename,
+                    extra: wire::extra_fields(map),
+                }
+            };
+            Ok(block)
+        }
+        "thinking" => Ok(ContentBlock::Reasoning {
+            text: wire::take_string(&mut map, "thinking")
+                .or_else(|| wire::take_string(&mut map, "text"))
+                .unwrap_or_default(),
+            summary: Vec::new(),
+            seal: wire::take_string(&mut map, "signature")
+                .filter(|value| !value.is_empty())
+                .map(|value| ReasoningSeal::new(Protocol::Messages, value)),
+            redacted: false,
+            extra: wire::extra_fields(map),
+        }),
+        "redacted_thinking" => Ok(ContentBlock::Reasoning {
+            text: String::new(),
+            summary: Vec::new(),
+            seal: wire::take_string(&mut map, "data")
+                .map(|value| ReasoningSeal::new(Protocol::Messages, value)),
+            redacted: true,
+            extra: wire::extra_fields(map),
+        }),
+        "tool_use" | "server_tool_use" => {
+            let id = ToolCallId::new(
+                wire::take_string(&mut map, "id")
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| synthesized_tool_call_id(0)),
+            );
+            let (id, seal) = decode_call_id(id);
+            let input = map.remove("input").unwrap_or_else(|| json!({}));
+            Ok(ContentBlock::ToolCall {
+                executor: if kind == "server_tool_use" {
+                    crate::ToolExecutor::Provider
+                } else {
+                    crate::ToolExecutor::Client
+                },
+                id,
+                name: wire::take_string(&mut map, "name").unwrap_or_default(),
+                arguments: ToolArguments::new(input.to_string()),
+                seal,
+                extra: wire::extra_fields(map),
+            })
+        }
+        "tool_result" => {
+            let content = decode_content(map.remove("content").unwrap_or(Value::Null), cx)?;
+            let call_id = ToolCallId::new(
+                wire::take_string(&mut map, "tool_use_id")
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| synthesized_tool_call_id(0)),
+            );
+            let (call_id, _) = decode_call_id(call_id);
+            Ok(ContentBlock::ToolResult {
+                call_id,
+                name: wire::take_string(&mut map, "name"),
+                content,
+                is_error: wire::take_bool(&mut map, "is_error").unwrap_or(false),
+                discovered_tools: None,
+                extra: wire::extra_fields(map),
+            })
+        }
+        "web_search_tool_result" => {
+            let query = wire::take_string(&mut map, "query");
+            let results = match map.remove("content") {
+                Some(Value::Array(values)) => {
+                    values.into_iter().map(decode_search_result).collect()
+                }
+                Some(value) => {
+                    map.insert("content".to_owned(), value);
+                    Vec::new()
+                }
+                None => Vec::new(),
+            };
+            Ok(ContentBlock::WebSearchResult {
+                query,
+                results,
+                extra: wire::extra_fields(map),
+            })
+        }
+        _ => {
+            map.insert("type".to_owned(), Value::String(kind));
+            Ok(ContentBlock::Native {
+                protocol: Protocol::Messages,
+                json: Value::Object(map),
+            })
+        }
+    }
+}
+
+fn decode_search_result(value: Value) -> SearchResult {
+    let Value::Object(mut map) = value else {
+        return SearchResult {
+            title: None,
+            url: None,
+            text: Some(value.to_string()),
+            extra: None,
+        };
+    };
+    let _kind = map.remove("type");
+    SearchResult {
+        title: wire::take_string(&mut map, "title"),
+        url: wire::take_string(&mut map, "url"),
+        text: wire::take_string(&mut map, "snippet")
+            .or_else(|| wire::take_string(&mut map, "text")),
+        extra: wire::extra_fields(map),
+    }
+}
+
+/// Returns the words of a document whose source is plain text or text blocks.
+fn document_text(map: &Map<String, Value>) -> Option<String> {
+    let source = map.get("source")?;
+    match source.get("type").and_then(Value::as_str)? {
+        "text" => Some(
+            source
+                .get("data")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+        "content" => match source.get("content")? {
+            Value::String(text) => Some(text.clone()),
+            Value::Array(blocks) => {
+                let mut texts = Vec::new();
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) != Some("text") {
+                        return None;
+                    }
+                    texts.push(
+                        block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    );
+                }
+                Some(texts.join("\n"))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Re-encodes a text block that came from a native non-text Messages block.
+fn native_text_block(text: &str, extra: Option<&Extra>) -> Option<Value> {
+    let fields = &extra
+        .filter(|extra| extra.protocol == Protocol::Messages)?
+        .fields;
+    let mut block = fields.clone();
+    match fields.get("type").and_then(Value::as_str)? {
+        "tool_reference" => {}
+        "document" => {
+            let source = block.get_mut("source")?.as_object_mut()?;
+            match source.get("type").and_then(Value::as_str)? {
+                "text" => {
+                    source.insert("data".to_owned(), Value::String(text.to_owned()));
+                }
+                "content" => {
+                    source.insert("content".to_owned(), json!([{"type":"text","text":text}]));
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    }
+    Some(Value::Object(block))
+}
+
+fn decode_media_source(value: Value) -> MediaSource {
+    let Value::Object(mut map) = value else {
+        return MediaSource::Base64 {
+            media_type: "application/octet-stream".to_owned(),
+            data: "".into(),
+        };
+    };
+    match wire::take_string(&mut map, "type").as_deref() {
+        Some("url") => MediaSource::Url {
+            url: wire::take_string(&mut map, "url").unwrap_or_default(),
+            media_type: wire::take_string(&mut map, "media_type"),
+        },
+        Some("file") => MediaSource::File {
+            file_id: wire::take_string(&mut map, "file_id").unwrap_or_default(),
+            media_type: wire::take_string(&mut map, "media_type"),
+            owner: Some(Protocol::Messages),
+        },
+        _ => MediaSource::Base64 {
+            media_type: wire::take_string(&mut map, "media_type")
+                .unwrap_or_else(|| "application/octet-stream".to_owned()),
+            data: wire::take_string(&mut map, "data")
+                .unwrap_or_default()
+                .into(),
+        },
+    }
+}
+
+/// Encodes a block for an Anthropic client response.
+pub(crate) fn encode_block(block: &ContentBlock, cx: &AdapterContext) -> Result<Option<Value>> {
+    encode_block_for(block, Target::Response, cx)
+}
+
+/// Encodes a block as zero or more Anthropic blocks.
+///
+/// A web search result from another protocol becomes, in a response, a
+/// `server_tool_use` call followed by its `web_search_tool_result`, as
+/// Anthropic pairs them; in a request it becomes descriptive text.
+pub(crate) fn encode_blocks(
+    block: &ContentBlock,
+    target: Target,
+    cx: &AdapterContext,
+) -> Result<Vec<Value>> {
+    if let ContentBlock::WebSearchResult {
+        query,
+        results,
+        extra,
+    } = block
+        && native_search_call_id(extra.as_ref()).is_none()
+    {
+        return match target {
+            Target::Response => {
+                let id = server_tool_use_id();
+                Ok(vec![
+                    search_call_block(&id, query.as_deref()),
+                    search_result_block(&id, results),
+                ])
+            }
+            Target::Request => {
+                cx.diagnose(
+                    DiagnosticKind::Fallback,
+                    Protocol::Messages,
+                    "content.web_search_tool_result",
+                    "a web search from another provider was described as text",
+                )?;
+                Ok(vec![search_text_block(query.as_deref(), results)])
+            }
+        };
+    }
+    Ok(encode_block_for(block, target, cx)?.into_iter().collect())
+}
+
+/// Returns a fresh Anthropic server tool call identifier.
+pub(crate) fn server_tool_use_id() -> String {
+    format!(
+        "srvtoolu_{}",
+        unique_tool_call_id().trim_start_matches("call_")
+    )
+}
+
+/// Returns the call a native Messages search result answers.
+pub(crate) fn native_search_call_id(extra: Option<&Extra>) -> Option<&str> {
+    Extra::field_for(extra, Protocol::Messages, "tool_use_id").and_then(Value::as_str)
+}
+
+/// Builds the `server_tool_use` block that precedes a synthesized search result.
+pub(crate) fn search_call_block(id: &str, query: Option<&str>) -> Value {
+    let input = query.map_or_else(|| json!({}), |query| json!({"query": query}));
+    json!({"type":"server_tool_use","id":id,"name":"web_search","input":input})
+}
+
+/// Builds a `web_search_tool_result` in Anthropic's exact shape.
+///
+/// Another provider's encrypted content is never forwarded: it is sealed for
+/// the vendor that searched.
+pub(crate) fn search_result_block(id: &str, results: &[SearchResult]) -> Value {
+    let content = results
+        .iter()
+        .map(|result| {
+            let page_age = Extra::field_for(result.extra.as_ref(), Protocol::Messages, "page_age")
+                .cloned()
+                .unwrap_or(Value::Null);
+            json!({
+                "type": "web_search_result",
+                "url": result.url.clone().unwrap_or_default(),
+                "title": result.title.clone().unwrap_or_default(),
+                "encrypted_content": "",
+                "page_age": page_age,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({"type":"web_search_tool_result","tool_use_id":id,"content":content})
+}
+
+fn search_text_block(query: Option<&str>, results: &[SearchResult]) -> Value {
+    let mut text = query.map_or_else(
+        || "Web search results:".to_owned(),
+        |query| format!("Web search results for \"{query}\":"),
+    );
+    for result in results {
+        text.push_str("\n- ");
+        if let Some(title) = &result.title {
+            text.push_str(title);
+        }
+        if let Some(url) = &result.url {
+            text.push_str(" <");
+            text.push_str(url);
+            text.push('>');
+        }
+        if let Some(snippet) = &result.text {
+            text.push_str(": ");
+            text.push_str(snippet);
+        }
+    }
+    json!({"type":"text","text":text})
+}
+
+/// Parses tool-call arguments into the object Anthropic requires as `input`.
+///
+/// Free-form arguments, such as a Codex custom tool's patch text, are wrapped
+/// as `{"input": ...}`, the shape the free-form tool declaration takes.
+fn tool_input(arguments: &str, cx: &AdapterContext) -> Result<Value> {
+    if arguments.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let value = match serde_json::from_str::<Value>(arguments) {
+        Ok(Value::Object(map)) => return Ok(Value::Object(map)),
+        Ok(value) => value,
+        Err(_) => Value::String(arguments.to_owned()),
+    };
+    cx.diagnose(
+        DiagnosticKind::Approximated,
+        Protocol::Messages,
+        "content.tool_use.input",
+        "tool-call arguments that are not a JSON object were wrapped as {\"input\": ...}",
+    )?;
+    Ok(json!({"input": value}))
+}
+
+/// Encodes one block for a request or a response.
+pub(crate) fn encode_block_for(
+    block: &ContentBlock,
+    target: Target,
+    cx: &AdapterContext,
+) -> Result<Option<Value>> {
+    match block {
+        ContentBlock::Json { value, extra } => Ok(Some(with_extra(
+            json!({"type":"text","text":value.to_string()}),
+            extra.as_ref(),
+            cx,
+            "content.text",
+        )?)),
+        ContentBlock::Text { text, extra } => {
+            if let Some(native) = native_text_block(text, extra.as_ref()) {
+                return Ok(Some(native));
+            }
+            // Anthropic rejects empty text blocks in requests.
+            if target == Target::Request && text.trim().is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(with_extra(
+                json!({"type":"text","text":text}),
+                extra.as_ref(),
+                cx,
+                "content.text",
+            )?))
+        }
+        ContentBlock::Image { source, extra, .. } => Ok(Some(with_extra(
+            json!({"type":"image","source":encode_media_source(source)}),
+            extra.as_ref(),
+            cx,
+            "content.image",
+        )?)),
+        ContentBlock::File {
+            source,
+            filename,
+            extra,
+        } => {
+            let Some(source) = encode_document_source(source, filename.as_deref(), cx)? else {
+                let media_type = crate::media::effective_media_type(source);
+                return Ok(Some(
+                    json!({"type":"text","text":crate::media::omitted_file_note(
+                        filename.as_deref(),
+                        media_type.as_deref(),
+                        Protocol::Messages,
+                    )}),
+                ));
+            };
+            let mut value = json!({"type":"document","source":source});
+            if let Some(filename) = filename {
+                value["title"] = Value::String(filename.clone());
+            }
+            Ok(Some(with_extra(
+                value,
+                extra.as_ref(),
+                cx,
+                "content.document",
+            )?))
+        }
+        ContentBlock::Audio { .. } => fallback_block(block, cx),
+        ContentBlock::Reasoning {
+            text,
+            summary,
+            seal,
+            redacted,
+            extra,
+        } => encode_reasoning_block(
+            block,
+            text,
+            summary,
+            seal.as_ref(),
+            *redacted,
+            extra.as_ref(),
+            target,
+            cx,
+        ),
+        ContentBlock::ToolCall {
+            id,
+            name,
+            arguments,
+            seal,
+            extra,
+            ..
+        } => {
+            let input = tool_input(arguments.as_str(), cx)?;
+            encode_tool_use(
+                id,
+                name,
+                input,
+                seal.as_ref(),
+                extra.as_ref(),
+                block.tool_executor().unwrap_or_default(),
+                cx,
+            )
+            .map(Some)
+        }
+        ContentBlock::ToolResult {
+            call_id,
+            name,
+            content,
+            is_error,
+            extra,
+            ..
+        } => encode_tool_result(
+            call_id,
+            name.as_deref(),
+            content,
+            *is_error,
+            extra.as_ref(),
+            None,
+            cx,
+        )
+        .map(Some),
+        ContentBlock::WebSearchResult {
+            query: _,
+            results,
+            extra,
+        } => {
+            let native_content = Extra::field_for(extra.as_ref(), Protocol::Messages, "content")
+                .filter(|_| results.is_empty());
+            let id = native_search_call_id(extra.as_ref()).unwrap_or_default();
+            let mut value = if let Some(content) = native_content {
+                json!({"type":"web_search_tool_result","tool_use_id":id,"content":content})
+            } else {
+                let mut value = search_result_block(id, results);
+                // Keep each native result's own fields, such as its encrypted content.
+                if let Some(content) = value["content"].as_array_mut() {
+                    for (encoded, result) in content.iter_mut().zip(results) {
+                        if let (Value::Object(encoded), Some(extra)) = (encoded, &result.extra)
+                            && extra.protocol == Protocol::Messages
+                        {
+                            for (key, field) in &extra.fields {
+                                encoded.insert(key.clone(), field.clone());
+                            }
+                        }
+                    }
+                }
+                value
+            };
+            if let Value::Object(map) = &mut value
+                && let Some(extra) = extra
+                    .as_ref()
+                    .filter(|extra| extra.protocol == Protocol::Messages)
+            {
+                for (key, field) in &extra.fields {
+                    if key != "content" {
+                        map.entry(key.clone()).or_insert_with(|| field.clone());
+                    }
+                }
+            }
+            Ok(Some(value))
+        }
+        ContentBlock::Refusal { text, extra } => {
+            cx.diagnose(
+                DiagnosticKind::Approximated,
+                Protocol::Messages,
+                "content.refusal",
+                "refusal was represented as a text block",
+            )?;
+            Ok(Some(with_extra(
+                json!({"type":"text","text":text}),
+                extra.as_ref(),
+                cx,
+                "content.refusal",
+            )?))
+        }
+        ContentBlock::Native { protocol, json } if *protocol == Protocol::Messages => {
+            Ok(Some(json.clone()))
+        }
+        ContentBlock::Native { .. } => {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::Messages,
+                "content.native",
+                "native block belongs to another protocol",
+            )?;
+            Ok(None)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_reasoning_block(
+    block: &ContentBlock,
+    text: &str,
+    summary: &[String],
+    seal: Option<&ReasoningSeal>,
+    redacted: bool,
+    extra: Option<&Extra>,
+    target: Target,
+    cx: &AdapterContext,
+) -> Result<Option<Value>> {
+    let signature = seal
+        .filter(|seal| seal.protocol == Protocol::Messages && !seal.value.is_empty())
+        .map(|seal| seal.value.clone());
+    if redacted {
+        if let Some(data) = signature {
+            return Ok(Some(with_extra(
+                json!({"type":"redacted_thinking","data":data}),
+                extra,
+                cx,
+                "content.redacted_thinking",
+            )?));
+        }
+        if target == Target::Request {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::Messages,
+                "content.redacted_thinking",
+                "redacted reasoning from another provider cannot be sent to Anthropic",
+            )?;
+            return Ok(None);
+        }
+        return fallback_block(block, cx);
+    }
+    if signature.is_none() {
+        let message = if seal.is_some_and(|seal| seal.protocol != Protocol::Messages) {
+            "cross-protocol reasoning seal cannot be emitted as an Anthropic signature"
+        } else {
+            "reasoning has no Anthropic signature"
+        };
+        if target == Target::Request {
+            // Anthropic rejects thinking blocks without a valid signature.
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::Messages,
+                "content.thinking",
+                format!("{message}; the thinking block was omitted"),
+            )?;
+            return Ok(None);
+        }
+        if seal.is_some() {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::Messages,
+                "content.thinking.signature",
+                message,
+            )?;
+        }
+    }
+    let text = if text.is_empty() {
+        summary.join("\n")
+    } else {
+        text.to_owned()
+    };
+    // Anthropic always writes the signature field, empty while it streams.
+    let value = json!({
+        "type": "thinking",
+        "thinking": text,
+        "signature": signature.unwrap_or_default(),
+    });
+    Ok(Some(with_extra(value, extra, cx, "content.thinking")?))
+}
+
+pub(super) fn encode_tool_use(
+    id: &ToolCallId,
+    name: &str,
+    input: Value,
+    seal: Option<&ReasoningSeal>,
+    extra: Option<&Extra>,
+    executor: crate::ToolExecutor,
+    cx: &AdapterContext,
+) -> Result<Value> {
+    let id = encode_call_id(id, seal, cx)?;
+    let kind = if executor == crate::ToolExecutor::Provider {
+        "server_tool_use"
+    } else {
+        "tool_use"
+    };
+    with_extra(
+        json!({"type":kind,"id":id,"name":name,"input":input}),
+        extra,
+        cx,
+        "content.tool_use",
+    )
+}
+
+fn encode_tool_result(
+    call_id: &ToolCallId,
+    _name: Option<&str>,
+    content: &[ContentBlock],
+    is_error: bool,
+    extra: Option<&Extra>,
+    seal: Option<&ReasoningSeal>,
+    cx: &AdapterContext,
+) -> Result<Value> {
+    let mut encoded = Vec::new();
+    for block in content {
+        encoded.extend(encode_blocks(block, Target::Request, cx)?);
+    }
+    let call_id = encode_call_id(call_id, seal, cx)?;
+    with_extra(
+        json!({"type":"tool_result","tool_use_id":call_id,"content":encoded,"is_error":is_error}),
+        extra,
+        cx,
+        "content.tool_result",
+    )
+}
+
+fn fallback_block(block: &ContentBlock, cx: &AdapterContext) -> Result<Option<Value>> {
+    if !cx.options.content_fallbacks {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            Protocol::Messages,
+            "content",
+            format!("unsupported {} block was dropped", block.kind()),
+        )?;
+        return Ok(None);
+    }
+    cx.diagnose(
+        DiagnosticKind::Fallback,
+        Protocol::Messages,
+        "content",
+        format!("{} block became descriptive text", block.kind()),
+    )?;
+    Ok(Some(
+        json!({"type":"text","text":format!("[{} content]", block.kind())}),
+    ))
+}
+
+/// Encodes an image source with only the fields Anthropic's schema allows.
+fn encode_media_source(source: &MediaSource) -> Value {
+    match source {
+        MediaSource::Url { url, .. } => json!({"type":"url","url":url}),
+        MediaSource::Base64 { data, .. } => {
+            let media_type = crate::media::effective_media_type(source);
+            json!({"type":"base64","media_type":media_type,"data":data})
+        }
+        MediaSource::File { file_id, .. } => json!({"type":"file","file_id":file_id}),
+    }
+}
+
+/// Encodes a document source, or returns  for a file Anthropic cannot
+/// read: documents are PDFs or plain text.
+fn encode_document_source(
+    source: &MediaSource,
+    filename: Option<&str>,
+    cx: &AdapterContext,
+) -> Result<Option<Value>> {
+    let media_type = crate::media::effective_media_type(source);
+    let pdf = media_type.as_deref() == Some("application/pdf");
+    let encoded = match source {
+        MediaSource::File { .. } => Some(encode_media_source(source)),
+        MediaSource::Url { .. } if pdf || media_type.is_none() => Some(encode_media_source(source)),
+        MediaSource::Base64 { data, .. } if pdf => {
+            Some(json!({"type":"base64","media_type":"application/pdf","data":data}))
+        }
+        MediaSource::Base64 { .. } => crate::media::inline_text(source, media_type.as_deref())
+            .map(|text| json!({"type":"text","media_type":"text/plain","data":text})),
+        MediaSource::Url { .. } => None,
+    };
+    if encoded.is_none() {
+        cx.diagnose(
+            DiagnosticKind::Fallback,
+            Protocol::Messages,
+            "content.document",
+            format!(
+                "{} is a {} file, which Anthropic documents cannot carry; a note replaced it",
+                filename.unwrap_or("a document"),
+                media_type.as_deref().unwrap_or("untyped"),
+            ),
+        )?;
+    }
+    Ok(encoded)
+}
+
+fn encode_messages(req: &ModelRequest, cx: &AdapterContext) -> Result<Vec<Value>> {
+    let mut seals = HashMap::new();
+    for message in &req.messages {
+        for block in &message.content {
+            if let ContentBlock::ToolCall {
+                id,
+                seal: Some(seal),
+                ..
+            } = block
+            {
+                seals.insert(id.clone(), seal.clone());
+            }
+        }
+    }
+    let mut messages: Vec<WireMessage> = Vec::new();
+    for message in &req.messages {
+        // A Messages-native mid-conversation system message (such as Claude
+        // Code's effort-only `output_config` message) stays a system message.
+        let native_system = matches!(message.role, Role::System | Role::Developer)
+            && message
+                .extra
+                .as_ref()
+                .is_some_and(|extra| extra.protocol == Protocol::Messages && !extra.is_empty());
+        let role = match message.role {
+            Role::Assistant => wire::WireRole::Assistant,
+            Role::System | Role::Developer if native_system => wire::WireRole::System,
+            Role::System | Role::Developer => {
+                cx.diagnose(
+                    DiagnosticKind::Approximated,
+                    Protocol::Messages,
+                    "messages.role",
+                    "in-conversation system/developer content was encoded as a user message",
+                )?;
+                wire::WireRole::User
+            }
+            Role::User | Role::Tool => wire::WireRole::User,
+        };
+        let mut content = Vec::new();
+        for block in &message.content {
+            if let ContentBlock::ToolResult {
+                call_id,
+                name,
+                content: result_content,
+                is_error,
+                extra,
+                ..
+            } = block
+            {
+                content.push(encode_tool_result(
+                    call_id,
+                    name.as_deref(),
+                    result_content,
+                    *is_error,
+                    extra.as_ref(),
+                    seals.get(call_id),
+                    cx,
+                )?);
+            } else {
+                content.extend(encode_blocks(block, Target::Request, cx)?);
+            }
+        }
+        let extra = match &message.extra {
+            Some(extra) if extra.protocol == Protocol::Messages => extra.fields.clone(),
+            Some(_) => {
+                cx.diagnose(
+                    DiagnosticKind::Dropped,
+                    Protocol::Messages,
+                    "messages.extra",
+                    "message extension belongs to another protocol",
+                )?;
+                Map::new()
+            }
+            None => Map::new(),
+        };
+        // Anthropic rejects messages without content.
+        if content.is_empty() && !native_system {
+            continue;
+        }
+        // Anthropic requires alternating roles, so adjacent same-role
+        // messages, such as parallel tool results, share one message.
+        if role != wire::WireRole::System
+            && let Some(last) = messages.last_mut()
+            && last.role == role
+        {
+            if let Some(array) = last.content.as_array_mut() {
+                array.extend(content);
+            }
+            for (key, value) in extra {
+                last.extra.entry(key).or_insert(value);
+            }
+            continue;
+        }
+        messages.push(WireMessage {
+            role,
+            content: Value::Array(content),
+            extra,
+        });
+    }
+    order_tool_results(&mut messages);
+    messages
+        .into_iter()
+        .map(|message| serde_json::to_value(message).map_err(wire::json_error))
+        .collect()
+}
+
+/// Puts each user message's tool results first, in the order of the calls
+/// the preceding assistant message made, as Anthropic requires.
+fn order_tool_results(messages: &mut [WireMessage]) {
+    let mut calls: Vec<String> = Vec::new();
+    for message in messages {
+        let Some(blocks) = message.content.as_array_mut() else {
+            continue;
+        };
+        match message.role {
+            wire::WireRole::Assistant => {
+                calls = blocks
+                    .iter()
+                    .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+                    .filter_map(|block| block.get("id").and_then(Value::as_str))
+                    .map(str::to_owned)
+                    .collect();
+            }
+            wire::WireRole::User => {
+                let is_result = |block: &Value| {
+                    block.get("type").and_then(Value::as_str) == Some("tool_result")
+                };
+                if !blocks.iter().any(is_result) {
+                    continue;
+                }
+                let position = |block: &Value| {
+                    if !is_result(block) {
+                        return usize::MAX;
+                    }
+                    block
+                        .get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| calls.iter().position(|call| call == id))
+                        .unwrap_or(calls.len())
+                };
+                blocks.sort_by_key(position);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn decode_tool(value: Value) -> Tool {
+    let Value::Object(mut map) = value else {
+        return Tool::Hosted {
+            protocol: Protocol::Messages,
+            json: value,
+        };
+    };
+    let kind = wire::take_string(&mut map, "type");
+    let is_function =
+        kind.as_deref().is_none_or(|kind| kind == "custom") && map.contains_key("input_schema");
+    if is_function {
+        Tool::Function {
+            name: wire::take_string(&mut map, "name").unwrap_or_default(),
+            description: wire::take_string(&mut map, "description"),
+            parameters: map.remove("input_schema").unwrap_or_else(|| json!({})),
+            strict: wire::take_bool(&mut map, "strict"),
+            defer_loading: wire::take_bool(&mut map, "defer_loading"),
+            extra: wire::extra_fields(map),
+        }
+    } else {
+        if let Some(kind) = kind {
+            map.insert("type".to_owned(), Value::String(kind));
+        }
+        Tool::Hosted {
+            protocol: Protocol::Messages,
+            json: Value::Object(map),
+        }
+    }
+}
+
+fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
+    match tool {
+        Tool::Function {
+            name,
+            description,
+            parameters,
+            strict,
+            defer_loading,
+            extra,
+        } => {
+            let schema = policy::object_schema(parameters);
+            if &schema != parameters {
+                cx.diagnose(
+                    DiagnosticKind::Approximated,
+                    Protocol::Messages,
+                    "tools.input_schema",
+                    format!("tool `{name}` input schema was made an object schema"),
+                )?;
+            }
+            let mut value = json!({"name":name,"input_schema":schema});
+            if let Some(description) = description {
+                value["description"] = Value::String(description.clone());
+            }
+            if let Some(strict) = strict {
+                value["strict"] = Value::Bool(*strict);
+            }
+            if let Some(defer_loading) = defer_loading {
+                value["defer_loading"] = Value::Bool(*defer_loading);
+            }
+            Ok(Some(with_extra(value, extra.as_ref(), cx, "tools")?))
+        }
+        Tool::Custom {
+            name, description, ..
+        } => {
+            cx.diagnose(
+                DiagnosticKind::Fallback,
+                Protocol::Messages,
+                "tools.custom",
+                "free-form tool became a function taking one input string",
+            )?;
+            Ok(Some(
+                json!({"type":"custom","name":name,"description":description,"input_schema":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}),
+            ))
+        }
+        Tool::Hosted { protocol, json } if *protocol == Protocol::Messages => {
+            Ok(Some(json.clone()))
+        }
+        Tool::Hosted { json, .. } if is_foreign_web_search(json) => {
+            cx.diagnose(
+                DiagnosticKind::Approximated,
+                Protocol::Messages,
+                "tools.hosted",
+                "hosted web search became Anthropic's web_search tool",
+            )?;
+            Ok(Some(
+                json!({"type":"web_search_20250305","name":"web_search"}),
+            ))
+        }
+        Tool::Hosted { .. } => {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::Messages,
+                "tools.hosted",
+                "hosted tool belongs to another protocol",
+            )?;
+            Ok(None)
+        }
+    }
+}
+
+/// Whether a hosted tool is another provider's web search: a Responses
+/// `web_search*` tool or Gemini's Google Search grounding.
+fn is_foreign_web_search(json: &Value) -> bool {
+    let kind = json.get("type").and_then(Value::as_str).unwrap_or_default();
+    kind.starts_with("web_search")
+        || kind == "google_search"
+        || [
+            "googleSearch",
+            "google_search",
+            "googleSearchRetrieval",
+            "google_search_retrieval",
+        ]
+        .iter()
+        .any(|key| json.get(*key).is_some())
+}
+
+fn decode_tool_choice(value: Value) -> (Option<ToolChoice>, Option<bool>) {
+    let Value::Object(mut map) = value else {
+        return (None, None);
+    };
+    let kind = wire::take_string(&mut map, "type").unwrap_or_default();
+    let parallel = wire::take_bool(&mut map, "disable_parallel_tool_use").map(|value| !value);
+    let choice = match kind.as_str() {
+        "auto" => ToolChoice::Auto,
+        "none" => ToolChoice::None,
+        "any" => ToolChoice::Required,
+        "tool" => ToolChoice::Named(wire::take_string(&mut map, "name").unwrap_or_default()),
+        _ => {
+            map.insert("type".to_owned(), Value::String(kind));
+            ToolChoice::Native {
+                protocol: Protocol::Messages,
+                json: Value::Object(map),
+            }
+        }
+    };
+    (Some(choice), parallel)
+}
+
+fn encode_tool_choice(
+    choice: Option<&ToolChoice>,
+    parallel: Option<bool>,
+    cx: &AdapterContext,
+) -> Result<Option<Value>> {
+    let mut value = match choice {
+        Some(ToolChoice::Auto) => json!({"type":"auto"}),
+        Some(ToolChoice::None) => json!({"type":"none"}),
+        Some(ToolChoice::Required) => json!({"type":"any"}),
+        Some(ToolChoice::Named(name)) => json!({"type":"tool","name":name}),
+        Some(ToolChoice::Native { protocol, json }) if *protocol == Protocol::Messages => {
+            json.clone()
+        }
+        Some(ToolChoice::Native { .. }) => {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::Messages,
+                "tool_choice",
+                "native tool choice belongs to another protocol",
+            )?;
+            json!({"type":"auto"})
+        }
+        None if parallel.is_some() => json!({"type":"auto"}),
+        None => return Ok(None),
+    };
+    // tool_choice none takes no parallel-use setting.
+    if let Some(parallel) = parallel
+        && value.get("type").and_then(Value::as_str) != Some("none")
+    {
+        value["disable_parallel_tool_use"] = Value::Bool(!parallel);
+    }
+    Ok(Some(value))
+}
+
+/// Decodes `thinking`, returning the reasoning and whether it turns thinking off.
+fn decode_reasoning(value: Option<Value>) -> (Option<ReasoningParams>, bool) {
+    let Some(Value::Object(mut map)) = value else {
+        return (None, false);
+    };
+    let off = matches!(
+        map.get("type").and_then(Value::as_str),
+        Some("disabled" | "between_tools")
+    );
+    let budget = map
+        .remove("budget_tokens")
+        .and_then(|value| value.as_u64())
+        .and_then(|value| u32::try_from(value).ok());
+    // `display` is the portable visibility intent, kept as written.
+    let summary = wire::take_string(&mut map, "display");
+    (
+        Some(ReasoningParams {
+            effort: None,
+            budget_tokens: budget,
+            summary,
+            extra: wire::extra_fields(map),
+        }),
+        off,
+    )
+}
+
+/// The `thinking.display` value for a reasoning visibility intent.
+///
+/// Anthropic's own values pass unchanged; other visible modes ask for
+/// `summarized` and hidden ones for `omitted`.
+fn thinking_display(summary: &str) -> &str {
+    match summary {
+        "summarized" | "omitted" => summary,
+        _ => match summary_visible(summary) {
+            Some(true) => "summarized",
+            Some(false) => "omitted",
+            None => summary,
+        },
+    }
+}
+
+/// The `thinking`, effort, and `max_tokens` an Anthropic request is sent with.
+struct ThinkingPlan {
+    thinking: Option<Value>,
+    effort: Option<String>,
+    max_tokens: u32,
+    enabled: bool,
+}
+
+fn encode_reasoning(
+    reasoning: Option<&ReasoningParams>,
+    model: &str,
+    max_tokens: u32,
+    explicit_max_tokens: bool,
+    cx: &AdapterContext,
+) -> Result<ThinkingPlan> {
+    let mut plan = ThinkingPlan {
+        thinking: None,
+        effort: None,
+        max_tokens,
+        enabled: false,
+    };
+    let Some(reasoning) = reasoning else {
+        return Ok(plan);
+    };
+    let mut map = Extra::owned_fields(reasoning.extra.as_ref(), Protocol::Messages);
+    if let Some(extra) = reasoning
+        .extra
+        .as_ref()
+        .filter(|extra| extra.protocol != Protocol::Messages)
+        && !extra.fields.is_empty()
+    {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            Protocol::Messages,
+            "thinking",
+            "reasoning extension belongs to another protocol",
+        )?;
+    }
+    let turn_effort = map.remove(TURN_EFFORT).is_some();
+    let native_type = map.get("type").and_then(Value::as_str).map(str::to_owned);
+    let requested = reasoning.effort.as_deref();
+    let effort = requested.and_then(normalize_effort);
+    if let Some(label) = requested
+        && effort.is_none()
+    {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            Protocol::Messages,
+            "output_config.effort",
+            format!("unknown effort `{label}` was omitted"),
+        )?;
+    }
+    let off = effort == Some("none")
+        || (effort.is_none() && reasoning.budget_tokens == Some(0))
+        || (effort.is_none()
+            && reasoning.budget_tokens.is_none()
+            && matches!(native_type.as_deref(), Some("disabled" | "between_tools")));
+    if off {
+        // between_tools (Sonnet 5.5's thinking off) takes no other field.
+        let kind = if native_type.as_deref() == Some("between_tools") {
+            "between_tools"
+        } else {
+            "disabled"
+        };
+        plan.thinking = Some(json!({"type": kind}));
+        return Ok(plan);
+    }
+    let effort = effort.map(|effort| if effort == "minimal" { "low" } else { effort });
+    let adaptive_only = policy::adaptive_only(model);
+    let native_adaptive =
+        native_type.as_deref() == Some("adaptive") && reasoning.budget_tokens.is_none();
+    if adaptive_only || native_adaptive {
+        map.remove("budget_tokens");
+        map.insert("type".to_owned(), Value::String("adaptive".to_owned()));
+        if let Some(summary) = reasoning.summary.as_deref() {
+            map.insert(
+                "display".to_owned(),
+                Value::String(thinking_display(summary).to_owned()),
+            );
+        } else if adaptive_only && !native_adaptive {
+            // Claude 4.7 and later omit thinking text unless asked.
+            map.entry("display".to_owned())
+                .or_insert_with(|| Value::String("summarized".to_owned()));
+        }
+        let effort = effort.or_else(|| reasoning.budget_tokens.map(effort_of_budget));
+        plan.effort = effort
+            .filter(|_| !turn_effort)
+            .map(|effort| {
+                if effort == "xhigh" && policy::no_xhigh(model) {
+                    "max"
+                } else {
+                    effort
+                }
+            })
+            .map(str::to_owned);
+        plan.thinking = Some(Value::Object(map));
+        plan.enabled = true;
+        return Ok(plan);
+    }
+    let mut budget = reasoning
+        .budget_tokens
+        .or_else(|| effort.and_then(budget_of_effort))
+        .unwrap_or(10_000);
+    if budget < MIN_THINKING_BUDGET {
+        cx.diagnose(
+            DiagnosticKind::Approximated,
+            Protocol::Messages,
+            "thinking.budget_tokens",
+            format!(
+                "thinking budget {budget} was raised to the {MIN_THINKING_BUDGET}-token minimum"
+            ),
+        )?;
+        budget = MIN_THINKING_BUDGET;
+    }
+    if explicit_max_tokens {
+        // The client's cap bounds what the model writes: the budget fits
+        // under it, leaving room for the answer.
+        let cap = max_tokens.saturating_sub(1024);
+        if budget > cap {
+            if cap < MIN_THINKING_BUDGET {
+                cx.diagnose(
+                    DiagnosticKind::Dropped,
+                    Protocol::Messages,
+                    "thinking",
+                    format!(
+                        "max_tokens {max_tokens} leaves no room for the \
+                         {MIN_THINKING_BUDGET}-token minimum thinking budget; thinking was omitted"
+                    ),
+                )?;
+                return Ok(plan);
+            }
+            cx.diagnose(
+                DiagnosticKind::Approximated,
+                Protocol::Messages,
+                "thinking.budget_tokens",
+                format!("thinking budget {budget} was capped at {cap}"),
+            )?;
+            budget = cap;
+        }
+    } else if max_tokens < budget.saturating_add(4096) {
+        plan.max_tokens = budget.saturating_add(4096);
+    }
+    map.insert("type".to_owned(), Value::String("enabled".to_owned()));
+    map.insert("budget_tokens".to_owned(), json!(budget));
+    // Only Anthropic's own display values: older models refuse the field.
+    if let Some(display @ ("summarized" | "omitted")) = reasoning.summary.as_deref() {
+        map.insert("display".to_owned(), Value::String(display.to_owned()));
+    }
+    if policy::effort_in_output_config(model) && !turn_effort {
+        plan.effort = effort.map(str::to_owned);
+    }
+    plan.thinking = Some(Value::Object(map));
+    plan.enabled = true;
+    Ok(plan)
+}
+
+fn decode_output_config(
+    value: Option<Value>,
+) -> (Option<OutputFormat>, Option<String>, Map<String, Value>) {
+    let Some(Value::Object(mut map)) = value else {
+        return (None, None, Map::new());
+    };
+    let effort = wire::take_string(&mut map, "effort");
+    let format = map.remove("format").and_then(decode_output_format);
+    (format, effort, map)
+}
+
+fn decode_output_format(value: Value) -> Option<OutputFormat> {
+    let Value::Object(mut map) = value else {
+        return None;
+    };
+    let kind = match wire::take_string(&mut map, "type").as_deref() {
+        Some("json_schema") => OutputFormatKind::JsonSchema,
+        Some("json_object") => OutputFormatKind::JsonObject,
+        _ => OutputFormatKind::Text,
+    };
+    Some(OutputFormat {
+        kind,
+        schema: map.remove("schema"),
+        name: wire::take_string(&mut map, "name"),
+        strict: wire::take_bool(&mut map, "strict"),
+        extra: wire::extra_fields(map),
+    })
+}
+
+/// How a requested output format reaches Anthropic.
+enum FormatPlan {
+    /// An `output_config.format` value.
+    Field(Value),
+    /// An instruction appended to the system prompt.
+    Instruction(String),
+    /// Nothing to send.
+    None,
+}
+
+/// Instruction asking for JSON when no schema can constrain the output.
+const JSON_INSTRUCTION: &str = "Respond with a single JSON object and nothing else.";
+
+fn encode_output_format(format: &OutputFormat, cx: &AdapterContext) -> Result<FormatPlan> {
+    match (format.kind, &format.schema) {
+        (OutputFormatKind::JsonSchema, Some(schema)) if !schema.is_null() => {
+            // output_config.format takes only a type and a schema.
+            Ok(FormatPlan::Field(
+                json!({"type":"json_schema","schema":schema}),
+            ))
+        }
+        (OutputFormatKind::JsonSchema | OutputFormatKind::JsonObject, _) => {
+            cx.diagnose(
+                DiagnosticKind::Fallback,
+                Protocol::Messages,
+                "output_config.format",
+                "a JSON format without a schema was requested in the system prompt",
+            )?;
+            Ok(FormatPlan::Instruction(JSON_INSTRUCTION.to_owned()))
+        }
+        (OutputFormatKind::Text, _) => Ok(FormatPlan::None),
+    }
+}
+
+pub(crate) fn decode_usage(mut usage: WireUsage) -> Usage {
+    let reasoning_tokens = take_thinking_tokens(&mut usage.extra);
+    let cache_writes = take_cache_writes(usage.cache_creation_input_tokens, &mut usage.extra);
+    Usage {
+        input_tokens: usage.input_tokens.unwrap_or(0),
+        output_tokens: usage.output_tokens.unwrap_or(0),
+        cached_input_tokens: usage.cache_read_input_tokens,
+        cache_writes,
+        reasoning_tokens,
+        extra: wire::extra_fields(usage.extra),
+    }
+}
+
+pub(crate) fn take_cache_writes(
+    total: Option<u64>,
+    fields: &mut Map<String, Value>,
+) -> Vec<crate::CacheWrite> {
+    let mut writes = Vec::new();
+    if let Some(split) = fields
+        .get_mut("cache_creation")
+        .and_then(Value::as_object_mut)
+    {
+        for (key, seconds) in CACHE_WRITE_LIFETIMES {
+            if let Some(tokens) = crate::json::take_opt_u64(split, key) {
+                writes.push(crate::CacheWrite::new(tokens, Some(seconds)));
+            }
+        }
+        if split.is_empty() {
+            fields.remove("cache_creation");
+        }
+    }
+    let known = writes
+        .iter()
+        .map(|write| write.tokens)
+        .fold(0, u64::saturating_add);
+    if let Some(total) = total
+        && (writes.is_empty() || total > known)
+    {
+        writes.push(crate::CacheWrite::new(total.saturating_sub(known), None));
+    }
+    writes
+}
+
+const CACHE_WRITE_LIFETIMES: [(&str, u64); 2] = [
+    ("ephemeral_5m_input_tokens", 300),
+    ("ephemeral_1h_input_tokens", 3600),
+];
+
+/// Takes `output_tokens_details.thinking_tokens`, the output tokens Claude
+/// spent thinking, off a usage object's unmodeled fields.
+pub(crate) fn take_thinking_tokens(fields: &mut Map<String, Value>) -> Option<u64> {
+    let details = fields.get_mut("output_tokens_details")?.as_object_mut()?;
+    let tokens = details.get("thinking_tokens")?.as_u64()?;
+    details.remove("thinking_tokens");
+    if details.is_empty() {
+        fields.remove("output_tokens_details");
+    }
+    Some(tokens)
+}
+
+pub(crate) fn encode_usage(usage: &Usage, service_tier: Option<&str>) -> Value {
+    let mut map = Extra::owned_fields(usage.extra.as_ref(), Protocol::Messages);
+    map.insert("input_tokens".to_owned(), json!(usage.input_tokens));
+    map.insert("output_tokens".to_owned(), json!(usage.output_tokens));
+    if let Some(tokens) = usage.reasoning_tokens {
+        let details = map
+            .entry("output_tokens_details".to_owned())
+            .or_insert_with(|| json!({}));
+        if !details.is_object() {
+            *details = json!({});
+        }
+        details["thinking_tokens"] = json!(tokens);
+    }
+    // An unreported cache count is left out rather than reported as a miss.
+    if !usage.cache_writes.is_empty() {
+        let tokens = usage.cache_creation_input();
+        map.insert("cache_creation_input_tokens".to_owned(), json!(tokens));
+        let mut split = map
+            .remove("cache_creation")
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        for (key, seconds) in CACHE_WRITE_LIFETIMES {
+            let count = usage
+                .cache_writes
+                .iter()
+                .filter(|write| write.lifetime_seconds == Some(seconds))
+                .map(|write| write.tokens)
+                .reduce(u64::saturating_add);
+            if let Some(count) = count.or_else(|| (tokens == 0).then_some(0)) {
+                split.insert(key.to_owned(), json!(count));
+            }
+        }
+        if !split.is_empty() {
+            map.insert("cache_creation".to_owned(), Value::Object(split));
+        }
+    }
+    if let Some(tokens) = usage.cached_input_tokens {
+        map.insert("cache_read_input_tokens".to_owned(), json!(tokens));
+    }
+    if let Some(tier) = service_tier {
+        map.insert("service_tier".to_owned(), json!(tier));
+    }
+    Value::Object(map)
+}
+
+fn request_extra(extra: Option<&Extra>, cx: &AdapterContext) -> Result<Map<String, Value>> {
+    extra_map(extra, cx, "request.extra")
+}
+
+fn response_extra(extra: Option<&Extra>, cx: &AdapterContext) -> Result<Map<String, Value>> {
+    extra_map(extra, cx, "response.extra")
+}
+
+fn extra_map(extra: Option<&Extra>, cx: &AdapterContext, path: &str) -> Result<Map<String, Value>> {
+    Extra::fields_for(extra, Protocol::Messages, cx, path)
+}
+
+pub(crate) fn with_extra(
+    value: Value,
+    extra: Option<&Extra>,
+    cx: &AdapterContext,
+    path: &str,
+) -> Result<Value> {
+    // OpenRouter-style Chat parts carry Anthropic's own `cache_control`.
+    if let Some(extra) = extra.filter(|extra| extra.protocol != Protocol::Messages)
+        && let Some(cache_control) = extra
+            .fields
+            .get("cache_control")
+            .filter(|value| value.is_object())
+    {
+        let mut rest = extra.clone();
+        rest.fields.remove("cache_control");
+        let mut value = Extra::merge_into(value, Some(&rest), Protocol::Messages, cx, path)?;
+        if let Value::Object(map) = &mut value {
+            map.entry("cache_control")
+                .or_insert_with(|| cache_control.clone());
+        }
+        return Ok(value);
+    }
+    Extra::merge_into(value, extra, Protocol::Messages, cx, path)
+}
+
+fn fallback_error_message(status: StatusCode) -> String {
+    format!("upstream returned HTTP {}", status.as_u16())
+}
+
+fn encode_call_id(
+    id: &ToolCallId,
+    seal: Option<&ReasoningSeal>,
+    cx: &AdapterContext,
+) -> Result<String> {
+    let valid = !id.as_str().is_empty()
+        && id
+            .as_str()
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+    let seal = seal.filter(|seal| seal.protocol != Protocol::Messages);
+    if valid && seal.is_none() {
+        return Ok(id.as_str().to_owned());
+    }
+    let seal = match seal {
+        Some(seal) if cx.options.seal_reasoning_in_tool_ids => Some(seal),
+        Some(_) => {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::Messages,
+                "content.tool_use.id",
+                "reasoning seal could not be sealed into the tool-call ID",
+            )?;
+            None
+        }
+        None => None,
+    };
+    let payload = json!({"v":1,"id":id.as_str(),"seal":seal});
+    let encoded = format!("mp_{}", URL_SAFE_NO_PAD.encode(payload.to_string()));
+    if encoded.len() > cx.options.max_sealed_id_bytes {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            Protocol::Messages,
+            "content.tool_use.id",
+            "sealed tool-call ID exceeded max_sealed_id_bytes",
+        )?;
+        if valid {
+            return Ok(id.as_str().to_owned());
+        }
+        let id_only = json!({"v":1,"id":id.as_str()});
+        return Ok(format!(
+            "mp_{}",
+            URL_SAFE_NO_PAD.encode(id_only.to_string())
+        ));
+    }
+    Ok(encoded)
+}
+
+fn decode_call_id(id: ToolCallId) -> (ToolCallId, Option<ReasoningSeal>) {
+    let Some(encoded) = id.as_str().strip_prefix("mp_") else {
+        return (id, None);
+    };
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded) else {
+        return (id, None);
+    };
+    let Ok(Value::Object(mut map)) = serde_json::from_slice::<Value>(&bytes) else {
+        return (id, None);
+    };
+    if map.remove("v").and_then(|value| value.as_u64()) != Some(1) {
+        return (id, None);
+    }
+    let Some(original) = wire::take_string(&mut map, "id") else {
+        return (id, None);
+    };
+    let seal = map
+        .remove("seal")
+        .and_then(|value| serde_json::from_value::<ReasoningSeal>(value).ok());
+    (ToolCallId::new(original), seal)
+}

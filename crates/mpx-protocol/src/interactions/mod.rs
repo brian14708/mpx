@@ -2,30 +2,31 @@
 
 mod content;
 mod request;
-mod resource;
 mod response;
 mod stream;
 
 use bytes::Bytes;
-use http::{StatusCode, header};
+use http::StatusCode;
 
-pub(crate) use resource::detect_resource;
-use serde_json::{Map, Value};
+pub(crate) use request::prepare_continuation;
+use serde_json::Value;
 
 use crate::{
-    ApiError, ClientContext, CodecContext, Endpoint, Error, Protocol, ProtocolCodec, Request,
-    Response, Result, StreamDecoder, StreamEncoder, gemini::GenerateContentCodec,
+    AdapterContext, ApiError, ClientContext, Endpoint, Error, ModelRequest, ModelResponse,
+    Protocol, ProtocolAdapter, Result, StreamDecoder, StreamEncoder,
+    gemini::GenerateContentAdapter, json,
 };
 
 const PROTOCOL: Protocol = Protocol::Interactions;
+pub(crate) const CONTINUATION_TOKEN_FIELD: &str = "continuation_token";
 
-/// A synchronous codec for creating Gemini Interactions and streaming their steps.
+/// A synchronous adapter for creating Gemini Interactions and streaming their steps.
 ///
 /// Detects the v1 and v1beta creation routes and uses stable v1 upstream.
 #[derive(Debug, Clone)]
-pub(crate) struct InteractionsCodec;
+pub(crate) struct InteractionsAdapter;
 
-impl ProtocolCodec for InteractionsCodec {
+impl ProtocolAdapter for InteractionsAdapter {
     fn protocol(&self) -> Protocol {
         PROTOCOL
     }
@@ -33,34 +34,47 @@ impl ProtocolCodec for InteractionsCodec {
     fn decode_request(
         &self,
         endpoint: &Endpoint,
+        _parts: &http::request::Parts,
         body: &[u8],
-        _cx: &CodecContext,
-    ) -> Result<Request> {
+        _cx: &AdapterContext,
+    ) -> Result<ModelRequest> {
         request::decode(endpoint, body)
     }
 
-    fn encode_request(&self, req: &Request, cx: &CodecContext) -> Result<http::Request<Bytes>> {
-        http::Request::post("/v1/interactions")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(
-                header::ACCEPT,
-                if req.stream {
-                    "text/event-stream"
-                } else {
-                    "application/json"
-                },
-            )
-            .body(serialize(&request::encode(req, cx)?)?)
-            .map_err(Error::http)
+    fn replay_request(
+        &self,
+        req: &ModelRequest,
+        body: Bytes,
+    ) -> Option<Result<http::Request<Bytes>>> {
+        Some(crate::translator::json_request(
+            "/v1/interactions",
+            req.stream,
+            body,
+        ))
+    }
+
+    fn encode_request(
+        &self,
+        req: &ModelRequest,
+        _client: Option<&ClientContext>,
+        cx: &AdapterContext,
+    ) -> Result<http::Request<Bytes>> {
+        let portable = crate::media::portable_files(req, Protocol::Interactions, cx)?;
+        let req = portable.as_ref().unwrap_or(req);
+        crate::translator::json_request(
+            "/v1/interactions",
+            req.stream,
+            json::to_bytes(PROTOCOL, &request::encode(req, cx)?)?,
+        )
     }
 
     fn decode_response(
         &self,
         _parts: &http::response::Parts,
         body: &[u8],
-        _cx: &CodecContext,
-    ) -> Result<Response> {
-        response::decode(parse(body)?)
+        _cx: &AdapterContext,
+    ) -> Result<ModelResponse> {
+        response::decode(json::from_slice(PROTOCOL, body)?)
     }
 
     fn decode_error(&self, parts: &http::response::Parts, body: &[u8]) -> ApiError {
@@ -69,21 +83,24 @@ impl ProtocolCodec for InteractionsCodec {
         {
             return response::api_error(&value["error"], parts.status);
         }
-        GenerateContentCodec.decode_error(parts, body)
+        GenerateContentAdapter.decode_error(parts, body)
     }
 
     fn encode_response(
         &self,
-        response: &Response,
+        response: &ModelResponse,
         client: &ClientContext,
-        cx: &CodecContext,
+        cx: &AdapterContext,
     ) -> Result<http::Response<Bytes>> {
-        let body = serialize(&response::encode(response, client.request_model(), cx)?)?;
-        Ok(crate::codec::json_response(StatusCode::OK, body))
+        let body = json::to_bytes(
+            PROTOCOL,
+            &response::encode(response, client.request_model(), cx)?,
+        )?;
+        Ok(crate::translator::json_response(StatusCode::OK, body))
     }
 
     fn encode_error(&self, error: &ApiError) -> http::Response<Bytes> {
-        GenerateContentCodec.encode_error(error)
+        GenerateContentAdapter.encode_error(error)
     }
 
     fn stream_decoder(&self) -> Box<dyn StreamDecoder> {
@@ -95,19 +112,12 @@ impl ProtocolCodec for InteractionsCodec {
     }
 }
 
-fn parse(body: &[u8]) -> Result<Map<String, Value>> {
-    serde_json::from_slice(body).map_err(|error| Error::json(PROTOCOL, error))
-}
-
-fn serialize(value: &impl serde::Serialize) -> Result<Bytes> {
-    serde_json::to_vec(value)
-        .map(Bytes::from)
-        .map_err(|error| Error::json(PROTOCOL, error))
-}
-
 fn invalid(message: impl Into<String>) -> Error {
     Error::Protocol {
         protocol: PROTOCOL,
         message: message.into(),
     }
 }
+
+#[cfg(test)]
+mod tests;

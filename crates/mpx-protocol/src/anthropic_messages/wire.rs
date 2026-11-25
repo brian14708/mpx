@@ -61,6 +61,7 @@ impl From<String> for WireRole {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StopReason {
     MaxTokens,
+    ModelContextWindowExceeded,
     ToolUse,
     PauseTurn,
     StopSequence,
@@ -73,6 +74,7 @@ impl StopReason {
     pub(crate) fn as_str(&self) -> &str {
         match self {
             Self::MaxTokens => "max_tokens",
+            Self::ModelContextWindowExceeded => "model_context_window_exceeded",
             Self::ToolUse => "tool_use",
             Self::PauseTurn => "pause_turn",
             Self::StopSequence => "stop_sequence",
@@ -111,6 +113,7 @@ impl From<String> for StopReason {
     fn from(value: String) -> Self {
         match value.as_str() {
             "max_tokens" => Self::MaxTokens,
+            "model_context_window_exceeded" => Self::ModelContextWindowExceeded,
             "tool_use" => Self::ToolUse,
             "pause_turn" => Self::PauseTurn,
             "stop_sequence" => Self::StopSequence,
@@ -128,11 +131,11 @@ impl From<&crate::StopReason> for StopReason {
             crate::StopReason::ToolUse => Self::ToolUse,
             crate::StopReason::PauseTurn => Self::PauseTurn,
             crate::StopReason::StopSequence => Self::StopSequence,
-            crate::StopReason::Refusal => Self::Refusal,
+            crate::StopReason::Refusal | crate::StopReason::ContentFilter => Self::Refusal,
+            // Anthropic clients reject stop reasons outside the documented set.
             crate::StopReason::EndTurn
-            | crate::StopReason::ContentFilter
-            | crate::StopReason::Incomplete => Self::EndTurn,
-            crate::StopReason::Other(value) => Self::Unknown(value.clone()),
+            | crate::StopReason::Incomplete
+            | crate::StopReason::Other(_) => Self::EndTurn,
         }
     }
 }
@@ -140,7 +143,9 @@ impl From<&crate::StopReason> for StopReason {
 impl From<&StopReason> for crate::StopReason {
     fn from(reason: &StopReason) -> Self {
         match reason {
-            StopReason::MaxTokens => Self::MaxTokens,
+            // The context window ran out before max_tokens: the reply is cut
+            // short all the same.
+            StopReason::MaxTokens | StopReason::ModelContextWindowExceeded => Self::MaxTokens,
             StopReason::ToolUse => Self::ToolUse,
             StopReason::PauseTurn => Self::PauseTurn,
             StopReason::StopSequence => Self::StopSequence,

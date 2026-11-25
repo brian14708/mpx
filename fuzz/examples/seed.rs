@@ -1,11 +1,14 @@
 //! Write deterministic starting cases for every fuzz target.
 
-use std::{fs, io, path::Path};
+use std::{env, fs, io, path::PathBuf};
 
 use mpx_fuzz::seeds::catalog;
 
 fn main() -> io::Result<()> {
-    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus");
+    let corpus = env::args_os().nth(1).map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("corpus"),
+        PathBuf::from,
+    );
     let seeds = catalog();
     for seed in &seeds {
         let directory = corpus.join(seed.target);

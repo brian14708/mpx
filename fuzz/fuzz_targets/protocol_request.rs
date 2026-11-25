@@ -3,17 +3,17 @@
 
 use libfuzzer_sys::fuzz_target;
 use mpx_fuzz::{
-    PROTOCOLS, assert_data_error, codec, collect, flags, protocol,
+    PROTOCOLS, data_ok, flags, protocol,
     protocol_input::{CaseKind, RequestInput},
-    request_path, streams,
+    request_path, streams, translator_from_flags,
 };
-use mpx_protocol::Codec;
+use mpx_protocol::prelude::*;
 
 fuzz_target!(|input: RequestInput| {
     let client = protocol(input.client);
     let stream = streams(input.client);
     let session_flags = flags::RequestFlags::from_bits_retain(input.session);
-    let codec = codec(input.flags);
+    let translator = translator_from_flags(input.flags);
     let mut raw = http::Request::post(request_path(client, stream))
         .header("content-type", "application/json")
         .body(input.body)
@@ -24,7 +24,7 @@ fuzz_target!(|input: RequestInput| {
             http::HeaderValue::from_static("fuzz-session"),
         );
     }
-    let decoded = codec.decode_request(raw);
+    let decoded = translator.decode_request(raw);
     if input.kind != CaseKind::Raw {
         assert!(
             decoded.is_ok(),
@@ -32,24 +32,19 @@ fuzz_target!(|input: RequestInput| {
         );
     }
     let Ok(mut decoded) = decoded else { return };
-    // The normalized IR must always serialize.
+    // Model requests must always serialize.
     serde_json::to_vec(decoded.body()).expect("decoded request serializes");
     if session_flags.contains(flags::RequestFlags::DISABLE_REPLAY) {
-        Codec::disable_request_replay(&mut decoded);
+        decoded.context_mut().disable_replay();
     }
     for upstream in PROTOCOLS {
-        let encoded = match codec.encode_request(&decoded, upstream) {
-            Ok(encoded) => encoded,
-            Err(error) => {
-                assert_data_error(&error);
-                continue;
-            }
+        let Some(encoded) = data_ok(translator.encode_request(&decoded, upstream)) else {
+            continue;
         };
-        let (mut parts, body) = encoded.into_parts();
+        let (mut parts, body) = encoded.wire.into_parts();
         parts.extensions.clear();
-        let body = collect(body).expect("encoded request bodies are infallible");
         // Feed the upstream request back through the decoder as a client request.
-        codec
+        translator
             .decode_request(http::Request::from_parts(parts, body))
             .expect("an encoded request must decode in its target protocol");
     }

@@ -1,73 +1,195 @@
-use std::{fmt, sync::Arc};
+use std::{fmt, str::FromStr, sync::Arc};
 
-use bon::Builder;
 use http::{Method, request::Parts, uri::PathAndQuery};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{Protocol, Result, gemini, interactions, openai_chat};
+use crate::{Error, Operation, Protocol, Result};
 
 /// The detected endpoint and any model identity carried by its path.
-#[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Builder, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "EndpointFields")]
 pub struct Endpoint {
-    /// Selected protocol family.
-    #[builder(start_fn)]
-    pub protocol: Protocol,
-    /// Model selected by the route.
-    #[builder(into)]
-    pub model_from_path: Option<String>,
-    /// Whether the route explicitly selects streaming.
-    #[builder(default)]
-    pub stream: bool,
-    #[builder(skip)]
-    #[serde(skip)]
-    pub(crate) passthrough: Option<Passthrough>,
+    protocol: Protocol,
+    model_from_path: Option<String>,
+    stream: bool,
+    operation: Operation,
+}
+
+#[derive(Deserialize)]
+struct EndpointFields {
+    protocol: Protocol,
+    model_from_path: Option<String>,
+    stream: bool,
+    operation: Option<Operation>,
+}
+
+impl TryFrom<EndpointFields> for Endpoint {
+    type Error = Error;
+
+    fn try_from(fields: EndpointFields) -> Result<Self> {
+        let mut endpoint = Self::from(fields.protocol);
+        if let Some(operation) = fields.operation {
+            endpoint = endpoint.with_operation(operation)?;
+        }
+        endpoint.model_from_path = fields.model_from_path;
+        Ok(endpoint.with_stream(fields.stream))
+    }
 }
 
 impl From<Protocol> for Endpoint {
     fn from(protocol: Protocol) -> Self {
-        Self::builder(protocol).build()
+        Self {
+            protocol,
+            model_from_path: None,
+            stream: false,
+            operation: Operation::for_protocol(protocol),
+        }
     }
 }
 
 impl Endpoint {
-    /// Creates a native route to an origin-relative upstream path and query.
-    ///
-    /// The gateway forwards the body and the allowed headers to an upstream
-    /// using the same protocol. Its successful response body is forwarded as
-    /// received, including any server-sent events.
+    /// Returns the selected protocol family.
     #[must_use]
-    pub fn passthrough(protocol: Protocol, method: Method, path: PathAndQuery) -> Self {
-        Self {
-            passthrough: Some(Passthrough {
-                method,
-                path,
-                allow_body: true,
-            }),
-            ..Self::from(protocol)
-        }
+    pub const fn protocol(&self) -> Protocol {
+        self.protocol
     }
 
-    /// Returns whether the route forwards the native HTTP payloads.
+    /// Returns the selected operation.
     #[must_use]
-    pub const fn is_passthrough(&self) -> bool {
-        self.passthrough.is_some()
+    pub const fn operation(&self) -> &Operation {
+        &self.operation
+    }
+
+    /// Returns the model selected by the request path, when present.
+    #[must_use]
+    pub fn model_from_path(&self) -> Option<&str> {
+        self.model_from_path.as_deref()
+    }
+
+    /// Returns whether the endpoint selects streaming.
+    #[must_use]
+    pub const fn stream(&self) -> bool {
+        self.stream
+    }
+
+    /// Sets the model selected by the request path.
+    #[must_use]
+    pub fn with_model_from_path(mut self, model: impl Into<String>) -> Self {
+        self.model_from_path = Some(model.into());
+        self
+    }
+
+    /// Sets whether the endpoint selects streaming.
+    #[must_use]
+    pub const fn with_stream(mut self, stream: bool) -> Self {
+        self.stream = stream;
+        self
+    }
+
+    /// Selects an operation supported by this endpoint's protocol.
+    pub fn with_operation(mut self, operation: Operation) -> Result<Self> {
+        let invalid = match &operation {
+            Operation::Passthrough {
+                target: Some(target),
+            } if !target.path.path().starts_with('/') => {
+                Some("passthrough requires an origin-relative path")
+            }
+            Operation::Passthrough { .. } => None,
+            _ if self.protocol == Protocol::Passthrough => {
+                Some("the passthrough protocol requires a passthrough operation")
+            }
+            Operation::Compact
+            | Operation::GetResponse { .. }
+            | Operation::DeleteResponse { .. }
+                if self.protocol != Protocol::Responses =>
+            {
+                Some("this operation requires the Responses protocol")
+            }
+            _ => None,
+        };
+        if let Some(message) = invalid {
+            return Err(Error::InvalidRequest {
+                protocol: self.protocol,
+                message: message.to_owned(),
+            });
+        }
+        self.operation = operation;
+        Ok(self)
+    }
+
+    /// Creates a native route to an origin-relative upstream path and query.
+    ///
+    /// The gateway forwards the body and the allowed headers to the selected
+    /// upstream. Model-specific routes require an upstream of their own protocol.
+    pub fn passthrough(protocol: Protocol, method: Method, path: PathAndQuery) -> Result<Self> {
+        Self::from(protocol).with_operation(Operation::Passthrough {
+            target: Some(NativeRoute { method, path }),
+        })
+    }
+
+    /// Returns whether the route is a token-count operation.
+    #[must_use]
+    pub const fn is_count_tokens(&self) -> bool {
+        self.operation.is_count_tokens()
+    }
+
+    /// Returns whether the route forwards native HTTP, including Responses compaction.
+    #[must_use]
+    pub const fn is_native(&self) -> bool {
+        self.operation.is_native()
+    }
+
+    pub(crate) fn native_target(&self) -> Option<NativeRoute> {
+        match &self.operation {
+            Operation::Passthrough { target } => target.clone(),
+            Operation::Compact => Some(NativeRoute {
+                method: Method::POST,
+                path: PathAndQuery::from_static("/v1/responses/compact"),
+            }),
+            _ => None,
+        }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Passthrough {
-    pub(crate) method: Method,
-    pub(crate) path: PathAndQuery,
-    pub(crate) allow_body: bool,
+/// HTTP method and origin-relative path used for a native request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeRoute {
+    /// Outbound method.
+    #[serde(
+        serialize_with = "serialize_http_value",
+        deserialize_with = "parse_http_value"
+    )]
+    pub method: Method,
+    /// Outbound path and optional query.
+    #[serde(
+        serialize_with = "serialize_http_value",
+        deserialize_with = "parse_http_value"
+    )]
+    pub path: PathAndQuery,
+}
+
+fn serialize_http_value<T: fmt::Display, S: Serializer>(
+    value: &T,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    s.collect_str(value)
+}
+
+fn parse_http_value<'de, T: FromStr, D: Deserializer<'de>>(d: D) -> std::result::Result<T, D::Error>
+where
+    T::Err: fmt::Display,
+{
+    String::deserialize(d)?
+        .parse()
+        .map_err(serde::de::Error::custom)
 }
 
 type Matcher = dyn Fn(&Parts) -> Option<Endpoint> + Send + Sync;
 
 /// A matcher that selects an endpoint from an incoming HTTP request.
 ///
-/// Custom routes are tried in registration order before the built-in routes.
-/// An explicit [`Endpoint`] request extension takes precedence over both.
+/// Routes are tried in registration order before adapter detection. An explicit
+/// [`Endpoint`] request extension takes precedence over both.
 #[derive(Clone)]
 pub struct Route(Arc<Matcher>);
 
@@ -77,14 +199,25 @@ impl Route {
         Self(Arc::new(matcher))
     }
 
-    /// Creates an alias for a model API using a path pattern.
+    /// Creates a path-only alias for a model API across all HTTP methods.
     ///
     /// A segment in braces matches one segment and a segment prefixed with
-    /// an asterisk inside braces matches zero or more segments.
+    /// an asterisk inside braces matches zero or more segments. The query is ignored.
     pub fn alias(pattern: impl Into<String>, protocol: Protocol) -> Self {
-        let pattern = pattern.into();
+        Self::path_alias(None, pattern.into(), protocol)
+    }
+
+    /// Creates an alias restricted to one HTTP method, using [`Self::alias`]'s path syntax.
+    pub fn method_alias(method: Method, pattern: impl Into<String>, protocol: Protocol) -> Self {
+        Self::path_alias(Some(method), pattern.into(), protocol)
+    }
+
+    fn path_alias(method: Option<Method>, pattern: String, protocol: Protocol) -> Self {
+        let pattern: Vec<_> = split_segments(&pattern).map(str::to_owned).collect();
         Self::new(move |parts| {
-            route_matches(&pattern, parts.uri.path()).then(|| Endpoint::from(protocol))
+            (method.as_ref().is_none_or(|method| *method == parts.method)
+                && route_matches(&pattern, parts.uri.path()))
+            .then(|| Endpoint::from(protocol))
         })
     }
 
@@ -99,33 +232,12 @@ impl fmt::Debug for Route {
     }
 }
 
-pub(crate) fn detect_builtin(parts: &Parts) -> Result<Option<Endpoint>> {
-    if let Some(endpoint) = interactions::detect_resource(parts)? {
-        return Ok(Some(endpoint));
-    }
-    if parts.method != Method::POST {
-        return Ok(None);
-    }
-    let path = parts.uri.path();
-    let endpoint = if path.ends_with("/interactions") {
-        Some(Protocol::Interactions.into())
-    } else if path.ends_with("/messages") {
-        Some(Protocol::Messages.into())
-    } else if path.ends_with("/responses") {
-        Some(Protocol::Responses.into())
-    } else {
-        openai_chat::detect(parts).or_else(|| gemini::detect(parts))
-    };
-    Ok(endpoint)
-}
-
-fn route_matches(pattern: &str, path: &str) -> bool {
-    let pattern = split_segments(pattern).collect::<Vec<_>>();
+fn route_matches(pattern: &[String], path: &str) -> bool {
     let path = split_segments(path).collect::<Vec<_>>();
-    route_segments_match(&pattern, &path)
+    route_segments_match(pattern, &path)
 }
 
-fn route_segments_match(pattern: &[&str], path: &[&str]) -> bool {
+fn route_segments_match(pattern: &[String], path: &[&str]) -> bool {
     let Some((head, tail)) = pattern.split_first() else {
         return path.is_empty();
     };
@@ -135,13 +247,10 @@ fn route_segments_match(pattern: &[&str], path: &[&str]) -> bool {
     let Some((value, rest)) = path.split_first() else {
         return false;
     };
-    ((is_capture(head) && !value.is_empty()) || *head == *value) && route_segments_match(tail, rest)
+    let captures_segment = head.starts_with('{') && head.ends_with('}');
+    (captures_segment || head.as_str() == *value) && route_segments_match(tail, rest)
 }
 
 fn split_segments(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|segment| !segment.is_empty())
-}
-
-fn is_capture(segment: &str) -> bool {
-    segment.starts_with('{') && segment.ends_with('}') && !segment.starts_with("{*")
 }

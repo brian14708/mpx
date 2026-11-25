@@ -8,7 +8,9 @@ use memchr::memmem;
 
 use crate::{
     Error,
+    exposed_outputs::ExposedOutputs,
     replacement_template::{bounded, contains_alias},
+    reserved_filter::ReservedFilter,
     rules::RuleMatch,
 };
 
@@ -28,6 +30,8 @@ impl PreparedAliases {
         text: &str,
         spans: &[RuleMatch<'_>],
         reserved: &HashSet<String>,
+        exposed: &ExposedOutputs,
+        filter: Option<&ReservedFilter>,
         seed_for: impl Fn(&str) -> [u8; 32],
     ) -> Result<Self, Error> {
         let matches = spans.iter().filter_map(|matched| {
@@ -59,7 +63,7 @@ impl PreparedAliases {
             candidates[id] = alias;
         }
         let patterns: Vec<_> = candidates.iter().map(String::as_str).collect();
-        let collisions = alias_collisions(&patterns, reserved)?;
+        let collisions = alias_collisions(&patterns, reserved, exposed, filter)?;
         Ok(Self {
             candidates,
             collisions,
@@ -77,17 +81,26 @@ impl PreparedAliases {
     }
 }
 
-fn has_reserved_alias(texts: &HashSet<String>, alias: &str) -> bool {
-    texts.iter().any(|text| contains_alias(text, alias))
+fn has_reserved_alias(texts: &HashSet<String>, exposed: &ExposedOutputs, alias: &str) -> bool {
+    texts.iter().any(|text| contains_alias(text, alias)) || exposed.contains_alias(alias)
 }
 
-fn alias_collisions(patterns: &[&str], texts: &HashSet<String>) -> Result<Vec<bool>, Error> {
-    if let [only] = patterns {
-        return Ok(vec![has_reserved_alias(texts, only)]);
-    }
-    if patterns.is_empty() || texts.is_empty() {
+fn alias_collisions(
+    patterns: &[&str],
+    texts: &HashSet<String>,
+    exposed: &ExposedOutputs,
+    filter: Option<&ReservedFilter>,
+) -> Result<Vec<bool>, Error> {
+    if patterns.is_empty()
+        || (texts.is_empty() && exposed.is_empty())
+        || filter.is_some_and(|filter| patterns.iter().all(|pattern| !filter.may_contain(pattern)))
+    {
         return Ok(vec![false; patterns.len()]);
     }
+    if let [only] = patterns {
+        return Ok(vec![has_reserved_alias(texts, exposed, only)]);
+    }
+    let mut collisions = vec![false; patterns.len()];
     // Skip fields that lack a suffix shared by every candidate. In the common
     // case of a generated domain absent from the input, this avoids a build.
     let suffix = patterns[1..]
@@ -102,22 +115,31 @@ fn alias_collisions(patterns: &[&str], texts: &HashSet<String>) -> Result<Vec<bo
             &suffix[suffix.len() - length..]
         });
     let finder = memmem::Finder::new(suffix);
-    let mut texts = texts
+    // Each searched slice, paired with its full text and offset in that text,
+    // since value boundaries are checked in the full text.
+    let max_len = patterns
         .iter()
-        .filter(|text| finder.find(text.as_bytes()).is_some())
+        .map(|pattern| pattern.len())
+        .max()
+        .unwrap_or(0);
+    let mut slices = texts
+        .iter()
+        .map(|text| (text.as_str(), 0..text.len()))
+        .chain(exposed.windows(max_len))
+        .filter(|(text, window)| finder.find(&text.as_bytes()[window.clone()]).is_some())
         .peekable();
-    let mut collisions = vec![false; patterns.len()];
-    if texts.peek().is_none() {
+    if slices.peek().is_none() {
         return Ok(collisions);
     }
     let automaton = AhoCorasick::new(patterns).map_err(|error| Error::DetectorFailed {
         message: format!("could not build alias automaton: {error}"),
     })?;
     let mut remaining = patterns.len();
-    for text in texts {
-        for found in automaton.find_overlapping_iter(text) {
+    for (text, window) in slices {
+        for found in automaton.find_overlapping_iter(&text[window.clone()]) {
             let collision = &mut collisions[found.pattern().as_usize()];
-            if !*collision && bounded(text, found.range()) {
+            let range = window.start + found.start()..window.start + found.end();
+            if !*collision && bounded(text, range) {
                 *collision = true;
                 remaining -= 1;
                 if remaining == 0 {
@@ -142,7 +164,8 @@ mod tests {
         let present = ["a", "b", "c", "d", "a@b.fr", "末+木", "dot", "start", "end"];
         let absent = ["pré", "café", "a@b", "fr", "末", "木", "escaped", "value"];
         let patterns = [present.as_slice(), absent.as_slice()].concat();
-        let collisions = alias_collisions(&patterns, &texts).unwrap();
+        let collisions =
+            alias_collisions(&patterns, &texts, &ExposedOutputs::default(), None).unwrap();
         for (&pattern, found) in patterns.iter().zip(collisions) {
             assert_eq!(found, present.contains(&pattern), "{pattern}");
         }

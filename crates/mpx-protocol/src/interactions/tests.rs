@@ -1,0 +1,285 @@
+use http::{Response as HttpResponse, header};
+use serde_json::{Value, json};
+
+use crate::test_support::{body, collect_body, request};
+use crate::{ClientContext, ContentBlock, Endpoint, Protocol, Translator, prelude::*};
+
+#[tokio::test]
+async fn interactions_continuation_uses_native_id_and_preserves_tool_results() {
+    let translator = Translator::default();
+    let native = json!({
+        "model": "gemini-3.8-flash",
+        "previous_interaction_id": "int_1",
+        "store": true,
+        "input": { "type": "function_result", "call_id": "fc_1", "result": "52°F" }
+    });
+    let mut decoded = translator
+        .decode_request(request("/v1/interactions", &native))
+        .expect("tool continuation decodes");
+    let continuation = decoded.body().continuation.as_ref().expect("continuation");
+    assert_eq!(continuation.previous_response_id.as_str(), "int_1");
+    assert_eq!(continuation.store, Some(true));
+    assert!(matches!(
+        &decoded.body().messages[0].content[0],
+        ContentBlock::ToolResult { call_id, .. } if call_id.as_str() == "fc_1"
+    ));
+    assert!(
+        translator
+            .encode_request(&decoded, Protocol::Responses)
+            .is_err()
+    );
+    decoded.body_mut().stream = true;
+    let encoded = translator
+        .encode_request(&decoded, Protocol::Interactions)
+        .expect("native continuation encodes");
+    assert_eq!(encoded.wire.headers()[header::ACCEPT], "text/event-stream");
+    let bytes = encoded.wire.into_body();
+    let actual: Value = serde_json::from_slice(&bytes).expect("body is JSON");
+    let mut expected = native;
+    expected["stream"] = json!(true);
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn interactions_reasoning_and_function_argument_deltas_survive_buffering() {
+    let translator = Translator::default();
+    let fixture = concat!(
+        r#"data: {"event_type":"interaction.created","interaction":{"id":"int_1","status":"in_progress"}}"#,
+        "\n\n",
+        r#"data: {"event_type":"step.start","index":2,"step":{"type":"thought"}}"#,
+        "\n\n",
+        r#"data: {"event_type":"step.delta","index":2,"delta":{"type":"thought_signature","signature":"opaque"}}"#,
+        "\n\n",
+        r#"data: {"event_type":"step.stop","index":2}"#,
+        "\n\n",
+        r#"data: {"event_type":"step.start","index":5,"step":{"type":"function_call","id":"fc_1","name":"weather","arguments":{}}}"#,
+        "\n\n",
+        r#"data: {"event_type":"step.delta","index":5,"delta":{"type":"arguments_delta","arguments":"{\"city\":"}}"#,
+        "\n\n",
+        r#"data: {"event_type":"step.delta","index":5,"delta":{"type":"arguments_delta","arguments":"\"Boston\"}"}}"#,
+        "\n\n",
+        r#"data: {"event_type":"step.stop","index":5}"#,
+        "\n\n",
+        r#"data: {"event_type":"interaction.completed","interaction":{"id":"int_1","status":"requires_action","usage":{"total_input_tokens":11,"total_cached_tokens":5}}}"#,
+        "\n\n",
+    );
+    let decoded = translator
+        .decode_response(
+            HttpResponse::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(body(fixture))
+                .expect("fixture response is valid"),
+            Protocol::Interactions,
+        )
+        .await
+        .expect("stream decodes");
+    let buffered = translator
+        .encode_response(decoded, &ClientContext::new(Protocol::Interactions))
+        .await
+        .expect("stream buffers");
+    let bytes = collect_body(buffered.into_body()).await;
+    let actual: Value = serde_json::from_slice(&bytes).expect("body is JSON");
+    assert_eq!(actual["status"], "requires_action");
+    assert_eq!(actual["steps"][0]["signature"], "opaque");
+    assert_eq!(actual["steps"][1]["id"], "fc_1");
+    assert_eq!(actual["steps"][1]["arguments"], json!({"city": "Boston"}));
+    assert_eq!(actual["usage"]["total_input_tokens"], 11);
+    assert_eq!(actual["usage"]["total_cached_tokens"], 5);
+}
+
+#[tokio::test]
+async fn complete_responses_reject_lossy_streams_before_the_body_starts() {
+    let translator = Translator::builder()
+        .loss_policy(crate::LossPolicy::Reject)
+        .build();
+    let upstream = http::Response::builder()
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body(
+            json!({"id":"int_1","object":"interaction","status":"unknown_status","steps":[]})
+                .to_string(),
+        ))
+        .unwrap();
+    let decoded = translator
+        .decode_response(upstream, Protocol::Interactions)
+        .await
+        .expect("response decodes");
+    let client = ClientContext::new(Endpoint::from(Protocol::Interactions).with_stream(true));
+    // The streamed status is approximated, so encoding fails instead of the body.
+    let error = translator
+        .encode_response(decoded, &client)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::Error::LossPolicy { .. }),
+        "{error:?}"
+    );
+}
+
+fn interactions_request_body(path: &str, client: &Value) -> Value {
+    let translator = Translator::default();
+    let mut decoded = translator
+        .decode_request(request(path, client))
+        .expect("client request decodes");
+    decoded.context_mut().disable_replay();
+    let encoded = translator
+        .encode_request(&decoded, Protocol::Interactions)
+        .expect("request encodes for Interactions");
+    serde_json::from_slice(&encoded.wire.into_body()).expect("request is JSON")
+}
+
+async fn decode_interaction(upstream: &str, stream: bool) -> crate::ModelResponse {
+    let translator = Translator::default();
+    let mut builder = HttpResponse::builder();
+    if stream {
+        builder = builder.header(header::CONTENT_TYPE, "text/event-stream");
+    }
+    let decoded = translator
+        .decode_response(
+            builder.body(body(upstream.to_owned())).unwrap(),
+            Protocol::Interactions,
+        )
+        .await
+        .expect("interaction decodes");
+    let buffered = translator
+        .encode_response(decoded, &ClientContext::new(Protocol::Messages))
+        .await
+        .expect("response buffers");
+    let bytes = collect_body(buffered.into_body()).await;
+    let decoded = translator
+        .decode_response(HttpResponse::new(body(bytes)), Protocol::Messages)
+        .await
+        .expect("Messages response decodes");
+    let crate::ModelResponseBody::Complete(response) = decoded.into_body() else {
+        panic!("expected a complete response");
+    };
+    response
+}
+
+#[tokio::test]
+async fn interactions_usage_counts_thoughts_as_output() {
+    let wire = json!({"id":"int_1","status":"completed",
+        "steps":[{"type":"model_output","content":[{"type":"text","text":"hi"}]}],
+        "usage":{"total_input_tokens":11,"total_cached_tokens":5,"total_output_tokens":3,
+            "total_thought_tokens":2,"total_tokens":16}});
+    let decoded = Translator::default()
+        .decode_response(
+            HttpResponse::new(body(wire.to_string())),
+            Protocol::Interactions,
+        )
+        .await
+        .expect("interaction decodes");
+    let crate::ModelResponseBody::Complete(response) = decoded.into_body() else {
+        panic!("expected a complete response");
+    };
+    assert_eq!(response.usage.output_tokens, 5);
+    assert_eq!(response.usage.reasoning_tokens, Some(2));
+    assert_eq!(response.usage.input_tokens, 6);
+    let encoded = Translator::default()
+        .encode_response(
+            HttpResponse::new(crate::ModelResponseBody::Complete(response)),
+            &ClientContext::new(Protocol::Interactions),
+        )
+        .await
+        .expect("interaction encodes");
+    let value: Value = serde_json::from_slice(&collect_body(encoded.into_body()).await).unwrap();
+    assert_eq!(value["usage"], wire["usage"]);
+}
+
+#[tokio::test]
+async fn interactions_thinking_controls_send_only_allowed_values() {
+    let wire = interactions_request_body(
+        "/v1/responses",
+        &json!({"model":"gemini-3-flash-preview","input":"hi",
+            "reasoning":{"effort":"high","summary":"detailed"}}),
+    );
+    assert_eq!(
+        wire["generation_config"],
+        json!({"thinking_level":"high","thinking_summaries":"auto"})
+    );
+    let wire = interactions_request_body(
+        "/v1/messages",
+        &json!({"model":"gemini-3-pro-preview","max_tokens":64000,
+            "messages":[{"role":"user","content":"hi"}],
+            "thinking":{"type":"enabled","budget_tokens":2000}}),
+    );
+    assert_eq!(wire["generation_config"]["thinking_level"], "low");
+    assert!(wire["generation_config"].get("thinking_budget").is_none());
+
+    let decoded = Translator::default()
+        .decode_request(request(
+            "/v1/interactions",
+            &json!({"model":"m","input":"hi","generation_config":{"thinking_level":"HIGH"}}),
+        ))
+        .expect("request decodes");
+    assert_eq!(
+        decoded
+            .body()
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.effort.as_deref()),
+        Some("high")
+    );
+}
+
+#[tokio::test]
+async fn interactions_accept_gemini_signatures_and_hosted_search() {
+    let wire = interactions_request_body(
+        "/v1beta/models/gemini-3-flash-preview:generateContent",
+        &json!({"contents":[
+            {"role":"user","parts":[{"text":"go"}]},
+            {"role":"model","parts":[{"functionCall":{"id":"a","name":"ls","args":{}},"thoughtSignature":"sig"}]},
+            {"role":"user","parts":[{"functionResponse":{"id":"a","name":"ls","response":{"output":"ok"}}}]}
+        ],
+        "tools":[{"googleSearch":{}}]}),
+    );
+    assert_eq!(wire["input"][1]["signature"], "sig");
+    assert_eq!(wire["tools"], json!([{"type":"google_search"}]));
+}
+
+#[tokio::test]
+async fn interactions_decode_pre_release_outputs_and_event_names() {
+    let response = decode_interaction(
+        &json!({"id":"int_1","status":"completed",
+            "outputs":[{"type":"text","text":"hello"}]})
+        .to_string(),
+        false,
+    )
+    .await;
+    assert_eq!(response.content, vec![ContentBlock::text("hello")]);
+
+    let stream = concat!(
+        r#"data: {"event_type":"interaction.start","interaction":{"id":"int_1","status":"in_progress"}}"#,
+        "\n\n",
+        r#"data: {"event_type":"content.start","index":0,"content":{"type":"text"}}"#,
+        "\n\n",
+        r#"data: {"event_type":"content.delta","index":0,"delta":{"type":"text","text":"hel"}}"#,
+        "\n\n",
+        r#"data: {"event_type":"content.delta","index":0,"delta":{"type":"text","text":"lo"}}"#,
+        "\n\n",
+        r#"data: {"event_type":"content.stop","index":0}"#,
+        "\n\n",
+        r#"data: {"event_type":"interaction.complete","interaction":{"id":"int_1","status":"completed"}}"#,
+        "\n\n",
+    );
+    let response = decode_interaction(stream, true).await;
+    assert_eq!(response.content, vec![ContentBlock::text("hello")]);
+}
+
+#[tokio::test]
+async fn interactions_detect_context_overflow_errors() {
+    let upstream = HttpResponse::builder()
+        .status(400)
+        .body(body(
+            json!({"error":{"code":"invalid_request","message":"The input token count exceeds the maximum number of tokens allowed."}})
+                .to_string(),
+        ))
+        .unwrap();
+    let decoded = Translator::default()
+        .decode_response(upstream, Protocol::Interactions)
+        .await
+        .expect("error decodes");
+    let crate::ModelResponseBody::Error(error) = decoded.into_body() else {
+        panic!("expected an error");
+    };
+    assert_eq!(error.kind, crate::ApiErrorKind::ContextLengthExceeded);
+}

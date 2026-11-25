@@ -2,18 +2,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    CodecContext, ContentBlock, Continuation, DiagnosticKind, Endpoint, Error, Message,
-    OutputFormat, OutputFormatKind, ReasoningParams, Request, Result, Role, SamplingParams, Tool,
-    ToolChoice, json::insert_option, request::take_session_id,
+    AdapterContext, ContentBlock, Continuation, DiagnosticKind, Endpoint, Error, Extra, Message,
+    ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, ReasoningParams, Result, Role,
+    SamplingParams, StopReason, Tool, ToolChoice, json::insert_option, request::take_session_id,
 };
 
 use super::{
-    PROTOCOL,
+    CONTINUATION_TOKEN_FIELD, PROTOCOL,
     content::{
         decode_content, decode_step, encode_content, encode_step, extra, fields, is_step, items,
         merge, string,
     },
-    invalid, parse,
+    invalid,
 };
 
 #[derive(Default, Deserialize, Serialize)]
@@ -38,10 +38,38 @@ struct GenerationConfig {
     extra: Map<String, Value>,
 }
 
-pub(super) fn decode(endpoint: &Endpoint, body: &[u8]) -> Result<Request> {
-    let mut fields = parse(body)?;
+pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelResponse) -> bool {
+    match &response.stop_reason {
+        StopReason::Incomplete => {}
+        StopReason::Other(reason) if reason == "requires_continuation" => {}
+        _ => return false,
+    }
+    let Some(token) = Extra::field_for(response.extra.as_ref(), PROTOCOL, CONTINUATION_TOKEN_FIELD)
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+    else {
+        return false;
+    };
+
+    let extra = Extra::get_or_insert_for(&mut request.extra, PROTOCOL);
+    extra
+        .fields
+        .insert(CONTINUATION_TOKEN_FIELD.to_owned(), json!(token));
+    request.messages.clear();
+    if let Some(store) = request
+        .continuation
+        .take()
+        .and_then(|continuation| continuation.store)
+    {
+        extra.fields.insert("store".to_owned(), Value::Bool(store));
+    }
+    true
+}
+
+pub(super) fn decode(endpoint: &Endpoint, body: &[u8]) -> Result<ModelRequest> {
+    let mut fields: Map<String, Value> = crate::json::from_slice(PROTOCOL, body)?;
     let model = string(&mut fields, "model")
-        .or_else(|| endpoint.model_from_path.clone())
+        .or_else(|| endpoint.model_from_path().map(str::to_owned))
         .or_else(|| {
             fields
                 .get("agent")
@@ -68,7 +96,10 @@ pub(super) fn decode(endpoint: &Endpoint, body: &[u8]) -> Result<Request> {
         .unwrap_or_default();
     let reasoning = if config.thinking_level.is_some() || config.thinking_summaries.is_some() {
         Some(ReasoningParams {
-            effort: config.thinking_level,
+            effort: config.thinking_level.map(|level| {
+                crate::tool::normalize_effort(&level)
+                    .map_or_else(|| level.to_ascii_lowercase(), str::to_owned)
+            }),
             summary: config.thinking_summaries,
             ..ReasoningParams::default()
         })
@@ -84,12 +115,9 @@ pub(super) fn decode(endpoint: &Endpoint, body: &[u8]) -> Result<Request> {
     }
     let continuation = string(&mut fields, "previous_interaction_id").map(|id| Continuation {
         previous_response_id: id.into(),
-        store: fields.remove("store").and_then(|value| value.as_bool()),
+        store: crate::json::take_bool(&mut fields, "store"),
     });
-    let stream = fields
-        .remove("stream")
-        .and_then(|value| value.as_bool())
-        .unwrap_or_default();
+    let stream = crate::json::take_bool(&mut fields, "stream").unwrap_or_default();
     let metadata = crate::json::take_object(&mut fields, "user_metadata");
     let session_id = fields
         .get_mut("webhook_config")
@@ -97,7 +125,7 @@ pub(super) fn decode(endpoint: &Endpoint, body: &[u8]) -> Result<Request> {
         .and_then(|config| config.get_mut("user_metadata"))
         .and_then(Value::as_object_mut)
         .and_then(take_session_id);
-    Ok(Request {
+    Ok(ModelRequest {
         model,
         session_id,
         instructions,
@@ -119,7 +147,7 @@ pub(super) fn decode(endpoint: &Endpoint, body: &[u8]) -> Result<Request> {
         continuation,
         metadata,
         extra: extra(fields),
-        ..Request::default()
+        ..ModelRequest::default()
     })
 }
 
@@ -241,7 +269,7 @@ fn decode_format(mut value: Value) -> Option<OutputFormat> {
     })
 }
 
-pub(super) fn encode(req: &Request, cx: &CodecContext) -> Result<Map<String, Value>> {
+pub(super) fn encode(req: &ModelRequest, cx: &AdapterContext) -> Result<Map<String, Value>> {
     if req.model.is_empty() {
         return Err(invalid("expected a model or agent"));
     }
@@ -305,7 +333,7 @@ pub(super) fn encode(req: &Request, cx: &CodecContext) -> Result<Map<String, Val
 fn append_instructions(
     blocks: &[ContentBlock],
     instructions: &mut Vec<String>,
-    cx: &CodecContext,
+    cx: &AdapterContext,
 ) -> Result<()> {
     for block in blocks {
         if let ContentBlock::Text { text, extra } = block {
@@ -333,7 +361,7 @@ fn append_instructions(
 fn encode_input(
     messages: &[Message],
     instructions: &mut Vec<String>,
-    cx: &CodecContext,
+    cx: &AdapterContext,
 ) -> Result<Option<Value>> {
     let mut steps = Vec::new();
     for message in messages {
@@ -380,7 +408,7 @@ fn flush_step(
     content: &mut Vec<Value>,
     kind: &str,
     message: &Message,
-    cx: &CodecContext,
+    cx: &AdapterContext,
 ) -> Result<()> {
     if !content.is_empty() {
         steps.push(merge(
@@ -393,7 +421,7 @@ fn flush_step(
     Ok(())
 }
 
-fn encode_tool(tool: &Tool, cx: &CodecContext) -> Result<Option<Value>> {
+fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
     match tool {
         Tool::Function {
             name,
@@ -424,6 +452,21 @@ fn encode_tool(tool: &Tool, cx: &CodecContext) -> Result<Option<Value>> {
             protocol: PROTOCOL,
             json,
         } => Ok(Some(json.clone())),
+        Tool::Hosted { json, .. }
+            if json["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("web_search"))
+                || json.get("googleSearch").is_some()
+                || json.get("google_search").is_some() =>
+        {
+            cx.diagnose(
+                DiagnosticKind::Approximated,
+                PROTOCOL,
+                "tools",
+                "a hosted web-search tool was translated to google_search",
+            )?;
+            Ok(Some(json!({"type": "google_search"})))
+        }
         _ => {
             cx.diagnose(
                 DiagnosticKind::Dropped,
@@ -436,7 +479,7 @@ fn encode_tool(tool: &Tool, cx: &CodecContext) -> Result<Option<Value>> {
     }
 }
 
-fn encode_choice(choice: &ToolChoice, cx: &CodecContext) -> Result<Option<Value>> {
+fn encode_choice(choice: &ToolChoice, cx: &AdapterContext) -> Result<Option<Value>> {
     let value = match choice {
         ToolChoice::Auto => json!("auto"),
         ToolChoice::None => json!("none"),
@@ -459,7 +502,7 @@ fn encode_choice(choice: &ToolChoice, cx: &CodecContext) -> Result<Option<Value>
     Ok(Some(value))
 }
 
-fn encode_format(format: &OutputFormat, cx: &CodecContext) -> Result<Value> {
+fn encode_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Value> {
     if format.name.is_some() || format.strict.is_some() {
         cx.diagnose(
             DiagnosticKind::Dropped,
@@ -479,19 +522,45 @@ fn encode_format(format: &OutputFormat, cx: &CodecContext) -> Result<Value> {
     merge(value, format.extra.as_ref(), cx, "response_format")
 }
 
-fn encode_config(req: &Request, cx: &CodecContext) -> Result<Option<Value>> {
+/// Maps the requested effort (or a budget's nearest effort) to an
+/// Interactions `thinking_level`: `minimal`, `low`, `medium`, `high`, or
+/// `xhigh`, as the model takes them. Thinking cannot be turned off.
+fn encode_thinking_level(
+    reasoning: &ReasoningParams,
+    model: &str,
+    cx: &AdapterContext,
+) -> Result<Option<String>> {
+    let Some(effort) = crate::tool::requested_effort(reasoning) else {
+        if reasoning.effort.is_some() {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                PROTOCOL,
+                "generation_config.thinking_level",
+                "an unrecognized reasoning effort was omitted",
+            )?;
+        }
+        return Ok(None);
+    };
+    if reasoning.effort.is_none() {
+        cx.diagnose(
+            DiagnosticKind::Approximated,
+            PROTOCOL,
+            "generation_config.thinking_level",
+            "a thinking budget was sent as the nearest thinking level",
+        )?;
+    }
+    Ok(Some(
+        crate::gemini::compat::thinking_level(effort, model).to_owned(),
+    ))
+}
+
+fn encode_config(req: &ModelRequest, cx: &AdapterContext) -> Result<Option<Value>> {
     let sampling = &req.sampling;
     for (present, name) in [
         (sampling.top_k.is_some(), "top_k"),
         (sampling.frequency_penalty.is_some(), "frequency_penalty"),
         (sampling.presence_penalty.is_some(), "presence_penalty"),
         (req.parallel_tool_calls.is_some(), "parallel_tool_calls"),
-        (
-            req.reasoning
-                .as_ref()
-                .is_some_and(|reasoning| reasoning.budget_tokens.is_some()),
-            "thinking_budget",
-        ),
     ] {
         if present {
             cx.diagnose(
@@ -518,12 +587,22 @@ fn encode_config(req: &Request, cx: &CodecContext) -> Result<Option<Value>> {
         thinking_level: req
             .reasoning
             .as_ref()
-            .and_then(|reasoning| reasoning.effort.as_ref())
-            .map(|effort| effort.to_ascii_lowercase()),
+            .map(|reasoning| encode_thinking_level(reasoning, &req.model, cx))
+            .transpose()?
+            .flatten(),
+        // The API accepts only `auto` and `none`; other summary modes
+        // (`concise`, `detailed`) still ask for summaries.
         thinking_summaries: req
             .reasoning
             .as_ref()
-            .and_then(|reasoning| reasoning.summary.clone()),
+            .and_then(|reasoning| reasoning.summary.as_deref())
+            .map(|summary| {
+                if crate::tool::summary_visible(summary) == Some(false) {
+                    "none".to_owned()
+                } else {
+                    "auto".to_owned()
+                }
+            }),
         tool_choice: req
             .tool_choice
             .as_ref()

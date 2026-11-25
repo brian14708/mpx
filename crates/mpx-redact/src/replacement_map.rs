@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt,
+    fmt, mem,
     ops::Bound::{Excluded, Unbounded},
     sync::{Arc, OnceLock},
 };
@@ -30,6 +30,26 @@ pub(crate) struct RestorationIndex {
     pub(crate) marker_starts: BTreeSet<char>,
 }
 
+/// What one commit added to a [`ReplacementMap`], so a failed commit can be
+/// reverted without keeping a copy of the whole table.
+#[derive(Default)]
+pub(crate) struct Undo {
+    /// Reversible replacements that were absent before the commit.
+    entries: Vec<String>,
+    /// `(original, replacement)` permanent pairs that were absent before the commit.
+    permanent: Vec<(String, String)>,
+    index: Option<RestorationIndex>,
+    alias_trie: Option<OnceLock<Arc<AliasTrie>>>,
+}
+
+impl Undo {
+    fn save_index(&mut self, index: &RestorationIndex) {
+        if self.index.is_none() {
+            self.index = Some(index.clone());
+        }
+    }
+}
+
 impl fmt::Debug for ReplacementMap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReplacementMap")
@@ -43,6 +63,18 @@ impl ReplacementMap {
     #[must_use]
     pub fn get(&self, replacement: &str) -> Option<&str> {
         self.0.entries.get(replacement).map(String::as_str)
+    }
+
+    /// Returns the number of recorded pairs yielded by [`Self::entries`].
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.entries.len()
+    }
+
+    /// Returns whether [`Self::entries`] is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.entries.is_empty()
     }
 
     /// Iterates over the recorded pairs sorted by replacement text.
@@ -84,13 +116,54 @@ impl ReplacementMap {
         self.0.permanent.values().flatten().map(String::as_str)
     }
 
-    pub(crate) fn extend_permanent(&mut self, entries: BTreeMap<String, BTreeSet<String>>) {
+    pub(crate) fn extend_permanent(
+        &mut self,
+        entries: BTreeMap<String, BTreeSet<String>>,
+        undo: &mut Undo,
+    ) {
         if entries.is_empty() {
             return;
         }
         let table = Arc::make_mut(&mut self.0);
         for (original, values) in entries {
-            table.permanent.entry(original).or_default().extend(values);
+            let issued = table.permanent.entry(original.clone()).or_default();
+            for value in values {
+                if issued.insert(value.clone()) {
+                    undo.permanent.push((original.clone(), value));
+                }
+            }
+        }
+    }
+
+    /// Reverts the extensions recorded in `undo`, leaving the contents as they
+    /// were before them.
+    pub(crate) fn rollback(&mut self, undo: Undo) {
+        let Undo {
+            entries,
+            permanent,
+            index,
+            alias_trie,
+        } = undo;
+        if entries.is_empty() && permanent.is_empty() {
+            return;
+        }
+        let table = Arc::make_mut(&mut self.0);
+        for replacement in &entries {
+            table.entries.remove(replacement);
+        }
+        for (original, value) in &permanent {
+            if let Some(issued) = table.permanent.get_mut(original) {
+                issued.remove(value);
+                if issued.is_empty() {
+                    table.permanent.remove(original);
+                }
+            }
+        }
+        if let Some(index) = index {
+            table.index = index;
+        }
+        if let Some(alias_trie) = alias_trie {
+            table.alias_trie = alias_trie;
         }
     }
 
@@ -122,11 +195,14 @@ impl ReplacementMap {
         &mut self,
         entries: BTreeMap<String, String>,
         marker_prefix: &str,
+        undo: &mut Undo,
     ) {
         if entries.is_empty() {
             return;
         }
         let table = Arc::make_mut(&mut self.0);
+        undo.save_index(&table.index);
+        undo.entries.extend(entries.keys().cloned());
         let index = &mut table.index;
         let had_markers = !index.marker_lengths.is_empty();
         for replacement in entries.keys() {
@@ -141,12 +217,15 @@ impl ReplacementMap {
         table.entries.extend(entries);
     }
 
-    pub(crate) fn extend_aliases(&mut self, entries: BTreeMap<String, String>) {
+    pub(crate) fn extend_aliases(&mut self, entries: BTreeMap<String, String>, undo: &mut Undo) {
         if entries.is_empty() {
             return;
         }
         let table = Arc::make_mut(&mut self.0);
-        let _ = table.alias_trie.take();
+        undo.save_index(&table.index);
+        undo.entries.extend(entries.keys().cloned());
+        let alias_trie = mem::take(&mut table.alias_trie);
+        undo.alias_trie.get_or_insert(alias_trie);
         for replacement in entries.keys() {
             let length = replacement.len();
             table.index.alias_lengths = Some(

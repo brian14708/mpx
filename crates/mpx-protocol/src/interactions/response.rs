@@ -2,17 +2,20 @@ use http::StatusCode;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    ApiError, ApiErrorKind, CodecContext, ContentBlock, DiagnosticKind, Response, Result,
+    AdapterContext, ApiError, ApiErrorKind, ContentBlock, DiagnosticKind, ModelResponse, Result,
     StopReason, Usage,
 };
 
 use super::{
     PROTOCOL,
-    content::{decode_step, encode_content, encode_step, extra, fields, is_step, items, string},
+    content::{
+        decode_content, decode_step, encode_content, encode_step, extra, fields, is_step, items,
+        string,
+    },
     invalid,
 };
 
-pub(super) fn decode(mut wire: Map<String, Value>) -> Result<Response> {
+pub(super) fn decode(mut wire: Map<String, Value>) -> Result<ModelResponse> {
     let id = string(&mut wire, "id").ok_or_else(|| invalid("expected an interaction id"))?;
     let model = string(&mut wire, "model")
         .or_else(|| wire.get("agent").and_then(Value::as_str).map(str::to_owned))
@@ -26,19 +29,42 @@ pub(super) fn decode(mut wire: Map<String, Value>) -> Result<Response> {
             content.extend(decode_step(step)?);
         }
     }
+    // The pre-release resource listed `outputs`: content and step-like items.
+    for output in items(wire.remove("outputs").unwrap_or_default()) {
+        content.extend(decode_output(output)?);
+    }
     let usage = decode_usage(crate::json::take_object(&mut wire, "usage"));
-    Ok(Response {
+    Ok(ModelResponse {
         id,
         model,
         stop_reason: stop_from_status(&status),
         content,
         usage,
         extra: extra(wire),
-        ..Response::default()
+        ..ModelResponse::default()
     })
 }
 
-pub(super) fn encode(response: &Response, request_model: &str, cx: &CodecContext) -> Result<Value> {
+/// Decodes one item of the pre-release `outputs` array.
+pub(super) fn decode_output(output: Value) -> Result<Vec<ContentBlock>> {
+    let kind = output["type"].as_str().unwrap_or_default();
+    if matches!(
+        kind,
+        "thought" | "function_call" | "function_result" | "model_output"
+    ) || kind.ends_with("_call")
+        || kind.ends_with("_result")
+    {
+        decode_step(output)
+    } else {
+        decode_content(output).map(|block| vec![block])
+    }
+}
+
+pub(super) fn encode(
+    response: &ModelResponse,
+    request_model: &str,
+    cx: &AdapterContext,
+) -> Result<Value> {
     let mut wire = fields(response.extra.as_ref(), cx, "response")?;
     wire.entry("object").or_insert_with(|| json!("interaction"));
     wire.insert("id".to_owned(), json!(response.id));
@@ -70,7 +96,7 @@ pub(super) fn encode(response: &Response, request_model: &str, cx: &CodecContext
     Ok(Value::Object(wire))
 }
 
-fn encode_steps(content: &[ContentBlock], cx: &CodecContext) -> Result<Vec<Value>> {
+fn encode_steps(content: &[ContentBlock], cx: &AdapterContext) -> Result<Vec<Value>> {
     let mut steps = Vec::new();
     let mut output = Vec::new();
     for block in content {
@@ -101,7 +127,7 @@ pub(super) fn stop_from_status(status: &str) -> StopReason {
     }
 }
 
-pub(super) fn status_from_stop(reason: &StopReason, cx: &CodecContext) -> Result<String> {
+pub(super) fn status_from_stop(reason: &StopReason, cx: &AdapterContext) -> Result<String> {
     let status = match reason {
         StopReason::EndTurn | StopReason::StopSequence => "completed",
         StopReason::ToolUse | StopReason::PauseTurn => "requires_action",
@@ -137,75 +163,57 @@ pub(super) fn status_from_stop(reason: &StopReason, cx: &CodecContext) -> Result
 }
 
 pub(super) fn decode_usage(mut wire: Map<String, Value>) -> Usage {
-    let input = take_tokens(&mut wire, "total_input_tokens");
-    let cached = take_tokens(&mut wire, "total_cached_tokens");
+    let input = crate::json::take_u64(&mut wire, "total_input_tokens");
+    let cached = crate::json::take_opt_u64(&mut wire, "total_cached_tokens");
+    let thoughts = crate::json::take_opt_u64(&mut wire, "total_thought_tokens");
+    // `total_tokens` is derived from the counts on encode.
+    wire.remove("total_tokens");
     Usage {
-        input_tokens: input.saturating_sub(cached),
+        input_tokens: input.saturating_sub(cached.unwrap_or(0)),
         cached_input_tokens: cached,
-        output_tokens: take_tokens(&mut wire, "total_output_tokens"),
-        reasoning_tokens: take_tokens(&mut wire, "total_thought_tokens"),
+        // Thought tokens are counted apart from the output; the model response's output
+        // includes reasoning.
+        output_tokens: crate::json::take_u64(&mut wire, "total_output_tokens")
+            .saturating_add(thoughts.unwrap_or(0)),
+        reasoning_tokens: thoughts,
         extra: extra(wire),
         ..Usage::default()
     }
 }
 
-pub(super) fn encode_usage(usage: &Usage, cx: &CodecContext) -> Result<Value> {
+pub(super) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<Value> {
     let mut wire = fields(usage.extra.as_ref(), cx, "usage")?;
-    let input = usage.input_tokens.saturating_add(usage.cached_input_tokens);
+    // An unreported count is left out rather than reported as zero.
     for (key, count) in [
-        ("total_input_tokens", input),
+        ("total_input_tokens", Some(usage.prompt_tokens())),
         ("total_cached_tokens", usage.cached_input_tokens),
-        ("total_output_tokens", usage.output_tokens),
+        ("total_output_tokens", Some(usage.visible_output_tokens())),
         ("total_thought_tokens", usage.reasoning_tokens),
+        ("total_tokens", Some(usage.total_tokens())),
     ] {
-        wire.insert(key.to_owned(), json!(count));
+        if let Some(count) = count {
+            wire.insert(key.to_owned(), json!(count));
+        }
     }
-    wire.entry("total_tokens").or_insert_with(|| {
-        json!(
-            input
-                .saturating_add(usage.output_tokens)
-                .saturating_add(usage.reasoning_tokens)
-        )
-    });
-    if usage.cache_creation_input_tokens != 0 {
+    if usage.cache_creation_input() != 0 {
         cx.diagnose(
-            DiagnosticKind::Dropped,
+            DiagnosticKind::Approximated,
             PROTOCOL,
             "usage",
-            "cache-write tokens are unavailable",
+            "cache-write tokens were counted in total_input_tokens",
         )?;
     }
     Ok(Value::Object(wire))
 }
 
-fn take_tokens(wire: &mut Map<String, Value>, key: &str) -> u64 {
-    wire.remove(key)
-        .and_then(|value| value.as_u64())
-        .unwrap_or_default()
-}
-
 pub(super) fn api_error(value: &Value, status: StatusCode) -> ApiError {
     let code = value["status"].as_str().or_else(|| value["code"].as_str());
-    let kind = match code {
-        Some("invalid_request" | "invalid_argument" | "INVALID_ARGUMENT") => {
-            ApiErrorKind::InvalidRequest
-        }
-        Some("unauthenticated" | "UNAUTHENTICATED") => ApiErrorKind::Authentication,
-        Some("permission_denied" | "PERMISSION_DENIED") => ApiErrorKind::Permission,
-        Some("not_found" | "NOT_FOUND") => ApiErrorKind::NotFound,
-        Some("rate_limit_exceeded" | "resource_exhausted" | "RESOURCE_EXHAUSTED") => {
-            ApiErrorKind::RateLimit
-        }
-        Some("deadline_exceeded" | "DEADLINE_EXCEEDED") => ApiErrorKind::Timeout,
-        Some("unavailable" | "UNAVAILABLE") => ApiErrorKind::Overloaded,
-        _ => ApiErrorKind::from_status(status),
-    };
-    ApiError {
-        kind,
-        code: code.map(str::to_owned),
-        message: value["message"]
-            .as_str()
-            .unwrap_or("Gemini interaction failed")
-            .to_owned(),
-    }
+    let kind = ApiErrorKind::classify(value, ApiErrorKind::from_status(status));
+    let message = value["message"]
+        .as_str()
+        .unwrap_or("Gemini interaction failed")
+        .to_owned();
+    ApiError::new(kind, message)
+        .with_code(code)
+        .with_details(value)
 }

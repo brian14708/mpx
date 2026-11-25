@@ -141,6 +141,7 @@ impl From<String> for ContentPartKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ToolCallKind {
     Function,
+    Custom,
     Unknown(String),
 }
 
@@ -148,6 +149,7 @@ impl ToolCallKind {
     pub(crate) fn as_str(&self) -> &str {
         match self {
             Self::Function => "function",
+            Self::Custom => "custom",
             Self::Unknown(value) => value,
         }
     }
@@ -179,10 +181,10 @@ impl<'de> Deserialize<'de> for ToolCallKind {
 
 impl From<String> for ToolCallKind {
     fn from(value: String) -> Self {
-        if value == "function" {
-            Self::Function
-        } else {
-            Self::Unknown(value)
+        match value.as_str() {
+            "function" => Self::Function,
+            "custom" => Self::Custom,
+            _ => Self::Unknown(value),
         }
     }
 }
@@ -254,17 +256,30 @@ impl From<String> for FinishReason {
 }
 
 impl From<&crate::StopReason> for FinishReason {
+    /// Maps a stop reason to one of the four values the Chat contract defines.
+    ///
+    /// Strict clients validate `finish_reason` against `stop`, `length`,
+    /// `tool_calls`, and `content_filter`, so other reasons are folded in.
     fn from(reason: &crate::StopReason) -> Self {
         match reason {
             crate::StopReason::EndTurn
             | crate::StopReason::StopSequence
-            | crate::StopReason::Incomplete => Self::Stop,
+            | crate::StopReason::Incomplete
+            | crate::StopReason::PauseTurn => Self::Stop,
             crate::StopReason::MaxTokens => Self::Length,
             crate::StopReason::ToolUse => Self::ToolCalls,
-            crate::StopReason::PauseTurn => Self::Pause,
-            crate::StopReason::Refusal => Self::Refusal,
-            crate::StopReason::ContentFilter => Self::ContentFilter,
-            crate::StopReason::Other(value) => Self::Unknown(value.clone()),
+            crate::StopReason::Refusal | crate::StopReason::ContentFilter => Self::ContentFilter,
+            crate::StopReason::Other(value) => {
+                let value = value.to_ascii_lowercase();
+                if value.contains("context") || value.contains("length") || value.contains("token")
+                {
+                    Self::Length
+                } else if value.contains("filter") || value.contains("safety") {
+                    Self::ContentFilter
+                } else {
+                    Self::Stop
+                }
+            }
         }
     }
 }
@@ -362,6 +377,8 @@ pub(crate) struct MessageWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_details: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) audio: Option<AudioOutputWire>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -451,7 +468,7 @@ pub(crate) struct ToolCallWire {
     pub(crate) id: Option<String>,
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub(crate) kind: Option<ToolCallKind>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "FunctionCallWire::is_empty")]
     pub(crate) function: FunctionCallWire,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -465,6 +482,12 @@ pub(crate) struct FunctionCallWire {
     pub(crate) arguments: Option<String>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
+}
+
+impl FunctionCallWire {
+    fn is_empty(&self) -> bool {
+        self.name.is_none() && self.arguments.is_none() && self.extra.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -487,8 +510,8 @@ pub(crate) struct ResponseWire {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ChoiceWire {
-    #[serde(default)]
-    pub(crate) index: u32,
+    #[serde(default, deserialize_with = "choice_index")]
+    pub(crate) index: Option<u32>,
     #[serde(default)]
     pub(crate) message: MessageWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -517,8 +540,8 @@ pub(crate) struct ChunkWire {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct StreamChoiceWire {
-    #[serde(default)]
-    pub(crate) index: u32,
+    #[serde(default, deserialize_with = "choice_index")]
+    pub(crate) index: Option<u32>,
     #[serde(default)]
     pub(crate) delta: DeltaWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -527,18 +550,42 @@ pub(crate) struct StreamChoiceWire {
     pub(crate) extra: Map<String, Value>,
 }
 
+fn choice_index<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(match value {
+        Value::Number(number) => number
+            .as_u64()
+            .and_then(|index| u32::try_from(index).ok())
+            .or_else(|| {
+                let index = number.as_f64()?;
+                if index.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&index) {
+                    return None;
+                }
+                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                Some(index as u32)
+            }),
+        Value::String(index) => index.parse().ok(),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct DeltaWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) role: Option<WireRole>,
+    /// A string, or typed parts from vendors such as Mistral.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) content: Option<String>,
+    pub(crate) content: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) refusal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_details: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) tool_calls: Vec<DeltaToolCallWire>,
     #[serde(flatten)]
@@ -547,13 +594,14 @@ pub(crate) struct DeltaWire {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct DeltaToolCallWire {
-    #[serde(default)]
-    pub(crate) index: u32,
+    /// Absent on Gemini's OpenAI-compatible stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) index: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) id: Option<String>,
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub(crate) kind: Option<ToolCallKind>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "FunctionCallWire::is_empty")]
     pub(crate) function: FunctionCallWire,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -577,16 +625,19 @@ pub(crate) struct UsageWire {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct PromptTokensDetailsWire {
-    #[serde(default)]
-    pub(crate) cached_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cached_tokens: Option<u64>,
+    /// `OpenRouter`'s cache-write count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cache_write_tokens: Option<u64>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct CompletionTokensDetailsWire {
-    #[serde(default)]
-    pub(crate) reasoning_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_tokens: Option<u64>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }

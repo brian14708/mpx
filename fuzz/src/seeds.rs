@@ -1,8 +1,10 @@
 //! Deterministic starting cases. Each target also accepts arbitrary mutations.
 
 use crate::{
-    flags::{CodecFlags, RequestFlags, SelectorFlags},
-    protocol_input::{CaseKind, FIXTURES, STREAM_PREFIXES},
+    flags::{RequestFlags, SelectorFlags, TranslatorFlags},
+    protocol_input::{
+        CaseKind, FIXTURES, GENERATE_RESPONSES_ITEMS, RESPONSES_INTERLEAVED, STREAM_PREFIXES,
+    },
     selector, status_selector,
 };
 
@@ -46,10 +48,10 @@ pub fn catalog() -> Vec<Seed> {
         let next = (index + 1) % FIXTURES.len();
         let next_stream = selector(next, SelectorFlags::STREAM.bits());
         let upstream = status_selector(index, OK);
-        let codec = if index % 2 == 0 {
+        let translator_flags = if index % 2 == 0 {
             0
         } else {
-            CodecFlags::REJECT_LOSS.bits()
+            TranslatorFlags::REJECT_LOSS.bits()
         };
         for kind in CaseKind::ALL {
             let mode = kind as u8;
@@ -63,13 +65,13 @@ pub fn catalog() -> Vec<Seed> {
             seeds.push(seed(
                 "protocol_request",
                 &name,
-                &[mode, native, codec, 0],
+                &[mode, native, translator_flags, 0],
                 payload(fixture.request),
             ));
             seeds.push(seed(
                 "protocol_response",
                 &name,
-                &[mode, upstream, native, codec],
+                &[mode, upstream, native, translator_flags],
                 payload(fixture.response),
             ));
             let stream_payload = match kind {
@@ -79,7 +81,10 @@ pub fn catalog() -> Vec<Seed> {
             seeds.push(seed(
                 "protocol_stream",
                 &name,
-                &stream_header([mode, native, next_stream, codec], &[1, u16::MAX / 2]),
+                &stream_header(
+                    [mode, native, next_stream, translator_flags],
+                    &[1, u16::MAX / 2],
+                ),
                 stream_payload,
             ));
         }
@@ -87,7 +92,7 @@ pub fn catalog() -> Vec<Seed> {
             seeds.push(seed(
                 "protocol_roundtrip",
                 format!("{name}-{label}"),
-                &[native, selector(next, 0), codec],
+                &[native, selector(next, 0), translator_flags],
                 text,
             ));
         }
@@ -106,7 +111,12 @@ pub fn catalog() -> Vec<Seed> {
         seeds.push(seed(
             "protocol_response",
             format!("{name}-translated-stream"),
-            &[FIXTURE, upstream, selector(next, translated), codec],
+            &[
+                FIXTURE,
+                upstream,
+                selector(next, translated),
+                translator_flags,
+            ],
             &[],
         ));
     }
@@ -137,6 +147,33 @@ pub fn catalog() -> Vec<Seed> {
         &stream_header([RAW, gemini, gemini, 0], &[1, 2, 3]),
         &[b"data: \xff\n\n".as_slice(), FIXTURES[3].stream].concat(),
     ));
+    let responses = selector(1, 0);
+    let responses_stream = selector(1, SelectorFlags::STREAM.bits());
+    let reject = TranslatorFlags::REJECT_LOSS.bits();
+    let cuts = [1, u16::MAX / 2, u16::MAX - 1];
+    seeds.push(seed(
+        "protocol_stream",
+        "responses-interleaved-raw",
+        &stream_header([RAW, responses, responses_stream, reject], &cuts),
+        RESPONSES_INTERLEAVED.as_bytes(),
+    ));
+    for (variant, name) in [
+        (0, "interleaved"),
+        (1, "terminal-only"),
+        (6, "arguments-first-crlf"),
+    ] {
+        let payload = [
+            &[GENERATE_RESPONSES_ITEMS | variant][..],
+            ROUNDTRIP_TEXTS[0].1,
+        ]
+        .concat();
+        seeds.push(seed(
+            "protocol_stream",
+            format!("responses-items-{name}"),
+            &stream_header([GENERATED, responses, responses_stream, reject], &cuts),
+            &payload,
+        ));
+    }
     for target in [
         "redact_roundtrip",
         "redact_spans",
@@ -230,11 +267,7 @@ mod tests {
             if is_json {
                 serde_json::from_slice::<serde_json::Value>(&body).unwrap();
             } else {
-                assert!(
-                    body.windows(6).any(|part| part == b"data: "),
-                    "{}",
-                    seed.name
-                );
+                assert!(crate::find(&body, b"data: ").is_some(), "{}", seed.name);
             }
         }
     }

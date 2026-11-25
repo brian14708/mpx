@@ -12,7 +12,7 @@ use mpx_redact::{
 pub const MAX_RULES: usize = 6;
 pub const MAX_FIELDS: usize = 4;
 pub const MAX_TOKENS: usize = 16;
-pub const MAX_CHARS: usize = 24;
+const MAX_CHARS: usize = 24;
 /// Most spans, words, or values a single generated detector or slot uses.
 pub const MAX_ITEMS: usize = 8;
 
@@ -35,14 +35,14 @@ static COMPILED: LazyLock<Vec<Matcher>> = LazyLock::new(|| {
 
 /// Text placed next to matches: value characters, a dot (which can join
 /// aliases), marker delimiters, whitespace, and a multibyte character.
-pub const GLUE: [&str; 20] = [
+const GLUE: [&str; 20] = [
     "", " ", "\n", "a", "Z", "0", "@", "_", "%", "+", "-", ".", "{{", "}}", "<", "末", "|", "#",
     "::", "|b",
 ];
 
 /// Delimiters that open and close a framed template, so marker text can
 /// overlap adjacent delimiters.
-pub const SYMMETRIC: [&str; 4] = ["|", "#", "::", "~~"];
+const SYMMETRIC: [&str; 4] = ["|", "#", "::", "~~"];
 
 fn glue(index: u8) -> &'static str {
     GLUE[usize::from(index) % GLUE.len()]
@@ -232,7 +232,7 @@ impl DetectorSpec {
 }
 
 #[derive(Debug, Arbitrary)]
-pub enum MatcherSpec {
+enum MatcherSpec {
     Literal(String),
     Regex(u8),
     Custom(DetectorSpec),
@@ -265,7 +265,7 @@ impl MatcherSpec {
 
 #[derive(Debug, Arbitrary)]
 pub struct RuleSpec {
-    pub matcher: MatcherSpec,
+    matcher: MatcherSpec,
     pub replacement: ReplacementSpec,
 }
 

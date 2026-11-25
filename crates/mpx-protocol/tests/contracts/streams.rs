@@ -2,57 +2,16 @@ use std::io;
 
 use bytes::Bytes;
 use futures_util::stream;
-use http::header;
+use http::{Response, StatusCode, header};
 use http_body::Frame;
-use http_body_util::StreamBody;
+use http_body_util::{Full, StreamBody};
 use mpx_protocol::{
-    ClientContext, Codec, Endpoint, Protocol, ResponseBody, StopReason, StreamEvent,
+    ApiErrorKind, ClientContext, Endpoint, LossPolicy, ModelResponseBody, Protocol, StreamEvent,
+    Translator, prelude::*,
 };
 use serde_json::{Value, json};
 
-use super::{body, collect_body, sse_data};
-
-#[tokio::test]
-async fn gemini_recognizes_tool_use_from_stop_finish_reason() {
-    let codec = Codec::default();
-    for (finish_reason, expected) in [
-        ("STOP", StopReason::ToolUse),
-        ("MAX_TOKENS", StopReason::MaxTokens),
-    ] {
-        let value = json!({"candidates":[{
-            "content":{"role":"model","parts":[{"functionCall":{"name":"weather","args":{}}}]},
-            "finishReason":finish_reason
-        }]});
-        let wire = http::Response::new(body(value.to_string()));
-        let decoded = codec
-            .decode_response(wire, Protocol::GenerateContent)
-            .await
-            .expect("complete Gemini response decodes");
-        let ResponseBody::Complete(response) = decoded.into_body() else {
-            panic!("expected complete response");
-        };
-        assert_eq!(response.stop_reason, expected);
-
-        let wire = http::Response::builder()
-            .header(header::CONTENT_TYPE, "text/event-stream")
-            .body(body(format!("data: {value}\n\n")))
-            .expect("test response is valid");
-        let decoded = codec
-            .decode_response(wire, Protocol::GenerateContent)
-            .await
-            .expect("streaming Gemini response decodes");
-        let ResponseBody::Stream(events) = decoded.into_body() else {
-            panic!("expected stream");
-        };
-        let events = events.into_events().await.expect("events decode");
-        assert_eq!(
-            events.last(),
-            Some(&StreamEvent::MessageStop {
-                stop_reason: expected
-            })
-        );
-    }
-}
+use super::{body, collect_body, sse_data, sse_frames, sse_json, transcode_sse};
 
 const PROTOCOLS: [Protocol; 5] = [
     Protocol::ChatCompletions,
@@ -63,27 +22,37 @@ const PROTOCOLS: [Protocol; 5] = [
 ];
 
 const STREAMS: [&str; 5] = [
-    concat!(include_str!("fixtures/chat.sse"), "\n"),
-    concat!(include_str!("fixtures/responses.sse"), "\n"),
-    concat!(include_str!("fixtures/messages.sse"), "\n"),
-    concat!(include_str!("fixtures/gemini.sse"), "\n"),
-    concat!(include_str!("fixtures/interactions.sse"), "\n"),
+    concat!(
+        include_str!("../../src/openai_chat/fixtures/stream.sse"),
+        "\n"
+    ),
+    concat!(
+        include_str!("../../src/openai_responses/fixtures/stream.sse"),
+        "\n"
+    ),
+    concat!(
+        include_str!("../../src/anthropic_messages/fixtures/stream.sse"),
+        "\n"
+    ),
+    concat!(include_str!("../../src/gemini/fixtures/stream.sse"), "\n"),
+    concat!(
+        include_str!("../../src/interactions/fixtures/stream.sse"),
+        "\n"
+    ),
 ];
 
 fn wire_stream(
     chunks: Vec<Result<Bytes, io::Error>>,
-) -> http::Response<impl http_body::Body<Data = Bytes, Error = io::Error>> {
+) -> Response<impl http_body::Body<Data = Bytes, Error = io::Error>> {
     let frames = stream::iter(chunks.into_iter().map(|chunk| chunk.map(Frame::data)));
-    http::Response::builder()
+    Response::builder()
         .header(header::CONTENT_TYPE, "text/event-stream")
         .body(StreamBody::new(frames))
         .expect("fixture response is valid")
 }
 
 fn client(protocol: Protocol, stream: bool) -> ClientContext {
-    let mut client = ClientContext::new(Endpoint::builder(protocol).stream(stream).build());
-    client.include_usage = true;
-    client
+    ClientContext::new(Endpoint::from(protocol).with_stream(stream)).with_include_usage(true)
 }
 
 fn wire_text_and_usage(protocol: Protocol, wire: &Value) -> (&Value, u64, u64) {
@@ -113,7 +82,7 @@ fn wire_text_and_usage(protocol: Protocol, wire: &Value) -> (&Value, u64, u64) {
             &wire["usage"]["total_input_tokens"],
             &wire["usage"]["total_output_tokens"],
         ),
-        _ => unreachable!("matrix enumerates the built-in codecs"),
+        _ => unreachable!("matrix enumerates the built-in adapters"),
     };
     (
         text,
@@ -124,22 +93,22 @@ fn wire_text_and_usage(protocol: Protocol, wire: &Value) -> (&Value, u64, u64) {
 
 #[tokio::test]
 async fn text_and_usage_survive_each_protocol_pair_for_streaming_and_buffered_clients() {
-    let codec = Codec::default();
+    let translator = Translator::default();
     for (origin, fixture) in PROTOCOLS.into_iter().zip(STREAMS) {
         for target in PROTOCOLS {
             for streaming in [false, true] {
-                let decoded = codec
+                let decoded = translator
                     .decode_response(
                         wire_stream(vec![Ok(Bytes::from_static(fixture.as_bytes()))]),
                         origin,
                     )
                     .await
                     .expect("wire response decodes");
-                let translated = codec
+                let translated = translator
                     .encode_response(decoded, &client(target, streaming))
                     .await
                     .unwrap_or_else(|error| panic!("{origin} to {target}: {error}"));
-                assert_eq!(translated.status(), http::StatusCode::OK);
+                assert_eq!(translated.status(), StatusCode::OK);
                 let bytes = collect_body(translated.into_body()).await;
                 if streaming {
                     assert_successful_stream(target, &sse_data(&bytes).await);
@@ -212,7 +181,7 @@ fn assert_successful_stream(target: Protocol, messages: &[String]) {
                     .as_u64()
                     .zip(value["interaction"]["usage"]["total_output_tokens"].as_u64()),
             ),
-            _ => unreachable!("matrix enumerates the built-in codecs"),
+            _ => unreachable!("matrix enumerates the built-in adapters"),
         };
         if let Some(delta) = delta.and_then(Value::as_str) {
             text.push_str(delta);
@@ -234,15 +203,15 @@ fn assert_successful_stream(target: Protocol, messages: &[String]) {
 }
 
 async fn normalized_events(
-    codec: &Codec,
+    translator: &Translator,
     protocol: Protocol,
     chunks: Vec<Result<Bytes, io::Error>>,
 ) -> Vec<StreamEvent> {
-    let decoded = codec
+    let decoded = translator
         .decode_response(wire_stream(chunks), protocol)
         .await
         .expect("fixture decodes");
-    let ResponseBody::Stream(events) = decoded.into_body() else {
+    let ModelResponseBody::Stream(events) = decoded.into_body() else {
         panic!("expected streaming response");
     };
     events.into_events().await.expect("stream yields events")
@@ -250,19 +219,19 @@ async fn normalized_events(
 
 #[tokio::test]
 async fn transport_chunk_boundaries_do_not_change_protocol_events() {
-    let codec = Codec::default();
+    let translator = Translator::default();
     for (protocol, fixture) in PROTOCOLS.into_iter().zip(STREAMS) {
         let bytes = Bytes::from_static(fixture.as_bytes());
-        let expected = normalized_events(&codec, protocol, vec![Ok(bytes.clone())]).await;
+        let expected = normalized_events(&translator, protocol, vec![Ok(bytes.clone())]).await;
         for offset in 1..bytes.len() {
             let chunks = vec![Ok(bytes.slice(..offset)), Ok(bytes.slice(offset..))];
-            let fragmented = normalized_events(&codec, protocol, chunks).await;
+            let fragmented = normalized_events(&translator, protocol, chunks).await;
             assert_eq!(fragmented, expected, "{protocol} split at byte {offset}");
         }
         let single_bytes = (0..bytes.len())
             .map(|offset| Ok(bytes.slice(offset..=offset)))
             .collect();
-        let fragmented = normalized_events(&codec, protocol, single_bytes).await;
+        let fragmented = normalized_events(&translator, protocol, single_bytes).await;
         assert_eq!(fragmented, expected, "{protocol} one byte at a time");
     }
 }
@@ -271,18 +240,22 @@ async fn transport_chunk_boundaries_do_not_change_protocol_events() {
 #[tokio::test]
 async fn leading_byte_order_marks_decode_the_same_at_every_chunk_boundary() {
     const BOM: &[u8] = b"\xef\xbb\xbf";
-    let codec = Codec::default();
+    let translator = Translator::default();
     let fixture = STREAMS[3].as_bytes();
     let plain = normalized_events(
-        &codec,
+        &translator,
         Protocol::GenerateContent,
         vec![Ok(Bytes::from_static(fixture))],
     )
     .await;
     for boms in 1..=2 {
         let bytes = Bytes::from([BOM.repeat(boms), fixture.to_vec()].concat());
-        let expected =
-            normalized_events(&codec, Protocol::GenerateContent, vec![Ok(bytes.clone())]).await;
+        let expected = normalized_events(
+            &translator,
+            Protocol::GenerateContent,
+            vec![Ok(bytes.clone())],
+        )
+        .await;
         if boms == 1 {
             assert_eq!(expected, plain);
         } else {
@@ -295,7 +268,8 @@ async fn leading_byte_order_marks_decode_the_same_at_every_chunk_boundary() {
                     Ok(bytes.slice(first..second)),
                     Ok(bytes.slice(second..)),
                 ];
-                let fragmented = normalized_events(&codec, Protocol::GenerateContent, chunks).await;
+                let fragmented =
+                    normalized_events(&translator, Protocol::GenerateContent, chunks).await;
                 assert_eq!(
                     fragmented, expected,
                     "{boms} BOMs split at {first} and {second}"
@@ -305,39 +279,40 @@ async fn leading_byte_order_marks_decode_the_same_at_every_chunk_boundary() {
     }
 }
 
-// A syntactically valid prefix has neither a finish reason nor a terminal event.
 #[tokio::test]
-async fn early_eof_and_transport_failure_both_fail_in_each_upstream_protocol() {
-    let codec = Codec::default();
+async fn interrupted_streams_fail_in_each_upstream_protocol() {
+    let translator = Translator::default();
     for (protocol, fixture) in PROTOCOLS.into_iter().zip(STREAMS) {
-        for transport_error in [false, true] {
+        for failure in ["early EOF", "transport failure", "malformed event"] {
             let frames: Vec<_> = fixture.trim_end().split("\n\n").collect();
             let terminal_frames = match protocol {
                 Protocol::ChatCompletions | Protocol::Messages | Protocol::Interactions => 2,
                 Protocol::Responses | Protocol::GenerateContent => 1,
-                _ => unreachable!("matrix enumerates the built-in codecs"),
+                _ => unreachable!("matrix enumerates the built-in adapters"),
             };
             let prefix = frames[..frames.len() - terminal_frames].join("\n\n") + "\n\n";
             for streaming in [false, true] {
                 let mut chunks = vec![Ok(Bytes::from(prefix.clone()))];
-                if transport_error {
-                    chunks.push(Err(io::Error::new(
+                match failure {
+                    "transport failure" => chunks.push(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "upstream connection cut",
-                    )));
+                    ))),
+                    "malformed event" => chunks.push(Ok(Bytes::from_static(b"data: {\n\n"))),
+                    _ => {}
                 }
-                let decoded = codec
+                let decoded = translator
                     .decode_response(wire_stream(chunks), protocol)
                     .await
                     .expect("prefix decodes");
-                let translated = codec
+                let translated = translator
                     .encode_response(decoded, &client(Protocol::Responses, streaming))
                     .await
-                    .expect("translation delivers a protocol error");
+                    .unwrap_or_else(|error| panic!("{protocol} {failure}: {error}"));
                 let status = translated.status();
                 let bytes = collect_body(translated.into_body()).await;
                 if streaming {
-                    assert_eq!(status, http::StatusCode::OK);
+                    assert_eq!(status, StatusCode::OK);
                     let events: Vec<Value> = sse_data(&bytes)
                         .await
                         .into_iter()
@@ -361,7 +336,7 @@ async fn early_eof_and_transport_failure_both_fail_in_each_upstream_protocol() {
                         "{protocol}"
                     );
                 } else {
-                    assert_eq!(status, http::StatusCode::BAD_GATEWAY, "{protocol}");
+                    assert_eq!(status, StatusCode::BAD_GATEWAY, "{protocol}");
                     let error: Value =
                         serde_json::from_slice(&bytes).expect("buffered error is JSON");
                     assert!(error["error"]["message"].is_string(), "{protocol}");
@@ -372,51 +347,8 @@ async fn early_eof_and_transport_failure_both_fail_in_each_upstream_protocol() {
 }
 
 #[tokio::test]
-async fn interactions_reasoning_and_function_argument_deltas_survive_buffering() {
-    let codec = Codec::default();
-    let fixture = concat!(
-        r#"data: {"event_type":"interaction.created","interaction":{"id":"int_1","status":"in_progress"}}"#,
-        "\n\n",
-        r#"data: {"event_type":"step.start","index":2,"step":{"type":"thought"}}"#,
-        "\n\n",
-        r#"data: {"event_type":"step.delta","index":2,"delta":{"type":"thought_signature","signature":"opaque"}}"#,
-        "\n\n",
-        r#"data: {"event_type":"step.stop","index":2}"#,
-        "\n\n",
-        r#"data: {"event_type":"step.start","index":5,"step":{"type":"function_call","id":"fc_1","name":"weather","arguments":{}}}"#,
-        "\n\n",
-        r#"data: {"event_type":"step.delta","index":5,"delta":{"type":"arguments_delta","arguments":"{\"city\":"}}"#,
-        "\n\n",
-        r#"data: {"event_type":"step.delta","index":5,"delta":{"type":"arguments_delta","arguments":"\"Boston\"}"}}"#,
-        "\n\n",
-        r#"data: {"event_type":"step.stop","index":5}"#,
-        "\n\n",
-        r#"data: {"event_type":"interaction.completed","interaction":{"id":"int_1","status":"requires_action","usage":{"total_input_tokens":11,"total_cached_tokens":5}}}"#,
-        "\n\n",
-    );
-    let decoded = codec
-        .decode_response(
-            wire_stream(vec![Ok(Bytes::from_static(fixture.as_bytes()))]),
-            Protocol::Interactions,
-        )
-        .await
-        .expect("stream decodes");
-    let buffered = codec
-        .encode_response(decoded, &client(Protocol::Interactions, false))
-        .await
-        .expect("stream buffers");
-    let bytes = collect_body(buffered.into_body()).await;
-    let actual: Value = serde_json::from_slice(&bytes).expect("body is JSON");
-    assert_eq!(actual["status"], "requires_action");
-    assert_eq!(actual["steps"][0]["signature"], "opaque");
-    assert_eq!(actual["steps"][1]["id"], "fc_1");
-    assert_eq!(actual["steps"][1]["arguments"], json!({"city": "Boston"}));
-    assert_eq!(actual["usage"]["total_input_tokens"], 11);
-    assert_eq!(actual["usage"]["total_cached_tokens"], 5);
-}
-#[tokio::test]
 async fn sse_decoding_tolerates_a_bom_after_the_stream_start() {
-    let codec = Codec::default();
+    let translator = Translator::default();
     let event = json!({"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}]});
     let data = format!("data: {event}\n\n");
     let bom = "\u{feff}";
@@ -447,7 +379,7 @@ async fn sse_decoding_tolerates_a_bom_after_the_stream_start() {
             .into_iter()
             .map(|chunk| Ok(Bytes::from(chunk)))
             .collect();
-        let events = normalized_events(&codec, Protocol::GenerateContent, chunks).await;
+        let events = normalized_events(&translator, Protocol::GenerateContent, chunks).await;
         let has_text = events.iter().any(|event| {
             matches!(
                 event,
@@ -461,49 +393,11 @@ async fn sse_decoding_tolerates_a_bom_after_the_stream_start() {
     }
 }
 
-#[tokio::test]
-async fn gemini_candidate_extensions_cannot_shadow_modeled_response_fields() {
-    let codec = Codec::default();
-    let value = json!({"candidates":[{
-        "content":{"role":"model","parts":[{"text":"hi"}]},
-        "finishReason":"STOP",
-        "candidates":[],
-        "usageMetadata":{},
-        "vendorField":1
-    }]});
-    for stream in [false, true] {
-        let wire = http::Response::new(body(value.to_string()));
-        let mut decoded = codec
-            .decode_response(wire, Protocol::GenerateContent)
-            .await
-            .expect("complete Gemini response decodes");
-        Codec::disable_response_replay(&mut decoded);
-        let encoded = codec
-            .encode_response(decoded, &client(Protocol::GenerateContent, stream))
-            .await
-            .expect("response encodes");
-        let bytes = collect_body(encoded.into_body()).await;
-        let chunks = if stream {
-            sse_data(&bytes).await
-        } else {
-            vec![String::from_utf8(bytes.to_vec()).expect("UTF-8 JSON")]
-        };
-        for chunk in chunks {
-            // Decoding rejects duplicate modeled keys.
-            let wire = http::Response::new(body(chunk));
-            codec
-                .decode_response(wire, Protocol::GenerateContent)
-                .await
-                .expect("encoded chunk has no duplicate keys");
-        }
-    }
-}
-
 // Nested vendor fields are carried in response extras; synthesized streams
 // must put them back in place instead of emitting internal bookkeeping keys.
 #[tokio::test]
 async fn synthesized_streams_never_emit_internal_extra_keys() {
-    let codec = Codec::default();
+    let translator = Translator::default();
     let cases = [
         (
             Protocol::ChatCompletions,
@@ -521,13 +415,13 @@ async fn synthesized_streams_never_emit_internal_extra_keys() {
         ),
     ];
     for (protocol, value) in cases {
-        let wire = http::Response::new(body(value.to_string()));
-        let mut decoded = codec
+        let wire = Response::new(body(value.to_string()));
+        let mut decoded = translator
             .decode_response(wire, protocol)
             .await
             .expect("complete response decodes");
-        Codec::disable_response_replay(&mut decoded);
-        let encoded = codec
+        decoded.disable_replay();
+        let encoded = translator
             .encode_response(decoded, &client(protocol, true))
             .await
             .expect("response encodes as a stream");
@@ -542,4 +436,378 @@ async fn synthesized_streams_never_emit_internal_extra_keys() {
             assert_eq!(first["choices"][0]["delta"]["vendor_msg"], 1);
         }
     }
+}
+
+#[tokio::test]
+async fn gemini_stream_preserves_grounding_metadata_and_safety_ratings() {
+    let translator = Translator::builder()
+        .loss_policy(LossPolicy::Reject)
+        .build();
+    let gemini = sse_frames(&[
+        json!({"responseId":"gem_1","modelVersion":"gemini","candidates":[{
+            "index":0,"content":{"role":"model","parts":[{"text":"grounded"}]},"finishReason":"STOP",
+            "groundingMetadata":{"webSearchQueries":["example"]},
+            "safetyRatings":[{"category":"HARM_CATEGORY_HARASSMENT","probability":"NEGLIGIBLE"}]
+        }]}),
+    ]);
+    let output = transcode_sse(
+        &translator,
+        Protocol::GenerateContent,
+        Protocol::GenerateContent,
+        gemini,
+        true,
+    )
+    .await;
+    let output = sse_json(&output).await;
+    let candidate = &output.last().unwrap()["candidates"][0];
+    assert_eq!(
+        candidate["groundingMetadata"]["webSearchQueries"],
+        json!(["example"])
+    );
+    assert_eq!(candidate["safetyRatings"][0]["probability"], "NEGLIGIBLE");
+}
+
+#[tokio::test]
+async fn anthropic_stream_preserves_matched_stop_sequence() {
+    let translator = Translator::builder()
+        .loss_policy(LossPolicy::Reject)
+        .build();
+    let messages = sse_frames(&[
+        json!({"type":"message_start","message":{"id":"msg_1","model":"m","content":[]}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"stop_sequence","stop_sequence":"THE_END"},"usage":{"output_tokens":0}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let output = transcode_sse(
+        &translator,
+        Protocol::Messages,
+        Protocol::Messages,
+        messages,
+        true,
+    )
+    .await;
+    assert!(
+        sse_json(&output)
+            .await
+            .iter()
+            .any(|frame| frame["delta"]["stop_sequence"] == "THE_END")
+    );
+}
+
+#[tokio::test]
+async fn chat_stream_rejects_done_without_output_or_finish_reason() {
+    let translator = Translator::builder()
+        .loss_policy(LossPolicy::Reject)
+        .build();
+    let chat = sse_frames(&[
+        json!({"id":"chat_1","model":"m","choices":[{"index":0,"delta":{"role":"assistant"}}]}),
+    ]) + "data: [DONE]\n\n";
+    let output = transcode_sse(
+        &translator,
+        Protocol::ChatCompletions,
+        Protocol::ChatCompletions,
+        chat,
+        true,
+    )
+    .await;
+    let output = std::str::from_utf8(&output).unwrap();
+    assert!(output.contains("without output or a finish reason"));
+    assert!(!output.contains("\"finish_reason\":\"stop\""));
+}
+
+#[tokio::test]
+async fn strict_chat_stream_rejects_multiple_choices() {
+    let translator = Translator::builder()
+        .loss_policy(LossPolicy::Reject)
+        .build();
+    let chat = sse_frames(&[json!({"id":"chat_1","model":"m","choices":[
+        {"index":0,"delta":{"content":"first"},"finish_reason":"stop"},
+        {"index":1,"delta":{"content":"second"},"finish_reason":"stop"}
+    ]})]);
+    let output = transcode_sse(
+        &translator,
+        Protocol::ChatCompletions,
+        Protocol::ChatCompletions,
+        chat,
+        true,
+    )
+    .await;
+    let output = std::str::from_utf8(&output).unwrap();
+    assert!(output.contains("only one choice"));
+}
+
+#[tokio::test]
+async fn chat_stream_requires_a_finish_reason_or_done_even_with_usage() {
+    let frames = sse_frames(&[
+        json!({"id":"x","choices":[{"index":0,"delta":{"content":"hello"}}]}),
+        json!({"id":"x","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}),
+    ]);
+    let translator = Translator::default();
+    for streaming in [false, true] {
+        let request = super::request(
+            "/v1/messages",
+            &json!({
+                "model":"m","messages":[{"role":"user","content":"hello"}],"stream":streaming
+            }),
+        );
+        let upstream = wire_stream(vec![Ok(Bytes::copy_from_slice(frames.as_bytes()))]);
+        let prepared = translator
+            .translate_request(request, Protocol::ChatCompletions)
+            .unwrap();
+        let response = prepared.reply.translate(upstream).await.unwrap();
+        let status = response.status();
+        let bytes = collect_body(response.into_body()).await;
+        if streaming {
+            assert_eq!(status, StatusCode::OK);
+            let events = sse_json(&bytes).await;
+            assert!(events.iter().any(|event| event["type"] == "error"));
+            assert!(!events.iter().any(|event| event["type"] == "message_stop"));
+        } else {
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            let response: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(response["type"], "error");
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_choice_indexes_follow_one_choice_across_frames() {
+    let frames = sse_frames(&[
+        json!({"id":"x","choices":[{"delta":{"role":"assistant"}}]}),
+        json!({"id":"x","choices":[{"index":1.0,"delta":{"content":"H"}}]}),
+        json!({"id":"x","choices":[{"index":"1","delta":{"content":"e"}},{"index":0,"delta":{"content":"other"}}]}),
+        json!({"id":"x","choices":[{"index":null,"delta":{"content":"l"}}]}),
+        json!({"id":"x","choices":[{"index":{},"delta":{"content":"l"}}]}),
+        json!({"id":"x","choices":[{"index":1,"delta":{"content":"o"},"finish_reason":"stop"},
+            {"index":0,"finish_reason":"length"}]}),
+    ]);
+    let bytes = transcode_sse(
+        &Translator::default(),
+        Protocol::ChatCompletions,
+        Protocol::Messages,
+        frames,
+        false,
+    )
+    .await;
+    let response: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(response["content"][0]["text"], "Hello");
+    assert_eq!(response["stop_reason"], "end_turn");
+}
+
+#[tokio::test]
+async fn upstream_response_and_sse_event_limits_are_enforced() {
+    let translator = Translator::builder()
+        .max_response_bytes(64)
+        .max_sse_event_bytes(256)
+        .build();
+    let response = Response::new(Full::new(Bytes::from(vec![b' '; 65])));
+    assert!(
+        translator
+            .decode_response(response, Protocol::Messages)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("64-byte limit")
+    );
+    let output = transcode_sse(
+        &translator,
+        Protocol::ChatCompletions,
+        Protocol::Responses,
+        format!("data: {}\n\n", " ".repeat(256)),
+        true,
+    )
+    .await;
+    assert!(
+        std::str::from_utf8(&output)
+            .unwrap()
+            .contains("256-byte limit")
+    );
+}
+
+#[tokio::test]
+async fn context_overflow_errors_are_normalized() {
+    let translator = Translator::default();
+    for (protocol, status, payload) in [
+        (
+            Protocol::ChatCompletions,
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"This model's maximum context length is 8192 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#,
+        ),
+        (
+            Protocol::Messages,
+            StatusCode::BAD_REQUEST,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#,
+        ),
+        (
+            Protocol::GenerateContent,
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":400,"message":"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}}"#,
+        ),
+        (
+            Protocol::ChatCompletions,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            r#"{"error":{"message":"request too large"}}"#,
+        ),
+    ] {
+        let upstream = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body(payload))
+            .unwrap();
+        let decoded = translator
+            .decode_response(upstream, protocol)
+            .await
+            .unwrap();
+        let ModelResponseBody::Error(error) = decoded.body() else {
+            panic!("{protocol}: expected an error");
+        };
+        assert_eq!(
+            error.kind,
+            ApiErrorKind::ContextLengthExceeded,
+            "{protocol}"
+        );
+    }
+
+    let frames = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long\"}}\n\n";
+    let upstream = Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(body(frames))
+        .unwrap();
+    let decoded = translator
+        .decode_response(upstream, Protocol::Messages)
+        .await
+        .unwrap();
+    let ModelResponseBody::Stream(events) = decoded.into_body() else {
+        panic!("expected a stream");
+    };
+    let events = events.into_events().await.unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        StreamEvent::Error { error } if error.kind == ApiErrorKind::ContextLengthExceeded
+    )));
+}
+
+async fn stream_events(protocol: Protocol, content_type: &str, payload: &str) -> Vec<StreamEvent> {
+    let upstream = Response::builder()
+        .header(header::CONTENT_TYPE, content_type)
+        .body(body(payload.to_owned()))
+        .unwrap();
+    let decoded = Translator::default()
+        .decode_response(upstream, protocol)
+        .await
+        .unwrap();
+    match decoded.into_body() {
+        ModelResponseBody::Stream(events) => events.into_events().await.unwrap(),
+        ModelResponseBody::Complete(response) => response.to_stream_events(),
+        other => panic!("unexpected body {other:?}"),
+    }
+}
+
+fn error_message(events: &[StreamEvent]) -> Option<String> {
+    events.iter().find_map(|event| match event {
+        StreamEvent::Error { error } => Some(error.message.clone()),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn bare_json_errors_in_event_streams_reach_the_client() {
+    let chunk = json!({"id":"c","model":"m","choices":[{"index":0,"delta":{"content":"hi"}}]});
+    let payload = format!(
+        "data: {chunk}\n\n{{\"error\":{{\"message\":\"upstream exploded\",\"type\":\"server_error\"}}}}\n"
+    );
+    let events = stream_events(Protocol::ChatCompletions, "text/event-stream", &payload).await;
+    assert_eq!(error_message(&events).as_deref(), Some("upstream exploded"));
+
+    let payload = r#"[{"error":{"code":503,"message":"model overloaded","status":"UNAVAILABLE"}}]"#;
+    let events = stream_events(Protocol::GenerateContent, "text/event-stream", payload).await;
+    assert_eq!(error_message(&events).as_deref(), Some("model overloaded"));
+
+    // Other bare JSON is ignored, as SSE ignores any non-field line.
+    let payload = format!("{{\"note\":1}}\ndata: {chunk}\n\ndata: [DONE]\n\n");
+    let events = stream_events(Protocol::ChatCompletions, "text/event-stream", &payload).await;
+    assert!(error_message(&events).is_none(), "{events:?}");
+}
+
+#[tokio::test]
+async fn mislabeled_event_streams_are_sniffed() {
+    let chunk = json!({"id":"c","model":"m","choices":[{"index":0,"delta":{"content":"sniffed"},"finish_reason":"stop"}]});
+    let payload = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    for content_type in ["application/json", "text/plain"] {
+        let events = stream_events(Protocol::ChatCompletions, content_type, &payload).await;
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                StreamEvent::BlockDelta { delta: mpx_protocol::BlockDelta::Text(text), .. }
+                    if text == "sniffed"
+            )),
+            "{content_type}: {events:?}"
+        );
+    }
+    // A JSON reply to a streaming request still decodes as a complete response.
+    let events = stream_events(
+        Protocol::ChatCompletions,
+        "application/json",
+        r#"{"id":"c","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+    )
+    .await;
+    assert!(matches!(
+        events.last(),
+        Some(StreamEvent::MessageStop { .. })
+    ));
+}
+
+#[tokio::test]
+async fn large_sse_events_are_accepted() {
+    let text = "y".repeat(2 * 1024 * 1024);
+    let chunk = json!({"id":"c","model":"m","choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}]});
+    let payload = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    let events = stream_events(Protocol::ChatCompletions, "text/event-stream", &payload).await;
+    assert!(error_message(&events).is_none());
+}
+
+#[tokio::test]
+async fn content_events_are_held_until_inspected_and_replayed() {
+    use mpx_protocol::{BlockDelta, ContentBlock, EventStream, StopReason, Usage};
+    let start = StreamEvent::MessageStart {
+        id: "m".to_owned(),
+        model: "m".to_owned(),
+        extra: None,
+    };
+    assert!(!start.is_content());
+    assert!(!StreamEvent::Ping.is_content());
+    assert!(
+        !StreamEvent::Usage {
+            usage: Usage::default()
+        }
+        .is_content()
+    );
+    let empty = StreamEvent::BlockDelta {
+        index: 0,
+        delta: BlockDelta::Text(String::new()),
+    };
+    assert!(!empty.is_content());
+    let text = StreamEvent::BlockDelta {
+        index: 0,
+        delta: BlockDelta::Reasoning("r".to_owned()),
+    };
+    assert!(text.is_content());
+    let block = StreamEvent::BlockStart {
+        index: 0,
+        block: ContentBlock::text(""),
+    };
+    assert!(block.is_content());
+
+    let events = vec![
+        start,
+        StreamEvent::Ping,
+        empty,
+        text,
+        StreamEvent::MessageStop {
+            stop_reason: StopReason::EndTurn,
+        },
+    ];
+    let mut stream = EventStream::from_events(events.clone());
+    let held = stream.inspect_until_content(<[_]>::len).await;
+    assert_eq!(held, 4);
+    assert_eq!(stream.into_events().await.unwrap(), events);
 }

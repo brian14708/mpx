@@ -242,6 +242,13 @@ mod tests {
         Base16, Base32, Error, Matcher, RedactionSession, Replacement, Rules, Slot, SlotGenerator,
     };
 
+    fn email_matcher() -> Matcher {
+        Matcher::regex(
+            r"[A-Za-z0-9_%+-]+(?:\.[A-Za-z0-9_%+-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,63}",
+        )
+        .unwrap()
+    }
+
     #[test]
     fn templates_bind_word_lists() {
         let original = "person@corp.example";
@@ -250,10 +257,7 @@ mod tests {
         let domains = Slot::wordlist(["example.com", "example.net"]).unwrap();
         let mask =
             Replacement::template("{}-{}@{}", &[first_names.clone(), last_names, domains]).unwrap();
-        let rules = Rules::new([(
-            Matcher::regex(r"[A-Za-z0-9_%+-]+(?:\.[A-Za-z0-9_%+-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,63}").unwrap(),
-            mask,
-        )]);
+        let rules = Rules::new([(email_matcher(), mask)]);
         let mut exchange = RedactionSession::new();
         let alias = exchange.mask(original, &rules).unwrap();
         let (name, domain) = alias.split_once('@').unwrap();
@@ -272,10 +276,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let rules = Rules::new([(
-            Matcher::regex(r"[A-Za-z0-9_%+-]+(?:\.[A-Za-z0-9_%+-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,63}").unwrap(),
-            mask,
-        )]);
+        let rules = Rules::new([(email_matcher(), mask)]);
         let mut exchange = RedactionSession::new();
         let alias = exchange.mask(original, &rules).unwrap();
         assert!(alias.ends_with("-support@mail.example.invalid"));

@@ -8,6 +8,106 @@ pub(crate) fn synthesized_tool_call_id(index: impl std::fmt::Display) -> String 
     format!("call_{index}")
 }
 
+/// Returns a process-unique, unpredictable tool-call identifier.
+///
+/// Use this for calls synthesized in a *response*: the client replays them in
+/// later requests beside identifiers from earlier turns, so position-derived
+/// identifiers would collide across turns.
+pub(crate) fn unique_tool_call_id() -> String {
+    use std::{
+        hash::{BuildHasher, Hasher},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let state = std::collections::hash_map::RandomState::new();
+    let mut high = state.build_hasher();
+    high.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    high.write_u128(nanos);
+    let high = high.finish();
+    let mut low = state.build_hasher();
+    low.write_u64(high);
+    let low = low.finish() >> 32;
+    format!("call_{high:016x}{low:08x}")
+}
+
+/// Normalizes a provider effort label to a canonical lowercase level.
+///
+/// Canonical levels are `none`, `minimal`, `low`, `medium`, `high`,
+/// `xhigh`, and `max`. Codex's `ultra` maps to `max`. Unknown labels return
+/// `None` so encoders can drop them instead of forwarding an invalid value.
+pub(crate) fn normalize_effort(effort: &str) -> Option<&'static str> {
+    let effort = effort.trim().to_ascii_lowercase();
+    Some(match effort.as_str() {
+        "none" | "off" | "disabled" => "none",
+        "minimal" => "minimal",
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" | "extra_high" => "xhigh",
+        "max" | "ultra" => "max",
+        _ => return None,
+    })
+}
+
+/// Maps an effort level to an Anthropic-style thinking budget.
+///
+/// Returns `None` for `none`, which disables thinking, and for unknown labels.
+pub(crate) fn budget_of_effort(effort: &str) -> Option<u32> {
+    Some(match normalize_effort(effort)? {
+        "none" => return None,
+        "minimal" | "low" => 4096,
+        "high" => 24_000,
+        "xhigh" | "max" => 32_000,
+        _ => 10_000,
+    })
+}
+
+/// Maps a thinking budget to the nearest effort level.
+pub(crate) const fn effort_of_budget(budget: u32) -> &'static str {
+    match budget {
+        0 => "none",
+        1..=4096 => "low",
+        4097..=12_000 => "medium",
+        12_001..=24_000 => "high",
+        _ => "xhigh",
+    }
+}
+
+/// Returns the requested effort, normalized, or one derived from a budget.
+pub(crate) fn requested_effort(reasoning: &ReasoningParams) -> Option<&'static str> {
+    reasoning
+        .effort
+        .as_deref()
+        .and_then(normalize_effort)
+        .or_else(|| reasoning.budget_tokens.map(effort_of_budget))
+}
+
+/// Whether a [`ReasoningParams::summary`] value asks to see the reasoning.
+///
+/// `none` and Anthropic's `omitted` hide it; Responses' `auto`, `concise`,
+/// and `detailed` and Anthropic's `summarized` show it. Unknown values
+/// return `None`.
+pub(crate) fn summary_visible(summary: &str) -> Option<bool> {
+    match summary.trim().to_ascii_lowercase().as_str() {
+        "none" | "omitted" | "off" | "hidden" => Some(false),
+        "auto" | "concise" | "detailed" | "summarized" => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether a request asks for reasoning without hiding it, so a translated
+/// request should ask the target to show it.
+pub(crate) fn wants_visible_reasoning(reasoning: &ReasoningParams) -> bool {
+    requested_effort(reasoning) != Some("none")
+        && reasoning
+            .summary
+            .as_deref()
+            .is_none_or(|summary| summary_visible(summary) != Some(false))
+}
+
 /// A client- or provider-hosted tool declaration.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,10 +211,6 @@ pub struct SamplingParams {
     pub frequency_penalty: Option<f64>,
     /// Unmodeled sampling controls.
     pub extra: Option<Extra>,
-    // Retain the wire spelling for Chat-compatible routes that use the legacy field.
-    #[builder(skip)]
-    #[serde(skip)]
-    pub(crate) chat_legacy_max_tokens: bool,
 }
 
 /// Reasoning controls shared by the model APIs.
@@ -126,7 +222,12 @@ pub struct ReasoningParams {
     pub effort: Option<String>,
     /// Legacy fixed reasoning-token budget.
     pub budget_tokens: Option<u32>,
-    /// Requested summary mode.
+    /// Requested reasoning visibility, the portable display intent.
+    ///
+    /// Responses `reasoning.summary` (`auto`, `concise`, `detailed`),
+    /// Anthropic `thinking.display` (`summarized`, `omitted`), and Gemini
+    /// `includeThoughts` (`auto` or `none`) all decode here. `none` and
+    /// `omitted` hide reasoning; other values show it.
     #[builder(into)]
     pub summary: Option<String>,
     /// Unmodeled reasoning controls.

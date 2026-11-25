@@ -1,6 +1,24 @@
 //! Small helpers for editing open-ended JSON wire objects.
 
+use bytes::Bytes;
 use serde_json::{Map, Value};
+
+use crate::{Error, Protocol, Result};
+
+/// Deserializes a wire value, attributing failures to `protocol`.
+pub(crate) fn from_slice<'de, T: serde::Deserialize<'de>>(
+    protocol: Protocol,
+    bytes: &'de [u8],
+) -> Result<T> {
+    serde_json::from_slice(bytes).map_err(|error| Error::json(protocol, error))
+}
+
+/// Serializes a wire value, attributing failures to `protocol`.
+pub(crate) fn to_bytes(protocol: Protocol, value: &impl serde::Serialize) -> Result<Bytes> {
+    serde_json::to_vec(value)
+        .map(Bytes::from)
+        .map_err(|error| Error::json(protocol, error))
+}
 
 /// Removes `key`, stringifying non-string values.
 pub(crate) fn take_string(map: &mut Map<String, Value>, key: &str) -> Option<String> {
@@ -8,6 +26,24 @@ pub(crate) fn take_string(map: &mut Map<String, Value>, key: &str) -> Option<Str
         Value::String(value) => value,
         other => other.to_string(),
     })
+}
+
+/// Removes `key`, keeping it only if it holds a string.
+pub(crate) fn take_str(map: &mut Map<String, Value>, key: &str) -> Option<String> {
+    match map.remove(key) {
+        Some(Value::String(value)) => Some(value),
+        _ => None,
+    }
+}
+
+/// Removes `key`, returning its unsigned integer value or zero.
+pub(crate) fn take_u64(map: &mut Map<String, Value>, key: &str) -> u64 {
+    take_opt_u64(map, key).unwrap_or_default()
+}
+
+/// Removes `key`, returning its unsigned integer value if it has one.
+pub(crate) fn take_opt_u64(map: &mut Map<String, Value>, key: &str) -> Option<u64> {
+    map.remove(key).and_then(|value| value.as_u64())
 }
 
 pub(crate) fn take_bool(map: &mut Map<String, Value>, key: &str) -> Option<bool> {

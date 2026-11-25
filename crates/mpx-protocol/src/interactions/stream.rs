@@ -4,12 +4,12 @@ use http::StatusCode;
 use serde_json::{Value, json};
 
 use crate::{
-    BlockDelta, CodecContext, ContentBlock, DiagnosticKind, Extra, ReasoningSeal, Result, SseEvent,
-    StreamDecoder, StreamEncoder, StreamEvent, Usage,
+    AdapterContext, BlockDelta, ContentBlock, DiagnosticKind, Extra, ReasoningSeal, Result,
+    SseEvent, StreamDecoder, StreamEncoder, StreamEvent, Usage,
 };
 
 use super::{
-    PROTOCOL,
+    CONTINUATION_TOKEN_FIELD, PROTOCOL,
     content::{decode_content, decode_step, encode_content, encode_step, is_step},
     invalid,
     response::{api_error, decode_usage, encode_usage, status_from_stop, stop_from_status},
@@ -116,11 +116,25 @@ impl Decoder {
         if !self.started {
             events.push(message_start(interaction));
             self.started = true;
-        } else if let StreamEvent::MessageStart {
-            extra: Some(extra), ..
-        } = message_start(interaction)
+        } else if let StreamEvent::MessageStart { id, extra, .. } = message_start(interaction) {
+            if !id.is_empty() {
+                events.push(StreamEvent::ResponseId { id });
+            }
+            if let Some(extra) = extra {
+                events.push(StreamEvent::ResponseMetadata { extra });
+            }
+        }
+        if self.next_block == 0
+            && let Some(steps) = interaction["steps"].as_array()
         {
-            events.push(StreamEvent::ResponseMetadata { extra });
+            for step in steps.iter().filter(|step| step["type"] != "user_input") {
+                for block in decode_step(step.clone())? {
+                    let index = self.next_block;
+                    self.next_block += 1;
+                    events.push(StreamEvent::BlockStart { index, block });
+                    events.push(StreamEvent::BlockStop { index });
+                }
+            }
         }
         events.extend(
             core::mem::take(&mut self.steps)
@@ -141,30 +155,63 @@ impl Decoder {
 }
 
 impl StreamDecoder for Decoder {
-    fn decode(&mut self, frame: SseEvent, cx: &CodecContext) -> Result<Vec<StreamEvent>> {
+    fn decode(&mut self, frame: SseEvent, cx: &AdapterContext) -> Result<Vec<StreamEvent>> {
         if self.finished {
             return Ok(Vec::new());
         }
         if frame.data.is_empty() || crate::sse::event_name(&frame) == Some("ping") {
             return Ok(vec![StreamEvent::Ping]);
         }
-        if frame.data.trim() == "[DONE]" {
+        if crate::sse::is_done(&frame) {
             return self.finish(cx);
         }
-        let mut value: Value = serde_json::from_str(&frame.data)
-            .map_err(|error| crate::Error::json(PROTOCOL, error))?;
+        let mut value: Value = crate::json::from_slice(PROTOCOL, frame.data.as_bytes())?;
         match value["event_type"]
             .as_str()
             .or_else(|| crate::sse::event_name(&frame))
         {
-            Some("interaction.created") => {
+            // `interaction.start`, `interaction.complete`, and `content.*`
+            // are the pre-release names of the same events.
+            Some("interaction.created" | "interaction.start") => {
                 self.started = true;
                 Ok(vec![message_start(&value["interaction"])])
             }
-            Some("interaction.completed") => self.completed(&value["interaction"]),
+            Some("interaction.completed" | "interaction.complete") => {
+                self.completed(&value["interaction"])
+            }
+            Some("interaction.status_update")
+                if matches!(
+                    value["status"].as_str(),
+                    Some("requires_continuation" | "incomplete")
+                ) && value[CONTINUATION_TOKEN_FIELD]
+                    .as_str()
+                    .is_some_and(|token| !token.is_empty()) =>
+            {
+                self.completed(&json!({
+                    "id": value["interaction_id"].take(),
+                    "status": value["status"].take(),
+                    CONTINUATION_TOKEN_FIELD: value[CONTINUATION_TOKEN_FIELD].take(),
+                    "usage": value["usage"].take()
+                }))
+            }
             Some("step.start") => self.start_step(step_index(&value)?, value["step"].take()),
-            Some("step.delta") => self.delta(step_index(&value)?, value["delta"].take()),
-            Some("step.stop") => {
+            Some("content.start") => {
+                let content = value["content"].take();
+                let kind = content["type"].as_str().unwrap_or_default();
+                let step =
+                    if kind == "thought" || kind.ends_with("_call") || kind.ends_with("_result") {
+                        content
+                    } else if kind == "text" && content["text"].as_str().is_none_or(str::is_empty) {
+                        json!({"type": "model_output"})
+                    } else {
+                        json!({"type": "model_output", "content": [content]})
+                    };
+                self.start_step(step_index(&value)?, step)
+            }
+            Some("step.delta" | "content.delta") => {
+                self.delta(step_index(&value)?, value["delta"].take())
+            }
+            Some("step.stop" | "content.stop") => {
                 let index = step_index(&value)?;
                 let mut events = Vec::new();
                 if let Some(block) = self.steps.remove(&index).and_then(|step| step.block) {
@@ -188,11 +235,13 @@ impl StreamDecoder for Decoder {
         }
     }
 
-    fn finish(&mut self, _cx: &CodecContext) -> Result<Vec<StreamEvent>> {
+    fn finish(&mut self, _cx: &AdapterContext) -> Result<Vec<StreamEvent>> {
         if self.finished {
             return Ok(Vec::new());
         }
-        Err(invalid("stream ended before interaction.completed"))
+        Err(crate::Error::Interrupted {
+            message: "Interactions stream ended before interaction.completed".to_owned(),
+        })
     }
 }
 
@@ -251,7 +300,7 @@ impl Encoder {
         }
     }
 
-    fn interaction(&self, status: &str, cx: &CodecContext) -> Result<Value> {
+    fn interaction(&self, status: &str, cx: &AdapterContext) -> Result<Value> {
         let mut fields = super::content::fields(self.metadata.as_ref(), cx, "interaction")?;
         fields.insert("id".to_owned(), json!(self.id));
         fields.insert("status".to_owned(), json!(status));
@@ -261,7 +310,7 @@ impl Encoder {
         Ok(Value::Object(fields))
     }
 
-    fn start(&mut self, cx: &CodecContext) -> Result<Vec<SseEvent>> {
+    fn start(&mut self, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
         if self.started {
             return Ok(Vec::new());
         }
@@ -276,7 +325,7 @@ impl Encoder {
         &mut self,
         index: u32,
         block: &ContentBlock,
-        cx: &CodecContext,
+        cx: &AdapterContext,
     ) -> Result<Vec<SseEvent>> {
         let mut frames = self.start(cx)?;
         let (step, delta) = if is_step(block) {
@@ -285,7 +334,7 @@ impl Encoder {
             };
             let delta = if let ContentBlock::ToolCall { arguments, .. } = block {
                 step["arguments"] = json!({});
-                (!matches!(arguments.as_str(), "" | "{}"))
+                (!arguments.is_trivial())
                     .then(|| json!({"type": "arguments_delta", "arguments": arguments.as_str()}))
             } else {
                 None
@@ -313,12 +362,14 @@ impl Encoder {
 }
 
 impl StreamEncoder for Encoder {
-    fn encode(&mut self, event: StreamEvent, cx: &CodecContext) -> Result<Vec<SseEvent>> {
+    fn encode(&mut self, event: StreamEvent, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
         if self.finished {
             return Ok(Vec::new());
         }
         match event {
-            StreamEvent::MessageStart { id, model, extra } => {
+            StreamEvent::MessageStart {
+                id, model, extra, ..
+            } => {
                 if !id.is_empty() {
                     self.id = id;
                 }
@@ -336,6 +387,15 @@ impl StreamEncoder for Encoder {
                     return Ok(Vec::new());
                 };
                 let value = match delta {
+                    BlockDelta::ScoredText { text, .. } => {
+                        cx.diagnose(
+                            DiagnosticKind::Dropped,
+                            PROTOCOL,
+                            "stream.logprobs",
+                            "Interactions cannot represent token scores",
+                        )?;
+                        json!({"type": "text", "text": text})
+                    }
                     BlockDelta::Text(text) | BlockDelta::Refusal(text) => {
                         json!({"type": "text", "text": text})
                     }
@@ -345,7 +405,9 @@ impl StreamEncoder for Encoder {
                     BlockDelta::ToolArguments(arguments) => {
                         json!({"type": "arguments_delta", "arguments": arguments})
                     }
-                    BlockDelta::Seal(seal) if seal.protocol == PROTOCOL => {
+                    BlockDelta::Seal(seal)
+                        if matches!(seal.protocol, PROTOCOL | crate::Protocol::GenerateContent) =>
+                    {
                         json!({"type": "thought_signature", "signature": seal.value})
                     }
                     BlockDelta::Native {
@@ -371,17 +433,31 @@ impl StreamEncoder for Encoder {
                 .map(|wire_index| frame("step.stop", json!({"index": wire_index})))
                 .into_iter()
                 .collect()),
+            StreamEvent::UsageUpdate { usage } => {
+                self.usage
+                    .get_or_insert_with(Usage::default)
+                    .apply_update(&usage);
+                Ok(Vec::new())
+            }
             StreamEvent::Usage { usage } => {
                 self.usage
                     .get_or_insert_with(Usage::default)
                     .merge_nonzero(&usage);
                 Ok(Vec::new())
             }
-            StreamEvent::ResponseMetadata { extra } => {
+            StreamEvent::ResponseId { id } => {
+                self.id = id;
+                Ok(Vec::new())
+            }
+            StreamEvent::ServiceTier { .. } => Ok(Vec::new()),
+            StreamEvent::ResponseMetadata { mut extra } => {
+                if let Some(id) = extra.take_legacy_response_id() {
+                    self.id = id;
+                }
                 if let Some(current) = self.metadata.as_mut()
                     && current.protocol == extra.protocol
                 {
-                    current.fields.extend(extra.fields);
+                    current.extend(extra);
                 } else {
                     self.metadata = Some(extra);
                 }
@@ -400,7 +476,7 @@ impl StreamEncoder for Encoder {
                     "interaction.completed",
                     json!({"interaction": interaction}),
                 ));
-                frames.push(crate::sse::named("done", "[DONE]"));
+                frames.push(crate::sse::named("done", crate::sse::DONE));
                 self.finished = true;
                 Ok(frames)
             }

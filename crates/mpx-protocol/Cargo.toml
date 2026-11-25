@@ -13,19 +13,27 @@ async-stream.workspace = true
 base64.workspace = true
 bon.workspace = true
 bytes.workspace = true
-eventsource-stream.workspace = true
+futures-channel.workspace = true
 futures-util = { workspace = true, features = ["std"] }
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
+memchr.workspace = true
 percent-encoding = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }
 sync_wrapper.workspace = true
 thiserror = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true, features = ["async_tokio"] }
+# Test helpers read encoded streams with an independent SSE parser.
+eventsource-stream.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
+
+[[bench]]
+name = "translate"
+harness = false
 
 [lints]
 workspace = true

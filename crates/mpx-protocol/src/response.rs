@@ -1,5 +1,6 @@
 use bon::Builder;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::{ApiError, ContentBlock, Extra, Message, Role, StreamEvent, Usage};
 
@@ -29,11 +30,37 @@ pub enum StopReason {
     Other(String),
 }
 
+/// Whether `content` is an uncounted reply with nothing but reasoning.
+pub(crate) fn is_empty_reply(content: &[ContentBlock], usage: &Usage, stop: &StopReason) -> bool {
+    let said_something = content.iter().any(|block| match block {
+        ContentBlock::Text { text, .. } | ContentBlock::Refusal { text, .. } => !text.is_empty(),
+        ContentBlock::Reasoning { .. } => false,
+        _ => true,
+    });
+    matches!(
+        stop,
+        StopReason::EndTurn | StopReason::StopSequence | StopReason::ToolUse
+    ) && !said_something
+        && usage.visible_output_tokens() == 0
+}
+
+/// Whether `content` contains at least one client tool call.
+pub(crate) fn has_tool_calls(content: &[ContentBlock]) -> bool {
+    content
+        .iter()
+        .any(|block| block.tool_executor() == Some(crate::ToolExecutor::Client))
+}
+
+/// Reconciles a stop reason with whether the turn produced client tool calls.
+///
+/// A completed turn with calls stops for tool use, and a tool-use stop with
+/// no calls is a completed turn: clients wait for results that never come
+/// otherwise.
 pub(crate) fn normalize_tool_stop_reason(reason: StopReason, has_tool_calls: bool) -> StopReason {
-    if has_tool_calls && reason == StopReason::EndTurn {
-        StopReason::ToolUse
-    } else {
-        reason
+    match reason {
+        StopReason::EndTurn if has_tool_calls => StopReason::ToolUse,
+        StopReason::ToolUse if !has_tool_calls => StopReason::EndTurn,
+        reason => reason,
     }
 }
 
@@ -54,19 +81,27 @@ pub struct SafetyRating {
     pub extra: Option<Extra>,
 }
 
-/// A complete, normalized model response.
+/// A complete model response.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
-pub struct Response {
+pub struct ModelResponse {
     /// Provider response identifier.
     #[builder(into)]
     pub id: String,
     /// Model that generated the response.
     #[builder(into)]
     pub model: String,
+    /// Processing tier actually used by the provider, when reported.
+    #[builder(into)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     /// Ordered model output blocks.
     #[builder(default)]
     pub content: Vec<ContentBlock>,
+    /// Token scores keyed by the position of the scored content block.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub logprobs: BTreeMap<usize, Vec<crate::TokenLogprob>>,
     /// Terminal generation reason.
     #[builder(default)]
     pub stop_reason: StopReason,
@@ -80,75 +115,111 @@ pub struct Response {
     pub extra: Option<Extra>,
 }
 
-impl Response {
+impl ModelResponse {
+    /// Returns whether the model finished its turn without saying anything.
+    ///
+    /// True when the turn ended normally (`EndTurn`, `StopSequence`, or
+    /// `ToolUse`) with no visible text, refusal, tool call, or other output
+    /// block — reasoning alone does not count — and no counted visible output
+    /// tokens. A provider that counted output tokens it never sent still
+    /// replied, so this reports only empty replies that are also uncounted:
+    /// a Gemini `STOP` with no parts or only thoughts, or a relay's
+    /// usage-only reply. Retry middleware can ask again for such a reply.
+    #[must_use]
+    pub fn is_empty_reply(&self) -> bool {
+        is_empty_reply(&self.content, &self.usage, &self.stop_reason)
+    }
+
     /// Visits every content block, including nested tool-result content.
     pub fn visit_blocks_mut(&mut self, visitor: &mut impl FnMut(&mut ContentBlock)) {
         crate::request::visit_slice(&mut self.content, visitor);
     }
 
     /// Converts the response to an assistant message without losing blocks.
+    ///
+    /// The message keeps only the [`Extra::MESSAGE`] sub-object of the
+    /// response's extension fields; the rest describe the response itself.
     #[must_use]
     pub fn to_message(&self) -> Message {
-        // Interaction resource fields such as timestamps describe the response,
-        // while replaying its steps only needs the content blocks.
-        let extra = self
-            .extra
-            .as_ref()
-            .filter(|extra| extra.protocol != crate::Protocol::Interactions);
+        let extra = self.extra.as_ref().and_then(|extra| {
+            let fields = extra.sub_object(Extra::MESSAGE)?.clone();
+            Extra::from_unknown(extra.protocol, fields)
+        });
         Message {
             role: Role::Assistant,
             content: self.content.clone(),
-            extra: extra.cloned(),
+            extra,
         }
     }
 
-    /// Expands a complete response into the canonical event lifecycle.
+    /// Expands a complete response into model stream events.
     ///
     /// Block indices are local to this response. Encoders renumber them for
     /// the client and emit usage and stop only after every block is closed.
     #[must_use]
     pub fn to_stream_events(&self) -> Vec<StreamEvent> {
-        let mut events = Vec::with_capacity(self.content.len() * 3 + 4);
-        events.push(StreamEvent::MessageStart {
-            id: self.id.clone(),
-            model: self.model.clone(),
-            extra: self.extra.clone(),
-        });
-        for (position, block) in self.content.iter().enumerate() {
+        self.clone().into_stream_events()
+    }
+
+    /// Like [`Self::to_stream_events`], but moves block text into the deltas.
+    #[must_use]
+    pub fn into_stream_events(self) -> Vec<StreamEvent> {
+        let Self {
+            id,
+            model,
+            service_tier,
+            content,
+            mut logprobs,
+            stop_reason,
+            usage,
+            safety,
+            extra,
+        } = self;
+        let mut events = Vec::with_capacity(content.len() * 3 + 4);
+        events.push(StreamEvent::MessageStart { id, model, extra });
+        if service_tier.is_some() {
+            events.push(StreamEvent::ServiceTier { service_tier });
+        }
+        for (position, block) in content.into_iter().enumerate() {
             let index = u32::try_from(position).unwrap_or(u32::MAX);
-            let (start, delta) = stream_block(block);
+            let (start, delta) = into_stream_block(block);
             events.push(StreamEvent::BlockStart {
                 index,
                 block: start,
             });
-            if let Some(delta) = delta {
+            if let Some(mut delta) = delta {
+                if let Some(scores) = logprobs
+                    .remove(&position)
+                    .filter(|scores| !scores.is_empty())
+                {
+                    delta = delta.with_scores(scores);
+                }
                 events.push(StreamEvent::BlockDelta { index, delta });
             }
             events.push(StreamEvent::BlockStop { index });
         }
-        events.push(StreamEvent::Usage {
-            usage: self.usage.clone(),
-        });
-        if !self.safety.is_empty() {
-            events.push(StreamEvent::Safety {
-                ratings: self.safety.clone(),
-            });
+        events.push(StreamEvent::Usage { usage });
+        if !safety.is_empty() {
+            events.push(StreamEvent::Safety { ratings: safety });
         }
-        events.push(StreamEvent::MessageStop {
-            stop_reason: self.stop_reason.clone(),
-        });
+        events.push(StreamEvent::MessageStop { stop_reason });
         events
     }
 }
 
-fn stream_block(block: &ContentBlock) -> (ContentBlock, Option<crate::BlockDelta>) {
+pub(crate) fn stream_block(block: &ContentBlock) -> (ContentBlock, Option<crate::BlockDelta>) {
+    into_stream_block(block.clone())
+}
+
+/// Splits a complete block into an empty start block and the delta that fills it.
+pub(crate) fn into_stream_block(block: ContentBlock) -> (ContentBlock, Option<crate::BlockDelta>) {
     match block {
         ContentBlock::Text { text, extra } => (
             ContentBlock::Text {
                 text: String::new(),
-                extra: extra.clone(),
+                extra,
             },
-            Some(crate::BlockDelta::Text(text.clone())),
+            Some(crate::BlockDelta::Text(text)),
         ),
         ContentBlock::Reasoning {
             text,
@@ -159,14 +230,15 @@ fn stream_block(block: &ContentBlock) -> (ContentBlock, Option<crate::BlockDelta
         } => (
             ContentBlock::Reasoning {
                 text: String::new(),
-                summary: summary.clone(),
-                seal: seal.clone(),
-                redacted: *redacted,
-                extra: extra.clone(),
+                summary,
+                seal,
+                redacted,
+                extra,
             },
-            (!text.is_empty()).then(|| crate::BlockDelta::Reasoning(text.clone())),
+            (!text.is_empty()).then_some(crate::BlockDelta::Reasoning(text)),
         ),
         ContentBlock::ToolCall {
+            executor,
             id,
             name,
             arguments,
@@ -174,37 +246,61 @@ fn stream_block(block: &ContentBlock) -> (ContentBlock, Option<crate::BlockDelta
             extra,
         } => (
             ContentBlock::ToolCall {
-                id: id.clone(),
-                name: name.clone(),
-                arguments: crate::ToolArguments::default(),
-                seal: seal.clone(),
-                extra: extra.clone(),
+                executor,
+                id,
+                name,
+                arguments: if arguments.is_text() {
+                    crate::ToolArguments::text("")
+                } else {
+                    crate::ToolArguments::default()
+                },
+                seal,
+                extra,
             },
-            Some(crate::BlockDelta::ToolArguments(
-                arguments.as_str().to_owned(),
-            )),
+            Some(crate::BlockDelta::ToolArguments(arguments.into_string())),
         ),
         ContentBlock::Refusal { text, extra } => (
             ContentBlock::Refusal {
                 text: String::new(),
-                extra: extra.clone(),
+                extra,
             },
-            Some(crate::BlockDelta::Refusal(text.clone())),
+            Some(crate::BlockDelta::Refusal(text)),
         ),
-        other => (other.clone(), None),
+        other => (other, None),
     }
 }
 
 /// The body of a decoded upstream response.
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum ResponseBody {
+pub enum ModelResponseBody {
     /// A complete JSON response.
-    Complete(Response),
+    Complete(ModelResponse),
     /// A normalized streaming response.
     Stream(crate::EventStream),
     /// A native response from an HTTP passthrough route.
     Passthrough(crate::Body),
+    /// Count of input tokens for the effective prompt.
+    TokenCount(TokenCount),
     /// A non-success API response, preserved as data for retry middleware.
     Error(ApiError),
+}
+
+/// An upstream token count or a local approximation of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenCount {
+    /// Count reported by a native upstream counting endpoint.
+    Exact(u64),
+    /// Count produced by the translator's local estimator.
+    Estimated(u64),
+}
+
+impl TokenCount {
+    /// Returns the numeric count used in provider HTTP responses.
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        match self {
+            Self::Exact(count) | Self::Estimated(count) => count,
+        }
+    }
 }

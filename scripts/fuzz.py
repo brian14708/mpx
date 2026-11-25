@@ -7,6 +7,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,30 +32,47 @@ def main():
         "--jobs", type=int, default=os.cpu_count() or 1,
         help="targets run concurrently",
     )
+    parser.add_argument(
+        "--seeds-only", action="store_true",
+        help="use a temporary corpus initialized from the repository seeds",
+    )
     args = parser.parse_args()
     if args.seconds < 0:
         parser.error("--seconds must be nonnegative")
     if args.jobs < 1:
         parser.error("--jobs must be positive")
 
+    selected = args.targets or targets
+    if args.seeds_only:
+        with TemporaryDirectory(prefix="mpx-fuzz-seeds-") as corpus:
+            return run_targets(selected, args.seconds, args.jobs, Path(corpus))
+    return run_targets(selected, args.seconds, args.jobs, ROOT / "fuzz" / "corpus")
+
+
+def run_targets(targets, seconds, jobs, corpus):
     subprocess.run(
-        ["cargo", "run", "--quiet", "--manifest-path", "fuzz/Cargo.toml", "--example", "seed"],
+        ["cargo", "run", "--quiet", "--locked", "--manifest-path", "fuzz/Cargo.toml",
+         "--example", "seed", "--", str(corpus)],
         cwd=ROOT, check=True,
     )
-    subprocess.run(["cargo", "fuzz", "build", *SANITIZER], cwd=ROOT, check=True)
-    limit = f"-max_total_time={args.seconds}" if args.seconds > 0 else "-runs=0"
+    build = ["cargo", "fuzz", "build", *SANITIZER]
+    if len(targets) == 1:
+        build.append(targets[0])
+    subprocess.run(build, cwd=ROOT, check=True)
+    limit = f"-max_total_time={seconds}" if seconds > 0 else "-runs=0"
 
     def run(target):
-        command = ["cargo", "fuzz", "run", *SANITIZER, target, "--", "-timeout=10", limit]
+        command = ["cargo", "fuzz", "run", *SANITIZER, target, str(corpus / target),
+                   "--", "-timeout=10", limit]
         return subprocess.run(
             command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
 
     failed = []
-    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        jobs = {pool.submit(run, target): target for target in args.targets or targets}
-        for job in as_completed(jobs):
-            target = jobs[job]
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        pending = {pool.submit(run, target): target for target in targets}
+        for job in as_completed(pending):
+            target = pending[job]
             result = job.result()
             if result.returncode:
                 print(result.stdout, flush=True)

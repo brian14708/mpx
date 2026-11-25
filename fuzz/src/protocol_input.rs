@@ -3,6 +3,8 @@
 //! Every input starts with a header of selector bytes. The first byte picks a
 //! [`CaseKind`], and the payload after the header is used according to that kind.
 
+use std::fmt::Write as _;
+
 use arbitrary::{Arbitrary, Unstructured};
 use bytes::Bytes;
 use mpx_protocol::Protocol;
@@ -49,27 +51,27 @@ pub struct Fixture {
 }
 
 macro_rules! fixture {
-    ($protocol:ident, $name:literal) => {
+    ($protocol:ident, $name:literal, $module:literal) => {
         Fixture {
             protocol: Protocol::$protocol,
             name: $name,
             request: include_bytes!(concat!(
-                "../../crates/mpx-protocol/tests/contracts/fixtures/",
-                $name,
-                "-request.json"
+                "../../crates/mpx-protocol/src/",
+                $module,
+                "/fixtures/request.json"
             )),
             response: include_bytes!(concat!(
-                "../../crates/mpx-protocol/tests/contracts/fixtures/",
-                $name,
-                "-response.json"
+                "../../crates/mpx-protocol/src/",
+                $module,
+                "/fixtures/response.json"
             )),
             // The `.sse` files end with a single newline; the contract tests append
             // the blank line that dispatches the final event, so do the same here.
             stream: concat!(
                 include_str!(concat!(
-                    "../../crates/mpx-protocol/tests/contracts/fixtures/",
-                    $name,
-                    ".sse"
+                    "../../crates/mpx-protocol/src/",
+                    $module,
+                    "/fixtures/stream.sse"
                 )),
                 "\n"
             )
@@ -80,11 +82,11 @@ macro_rules! fixture {
 
 /// Contract fixtures, in [`PROTOCOLS`] order.
 pub const FIXTURES: [Fixture; PROTOCOLS.len()] = [
-    fixture!(ChatCompletions, "chat"),
-    fixture!(Responses, "responses"),
-    fixture!(Messages, "messages"),
-    fixture!(GenerateContent, "gemini"),
-    fixture!(Interactions, "interactions"),
+    fixture!(ChatCompletions, "chat", "openai_chat"),
+    fixture!(Responses, "responses", "openai_responses"),
+    fixture!(Messages, "messages", "anthropic_messages"),
+    fixture!(GenerateContent, "gemini", "gemini"),
+    fixture!(Interactions, "interactions", "interactions"),
 ];
 
 /// Picks the fixture for the protocol that [`crate::protocol`] picks.
@@ -114,6 +116,13 @@ pub const STREAM_PREFIXES: [&[u8]; 4] = [
     concat!(bom!(), bom!()).as_bytes(),
     concat!(buffered_marker!(), bom!()).as_bytes(),
 ];
+
+/// A Responses stream with two content parts and an interleaved function call.
+pub const RESPONSES_INTERLEAVED: &str =
+    include_str!("../../crates/mpx-protocol/tests/contracts/fixtures/responses_interleaved.sse");
+
+/// Selects the structured Responses generator in Generated stream mode.
+pub const GENERATE_RESPONSES_ITEMS: u8 = 0x80;
 
 /// Splits a zero-padded `N`-byte header from the payload.
 fn header<const N: usize>(data: &[u8]) -> ([u8; N], &[u8]) {
@@ -150,7 +159,7 @@ fn json_body(kind: CaseKind, fixture: &'static [u8], payload: &[u8], protocol: P
     }
 }
 
-/// Layout: kind, client selector, codec flags, request flags, payload.
+/// Layout: kind, client selector, translator flags, request flags, payload.
 #[derive(Debug)]
 pub struct RequestInput {
     pub kind: CaseKind,
@@ -177,7 +186,7 @@ impl RequestInput {
     }
 }
 
-/// Layout: kind, upstream selector, client selector, codec flags, payload.
+/// Layout: kind, upstream selector, client selector, translator flags, payload.
 #[derive(Debug)]
 pub struct ResponseInput {
     pub kind: CaseKind,
@@ -204,7 +213,7 @@ impl ResponseInput {
     }
 }
 
-/// Layout: kind, upstream selector, client selector, codec flags, cut-byte count,
+/// Layout: kind, upstream selector, client selector, translator flags, cut-byte count,
 /// cut bytes (little-endian `u16` pairs), payload.
 #[derive(Debug)]
 pub struct StreamInput {
@@ -214,6 +223,77 @@ pub struct StreamInput {
     pub flags: u8,
     pub cuts: Vec<u16>,
     pub body: Bytes,
+    pub responses_items: Option<ResponsesItems>,
+}
+
+/// Expected content and arguments for a generated Responses lifecycle.
+#[derive(Debug)]
+pub struct ResponsesItems {
+    pub text: [String; 2],
+    pub arguments: String,
+}
+
+impl ResponsesItems {
+    fn generate(variant: u8, payload: &[u8]) -> (Self, Bytes) {
+        let payload = String::from_utf8_lossy(payload);
+        let text = [format!("first {payload}"), format!("second {payload}")];
+        let arguments = json!({"query": payload}).to_string();
+        let split = text[1].floor_char_boundary(text[1].len() / 2);
+        let mut frames: Vec<Value> = RESPONSES_INTERLEAVED
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).expect("Responses fixture is JSON"))
+            .collect();
+        for frame in &mut frames {
+            let part = frame["content_index"].as_u64().unwrap_or(0) as usize;
+            match frame["type"].as_str().unwrap_or_default() {
+                "response.output_text.delta" => {
+                    let delta = if part == 0 {
+                        &text[0]
+                    } else {
+                        &text[1][..split]
+                    };
+                    frame["delta"] = json!(delta);
+                }
+                "response.content_part.done" => frame["part"]["text"] = json!(text[part]),
+                "response.function_call_arguments.delta" => frame["delta"] = json!(arguments),
+                "response.output_item.done" => frame["item"]["arguments"] = json!(arguments),
+                "response.completed" => {
+                    frame["response"]["output"][0]["content"][0]["text"] = json!(text[0]);
+                    frame["response"]["output"][0]["content"][1]["text"] = json!(text[1]);
+                    frame["response"]["output"][1]["arguments"] = json!(arguments);
+                }
+                _ => {}
+            }
+        }
+        if variant & 1 != 0 {
+            // Supply the output through the terminal event only.
+            frames.retain(|frame| {
+                matches!(
+                    frame["type"].as_str(),
+                    Some("response.created" | "response.completed")
+                )
+            });
+        } else if variant & 2 != 0 {
+            let arguments = frames
+                .iter()
+                .position(|frame| frame["type"] == "response.function_call_arguments.delta")
+                .unwrap();
+            let text = frames
+                .iter()
+                .position(|frame| {
+                    frame["type"] == "response.output_text.delta" && frame["content_index"] == 1
+                })
+                .unwrap();
+            frames.swap(arguments, text);
+        }
+        let line_end = if variant & 4 == 0 { "\n" } else { "\r\n" };
+        let mut wire = String::new();
+        for frame in frames {
+            write!(wire, "data: {frame}{line_end}{line_end}").expect("String writes succeed");
+        }
+        (Self { text, arguments }, wire.into())
+    }
 }
 
 impl StreamInput {
@@ -222,15 +302,23 @@ impl StreamInput {
         let ([kind, upstream, client, flags, count], rest) = header(data);
         let kind = CaseKind::from_byte(kind);
         let (cuts, payload) = rest.split_at(usize::from(count % 16).min(rest.len()));
-        let fixture = fixture(upstream).stream;
+        let fixture = fixture(upstream);
+        let mut responses_items = None;
         let body = match kind {
             CaseKind::Raw => Bytes::copy_from_slice(payload),
-            CaseKind::Fixture => Bytes::from_static(fixture),
-            // A prefix the decoder must skip, then the fixture, then trailing payload bytes.
+            CaseKind::Fixture => Bytes::from_static(fixture.stream),
             CaseKind::Generated => {
-                let (prefix, trailer) = header::<1>(payload);
-                let prefix = STREAM_PREFIXES[usize::from(prefix[0]) % STREAM_PREFIXES.len()];
-                [prefix, fixture, trailer].concat().into()
+                let ([variant], tail) = header(payload);
+                if fixture.protocol == Protocol::Responses
+                    && variant & GENERATE_RESPONSES_ITEMS != 0
+                {
+                    let (items, wire) = ResponsesItems::generate(variant, tail);
+                    responses_items = Some(items);
+                    wire
+                } else {
+                    let prefix = STREAM_PREFIXES[usize::from(variant) % STREAM_PREFIXES.len()];
+                    [prefix, fixture.stream, tail].concat().into()
+                }
             }
         };
         Self {
@@ -240,6 +328,7 @@ impl StreamInput {
             flags,
             cuts: cuts_from_pairs(cuts),
             body,
+            responses_items,
         }
     }
 }

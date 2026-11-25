@@ -5,6 +5,9 @@ use std::ops::Range;
 
 use mpx_redact::{Error, Matcher, RedactionSession, Replacement, Rules, Slot, SlotGenerator};
 
+mod common;
+use common::email_matcher;
+
 fn tagged(matcher: Matcher) -> Rules {
     Rules::new([(matcher, Replacement::kind("SECRET").unwrap())])
 }
@@ -107,7 +110,7 @@ fn replacement_map_records_permanent_masks_in_the_forward_direction() {
         "<masked> <masked>  <masked>"
     );
     let snapshot = session.replacement_map();
-    assert_eq!(snapshot.entries().len(), 0);
+    assert!(snapshot.is_empty());
     assert_eq!(snapshot.get("<masked>"), None);
     assert_eq!(
         snapshot.forward_entries().collect::<Vec<_>>(),
@@ -235,7 +238,7 @@ fn mask_spans_merges_overlaps_and_rejects_invalid_spans_without_side_effects() {
         let masked = session.mask_spans(text, &spans, &permanent).unwrap();
         assert_eq!(masked, expected);
         assert_eq!(session.restore(&masked), masked);
-        let before = session.replacement_map().entries().len();
+        let before = session.replacement_map().len();
         // Empty, inside a multibyte character, past the end, and reversed.
         #[expect(clippy::reversed_empty_ranges, reason = "invalid span under test")]
         for invalid in [0..0, 2..3, text.len()..text.len() + 1, 4..3] {
@@ -243,7 +246,7 @@ fn mask_spans_merges_overlaps_and_rejects_invalid_spans_without_side_effects() {
                 session.mask_spans(text, &[invalid], &permanent),
                 Err(Error::InvalidSpan { index: 0 })
             ));
-            assert_eq!(session.replacement_map().entries().len(), before);
+            assert_eq!(session.replacement_map().len(), before);
         }
     }
 }
@@ -271,7 +274,7 @@ fn custom_detector_failures_and_invalid_spans_mask_nothing() {
             session.mask(text, &rules),
             Err(Error::DetectorFailed { .. })
         ));
-        assert_eq!(session.replacement_map().entries().len(), 0);
+        assert!(session.replacement_map().is_empty());
     }
     let rules = tagged(Matcher::custom(|_| Ok(vec![Range { start: 1, end: 3 }])));
     assert_eq!(rules.try_find(text).unwrap(), [Range { start: 1, end: 3 }]);
@@ -296,7 +299,7 @@ fn block_takes_precedence_over_an_overlapping_literal() {
         session.mask("allowed secret-ID", &rules),
         Err(Error::Blocked)
     ));
-    assert_eq!(session.replacement_map().entries().len(), 0);
+    assert!(session.replacement_map().is_empty());
     assert_eq!(session.mask("unmatched", &rules).unwrap(), "unmatched");
 
     let spans = [0..2, 1..2];
@@ -322,15 +325,8 @@ fn builtin_rules_merge_overlapping_url_password_and_email() {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
     );
-    assert_eq!(session.replacement_map().entries().len(), 1);
+    assert_eq!(session.replacement_map().len(), 1);
     assert_eq!(session.restore(&masked), original);
-}
-
-fn email_matcher() -> Matcher {
-    Matcher::regex(
-        r"[A-Za-z0-9_%+-]+(?:\.[A-Za-z0-9_%+-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,63}",
-    )
-    .unwrap()
 }
 
 #[test]
@@ -439,7 +435,7 @@ fn reserved_aliases_use_the_enabled_fallback_at_whole_value_boundaries() {
         format!("prefix-{primary} {primary}. {default} {default}")
     );
     assert_eq!(exchange.restore(&masked), original);
-    assert_eq!(exchange.replacement_map().entries().len(), 1);
+    assert_eq!(exchange.replacement_map().len(), 1);
 
     let mut exchange = RedactionSession::new();
     let original = format!("prefix-{primary} {primary}.suffix {private}");
@@ -510,7 +506,7 @@ fn empty_custom_slots_fail_even_in_framed_templates() {
         exchange.mask("secret", &rules),
         Err(Error::ReplacementUnavailable { .. })
     ));
-    assert_eq!(exchange.replacement_map().entries().len(), 0);
+    assert!(exchange.replacement_map().is_empty());
 }
 
 #[test]
@@ -722,7 +718,7 @@ fn mixed_unicode_text_round_trips_under_many_chunk_partitions() {
     }
     let mut exchange = RedactionSession::new();
     let masked = exchange.mask(&text, &rules).unwrap();
-    assert_eq!(exchange.replacement_map().entries().len(), 256);
+    assert_eq!(exchange.replacement_map().len(), 256);
     let boundaries: Vec<_> = masked
         .char_indices()
         .map(|(offset, _)| offset)
@@ -759,7 +755,7 @@ fn markers_cannot_combine_with_preceding_text_into_another_marker() {
     let masked = session.mask(text, &rules).unwrap();
     assert!(masked.starts_with("|b{{SECRET_"), "{masked}");
     assert_eq!(session.restore(&masked), text);
-    assert_eq!(session.replacement_map().entries().len(), 1);
+    assert_eq!(session.replacement_map().len(), 1);
 }
 
 #[test]
