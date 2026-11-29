@@ -6,12 +6,11 @@
 //! The graph serializes as a sequence of call records in capture order and rebuilds
 //! its indexes on deserialization.
 //!
-//! [`crate::Translator::encode_call`] produces a record when translation finishes.
-//! Applications can also build records directly.
+//! Build records directly or capture them with the Tower gateway integration.
 //!
 //! ```
-//! use mpx_protocol::{CallOutcome, CallRecord, ContentBlock, Message, ModelRequest, ModelResponse, Role};
-//! use mpx_protocol::conversation::ConversationGraph;
+//! use mpx_protocol::{ContentBlock, Message, ModelRequest, ModelResponse, Role};
+//! use mpx_store::{CallOutcome, CallRecord, conversation::ConversationGraph};
 //!
 //! let request = ModelRequest::builder()
 //!     .model("example")
@@ -30,7 +29,7 @@
 //!     .build();
 //! let graph = ConversationGraph::from_records([call])?;
 //! assert_eq!(graph.request("call-1"), Some(&request));
-//! # Ok::<(), mpx_protocol::conversation::ConversationError>(())
+//! # Ok::<(), mpx_store::conversation::ConversationError>(())
 //! ```
 
 use std::{
@@ -40,7 +39,9 @@ use std::{
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{CallOutcome, CallRecord, ContentBlock, Message, ModelRequest, ResponseId};
+use mpx_protocol::{ContentBlock, Message, ModelRequest, ResponseId};
+
+use crate::CallRecord;
 
 /// An identifier local to the current graph. Inserting a late record can rebuild
 /// the graph and reassign these IDs. Call IDs are stable across rebuilds.
@@ -140,7 +141,10 @@ impl ConversationGraph {
 
     /// Rebuilds a graph from records in any order. Identical records for the same
     /// call are idempotent. Missing, ambiguous, and cyclic response references
-    /// remain external. Returns an error for conflicting records.
+    /// remain external.
+    ///
+    /// # Errors
+    /// Returns an error when the same call ID has conflicting records.
     pub fn from_records(
         records: impl IntoIterator<Item = CallRecord>,
     ) -> Result<Self, ConversationError> {
@@ -161,6 +165,9 @@ impl ConversationGraph {
 
     /// Adds an observation. Returns `false` when the same record is already present.
     /// A late record can resolve external parents and rebuild the affected view.
+    ///
+    /// # Errors
+    /// Returns an error when the same call ID has a conflicting record.
     pub fn record(&mut self, record: CallRecord) -> Result<bool, ConversationError> {
         if let Some(existing) = self.call(&record.id) {
             return if existing.record == record {
@@ -278,22 +285,12 @@ impl ConversationGraph {
 
     fn build(mut records: Vec<CallRecord>) -> Self {
         records.sort_unstable_by(|left, right| left.order().cmp(&right.order()));
-        let mut responses = HashMap::new();
-        for (index, record) in records.iter().enumerate() {
-            if let Some(id) = record.outcome.response_id() {
-                responses
-                    .entry(id)
-                    .and_modify(|entry| *entry = None)
-                    .or_insert(Some(index));
-            }
-        }
-        let parents: Vec<_> = records
-            .iter()
-            .map(|record| {
-                let id = record.previous_response()?.as_str();
-                responses.get(id).copied().flatten()
-            })
-            .collect();
+        let parents = resolve_parents(records.iter().map(|record| {
+            (
+                record.previous_response().map(ResponseId::as_str),
+                record.outcome.response_id(),
+            )
+        }));
 
         let mut graph = Self::new();
         let mut records: Vec<_> = records.into_iter().map(Some).collect();
@@ -307,13 +304,8 @@ impl ConversationGraph {
                 chain.push((index, record));
                 next = parents[index];
             }
-            // Resolve the chain from parent to child, leaving any cycle's edges external.
-            let cycle_start =
-                next.and_then(|index| chain.iter().position(|(member, _)| *member == index));
             while let Some((index, record)) = chain.pop() {
-                let resolve_parent =
-                    parents[index].is_some() && cycle_start.is_none_or(|start| chain.len() < start);
-                graph.append(record, resolve_parent);
+                graph.append(record, parents[index].is_some());
             }
         }
         graph
@@ -333,12 +325,8 @@ impl ConversationGraph {
         for message in &record.request.messages {
             input = Parent::Message(self.intern(input, Cow::Borrowed(message)));
         }
-        let output = if let CallOutcome::Complete { response, reply } = &record.outcome {
-            let id = if let Some(reply) = reply {
-                self.intern(input.clone(), Cow::Borrowed(reply))
-            } else {
-                self.intern(input.clone(), Cow::Owned(response.to_message()))
-            };
+        let output = if let Some(reply) = record.outcome.reply() {
+            let id = self.intern(input.clone(), reply);
             if let Some(response_id) = record.outcome.response_id() {
                 self.responses
                     .entry(response_id.to_owned())
@@ -383,6 +371,52 @@ impl ConversationGraph {
         siblings.push(id);
         id
     }
+}
+
+/// Resolve each call’s (previous response ID, complete output response ID) pair.
+/// Missing or duplicate response IDs and cyclic references remain unresolved.
+#[must_use]
+pub(crate) fn resolve_parents<'a>(
+    calls: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>,
+) -> Vec<Option<usize>> {
+    let mut responses = HashMap::new();
+    let previous: Vec<_> = calls
+        .into_iter()
+        .enumerate()
+        .map(|(index, (previous, response))| {
+            if let Some(id) = response {
+                responses
+                    .entry(id)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(index));
+            }
+            previous
+        })
+        .collect();
+    let mut parents: Vec<_> = previous
+        .into_iter()
+        .map(|id| responses.get(id?).copied().flatten())
+        .collect();
+    let mut visited = vec![None; parents.len()];
+    let mut path = Vec::new();
+    for start in 0..parents.len() {
+        let mut next = Some(start);
+        while let Some(index) = next {
+            if let Some((traversal, position)) = visited[index] {
+                if traversal == start {
+                    for &member in &path[position..] {
+                        parents[member] = None;
+                    }
+                }
+                break;
+            }
+            visited[index] = Some((start, path.len()));
+            path.push(index);
+            next = parents[index];
+        }
+        path.clear();
+    }
+    parents
 }
 
 impl Serialize for ConversationGraph {

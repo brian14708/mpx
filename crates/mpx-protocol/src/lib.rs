@@ -60,9 +60,7 @@
 
 mod accumulator;
 mod anthropic_messages;
-mod call;
 mod capability;
-pub mod conversation;
 mod diagnostic;
 mod error;
 mod extra;
@@ -118,10 +116,6 @@ pub mod prelude {
 }
 
 pub use accumulator::ResponseAccumulator;
-pub use call::{
-    CallCompletion, CallFailure, CallOutcome, CallRecord, CallTokens, DecodedCall, PendingCall,
-    PreparedCall, TranslatedCall,
-};
 pub use capability::{RouteCapabilities, Support};
 pub use diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, LossPolicy};
 pub use error::{ApiError, ApiErrorKind, BoxError, Error, Result};

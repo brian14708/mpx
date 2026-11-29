@@ -31,6 +31,8 @@ pub struct IngressLayer {
     translator: Translator,
     max_body_bytes: usize,
     responses_store: Option<ResponsesStore>,
+    #[cfg(feature = "store")]
+    capture: Option<crate::StoreCapture>,
     /// Custom mapper for inner-service errors; [`api_error`] when unset.
     error_mapper: Option<ErrorMapper>,
 }
@@ -54,6 +56,8 @@ impl IngressLayer {
             translator,
             max_body_bytes: 16 * 1024 * 1024,
             responses_store: None,
+            #[cfg(feature = "store")]
+            capture: None,
             error_mapper: None,
         }
     }
@@ -69,6 +73,14 @@ impl IngressLayer {
     #[must_use]
     pub fn with_responses_store(mut self, store: ResponsesStore) -> Self {
         self.responses_store = Some(store);
+        self
+    }
+
+    /// Records traffic carrying the host-provided [`crate::CaptureScope`] extension.
+    #[cfg(feature = "store")]
+    #[must_use]
+    pub fn with_store_capture(mut self, capture: crate::StoreCapture) -> Self {
+        self.capture = Some(capture);
         self
     }
 
@@ -149,32 +161,92 @@ where
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         let layer = self.layer.clone();
         let inner = self.inner.clone();
+        let (parts, body) = request.into_parts();
+        #[cfg(feature = "store")]
+        let capture = layer
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.begin(&parts));
         Box::pin(async move {
-            let translator = &layer.translator;
-            let (mut parts, body) = request.into_parts();
-            let protocol = match translator.detect(&parts) {
-                Ok(endpoint) => {
-                    let protocol = endpoint.protocol();
-                    if let Some(result) =
-                        endpoint.local_response(&parts, layer.responses_store.as_ref(), translator)
-                    {
-                        return Ok(result.unwrap_or_else(|error| {
-                            translator.encode_error(protocol, &error.to_api_error())
-                        }));
-                    }
-                    parts.extensions.insert(endpoint);
-                    protocol
-                }
-                Err(error) => {
-                    return Ok(
-                        translator.encode_error(Protocol::Passthrough, &error.to_api_error())
-                    );
-                }
+            let response = serve_http(
+                &layer,
+                inner,
+                parts,
+                body,
+                #[cfg(feature = "store")]
+                capture.as_ref(),
+            )
+            .await;
+            #[cfg(feature = "store")]
+            let response = if let Some(capture) = capture {
+                capture.wrap(response)
+            } else {
+                response
             };
-            let response = serve(&layer, inner, parts, body).await;
-            Ok(response.unwrap_or_else(|error| translator.encode_error(protocol, &error)))
+            Ok(response)
         })
     }
+}
+
+async fn serve_http<S, B>(
+    layer: &IngressLayer,
+    inner: S,
+    mut parts: http::request::Parts,
+    body: B,
+    #[cfg(feature = "store")] capture: Option<&crate::capture::RequestGuard>,
+) -> http::Response<Body>
+where
+    S: ModelService + Send,
+    S::Future: Send + 'static,
+    B: HttpBody<Data = Bytes>,
+    B::Error: Into<BoxError>,
+{
+    let translator = &layer.translator;
+    #[cfg(feature = "store")]
+    let body = std::pin::pin!(body);
+    #[cfg(feature = "store")]
+    let body = crate::capture::RequestGuard::observe_request(capture, body);
+    let result = async {
+        let endpoint = translator
+            .detect(&parts)
+            .map_err(|error| (Protocol::Passthrough, error.to_api_error()))?;
+        let protocol = endpoint.protocol();
+        #[cfg(feature = "store")]
+        if let Some(capture) = capture {
+            capture.endpoint(&endpoint);
+        }
+        if let Some(result) =
+            endpoint.local_response(&parts, layer.responses_store.as_ref(), translator)
+        {
+            #[cfg(feature = "store")]
+            if let Some(capture) = capture
+                && let Ok(Some(session_id)) =
+                    translator.session_id_from_headers(protocol, &parts.headers)
+            {
+                capture.use_session(&session_id, protocol);
+            }
+            return result.map_err(|error| (protocol, error.to_api_error()));
+        }
+        parts.extensions.insert(endpoint);
+        serve(
+            layer,
+            inner,
+            parts,
+            body,
+            #[cfg(feature = "store")]
+            capture,
+        )
+        .await
+        .map_err(|error| (protocol, error))
+    }
+    .await;
+    result.unwrap_or_else(|(protocol, error)| {
+        #[cfg(feature = "store")]
+        if let Some(capture) = capture {
+            capture.reject(&error);
+        }
+        translator.encode_error(protocol, &error)
+    })
 }
 
 /// Runs one request through decode, the inner service, and encode.
@@ -183,6 +255,7 @@ async fn serve<S, B>(
     mut inner: S,
     mut parts: http::request::Parts,
     body: B,
+    #[cfg(feature = "store")] capture: Option<&crate::capture::RequestGuard>,
 ) -> Result<http::Response<Body>, ApiError>
 where
     S: ModelService + Send,
@@ -223,6 +296,11 @@ where
         .expect("decoded request has client context")
         .clone();
     let diagnostics = context.diagnostics().clone();
+    #[cfg(feature = "store")]
+    if let Some(capture) = capture {
+        let state = capture.submitted(decoded.body(), client.endpoint().protocol());
+        decoded.extensions_mut().insert(state);
+    }
     let retention = if let Some(store) = responses_store {
         let has_provider_origin = decoded.extensions().get::<ContinuationOrigin>().is_some();
         store.prepare_turn(&client, &mut decoded, has_provider_origin)?
@@ -244,6 +322,12 @@ where
     let response = match retention {
         Some(retention) => retention.retain(response),
         None => response,
+    };
+    #[cfg(feature = "store")]
+    let response = if let Some(capture) = capture {
+        capture.model(response)
+    } else {
+        response
     };
     let (mut parts, body) = response.into_parts();
     parts.extensions.insert(diagnostics);

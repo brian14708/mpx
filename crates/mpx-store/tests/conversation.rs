@@ -1,15 +1,15 @@
-use ::http::{Response as HttpResponse, StatusCode, header};
+//! Contract tests for the in-memory conversation graph.
+
 use bytes::Bytes;
-use futures_util::FutureExt as _;
 use mpx_protocol::{
-    ApiError, ApiErrorKind, CallOutcome, CallRecord, CallTokens, ContentBlock, Continuation,
-    Message, ModelRequest, ModelResponse, ModelResponseBody, PreparedCall, Protocol, Role,
+    ApiError, ApiErrorKind, ContentBlock, Continuation, Message, ModelRequest, ModelResponse, Role,
     StopReason, Translator,
+};
+use mpx_store::{
+    AtifMode, CallOutcome, CallRecord, CallTokens, CompactCall, Conversation, ConversationKey,
+    Error, ReadLimits,
     conversation::{Call, ConversationError, ConversationGraph},
 };
-use serde_json::json;
-
-use super::{body, sse_frames};
 
 fn request(messages: Vec<Message>, previous: Option<&str>) -> ModelRequest {
     let mut request = ModelRequest::builder()
@@ -211,6 +211,59 @@ fn ambiguous_and_cyclic_response_references_stay_external() {
 }
 
 #[test]
+fn reversible_atif_counts_rows_outside_the_selected_branch() -> mpx_store::Result<()> {
+    let mut snapshot = Conversation::new(ConversationKey {
+        owner: "owner".into(),
+        conversation: "conversation".into(),
+        namespace: "namespace".into(),
+    });
+    for id in ["first", "second"] {
+        let record = record(
+            id,
+            0,
+            request(vec![Message::text(Role::User, id)], None),
+            CallOutcome::complete(response(id, "reply")),
+        );
+        let (call, nodes) = CompactCall::split(record)?;
+        snapshot.calls.insert(id.to_owned(), call);
+        snapshot
+            .nodes
+            .extend(nodes.into_iter().map(|node| (node.id.clone(), node)));
+    }
+    let limits = ReadLimits {
+        rows: 3,
+        ..ReadLimits::default()
+    };
+    snapshot.atif_with_limits("first", AtifMode::Branch, limits)?;
+    assert!(matches!(
+        snapshot.atif_with_limits("first", AtifMode::Reversible, limits),
+        Err(Error::Limit("conversation rows"))
+    ));
+    Ok(())
+}
+
+#[test]
+fn selecting_a_branch_rejects_mismatched_call_keys() -> mpx_store::Result<()> {
+    let mut snapshot = Conversation::new(ConversationKey {
+        owner: "owner".into(),
+        conversation: "conversation".into(),
+        namespace: "namespace".into(),
+    });
+    let (call, _) = CompactCall::split(record(
+        "call",
+        0,
+        request(vec![], None),
+        CallOutcome::complete(response("response", "reply")),
+    ))?;
+    snapshot.calls.insert("wrong-key".into(), call);
+    assert!(matches!(
+        snapshot.select_branch("call"),
+        Err(Error::Invalid(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn call_serde_retains_decoded_request_flags_and_partial_outcomes() {
     let wire = ::http::Request::post("/v1/chat/completions").body(Bytes::from_static(
         br#"{"model":"model","messages":[{"role":"user","content":"hello"}],"max_tokens":42,"stream":true,"stream_options":{"include_usage":true}}"#,
@@ -258,154 +311,4 @@ fn call_serde_retains_decoded_request_flags_and_partial_outcomes() {
     ));
     assert_eq!(graph.call("same").unwrap().record, partial);
     assert!(ConversationGraph::from_records([partial, error]).is_err());
-}
-
-#[tokio::test]
-async fn translator_finishes_buffered_calls_and_keeps_edits_and_errors() {
-    let translator = Translator::default();
-    let request = translator
-        .decode_request(super::request(
-            "/v1/chat/completions",
-            &json!({"model":"m","messages":[{"role":"user","content":"hello"}]}),
-        ))
-        .unwrap();
-    let PreparedCall {
-        wire,
-        reply: pending,
-    } = translator
-        .encode_call(&request, Protocol::Responses, "first", 1)
-        .unwrap();
-    assert_eq!(wire.uri().path(), "/v1/responses");
-    assert_eq!(pending.upstream_endpoint().protocol(), Protocol::Responses);
-    let mut decoded = pending.decode(HttpResponse::new(body(
-        json!({"id":"resp-1","model":"m","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}).to_string(),
-    ))).await.unwrap();
-    let ModelResponseBody::Complete(response) = decoded.response.body_mut() else {
-        panic!("expected buffered response");
-    };
-    response.content = vec![ContentBlock::text("edited")];
-    let translated = decoded.encode().await.unwrap();
-    assert!(translated.response().status().is_success());
-    let (response, completion) = translated.into_parts();
-    let record = completion.now_or_never().expect("buffered record is ready");
-    let graph = ConversationGraph::from_records([record]).unwrap();
-    assert_eq!(graph.request("first"), Some(request.body()));
-    let output = graph.call("first").unwrap().output.unwrap();
-    assert_eq!(
-        graph.node(output).unwrap().message.content,
-        [ContentBlock::text("edited")]
-    );
-    assert!(response.status().is_success());
-
-    let prepared = translator
-        .encode_call(&request, Protocol::Responses, "second", 2)
-        .unwrap();
-    let response = HttpResponse::builder()
-        .status(StatusCode::TOO_MANY_REQUESTS)
-        .body(body(
-            r#"{"error":{"code":"rate_limit_exceeded","message":"try again"}}"#,
-        ))
-        .unwrap();
-    let (response, completion) = prepared
-        .reply
-        .translate(response)
-        .await
-        .unwrap()
-        .into_parts();
-    let record = completion.now_or_never().expect("buffered record is ready");
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert!(
-        matches!(record.outcome, CallOutcome::Error { error } if error.kind == ApiErrorKind::RateLimit)
-    );
-    let prepared = translator
-        .encode_call(&request, Protocol::Responses, "third", 3)
-        .unwrap();
-    let failure = prepared
-        .reply
-        .translate(HttpResponse::new(body("bad JSON")))
-        .await
-        .unwrap_err();
-    assert_eq!(failure.record.id, "third");
-    assert!(matches!(failure.record.outcome, CallOutcome::Error { .. }));
-}
-
-#[tokio::test]
-async fn translator_finishes_streaming_calls_on_eof_or_drop() {
-    let translator = Translator::default();
-    let request = translator
-        .decode_request(super::request(
-            "/v1/responses",
-            &json!({"model":"m","input":"hello","stream":true}),
-        ))
-        .unwrap();
-    let frames = [
-        json!({"type":"response.created","response":{"id":"resp-1","model":"m"}}),
-        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg-1","role":"assistant"}}),
-        json!({"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}),
-        json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"hello"}),
-        json!({"type":"response.completed","response":{"id":"resp-1","model":"m","output":[{"type":"message","id":"msg-1","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}}),
-    ];
-    for count in [frames.len() - 1, frames.len()] {
-        let prepared = translator
-            .encode_call(&request, Protocol::Responses, "stream", 1)
-            .unwrap();
-        let response = HttpResponse::builder()
-            .header(header::CONTENT_TYPE, "text/event-stream")
-            .body(body(sse_frames(&frames[..count])))
-            .unwrap();
-        let (response, mut completion) = prepared
-            .reply
-            .translate(response)
-            .await
-            .unwrap()
-            .into_parts();
-        assert!((&mut completion).now_or_never().is_none());
-        let wire = super::collect_body(response.into_body()).await;
-        assert!(std::str::from_utf8(&wire).unwrap().contains("hello"));
-        let record = completion.await;
-        assert_eq!(&record.request, request.body());
-        match record.outcome {
-            CallOutcome::Complete { response, .. } => {
-                assert_eq!(count, frames.len());
-                assert_eq!(response.id, "resp-1");
-                assert!(
-                    matches!(&response.content[0], ContentBlock::Text { text, .. } if text == "hello")
-                );
-            }
-            CallOutcome::Interrupted {
-                partial: Some(response),
-                error: Some(error),
-            } => {
-                assert_eq!(count, frames.len() - 1);
-                assert_eq!(error.kind, ApiErrorKind::Interrupted);
-                assert_eq!(response.stop_reason, StopReason::Incomplete);
-                assert!(
-                    matches!(&response.content[0], ContentBlock::Text { text, .. } if text == "hello")
-                );
-            }
-            outcome => panic!("unexpected outcome: {outcome:?}"),
-        }
-    }
-    let prepared = translator
-        .encode_call(&request, Protocol::Responses, "cancelled", 2)
-        .unwrap();
-    let response = HttpResponse::builder()
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .body(body(sse_frames(&frames)))
-        .unwrap();
-    let (response, completion) = prepared
-        .reply
-        .translate(response)
-        .await
-        .unwrap()
-        .into_parts();
-    drop(response);
-    let record = completion.await;
-    assert!(matches!(
-        record.outcome,
-        CallOutcome::Interrupted {
-            partial: None,
-            error: None
-        }
-    ));
 }

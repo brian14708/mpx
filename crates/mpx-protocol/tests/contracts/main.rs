@@ -2,7 +2,6 @@
 #![allow(missing_docs)]
 
 mod adapter_hooks;
-mod conversation;
 mod history_repair;
 mod http;
 mod model;

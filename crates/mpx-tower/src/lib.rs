@@ -44,6 +44,8 @@
     clippy::too_many_lines
 )]
 
+#[cfg(feature = "store")]
+mod capture;
 mod client;
 mod ingress;
 mod redaction;
@@ -51,6 +53,8 @@ mod service;
 mod service_error;
 mod upstream;
 
+#[cfg(feature = "store")]
+pub use capture::{CaptureProvider, CaptureScope, StoreCapture};
 pub use client::{Client, ClientConfig, ClientLayer};
 pub use ingress::{Ingress, IngressLayer};
 pub use redaction::{Redaction, RedactionLayer};

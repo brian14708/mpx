@@ -59,6 +59,21 @@ impl Operation {
         }
     }
 
+    /// Stable machine-readable operation name.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Generate => "generate",
+            Self::CountTokens => "count_tokens",
+            Self::Compact => "compact",
+            Self::ListModels => "list_models",
+            Self::GetModel { .. } => "get_model",
+            Self::GetResponse { .. } => "get_response",
+            Self::DeleteResponse { .. } => "delete_response",
+            Self::Passthrough { .. } => "passthrough",
+        }
+    }
+
     /// Whether the gateway serves this operation directly.
     #[must_use]
     pub const fn is_local(&self) -> bool {

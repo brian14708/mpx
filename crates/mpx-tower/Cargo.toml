@@ -8,6 +8,9 @@ publish.workspace = true
 [lib]
 bench = false
 
+[features]
+store = ["dep:mpx-store", "dep:uuid", "dep:serde"]
+
 [dependencies]
 async-stream.workspace = true
 bytes.workspace = true
@@ -20,8 +23,11 @@ http-body-util.workspace = true
 httpdate.workspace = true
 mpx-protocol.workspace = true
 mpx-redact.workspace = true
+mpx-store = { workspace = true, optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
 ruzstd.workspace = true
 serde_json.workspace = true
+serde = { workspace = true, optional = true }
 thiserror.workspace = true
 tower-layer.workspace = true
 tower-service.workspace = true

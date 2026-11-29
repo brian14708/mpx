@@ -22,7 +22,7 @@ pub(crate) type ResponseFuture =
     Pin<Box<dyn Future<Output = Result<http::Response<ModelResponseBody>, ServiceError>> + Send>>;
 
 enum Dispatch {
-    Upstream(http::Request<Bytes>, ReplyTranslator),
+    Upstream(http::Request<Bytes>, ReplyTranslator, Protocol),
     Local(http::Response<ModelResponseBody>),
 }
 
@@ -176,7 +176,7 @@ impl<C> UpstreamService<C> {
         let PreparedRequest { mut wire, reply } =
             self.translator.encode_request(request, upstream.protocol)?;
         upstream.apply(wire.uri_mut())?;
-        Ok(Dispatch::Upstream(wire, reply))
+        Ok(Dispatch::Upstream(wire, reply, upstream.protocol))
     }
 }
 
@@ -210,14 +210,45 @@ where
     pub(crate) fn dispatch(&mut self, request: &http::Request<ModelRequest>) -> ResponseFuture {
         // Prepare before the round trip so the model request need not outlive dispatch.
         let response = match self.prepare(request) {
-            Ok(Dispatch::Upstream(wire, reply)) => {
+            Ok(Dispatch::Upstream(wire, reply, protocol)) => {
+                #[cfg(not(feature = "store"))]
+                let _ = protocol;
+                #[cfg(feature = "store")]
+                let observation = request
+                    .extensions()
+                    .get::<crate::capture::RequestState>()
+                    .map(|state| {
+                        state.dispatch(
+                            protocol,
+                            request.body(),
+                            request.extensions().get::<crate::CaptureProvider>(),
+                            &wire,
+                        )
+                    });
                 let response = self.transport.call(
                     wire.map(|bytes| Full::new(bytes).map_err(|never| match never {}).boxed()),
                 );
                 return Box::pin(async move {
-                    let response = response.await.map_err(transport_error)?;
+                    let response = response.await.map_err(transport_error);
+                    #[cfg(feature = "store")]
+                    if let Some(observation) = observation {
+                        let decoded = match response {
+                            Ok(response) => reply
+                                .decode(observation.observe_response(response))
+                                .await
+                                .map_err(ServiceError::UpstreamResponse),
+                            Err(error) => Err(error),
+                        };
+                        return match decoded {
+                            Ok(response) => Ok(observation.response(response)),
+                            Err(error) => {
+                                observation.error(&error.to_api_error());
+                                Err(error)
+                            }
+                        };
+                    }
                     reply
-                        .decode(response)
+                        .decode(response?)
                         .await
                         .map_err(ServiceError::UpstreamResponse)
                 });

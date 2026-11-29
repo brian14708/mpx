@@ -298,6 +298,21 @@ impl EventStream {
         Self::from_stream(self.map_ok(map))
     }
 
+    /// Observes events without removing the wire replay snapshot.
+    /// The observer runs as the stream is polled, including during read-ahead.
+    #[must_use]
+    pub fn observe<F>(mut self, observer: F) -> Self
+    where
+        F: FnMut(&Result<StreamEvent>) + Send + 'static,
+    {
+        use futures_util::StreamExt as _;
+
+        let snapshot = self.snapshot.take();
+        let mut stream = Self::from_stream(self.inspect(observer));
+        stream.snapshot = snapshot;
+        stream
+    }
+
     /// Collects all events into a vector.
     pub async fn into_events(self) -> Result<Vec<StreamEvent>> {
         self.try_collect().await

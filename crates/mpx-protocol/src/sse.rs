@@ -15,7 +15,6 @@ use sync_wrapper::SyncStream;
 
 use crate::{
     AdapterContext, ApiError, Body, BoxError, Error, EventStream, Protocol, Result, StreamEvent,
-    call::StreamCallRecorder,
     translator::{box_body_error, classify_context_overflow},
 };
 
@@ -216,43 +215,15 @@ pub(crate) fn encode_event_body(
     mut events: EventStream,
     mut encoder: Box<dyn StreamEncoder>,
     cx: AdapterContext,
-    mut recorder: Option<StreamCallRecorder>,
 ) -> Body {
     let frames = try_stream! {
-        let result = loop {
-            match events.try_next().await {
-                Ok(Some(event)) => {
-                    if let Some(recorder) = &mut recorder {
-                        recorder.push(&event);
-                    }
-                    match encoder.encode(event, &cx) {
-                        Ok(frames) => {
-                            for frame in frames {
-                                yield Frame::data(encode_sse(&frame));
-                            }
-                        }
-                        Err(error) => break Err(error),
-                    }
-                }
-                Ok(None) => break encoder.finish(&cx),
-                Err(error) => break Err(error),
+        while let Some(event) = events.try_next().await? {
+            for frame in encoder.encode(event, &cx)? {
+                yield Frame::data(encode_sse(&frame));
             }
-        };
-        match result {
-            Ok(frames) => {
-                for frame in frames {
-                    yield Frame::data(encode_sse(&frame));
-                }
-                if let Some(recorder) = recorder.take() {
-                    recorder.finish(None);
-                }
-            }
-            Err(error) => {
-                if let Some(recorder) = recorder.take() {
-                    recorder.finish(Some(error.to_api_error()));
-                }
-                Err(error)?;
-            }
+        }
+        for frame in encoder.finish(&cx)? {
+            yield Frame::data(encode_sse(&frame));
         }
     };
 
@@ -854,7 +825,7 @@ mod tests {
                 stop_reason: crate::StopReason::EndTurn,
             },
         ]);
-        let body = encode_event_body(events, Box::new(Keepalive), AdapterContext::default(), None);
+        let body = encode_event_body(events, Box::new(Keepalive), AdapterContext::default());
         let bytes = http_body_util::BodyExt::collect(body)
             .await
             .unwrap()

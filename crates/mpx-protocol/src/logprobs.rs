@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use bon::Builder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,6 +42,36 @@ pub struct TokenAlternative {
     pub bytes: Option<Vec<u8>>,
     /// Natural logarithm of the token probability.
     pub logprob: f64,
+}
+
+pub(crate) fn deserialize_by_block<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<usize, Vec<TokenLogprob>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Internally tagged enums can buffer JSON object keys as strings.
+    #[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+    #[serde(untagged)]
+    enum BlockIndex {
+        Number(usize),
+        Text(String),
+    }
+
+    if !deserializer.is_human_readable() {
+        return BTreeMap::deserialize(deserializer);
+    }
+
+    BTreeMap::<BlockIndex, _>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(key, scores)| {
+            let index = match key {
+                BlockIndex::Number(index) => index,
+                BlockIndex::Text(text) => text.parse().map_err(serde::de::Error::custom)?,
+            };
+            Ok((index, scores))
+        })
+        .collect()
 }
 
 pub(crate) fn scores(value: Option<&Value>) -> Vec<TokenLogprob> {

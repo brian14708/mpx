@@ -8,14 +8,12 @@ use http_body_util::{BodyExt, Full, LengthLimitError, Limited, combinators::BoxB
 use serde_json::Value;
 
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, BoxError, CallOutcome, ClientContext, Diagnostic,
-    DiagnosticKind, Diagnostics, Endpoint, Error, LossPolicy, ModelRequest, ModelResponseBody,
-    Protocol, ProtocolAdapter, RequestContext, Result, Route, RouteCapabilities, Support,
-    TokenCount,
+    AdapterContext, ApiError, ApiErrorKind, BoxError, ClientContext, Diagnostic, DiagnosticKind,
+    Diagnostics, Endpoint, Error, LossPolicy, ModelRequest, ModelResponseBody, Protocol,
+    ProtocolAdapter, RequestContext, Result, Route, RouteCapabilities, Support, TokenCount,
     anthropic_messages::MessagesAdapter,
-    call::{EncodedCallOutcome, PendingCall, PreparedCall, StreamCallRecorder},
     gemini::GenerateContentAdapter,
-    http_headers::{forward_header, is_forbidden_request_header},
+    http_headers::{forward_header, is_forbidden_request_header, request_headers},
     interactions::InteractionsAdapter,
     json,
     openai_chat::ChatCompletionsAdapter,
@@ -103,20 +101,6 @@ impl ReplyTranslator {
             .await
     }
 
-    pub(crate) async fn encode_call_response(
-        &self,
-        mut response: http::Response<ModelResponseBody>,
-        outcome: &mut Option<EncodedCallOutcome>,
-    ) -> Result<http::Response<Body>> {
-        response
-            .extensions_mut()
-            .insert(self.upstream.diagnostics.clone());
-        self.upstream
-            .translator
-            .encode_response_with_call(response, &self.client, Some(outcome))
-            .await
-    }
-
     /// Decodes an upstream response and encodes it for the original client.
     pub async fn translate<B>(&self, upstream: http::Response<B>) -> Result<http::Response<Body>>
     where
@@ -187,9 +171,9 @@ fn request_session_id(
     protocol: Protocol,
     adapter: Option<&dyn ProtocolAdapter>,
     headers: &HeaderMap,
-    request: &ModelRequest,
+    request: Option<&ModelRequest>,
 ) -> Result<Option<String>> {
-    let mut session = request.session_id.clone();
+    let mut session = request.and_then(|request| request.session_id.clone());
     let header_names = [
         "x-session-id",
         "x-session-affinity",
@@ -233,11 +217,10 @@ fn request_session_id(
             check(value)?;
         }
     }
-    for value in adapter
-        .map(|adapter| adapter.body_session_ids(request))
-        .unwrap_or_default()
-    {
-        check(&value)?;
+    if let Some((adapter, request)) = adapter.zip(request) {
+        for value in adapter.body_session_ids(request) {
+            check(&value)?;
+        }
     }
     Ok(session)
 }
@@ -337,6 +320,23 @@ impl Translator {
             })
     }
 
+    /// Resolves a session ID from HTTP headers for routes served without decoding a request body.
+    ///
+    /// # Errors
+    /// Returns an error if the recognized headers contain conflicting session IDs.
+    pub fn session_id_from_headers(
+        &self,
+        protocol: Protocol,
+        headers: &HeaderMap,
+    ) -> Result<Option<String>> {
+        request_session_id(
+            protocol,
+            self.find_adapter(protocol).map(Arc::as_ref),
+            &request_headers(headers),
+            None,
+        )
+    }
+
     /// Decodes a collected client request and attaches its [`RequestContext`].
     pub fn decode_request(
         &self,
@@ -389,7 +389,7 @@ impl Translator {
             client.endpoint().protocol(),
             adapter,
             client.headers(),
-            &decoded,
+            Some(&decoded),
         )?;
         parts.extensions.remove::<Endpoint>();
         let context = parts.extensions.get_or_insert_default::<RequestContext>();
@@ -415,52 +415,6 @@ impl Translator {
     ) -> Result<PreparedRequest> {
         let decoded = self.decode_request(request)?;
         self.encode_request(&decoded, protocol)
-    }
-
-    /// Encodes a model generation request and prepares to return a [`crate::CallRecord`].
-    ///
-    /// The prepared reply owns the call until the upstream responds. The record
-    /// contains the submitted model request and the reply supplied to the client encoder.
-    ///
-    /// ```
-    /// use bytes::Bytes;
-    /// use http_body_util::BodyExt;
-    /// use mpx_protocol::{ModelRequest, PreparedCall, Protocol, Translator};
-    ///
-    /// # async fn execute(
-    /// #     translator: &Translator,
-    /// #     request: &http::Request<ModelRequest>,
-    /// #     send: impl AsyncFnOnce(http::Request<Bytes>) -> http::Response<http_body_util::Full<Bytes>>,
-    /// # ) -> Result<(), Box<dyn std::error::Error>> {
-    /// let PreparedCall { wire, reply: pending } =
-    ///     translator.encode_call(request, Protocol::Responses, "call-1", 1)?;
-    /// let upstream = send(wire).await;
-    /// let (response, completion) = pending.translate(upstream).await?.into_parts();
-    /// let bytes = response.into_body().collect().await?;
-    /// let record = completion.await;
-    /// assert_eq!(record.id, "call-1");
-    /// # let _ = bytes;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn encode_call(
-        &self,
-        request: &http::Request<ModelRequest>,
-        protocol: Protocol,
-        id: impl Into<String>,
-        sequence: u64,
-    ) -> Result<PreparedCall> {
-        let prepared = self.encode_request(request, protocol)?;
-        if prepared.reply.upstream.endpoint.operation() != &Operation::Generate {
-            return Err(Error::InvalidRequest {
-                protocol: prepared.reply.upstream.endpoint.protocol(),
-                message: "call records require model generation".to_owned(),
-            });
-        }
-        Ok(PreparedCall {
-            wire: prepared.wire,
-            reply: PendingCall::new(prepared.reply, id.into(), sequence, request.body().clone()),
-        })
     }
 
     /// Encodes a model request for a selected upstream protocol.
@@ -848,15 +802,6 @@ impl Translator {
         response: http::Response<ModelResponseBody>,
         client: &ClientContext,
     ) -> Result<http::Response<Body>> {
-        self.encode_response_with_call(response, client, None).await
-    }
-
-    async fn encode_response_with_call(
-        &self,
-        response: http::Response<ModelResponseBody>,
-        client: &ClientContext,
-        mut call: Option<&mut Option<EncodedCallOutcome>>,
-    ) -> Result<http::Response<Body>> {
         let (mut parts, body) = response.into_parts();
         let body = match body {
             ModelResponseBody::Passthrough(body) => {
@@ -879,15 +824,7 @@ impl Translator {
         if let Some(content_type) = content_type {
             parts.headers.insert(header::CONTENT_TYPE, content_type);
         }
-        let outcome = call
-            .as_ref()
-            .and_then(|_| CallOutcome::from_response(&body));
-        let mut encoded = self
-            .encode_model_response(parts, body, client, call.as_deref_mut())
-            .await?;
-        if let (Some(call), Some(outcome)) = (call, outcome) {
-            *call = Some(EncodedCallOutcome::Complete(outcome));
-        }
+        let mut encoded = self.encode_model_response(parts, body, client).await?;
         crate::response_headers::apply(encoded.headers_mut(), &forwarded);
         Ok(encoded)
     }
@@ -897,7 +834,6 @@ impl Translator {
         parts: http::response::Parts,
         body: ModelResponseBody,
         client: &ClientContext,
-        call: Option<&mut Option<EncodedCallOutcome>>,
     ) -> Result<http::Response<Body>> {
         let client_adapter = || self.protocol_adapter(client.endpoint().protocol());
         let diagnostics = parts
@@ -1024,33 +960,17 @@ impl Translator {
                     let mut accumulator = crate::ResponseAccumulator::new();
                     let limit = self.inner.options.max_response_bytes;
                     let mut bytes = 0_usize;
-                    let result = async {
-                        while let Some(event) = events.try_next().await? {
-                            bytes = bytes.saturating_add(crate::sse::serialized_size(&event)?);
-                            if bytes > limit {
-                                return Err(Error::Body {
-                                    message: format!(
-                                        "buffered upstream stream exceeds the {limit}-byte limit"
-                                    ),
-                                });
-                            }
-                            accumulator.push(event);
+                    while let Some(event) = events.try_next().await? {
+                        bytes = bytes.saturating_add(crate::sse::serialized_size(&event)?);
+                        if bytes > limit {
+                            return Err(Error::Body {
+                                message: format!(
+                                    "buffered upstream stream exceeds the {limit}-byte limit"
+                                ),
+                            });
                         }
-                        Ok(())
+                        accumulator.push(event);
                     }
-                    .await;
-                    if let Err(error) = result {
-                        if let Some(call) = call {
-                            *call = Some(EncodedCallOutcome::Complete(CallOutcome::interrupted(
-                                accumulator,
-                                Some(error.to_api_error()),
-                            )));
-                        }
-                        return Err(error);
-                    }
-                    let outcome = call
-                        .as_ref()
-                        .map(|_| CallOutcome::from_accumulator(accumulator.clone()));
                     let encoded = if let Some(error) = accumulator.error() {
                         encode_response_error(
                             adapter.encode_error(error).map(bytes_body),
@@ -1069,17 +989,9 @@ impl Translator {
                         encoded.extensions_mut().extend(parts.extensions);
                         encoded.map(bytes_body)
                     };
-                    if let (Some(call), Some(outcome)) = (call, outcome) {
-                        *call = Some(EncodedCallOutcome::Complete(outcome));
-                    }
                     return Ok(encoded);
                 }
-                let recorder = call.map(|call| {
-                    let (sender, receiver) = futures_channel::oneshot::channel();
-                    *call = Some(EncodedCallOutcome::Stream(receiver));
-                    StreamCallRecorder::new(sender)
-                });
-                let body = encode_event_body(events, adapter.stream_encoder(client), cx, recorder);
+                let body = encode_event_body(events, adapter.stream_encoder(client), cx);
                 Ok(stream_response(parts, body))
             }
         }

@@ -100,7 +100,11 @@ pub struct ModelResponse {
     pub content: Vec<ContentBlock>,
     /// Token scores keyed by the position of the scored content block.
     #[builder(default)]
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::logprobs::deserialize_by_block",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub logprobs: BTreeMap<usize, Vec<crate::TokenLogprob>>,
     /// Terminal generation reason.
     #[builder(default)]
