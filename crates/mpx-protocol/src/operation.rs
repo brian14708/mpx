@@ -98,7 +98,14 @@ impl Operation {
         matches!(self, Self::CountTokens)
     }
 
-    pub(crate) fn detect_endpoint(parts: &Parts) -> Option<Endpoint> {
+    pub(crate) fn detect_endpoint(parts: &Parts) -> crate::Result<Option<Endpoint>> {
+        if let Some(endpoint) = crate::interactions::detect_resource(parts)? {
+            return Ok(Some(endpoint));
+        }
+        Ok(Self::detect_standard_endpoint(parts))
+    }
+
+    fn detect_standard_endpoint(parts: &Parts) -> Option<Endpoint> {
         let path = parts.uri.path();
         let models_protocol = if is_anthropic_client(parts) {
             Protocol::Messages
@@ -282,7 +289,7 @@ fn rfc3339(seconds: u64) -> String {
     )
 }
 
-fn decode_id(id: &str) -> Option<String> {
+pub(crate) fn decode_id(id: &str) -> Option<String> {
     (!id.is_empty()).then_some(())?;
     percent_decode_str(id)
         .decode_utf8()

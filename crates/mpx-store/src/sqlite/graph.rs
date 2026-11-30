@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::ValueRef};
 use zstd::DEFAULT_COMPRESSION_LEVEL;
 
 use super::{digest_key, ordered, read_size, sql_size};
@@ -17,8 +17,8 @@ pub(super) fn update_scope(
     started: u64,
 ) -> Result<()> {
     db.prepare_cached(
-        "INSERT INTO conversations (scope, owner, conversation, namespace, started)
-         VALUES (?, ?, ?, ?, ?)
+        "INSERT INTO conversations (scope, owner, conversation, started)
+         VALUES (?, ?, ?, ?)
          ON CONFLICT (scope) DO UPDATE SET started = excluded.started
          WHERE conversations.started IS NULL OR excluded.started > conversations.started",
     )?
@@ -26,7 +26,6 @@ pub(super) fn update_scope(
         scope,
         key.owner,
         key.conversation,
-        key.namespace,
         ordered(started)
     ])?;
     Ok(())
@@ -101,6 +100,13 @@ fn decode_payload(frame: &[u8], bytes: usize) -> Result<Vec<u8>> {
     Ok(payload)
 }
 
+pub(super) fn decode_transcript<T: serde::de::DeserializeOwned>(
+    frame: &[u8],
+    bytes: usize,
+) -> Result<T> {
+    Ok(serde_json::from_slice(&decode_payload(frame, bytes)?)?)
+}
+
 pub(super) fn restore(
     db: &mut Connection,
     conversation: &Conversation,
@@ -137,11 +143,68 @@ pub(super) fn read_conversation(
         let bytes = read_size(row, 0)?;
         spend(&mut limits, bytes)?;
         let frame = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
-        let call: CompactCall = serde_json::from_slice(&decode_payload(frame, bytes)?)?;
-        read_path(db, &scope, &call.header, &mut snapshot, &mut limits)?;
+        let call: CompactCall = decode_transcript(frame, bytes)?;
         snapshot.calls.insert(call.header.id.clone(), call);
     }
+    read_conversation_nodes(db, &scope, &mut snapshot, limits)?;
     Ok(snapshot)
+}
+
+pub(super) fn read_messages(
+    db: &Connection,
+    key: ConversationKey,
+    mut limits: ReadLimits,
+) -> Result<(
+    Vec<CallHeader>,
+    std::collections::BTreeMap<String, MessageNode>,
+)> {
+    let scope = digest_key(&key)?;
+    let tx = db.unchecked_transaction()?;
+    let headers = read_headers(&tx, &scope, &mut limits)?;
+    limits.rows -= headers.len();
+    let mut snapshot = Conversation::new(key);
+    read_conversation_nodes(&tx, &scope, &mut snapshot, limits)?;
+    tx.commit()?;
+    Ok((headers, snapshot.nodes))
+}
+
+fn read_conversation_nodes(
+    db: &Connection,
+    scope: &[u8],
+    snapshot: &mut Conversation,
+    mut limits: ReadLimits,
+) -> Result<()> {
+    // UNION visits each shared ancestor once. Starting at call tips skips nodes awaiting GC.
+    let mut statement = db.prepare_cached(
+        "WITH RECURSIVE reachable(id) AS (
+             SELECT tip FROM calls WHERE scope = ?1 AND tip IS NOT NULL
+             UNION
+             SELECT n.parent FROM reachable r JOIN nodes n ON n.scope = ?1 AND n.id = r.id
+             WHERE n.parent IS NOT NULL
+         )
+         SELECT r.id, n.parent, n.bytes, CASE WHEN n.bytes <= ?2 THEN n.payload END
+         FROM reachable r LEFT JOIN nodes n ON n.scope = ?1 AND n.id = r.id",
+    )?;
+    let mut rows = statement.query(params![scope, sql_size(limits.bytes)])?;
+    while let Some(row) = rows.next()? {
+        check_limits(1, 0, limits)?;
+        if row.get_ref(2)? == ValueRef::Null {
+            return Err(Error::Invalid("missing message node"));
+        }
+        let bytes = read_size(row, 2)?;
+        spend(&mut limits, bytes)?;
+        let frame = row.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?;
+        let id: String = row.get(0)?;
+        snapshot.nodes.insert(
+            id.clone(),
+            MessageNode {
+                id,
+                parent: row.get(1)?,
+                message: decode_transcript(frame, bytes)?,
+            },
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn read_branch(
@@ -151,27 +214,14 @@ pub(super) fn read_branch(
     mut limits: ReadLimits,
 ) -> Result<Conversation> {
     let scope = digest_key(&key)?;
-    let (rows, bytes) = db.query_row(
-        "SELECT count(*), coalesce(sum(header_bytes), 0) FROM calls WHERE scope = ?",
-        [&scope],
-        |row| Ok((read_size(row, 0)?, read_size(row, 1)?)),
-    )?;
-    check_limits(rows, bytes, limits)?;
-    limits.bytes -= bytes;
-    let mut statement =
-        db.prepare_cached("SELECT json(header) FROM calls WHERE scope = ? ORDER BY id")?;
-    let mut rows = statement.query([&scope])?;
-    let mut headers = Vec::<CallHeader>::new();
-    while let Some(row) = rows.next()? {
-        headers.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
-    }
+    let headers = read_headers(db, &scope, &mut limits)?;
     let (branch, external) = branch_headers(&headers.iter().collect::<Vec<_>>(), id)?;
     let mut snapshot = Conversation::new(key);
     for header in &branch {
         let call = read_call(db, &scope, &header.id, &mut limits)?
             .ok_or(Error::Invalid("missing branch call"))?;
         read_path(db, &scope, header, &mut snapshot, &mut limits)?;
-        snapshot.calls.insert(header.id.clone(), call);
+        snapshot.calls.insert(call.header.id.clone(), call);
     }
     snapshot.resolved_branch = Some(ResolvedBranch {
         selected_call: id.to_owned(),
@@ -179,6 +229,24 @@ pub(super) fn read_branch(
         external_parent: external.map(str::to_owned),
     });
     Ok(snapshot)
+}
+
+fn read_headers(db: &Connection, scope: &[u8], limits: &mut ReadLimits) -> Result<Vec<CallHeader>> {
+    let (rows, bytes) = db.query_row(
+        "SELECT count(*), coalesce(sum(header_bytes), 0) FROM calls WHERE scope = ?",
+        [scope],
+        |row| Ok((read_size(row, 0)?, read_size(row, 1)?)),
+    )?;
+    check_limits(rows, bytes, *limits)?;
+    limits.bytes -= bytes;
+    let mut statement =
+        db.prepare_cached("SELECT json(header) FROM calls WHERE scope = ? ORDER BY id")?;
+    let mut rows = statement.query([scope])?;
+    let mut headers = Vec::<CallHeader>::new();
+    while let Some(row) = rows.next()? {
+        headers.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+    }
+    Ok(headers)
 }
 
 pub(super) fn exact_call(
@@ -219,9 +287,7 @@ fn read_call(
         .map_err(rusqlite::Error::from)?
         .ok_or(Error::Limit("conversation bytes"))?;
     spend(limits, bytes)?;
-    Ok(Some(serde_json::from_slice(&decode_payload(
-        frame, bytes,
-    )?)?))
+    decode_transcript(frame, bytes).map(Some)
 }
 
 fn read_path(
@@ -260,7 +326,7 @@ fn read_path(
             MessageNode {
                 id,
                 parent,
-                message: serde_json::from_slice(&decode_payload(frame, bytes)?)?,
+                message: decode_transcript(frame, bytes)?,
             },
         );
     }

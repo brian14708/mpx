@@ -609,10 +609,10 @@ pub(crate) struct DeltaToolCallWire {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct UsageWire {
-    #[serde(default)]
-    pub(crate) prompt_tokens: u64,
-    #[serde(default)]
-    pub(crate) completion_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) completion_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) total_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

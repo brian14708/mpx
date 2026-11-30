@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     ApiError, ApiErrorKind, ClientContext, Message, ModelRequest, ModelResponse, ModelResponseBody,
-    Protocol, StopReason, prelude::*,
+    Operation, Protocol, StopReason, StreamEvent, prelude::*,
 };
 
 /// Authenticated identity and conversation for retained Responses.
@@ -94,6 +94,9 @@ pub(crate) struct RetainedTurn {
 
 impl ResponsesStore {
     /// Sets the maximum entry count and serialized storage size.
+    ///
+    /// A stream's retention accumulator also uses `max_bytes` as a separate
+    /// budget for the serialized normalized events it processes.
     #[must_use]
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
@@ -143,14 +146,17 @@ impl ResponsesStore {
         true
     }
 
-    fn put(&self, scope: ResponseScope, mut history: Vec<Message>, response: ModelResponse) {
-        if self.max_entries == 0
-            || !matches!(
-                response.stop_reason,
-                StopReason::EndTurn | StopReason::ToolUse | StopReason::StopSequence
-            )
-        {
-            return;
+    fn put(
+        &self,
+        scope: ResponseScope,
+        mut history: Vec<Message>,
+        response: ModelResponse,
+    ) -> Result<(), ApiError> {
+        if self.max_entries == 0 {
+            return Err(ApiError::new(
+                ApiErrorKind::Internal,
+                "cannot retain response: the store has no entry capacity",
+            ));
         }
         let mut output = response.to_message();
         // ModelResponse-level fields describe the response, not its message.
@@ -159,18 +165,22 @@ impl ResponsesStore {
         if !output.content.is_empty() {
             history.push(output);
         }
-        let Ok(bytes) =
+        let bytes =
             crate::sse::serialized_size(&(&scope.caller, &scope.conversation, &history, &response))
-        else {
-            return;
+                .map_err(|error| error.to_api_error())?;
+        let Some(remaining) = self.max_bytes.checked_sub(bytes) else {
+            return Err(retention_limit_error(format!(
+                "stored turn exceeds the {}-byte storage limit",
+                self.max_bytes
+            )));
         };
-        if bytes > self.max_bytes {
-            return;
-        }
         let mut state = self.state();
-        while state.entries.len() >= self.max_entries || state.bytes > self.max_bytes - bytes {
+        while state.entries.len() >= self.max_entries || state.bytes > remaining {
             let Some(first) = state.order.pop_front() else {
-                return;
+                return Err(ApiError::new(
+                    ApiErrorKind::Internal,
+                    "cannot retain response: the store eviction order is empty",
+                ));
             };
             if let Some(entry) = state.entries.remove(&first) {
                 state.bytes -= entry.bytes;
@@ -187,6 +197,8 @@ impl ResponsesStore {
                 turn: Arc::new(RetainedTurn { history, response }),
             },
         );
+        drop(state);
+        Ok(())
     }
 }
 
@@ -194,7 +206,17 @@ fn replay(request: &mut ModelRequest, turn: &RetainedTurn) {
     let mut history = turn.history.clone();
     history.append(&mut request.messages);
     request.messages = history;
-    request.continuation = None;
+    if let Some(store) = request
+        .continuation
+        .take()
+        .and_then(|continuation| continuation.store)
+    {
+        request
+            .extra
+            .get_or_insert_with(|| crate::Extra::new(Protocol::Responses))
+            .fields
+            .insert("store".into(), serde_json::Value::Bool(store));
+    }
 }
 
 pub(crate) fn retained_history(request: &ModelRequest) -> Vec<Message> {
@@ -230,6 +252,14 @@ pub struct ResponseRetention {
 }
 
 impl ResponsesStore {
+    /// Whether this endpoint can replay or retain a translated Responses turn.
+    #[must_use]
+    pub fn supports_turn(endpoint: &crate::Endpoint) -> bool {
+        endpoint.protocol() == Protocol::Responses
+            && !endpoint.is_native()
+            && matches!(endpoint.operation(), Operation::Generate)
+    }
+
     /// Replays a previous turn in the request's authenticated scope and prepares retention.
     ///
     /// Set `has_provider_origin` when the gateway has attached a provider resource
@@ -241,7 +271,7 @@ impl ResponsesStore {
         request: &mut http::Request<ModelRequest>,
         has_provider_origin: bool,
     ) -> Result<Option<ResponseRetention>, ApiError> {
-        if client.endpoint().protocol() != Protocol::Responses || client.endpoint().is_native() {
+        if !Self::supports_turn(client.endpoint()) {
             return Ok(None);
         }
         let Some(scope) = request
@@ -300,60 +330,130 @@ impl ResponsesStore {
 }
 
 impl ResponseRetention {
-    /// Assigns a retained ID and stores a complete reply or a fully consumed stream.
+    /// Stores eligible complete replies and commits streamed replies at their terminal event.
+    ///
+    /// Admission failures are returned as API errors. A live stream uses a
+    /// provisional ID and reports a failed terminal event if retention fails.
     #[must_use]
     pub fn retain(
         self,
         mut response: http::Response<ModelResponseBody>,
     ) -> http::Response<ModelResponseBody> {
-        if matches!(
-            response.body(),
-            ModelResponseBody::Complete(_) | ModelResponseBody::Stream(_)
-        ) {
+        let retainable = match response.body() {
+            ModelResponseBody::Complete(reply) => eligible_stop(&reply.stop_reason),
+            ModelResponseBody::Stream(_) => true,
+            _ => false,
+        };
+        if retainable {
             response.disable_replay();
-            response = response.map(|body| self.wrap(body));
+            return response.map(|body| self.wrap(body));
         }
         response
     }
 
     fn wrap(self, body: ModelResponseBody) -> ModelResponseBody {
         match body {
-            ModelResponseBody::Complete(mut response) => {
-                response.id = self.store.next_id();
-                self.store.put(self.scope, self.history, response.clone());
-                ModelResponseBody::Complete(response)
+            ModelResponseBody::Complete(mut reply) => {
+                reply.id = self.store.next_id();
+                match self.store.put(self.scope, self.history, reply.clone()) {
+                    Ok(()) => ModelResponseBody::Complete(reply),
+                    Err(error) => ModelResponseBody::Error(error),
+                }
             }
-            ModelResponseBody::Stream(mut events) => ModelResponseBody::Stream(
-                crate::EventStream::from_stream(async_stream::try_stream! {
-                    use futures_util::TryStreamExt as _;
-                    let id = self.store.next_id();
-                    let mut accumulator = Some(crate::ResponseAccumulator::new());
-                    let mut bytes = 0_usize;
-                    while let Some(mut event) = events.try_next().await? {
-                        if let crate::StreamEvent::MessageStart { id: response_id, .. } = &mut event {
-                            response_id.clone_from(&id);
-                        }
-                        if accumulator.is_some() {
-                            bytes = bytes.saturating_add(crate::sse::serialized_size(&event)?);
-                            if bytes > self.store.max_bytes {
-                                accumulator = None;
-                            }
-                        }
-                        if let Some(current) = &mut accumulator {
-                            current.push_ref(&event);
-                        }
-                        if matches!(event, crate::StreamEvent::MessageStop { .. }) && let Some(current) = accumulator.take() {
-                            let mut response = current.finish();
-                            response.id.clone_from(&id);
-                            self.store.put(self.scope, self.history, response);
-                            yield event;
-                            break;
-                        }
-                        yield event;
-                    }
-                }),
-            ),
+            ModelResponseBody::Stream(events) => {
+                ModelResponseBody::Stream(self.wrap_stream(events))
+            }
             other => other,
         }
     }
+
+    fn wrap_stream(self, mut events: crate::EventStream) -> crate::EventStream {
+        use futures_util::StreamExt as _;
+
+        crate::EventStream::from_stream(async_stream::stream! {
+            let id = self.store.next_id();
+            let mut accumulator = Ok(crate::ResponseAccumulator::new());
+            let mut bytes = 0_usize;
+            let mut started = false;
+            while let Some(event) = events.next().await {
+                let mut event = match event {
+                    Ok(event) => event,
+                    Err(error) => StreamEvent::Error { error: error.to_api_error() },
+                };
+                match &mut event {
+                    StreamEvent::MessageStart { id: response_id, .. } => {
+                        started = true;
+                        response_id.clone_from(&id);
+                    }
+                    StreamEvent::ResponseId { id: response_id } => response_id.clone_from(&id),
+                    StreamEvent::Error { .. } => {
+                        yield Ok(event);
+                        return;
+                    }
+                    _ => {}
+                }
+                if accumulator.is_ok() {
+                    match crate::sse::serialized_size(&event) {
+                        Ok(size) => {
+                            bytes = bytes.saturating_add(size);
+                            if bytes > self.store.max_bytes {
+                                accumulator = Err(retention_limit_error(format!(
+                                    "stream exceeds the {}-byte retention accumulation limit",
+                                    self.store.max_bytes
+                                )));
+                            }
+                        }
+                        Err(error) => accumulator = Err(error.to_api_error()),
+                    }
+                }
+                if let Ok(current) = &mut accumulator {
+                    current.push_ref(&event);
+                }
+                if let StreamEvent::MessageStop { stop_reason } = &event {
+                    let result = if !started {
+                        Err(ApiError::new(
+                            ApiErrorKind::BadResponse,
+                            "cannot retain response: upstream stream did not start a response",
+                        ))
+                    } else if eligible_stop(stop_reason) {
+                        accumulator.and_then(|current| {
+                            let mut reply = current.finish();
+                            reply.id = id;
+                            self.store.put(self.scope, self.history, reply)
+                        })
+                    } else {
+                        Err(ApiError::new(
+                            ApiErrorKind::BadResponse,
+                            "cannot retain response: upstream did not finish with a replayable stop reason",
+                        ))
+                    };
+                    yield Ok(result.map_or_else(|error| StreamEvent::Error { error }, |()| event));
+                    return;
+                }
+                yield Ok(event);
+            }
+            yield Ok(StreamEvent::Error { error: ApiError::new(
+                ApiErrorKind::Interrupted,
+                "cannot retain response: upstream stream ended without a terminal event",
+            ) });
+        })
+    }
+}
+
+const fn eligible_stop(reason: &StopReason) -> bool {
+    matches!(
+        reason,
+        StopReason::EndTurn
+            | StopReason::ToolUse
+            | StopReason::StopSequence
+            | StopReason::MaxTokens
+    )
+}
+
+fn retention_limit_error(reason: String) -> ApiError {
+    ApiError::new(
+        ApiErrorKind::BodyTooLarge,
+        format!("cannot retain response: {reason}"),
+    )
+    .with_code(Some("response_retention_limit_exceeded"))
 }

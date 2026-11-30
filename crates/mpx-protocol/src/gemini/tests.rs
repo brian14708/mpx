@@ -651,9 +651,9 @@ async fn gemini_usage_counts_thoughts_as_output() {
             "candidatesTokenCount":10,"thoughtsTokenCount":5,"totalTokenCount":35}
     }))
     .await;
-    assert_eq!(response.usage.input_tokens, 16);
+    assert_eq!(response.usage.input_tokens, Some(16));
     assert_eq!(response.usage.cached_input_tokens, Some(4));
-    assert_eq!(response.usage.output_tokens, 15);
+    assert_eq!(response.usage.output_tokens, Some(15));
     assert_eq!(response.usage.reasoning_tokens, Some(5));
     let gemini = encode_for_client(response, Protocol::GenerateContent).await;
     assert_eq!(

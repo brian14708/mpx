@@ -902,7 +902,7 @@ pub(super) fn split_response_extra(
             )
         };
     let mut fields = extra.fields;
-    let created = fields.remove("created").and_then(|value| value.as_u64());
+    let created = crate::json::take_opt_u64(&mut fields, "created");
     let object = take_str(&mut fields, "object");
     Ok(ResponseExtra {
         fields,
@@ -1952,11 +1952,7 @@ fn encode_content_part(
                 MediaSource::Base64 { media_type, data } => FileWire {
                     file_id: None,
                     // OpenAI requires a data URL here, not bare base64.
-                    file_data: Some(if data.starts_with("data:") {
-                        data.to_string()
-                    } else {
-                        format!("data:{media_type};base64,{data}")
-                    }),
+                    file_data: Some(crate::media::ensure_base64_data_url(media_type, data)),
                     filename: filename.clone(),
                     extra: fields,
                 },
@@ -2640,20 +2636,15 @@ pub(crate) fn decode_usage(usage: Option<UsageWire>) -> Usage {
         replace(&mut cache_write, anthropic_write);
     }
     let cache_writes = crate::anthropic_messages::take_cache_writes(cache_write, &mut extra);
-    let written = cache_writes
-        .iter()
-        .map(|write| write.tokens)
-        .fold(0, u64::saturating_add);
-    let input_tokens = if !anthropic_counts
-        || usage.prompt_tokens >= cache_read.unwrap_or(0).saturating_add(written)
-    {
-        usage
-            .prompt_tokens
-            .saturating_sub(cache_read.unwrap_or(0))
-            .saturating_sub(written)
-    } else {
-        usage.prompt_tokens
-    };
+    let written = crate::usage::cache_write_tokens(&cache_writes);
+    let input_tokens = usage.prompt_tokens.map(|count| {
+        let cached = cache_read.unwrap_or(0).saturating_add(written);
+        if !anthropic_counts || count >= cached {
+            count.saturating_sub(cached)
+        } else {
+            count
+        }
+    });
     let mut reasoning_tokens = usage
         .completion_tokens_details
         .as_ref()
@@ -2701,11 +2692,11 @@ pub(crate) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<UsageWi
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
     // An unreported count is left out rather than reported as zero.
-    let cache_write = (!usage.cache_writes.is_empty()).then(|| usage.cache_creation_input());
+    let cache_write = usage.reported_cache_writes();
     Ok(UsageWire {
-        prompt_tokens: usage.prompt_tokens(),
+        prompt_tokens: usage.wire_prompt_tokens(),
         completion_tokens: usage.output_tokens,
-        total_tokens: Some(usage.total_tokens()),
+        total_tokens: usage.wire_total_tokens(),
         prompt_tokens_details: (usage.cached_input_tokens.is_some()
             || cache_write.is_some()
             || !prompt_extra.is_empty())

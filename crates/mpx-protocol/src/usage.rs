@@ -1,7 +1,64 @@
 use bon::Builder;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
-use crate::Extra;
+use crate::{Extra, Protocol};
+
+/// Usage-related options read from an outbound model request.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RequestUsageHints {
+    /// Model named in the request body.
+    pub model: Option<String>,
+    /// Requested service tier or speed.
+    pub service_tier: Option<String>,
+    /// Cache-write lifetimes allowed by the request.
+    pub cache_write: CacheWriteHint,
+}
+
+/// Lifetime evidence from a request's cache-write options.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CacheWriteHint {
+    /// Every eligible cache write uses the same lifetime.
+    Uniform {
+        /// Lifetime in seconds.
+        seconds: u64,
+    },
+    /// The request allows writes at different lifetimes.
+    Mixed,
+    /// The request provides no usable lifetime evidence.
+    #[default]
+    Unknown,
+}
+
+impl CacheWriteHint {
+    pub(crate) fn from_lifetimes(lifetimes: impl IntoIterator<Item = Option<u64>>) -> Self {
+        let mut lifetimes = lifetimes.into_iter();
+        let Some(Some(seconds)) = lifetimes.next() else {
+            return Self::Unknown;
+        };
+        let mut hint = Self::Uniform { seconds };
+        for lifetime in lifetimes {
+            match lifetime {
+                None => return Self::Unknown,
+                Some(lifetime) if lifetime != seconds => hint = Self::Mixed,
+                Some(_) => {}
+            }
+        }
+        hint
+    }
+
+    /// Infers a lifetime for unclassified writes if the reported split agrees.
+    #[must_use]
+    pub fn inferred_lifetime(self, writes: &[CacheWrite]) -> Option<u64> {
+        let Self::Uniform { seconds } = self else {
+            return None;
+        };
+        let mut writes = writes.iter().filter(|write| write.tokens > 0);
+        (writes.clone().any(|write| write.lifetime_seconds.is_none())
+            && writes.all(|write| write.lifetime_seconds.is_none_or(|ttl| ttl == seconds)))
+        .then_some(seconds)
+    }
+}
 
 /// Input tokens written to a provider cache for a particular lifetime.
 #[non_exhaustive]
@@ -34,11 +91,11 @@ impl CacheWrite {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
 pub struct Usage {
     /// Uncached input tokens.
-    #[builder(default)]
-    pub input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
     /// Generated output tokens.
-    #[builder(default)]
-    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
     /// Input tokens served from a provider cache, when reported.
     #[serde(default)]
     pub cached_input_tokens: Option<u64>,
@@ -54,95 +111,42 @@ pub struct Usage {
     pub extra: Option<Extra>,
 }
 
-/// A partial streaming usage report. Each present count replaces the previous count.
-#[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
-pub struct UsageUpdate {
-    /// Uncached input tokens.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_tokens: Option<u64>,
-    /// Generated output tokens.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub output_tokens: Option<u64>,
-    /// Input tokens served from cache.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cached_input_tokens: Option<u64>,
-    /// Replacement cache-write breakdown. An empty list means unreported.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cache_writes: Vec<CacheWrite>,
-    /// Output tokens attributed to reasoning.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_tokens: Option<u64>,
-    /// Provider-specific accounting.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub extra: Option<Extra>,
-}
-
 impl Usage {
-    /// Applies a partial report, including any explicitly reported zeros.
-    pub fn apply_update(&mut self, update: &UsageUpdate) {
-        for (current, reported) in [
-            (&mut self.input_tokens, update.input_tokens),
-            (&mut self.output_tokens, update.output_tokens),
-        ] {
-            if let Some(reported) = reported {
-                *current = reported;
-            }
-        }
-        for (current, reported) in self
-            .optional_counters_mut()
-            .into_iter()
-            .zip([update.cached_input_tokens, update.reasoning_tokens])
-        {
-            if reported.is_some() {
-                *current = reported;
-            }
-        }
-        if !update.cache_writes.is_empty() {
-            self.cache_writes.clone_from(&update.cache_writes);
-        }
-        if update.extra.is_some() {
-            self.extra.clone_from(&update.extra);
-        }
+    /// Returns the generation speed when the provider reports it alongside usage.
+    #[must_use]
+    pub fn reported_speed(&self) -> Option<&str> {
+        Extra::field_for(self.extra.as_ref(), Protocol::Messages, "speed")?.as_str()
     }
 
-    /// Merges reports within one segment using non-zero-overwrites semantics.
-    ///
-    /// A reported zero still replaces an unknown optional count.
-    pub fn merge_nonzero(&mut self, other: &Self) {
-        merge_field(&mut self.input_tokens, other.input_tokens);
-        merge_field(&mut self.output_tokens, other.output_tokens);
-        for (target, value) in self
-            .optional_counters_mut()
-            .into_iter()
-            .zip(other.optional_counters())
-        {
-            match (target.as_mut(), value) {
-                (Some(target), Some(value)) => merge_field(target, value),
-                (None, Some(_)) => *target = value,
-                (_, None) => {}
+    /// Applies a partial report, including any provider-specific accounting.
+    pub fn apply_update(&mut self, update: &Self) {
+        self.apply_counters(update);
+        self.merge_extra(update);
+    }
+
+    /// Applies the normalized counters supplied by a partial report without changing `extra`.
+    pub fn apply_counters(&mut self, update: &Self) {
+        for (target, value) in self.counters_mut().into_iter().zip(update.counters()) {
+            if value.is_some() {
+                *target = value;
             }
         }
-        if !other.cache_writes.is_empty()
-            && (self.cache_writes.is_empty() || other.cache_creation_input() != 0)
-        {
-            self.cache_writes.clone_from(&other.cache_writes);
-        }
-        self.merge_extra(other);
+        merge_cache_writes(&mut self.cache_writes, &update.cache_writes);
+    }
+
+    /// Copies the normalized counters without provider-specific accounting.
+    #[must_use]
+    pub fn counters_only(&self) -> Self {
+        let mut usage = Self::default();
+        usage.apply_counters(self);
+        usage
     }
 
     /// Adds another segment's usage to continuation totals.
     ///
     /// An optional count stays unknown only if neither segment reported it.
     pub fn add_segment(&mut self, other: &Self) {
-        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
-        for (target, value) in self
-            .optional_counters_mut()
-            .into_iter()
-            .zip(other.optional_counters())
-        {
+        for (target, value) in self.counters_mut().into_iter().zip(other.counters()) {
             if let Some(value) = value {
                 *target = Some(target.unwrap_or(0).saturating_add(value));
             }
@@ -161,12 +165,22 @@ impl Usage {
         self.merge_extra(other);
     }
 
-    const fn optional_counters(&self) -> [Option<u64>; 2] {
-        [self.cached_input_tokens, self.reasoning_tokens]
+    const fn counters(&self) -> [Option<u64>; 4] {
+        [
+            self.input_tokens,
+            self.output_tokens,
+            self.cached_input_tokens,
+            self.reasoning_tokens,
+        ]
     }
 
-    const fn optional_counters_mut(&mut self) -> [&mut Option<u64>; 2] {
-        [&mut self.cached_input_tokens, &mut self.reasoning_tokens]
+    const fn counters_mut(&mut self) -> [&mut Option<u64>; 4] {
+        [
+            &mut self.input_tokens,
+            &mut self.output_tokens,
+            &mut self.cached_input_tokens,
+            &mut self.reasoning_tokens,
+        ]
     }
 
     /// Input tokens served from cache, or zero when not reported.
@@ -178,13 +192,30 @@ impl Usage {
         }
     }
 
+    /// Total input including cache reads and writes, if any bucket was reported.
+    #[must_use]
+    pub fn reported_prompt_tokens(&self) -> Option<u128> {
+        [
+            self.input_tokens,
+            self.cached_input_tokens,
+            self.reported_cache_writes(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(u128::from)
+        .reduce(u128::saturating_add)
+    }
+
+    /// Input tokens written to cache, if reported.
+    #[must_use]
+    pub fn reported_cache_writes(&self) -> Option<u64> {
+        (!self.cache_writes.is_empty()).then(|| self.cache_creation_input())
+    }
+
     /// Input tokens written to a provider cache, or zero when not reported.
     #[must_use]
     pub fn cache_creation_input(&self) -> u64 {
-        self.cache_writes
-            .iter()
-            .map(|write| write.tokens)
-            .fold(0, u64::saturating_add)
+        cache_write_tokens(&self.cache_writes)
     }
 
     /// Output tokens attributed to reasoning, or zero when not reported.
@@ -207,35 +238,152 @@ impl Usage {
     #[must_use]
     pub fn prompt_tokens(&self) -> u64 {
         self.input_tokens
+            .unwrap_or(0)
             .saturating_add(self.cached_input())
             .saturating_add(self.cache_creation_input())
     }
 
     /// Returns output tokens excluding reasoning (Gemini `candidatesTokenCount`).
     #[must_use]
-    pub const fn visible_output_tokens(&self) -> u64 {
-        self.output_tokens.saturating_sub(self.reasoning())
+    pub fn visible_output_tokens(&self) -> u64 {
+        self.output_tokens
+            .unwrap_or(0)
+            .saturating_sub(self.reasoning())
     }
 
     /// Returns prompt plus output tokens.
     #[must_use]
     pub fn total_tokens(&self) -> u64 {
-        self.prompt_tokens().saturating_add(self.output_tokens)
+        self.prompt_tokens()
+            .saturating_add(self.output_tokens.unwrap_or(0))
+    }
+
+    // Wire totals require the primary counters; reporting rollups can be partial.
+    pub(crate) fn wire_prompt_tokens(&self) -> Option<u64> {
+        self.input_tokens.map(|_| self.prompt_tokens())
+    }
+
+    pub(crate) fn wire_visible_output_tokens(&self) -> Option<u64> {
+        self.output_tokens.map(|_| self.visible_output_tokens())
+    }
+
+    pub(crate) fn wire_total_tokens(&self) -> Option<u64> {
+        self.input_tokens
+            .zip(self.output_tokens)
+            .map(|_| self.total_tokens())
     }
 
     /// Returns whether every normalized count is zero.
     #[must_use]
     pub fn is_zero(&self) -> bool {
-        self.input_tokens == 0
-            && self.output_tokens == 0
+        self.input_tokens.unwrap_or(0) == 0
+            && self.output_tokens.unwrap_or(0) == 0
             && self.cached_input() == 0
             && self.cache_creation_input() == 0
             && self.reasoning() == 0
     }
 }
 
-const fn merge_field(target: &mut u64, value: u64) {
-    if value != 0 {
-        *target = value;
+pub(crate) fn cache_write_tokens(writes: &[CacheWrite]) -> u64 {
+    writes
+        .iter()
+        .map(|write| write.tokens)
+        .fold(0, u64::saturating_add)
+}
+
+fn merge_cache_writes(current: &mut Vec<CacheWrite>, update: &[CacheWrite]) {
+    if update.is_empty() {
+        return;
+    }
+    let unknown = update
+        .iter()
+        .filter(|write| write.lifetime_seconds.is_none())
+        .map(|write| write.tokens)
+        .reduce(u64::saturating_add);
+    let Some(unknown) = unknown.filter(|_| !current.is_empty()) else {
+        current.clear();
+        current.extend_from_slice(update);
+        return;
+    };
+    // An aggregate-only update can refine the total without replacing a TTL split.
+    current.retain(|write| {
+        write.lifetime_seconds.is_some()
+            && !update
+                .iter()
+                .any(|new| new.tokens > 0 && new.lifetime_seconds == write.lifetime_seconds)
+    });
+    let retained = cache_write_tokens(current);
+    let remaining = unknown.checked_sub(retained).unwrap_or_else(|| {
+        current.clear();
+        unknown
+    });
+    for write in update
+        .iter()
+        .filter(|write| write.lifetime_seconds.is_some())
+    {
+        if write.tokens > 0
+            || !current
+                .iter()
+                .any(|previous| previous.lifetime_seconds == write.lifetime_seconds)
+        {
+            current.push(*write);
+        }
+    }
+    if remaining > 0 || current.is_empty() {
+        current.push(CacheWrite::new(remaining, None));
+    }
+    current.sort_by_key(|write| write.lifetime_seconds.unwrap_or(u64::MAX));
+}
+
+/// Extracts recognized lifetime counters without discarding unmodeled details.
+pub(crate) fn take_cache_writes(
+    total: Option<u64>,
+    fields: &mut Map<String, Value>,
+    detail_key: &str,
+    lifetimes: &[(&str, u64)],
+) -> Vec<CacheWrite> {
+    let mut writes = Vec::new();
+    if let Some(details) = fields.get_mut(detail_key).and_then(Value::as_object_mut) {
+        for &(key, seconds) in lifetimes {
+            if let Some(tokens) = crate::json::take_opt_u64(details, key) {
+                writes.push(CacheWrite::new(tokens, Some(seconds)));
+            }
+        }
+        if details.is_empty() {
+            fields.remove(detail_key);
+        }
+    }
+    let known = cache_write_tokens(&writes);
+    if let Some(total) = total
+        && (writes.is_empty() || total > known)
+    {
+        writes.push(CacheWrite::new(total.saturating_sub(known), None));
+    }
+    writes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_aggregate_and_classified_cache_write_updates() {
+        let short = |tokens| CacheWrite::new(tokens, Some(300));
+        let long = |tokens| CacheWrite::new(tokens, Some(3600));
+        let unknown = |tokens| CacheWrite::new(tokens, None);
+        let mut writes = vec![short(4), long(6)];
+
+        merge_cache_writes(&mut writes, &[unknown(10)]);
+        assert_eq!(writes, [short(4), long(6)]);
+        merge_cache_writes(&mut writes, &[short(0), long(0), unknown(10)]);
+        assert_eq!(writes, [short(4), long(6)]);
+        merge_cache_writes(&mut writes, &[unknown(12)]);
+        assert_eq!(writes, [short(4), long(6), unknown(2)]);
+        merge_cache_writes(&mut writes, &[short(7), unknown(5)]);
+        assert_eq!(writes, [short(7), unknown(5)]);
+        merge_cache_writes(&mut writes, &[short(12), long(0)]);
+        assert_eq!(writes, [short(12), long(0)]);
+        merge_cache_writes(&mut writes, &[unknown(3)]);
+        assert_eq!(writes, [unknown(3)]);
     }
 }

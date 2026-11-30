@@ -57,7 +57,7 @@ fn session_id_is_decoded_from_native_headers() {
         (
             "/v1/responses",
             json!({"model":"m","input":"hello"}),
-            ["session_id", "session-id", "thread-id"].as_slice(),
+            ["session_id", "session-id"].as_slice(),
         ),
         (
             "/v1/messages",
@@ -101,7 +101,10 @@ async fn session_id_is_decoded_from_native_body_context() {
     );
     responses
         .headers_mut()
-        .insert("thread-id", HeaderValue::from_static("codex"));
+        .insert("session-id", HeaderValue::from_static("codex"));
+    responses
+        .headers_mut()
+        .insert("thread-id", HeaderValue::from_static("codex-thread"));
     let decoded = translator
         .decode_request(responses.clone())
         .expect("request decodes");
@@ -154,7 +157,7 @@ fn session_sources_are_reconciled_and_forwarded() {
     let messages = |extra| session_request(Protocol::Messages, extra);
     let chat = |extra| session_request(Protocol::ChatCompletions, extra);
     let gemini = |extra| session_request(Protocol::GenerateContent, extra);
-    let cases: [(_, &[(&str, &str)], _); 16] = [
+    let cases: [(_, &[(&str, &str)], _); 17] = [
         (
             responses(&json!({"client_metadata": {"session_id": "a"}})),
             &[],
@@ -170,9 +173,10 @@ fn session_sources_are_reconciled_and_forwarded() {
         ),
         (
             responses(&json!({"session_id": "a"})),
-            &[("session_id", "a")],
+            &[("thread-id", "t")],
             Some("a"),
         ),
+        (responses(&json!({})), &[("thread-id", "t")], Some("t")),
         (
             responses(&json!({})),
             &[("x-claude-code-session-id", "c")],
@@ -252,7 +256,7 @@ fn conflicting_session_sources_are_rejected() {
     let responses = |extra| session_request(Protocol::Responses, extra);
     let messages = |extra| session_request(Protocol::Messages, extra);
     let chat = |extra| session_request(Protocol::ChatCompletions, extra);
-    let cases: [(_, &[(&str, &str)], _); 9] = [
+    let cases: [(_, &[(&str, &str)], _); 10] = [
         (
             responses(
                 &json!({"client_metadata": {"session_id": "b"}, "metadata": {"session_id": "a"}}),
@@ -277,7 +281,12 @@ fn conflicting_session_sources_are_rejected() {
         ),
         (
             responses(&json!({})),
-            &[("thread-id", "t"), ("session_id", "s")],
+            &[("session-id", "a"), ("session_id", "b")],
+            Protocol::Responses,
+        ),
+        (
+            responses(&json!({})),
+            &[("thread-id", "a"), ("thread-id", "b")],
             Protocol::Responses,
         ),
         (

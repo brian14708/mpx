@@ -1,6 +1,6 @@
 use std::{collections::HashMap, ops::Range};
 
-use crate::replacement_template::bounded;
+use crate::replacement_template::contains_alias_in;
 
 /// Bytes past a replacement's own length that a window covers on each side:
 /// the two characters that decide whether an alias joins adjacent value text.
@@ -70,12 +70,7 @@ impl ExposedOutputs {
 
     /// Whether an output contains a bounded `alias` where its original might not.
     pub(crate) fn contains_alias(&self, alias: &str) -> bool {
-        self.windows(alias.len()).any(|(text, window)| {
-            let slice = &text[window.clone()];
-            slice.match_indices(alias).any(|(start, _)| {
-                let start = window.start + start;
-                bounded(text, start..start + alias.len())
-            })
-        })
+        self.windows(alias.len())
+            .any(|(text, window)| contains_alias_in(text, window, alias))
     }
 }

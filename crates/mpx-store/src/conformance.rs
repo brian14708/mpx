@@ -4,7 +4,7 @@ use mpx_protocol::{Message, ModelRequest, Role};
 
 use crate::{
     Bundle, CallOutcome, CallRecord, ConversationKey, Error, Event, Outcome, ReadLimits,
-    RequestLog, RequestQuery, Result, StoreBackend, TokenUsage,
+    RequestLog, RequestQuery, Result, StoreBackend,
 };
 
 /// Exercise atomicity, idempotence, scoped reads, compaction, and pruning.
@@ -19,7 +19,6 @@ pub async fn check(backend: &dyn StoreBackend) -> Result<()> {
     let key = ConversationKey {
         owner: "conformance".into(),
         conversation: "chat".into(),
-        namespace: "default".into(),
     };
     let hello = Message::text(Role::User, "hello");
     let first = bundle(&key, "one", 1, vec![hello.clone()]);
@@ -76,17 +75,19 @@ fn bundle(key: &ConversationKey, id: &str, sequence: u64, messages: Vec<Message>
                 started_at: sequence,
                 observed_at: sequence + 1,
                 duration_ns: 1,
+                time_to_first_token_ns: None,
+                time_per_output_token_ns: None,
                 protocol: Some("chat_completions".into()),
                 operation: Some("generate".into()),
                 provider: None,
                 model: Some("test".into()),
                 response_model: None,
                 service_tier: None,
-                status: None,
+                http: crate::HttpMetadata::default(),
                 outcome: Outcome::Interrupted,
                 error: None,
                 streaming: false,
-                usage: TokenUsage::default(),
+                usage: mpx_protocol::Usage::default(),
                 trace: None,
                 attributes: std::collections::BTreeMap::new(),
                 source: None,

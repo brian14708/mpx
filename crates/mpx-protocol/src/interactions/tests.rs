@@ -171,9 +171,9 @@ async fn interactions_usage_counts_thoughts_as_output() {
     let crate::ModelResponseBody::Complete(response) = decoded.into_body() else {
         panic!("expected a complete response");
     };
-    assert_eq!(response.usage.output_tokens, 5);
+    assert_eq!(response.usage.output_tokens, Some(5));
     assert_eq!(response.usage.reasoning_tokens, Some(2));
-    assert_eq!(response.usage.input_tokens, 6);
+    assert_eq!(response.usage.input_tokens, Some(6));
     let encoded = Translator::default()
         .encode_response(
             HttpResponse::new(crate::ModelResponseBody::Complete(response)),

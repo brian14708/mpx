@@ -9,6 +9,7 @@ use async_stream::{stream as async_stream, try_stream};
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use bytes::{Buf, Bytes, BytesMut};
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
+use http::{HeaderMap, header};
 use http_body::{Body as HttpBody, Frame};
 use http_body_util::{BodyDataStream, BodyExt, BodyStream, StreamBody};
 use sync_wrapper::SyncStream;
@@ -17,6 +18,13 @@ use crate::{
     AdapterContext, ApiError, Body, BoxError, Error, EventStream, Protocol, Result, StreamEvent,
     translator::{box_body_error, classify_context_overflow},
 };
+
+pub(crate) fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim_start().starts_with("text/event-stream"))
+}
 
 /// One server-sent event.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -185,7 +193,7 @@ where
                 Ok(events) => {
                     let mut finished = eof;
                     for mut event in events {
-                        finished |= matches!(event, StreamEvent::MessageStop { .. } | StreamEvent::Error { .. });
+                        finished |= event.is_terminal();
                         if let StreamEvent::Error { error } = &mut event {
                             classify_context_overflow(error, None);
                         }
@@ -323,11 +331,11 @@ where
             };
             let data = bare.rewrite(data);
             // On overflow, the events completed before the oversized one still go out.
-            let overflow = event_size.scan(&data).err();
-            for event in parser.feed(&data[..overflow.unwrap_or(data.len())]) {
+            let (events, overflow) = event_size.feed(&mut parser, &data);
+            for event in events {
                 yield Ok(event);
             }
-            if overflow.is_some() {
+            if overflow {
                 break Some(Error::Body { message: format!("upstream SSE event exceeds the {event_limit}-byte limit") });
             }
         };
@@ -380,7 +388,7 @@ impl fmt::Display for SseError {
 /// value `u64` parses (so a leading `+`) and is reported only on the event it
 /// precedes; an event still open when the body ends is dropped.
 #[derive(Default)]
-struct SseParser {
+pub(crate) struct SseParser {
     /// An incomplete UTF-8 sequence, or the first bytes of an invalid one.
     utf8_carry: Vec<u8>,
     line: String,
@@ -398,7 +406,7 @@ impl SseParser {
     const MAX_UTF8_BYTES: usize = char::MAX.len_utf8();
 
     /// Parses at most one event at a time so callers can enforce response limits.
-    fn feed<'a>(&'a mut self, bytes: &'a [u8]) -> impl Iterator<Item = SseEvent> + 'a {
+    pub(crate) fn feed<'a>(&'a mut self, bytes: &'a [u8]) -> impl Iterator<Item = SseEvent> + 'a {
         let (character, mut text) = self.decode_text(bytes);
         let mut event = character.and_then(|character| {
             let event = self.end_pending_cr();
@@ -473,7 +481,7 @@ impl SseParser {
     }
 
     /// Ends a line left open by a CR at the end of the body.
-    fn end_final_line(&mut self) -> Option<SseEvent> {
+    pub(crate) fn end_final_line(&mut self) -> Option<SseEvent> {
         if self.utf8_carry.is_empty() {
             self.end_pending_cr()
         } else {
@@ -541,13 +549,13 @@ impl SseParser {
     }
 
     /// The error for bytes left undecoded at the end of the body.
-    fn utf8_error(&mut self) -> Option<std::string::FromUtf8Error> {
+    pub(crate) fn utf8_error(&mut self) -> Option<std::string::FromUtf8Error> {
         String::from_utf8(std::mem::take(&mut self.utf8_carry)).err()
     }
 }
 
 /// Limits the bytes of each event, counting a CRLF pair as one line break.
-struct EventSizeGuard {
+pub(crate) struct EventSizeGuard {
     limit: usize,
     event_bytes: usize,
     line_has_content: bool,
@@ -555,7 +563,7 @@ struct EventSizeGuard {
 }
 
 impl EventSizeGuard {
-    const fn new(limit: usize) -> Self {
+    pub(crate) const fn new(limit: usize) -> Self {
         Self {
             limit,
             event_bytes: 0,
@@ -564,9 +572,21 @@ impl EventSizeGuard {
         }
     }
 
+    pub(crate) fn feed<'a>(
+        &mut self,
+        parser: &'a mut SseParser,
+        data: &'a [u8],
+    ) -> (impl Iterator<Item = SseEvent> + 'a, bool) {
+        let overflow = self.scan(data).err();
+        (
+            parser.feed(&data[..overflow.unwrap_or(data.len())]),
+            overflow.is_some(),
+        )
+    }
+
     /// Accounts for `data`. On overflow, returns the end offset of the last
     /// event boundary within `data` (zero if none).
-    fn scan(&mut self, data: &[u8]) -> std::result::Result<(), usize> {
+    pub(crate) fn scan(&mut self, data: &[u8]) -> std::result::Result<(), usize> {
         let mut last_boundary = 0;
         let mut offset = 0;
         while offset < data.len() {

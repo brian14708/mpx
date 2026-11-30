@@ -429,6 +429,11 @@ mod conformance {
         assert_eq!(frames[0].event, crate::sse::COMMENT_EVENT);
         let json = crate::adapter_test_support::json_frames(&frames);
         assert_eq!(json[0]["type"], "message_start");
+        assert_eq!(
+            json[0]["message"]["usage"],
+            json!({"input_tokens":0,"output_tokens":0})
+        );
+        assert_eq!(json[1]["usage"], json!({}));
         assert!(
             json[0]["message"]["id"]
                 .as_str()
@@ -448,7 +453,7 @@ mod conformance {
             },
             StreamEvent::Usage {
                 usage: Usage {
-                    input_tokens: 12,
+                    input_tokens: Some(12),
                     ..Usage::default()
                 },
             },
@@ -471,6 +476,53 @@ mod conformance {
         assert_eq!(
             json[1]["content_block"],
             json!({"type":"thinking","thinking":"","signature":""})
+        );
+    }
+
+    #[test]
+    fn stream_omits_unrepresentable_blocks_and_renumbers_interleaved_blocks() {
+        let frames = encode_stream(vec![
+            StreamEvent::BlockStart {
+                index: 9,
+                block: ContentBlock::text("first"),
+            },
+            StreamEvent::BlockStart {
+                index: 3,
+                block: ContentBlock::Native {
+                    protocol: Protocol::Responses,
+                    json: json!({"type":"foreign"}),
+                },
+            },
+            StreamEvent::BlockDelta {
+                index: 3,
+                delta: BlockDelta::Text("discarded".to_owned()),
+            },
+            StreamEvent::BlockStart {
+                index: 7,
+                block: ContentBlock::text("second"),
+            },
+            StreamEvent::BlockStop { index: 9 },
+            StreamEvent::BlockStop { index: 3 },
+            StreamEvent::BlockDelta {
+                index: 7,
+                delta: BlockDelta::Text("!".to_owned()),
+            },
+            StreamEvent::BlockStop { index: 7 },
+        ]);
+        let json = crate::adapter_test_support::json_frames(&frames);
+        let blocks: Vec<_> = json
+            .iter()
+            .filter(|frame| frame.get("index").is_some())
+            .collect();
+        assert_eq!(
+            blocks,
+            vec![
+                &json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"first"}}),
+                &json!({"type":"content_block_stop","index":0}),
+                &json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"second"}}),
+                &json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"!"}}),
+                &json!({"type":"content_block_stop","index":1}),
+            ]
         );
     }
 
@@ -510,12 +562,55 @@ mod conformance {
                 usage.cached_input_tokens,
                 usage.output_tokens
             ),
-            (9, Some(4), 0)
+            (Some(9), Some(4), Some(0))
         );
         let frames = crate::adapter_test_support::json_frames(&encode_stream(events));
         assert_eq!(frames[0]["message"]["usage"]["output_tokens"], 1);
         assert_eq!(frames[3]["usage"]["output_tokens"], 0);
         assert_eq!(frames[3]["usage"]["input_tokens"], 9);
+    }
+
+    #[tokio::test]
+    async fn buffered_response_seeds_opening_usage_before_streaming_content() {
+        use http_body_util::BodyExt;
+
+        let response = ModelResponse::builder()
+            .id("msg_1")
+            .model("m")
+            .content(vec![ContentBlock::text("hi")])
+            .usage(Usage {
+                input_tokens: Some(12),
+                output_tokens: Some(2),
+                cached_input_tokens: Some(9),
+                cache_writes: vec![crate::CacheWrite::new(4, None)],
+                ..Usage::default()
+            })
+            .build();
+        let client =
+            ClientContext::new(crate::Endpoint::from(Protocol::Messages).with_stream(true));
+        let wire = crate::Translator::default()
+            .encode_response(
+                http::Response::new(crate::ModelResponseBody::Complete(response)),
+                &client,
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let frames: Vec<Value> = String::from_utf8_lossy(&wire)
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        let usage = &frames[0]["message"]["usage"];
+        assert_eq!(usage["input_tokens"], 12);
+        assert_eq!(usage["output_tokens"], 0);
+        assert_eq!(usage["cache_read_input_tokens"], 9);
+        assert_eq!(usage["cache_creation_input_tokens"], 4);
+        assert_eq!(frames[frames.len() - 2]["usage"]["output_tokens"], 2);
     }
 
     #[test]
@@ -524,8 +619,8 @@ mod conformance {
             .id("resp_1")
             .model("m")
             .usage(Usage {
-                input_tokens: 1,
-                output_tokens: 2,
+                input_tokens: Some(1),
+                output_tokens: Some(2),
                 cached_input_tokens: Some(3),
                 cache_writes: vec![crate::CacheWrite::new(0, None)],
                 ..Usage::default()
@@ -539,12 +634,8 @@ mod conformance {
             body["usage"]["cache_creation"],
             json!({"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0})
         );
-        // An unreported cache is left out rather than reported as a miss.
         let unknown = encode_response(&ModelResponse::builder().id("r").model("m").build());
-        assert_eq!(
-            unknown["usage"],
-            json!({"input_tokens":0,"output_tokens":0})
-        );
+        assert_eq!(unknown["usage"], json!({}));
     }
 
     #[test]
@@ -696,9 +787,9 @@ mod conformance {
         req.tools = vec![Tool::function("a", "", json!({"type":"object"}))];
         let cx = AdapterContext::default();
         let body = encode_with(&req, Some(Protocol::ChatCompletions), &cx);
-        let mark = json!({"type":"ephemeral"});
+        let mark = json!({"type":"ephemeral","ttl":"1h"});
         assert_eq!(body["system"][0]["cache_control"], mark);
-        assert_eq!(body["tools"][0]["cache_control"], mark);
+        assert!(body["tools"][0].get("cache_control").is_none());
         assert_eq!(body["messages"][0]["content"][1]["cache_control"], mark);
         assert!(
             body["messages"][0]["content"][0]
@@ -746,6 +837,88 @@ mod conformance {
             .encode_request(&decoded, target)
             .expect("request encodes");
         serde_json::from_slice(&encoded.wire.into_body()).expect("JSON body")
+    }
+
+    #[test]
+    fn responses_developer_updates_keep_the_anthropic_system_prefix_stable() {
+        let mut body = json!({
+            "model":"claude-sonnet-5-5",
+            "instructions":"base",
+            "input":[
+                {"type":"additional_tools","role":"developer","tools":[
+                    {"type":"function","name":"lookup","parameters":{"type":"object"}}
+                ]},
+                {"role":"developer","content":"policy"},
+                {"role":"developer","content":"workspace"},
+                {"role":"user","content":"question"}
+            ]
+        });
+        let first = translated("/v1/responses", &body, Protocol::Messages);
+        let mark = json!({"type":"ephemeral","ttl":"1h"});
+        assert_eq!(
+            first["system"],
+            json!([
+                {"type":"text","text":"base"},
+                {"type":"text","text":"policy"},
+                {"type":"text","text":"workspace","cache_control":mark}
+            ])
+        );
+        assert_eq!(first["tools"][0]["name"], "lookup");
+        assert!(first["tools"][0].get("cache_control").is_none());
+        assert_eq!(first["messages"][0]["content"][0]["text"], "question");
+        assert_eq!(first["messages"][0]["content"][0]["cache_control"], mark);
+
+        body["input"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"answer"}),
+            json!({"role":"developer","content":"updated workspace"}),
+            json!({"role":"user","content":"follow-up"}),
+        ]);
+        let second = translated("/v1/responses", &body, Protocol::Messages);
+        assert_eq!(second["system"], first["system"]);
+        assert_eq!(second["messages"][2]["role"], "user");
+        assert_eq!(
+            second["messages"][2]["content"][0]["text"],
+            "<system-reminder>\nupdated workspace\n</system-reminder>"
+        );
+        assert_eq!(second["messages"][2]["content"][1]["cache_control"], mark);
+    }
+
+    #[test]
+    fn responses_one_hour_cache_marks_respect_retention_and_explicit_marks() {
+        let cx = AdapterContext::default();
+        let mut req = request("model", vec![user("question")]);
+        req.tools = vec![Tool::function("lookup", "", json!({"type":"object"}))];
+        let encode = |req: &ModelRequest| encode_with(req, Some(Protocol::Responses), &cx);
+        let hour = json!({"type":"ephemeral","ttl":"1h"});
+        let body = encode(&req);
+        assert_eq!(body["tools"][0]["cache_control"], hour);
+        assert_eq!(body["messages"][0]["content"][0]["cache_control"], hour);
+
+        req.prompt_cache_retention = Some("24h".to_owned().into());
+        let body = encode_with(&req, Some(Protocol::Responses), &AdapterContext::default());
+        assert_eq!(body["tools"][0]["cache_control"], hour);
+
+        req.prompt_cache_retention = Some(crate::PromptCacheRetention::InMemory);
+        let body = encode(&req);
+        assert_eq!(
+            body["tools"][0]["cache_control"],
+            json!({"type":"ephemeral"})
+        );
+
+        req.instructions = vec![ContentBlock::Text {
+            text: "policy".to_owned(),
+            extra: Some(Extra::with_fields(
+                Protocol::Messages,
+                serde_json::Map::from_iter([("cache_control".to_owned(), hour.clone())]),
+            )),
+        }];
+        let body = encode(&req);
+        assert_eq!(body["system"][0]["cache_control"], hour);
+        assert!(
+            body["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
     }
 
     #[test]

@@ -63,7 +63,10 @@ async fn results_after_other_messages_move_into_place_in_call_order() {
         .iter()
         .map(|block| block["text"].as_str().unwrap_or_default())
         .collect::<Vec<_>>();
-    assert_eq!(rest, ["note", "steer"]);
+    assert_eq!(
+        rest,
+        ["<system-reminder>\nnote\n</system-reminder>", "steer"]
+    );
     assert!(has(&diagnostics, "moved after the results"));
 }
 

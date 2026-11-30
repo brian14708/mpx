@@ -168,6 +168,13 @@ impl ModelResponse {
     /// Like [`Self::to_stream_events`], but moves block text into the deltas.
     #[must_use]
     pub fn into_stream_events(self) -> Vec<StreamEvent> {
+        self.into_stream_events_with_opening_usage(None)
+    }
+
+    pub(crate) fn into_stream_events_with_opening_usage(
+        self,
+        opening_usage: Option<Usage>,
+    ) -> Vec<StreamEvent> {
         let Self {
             id,
             model,
@@ -179,8 +186,12 @@ impl ModelResponse {
             safety,
             extra,
         } = self;
-        let mut events = Vec::with_capacity(content.len() * 3 + 4);
+        let mut events =
+            Vec::with_capacity(content.len() * 3 + 4 + usize::from(opening_usage.is_some()));
         events.push(StreamEvent::MessageStart { id, model, extra });
+        if let Some(usage) = opening_usage {
+            events.push(StreamEvent::UsageUpdate { usage });
+        }
         if service_tier.is_some() {
             events.push(StreamEvent::ServiceTier { service_tier });
         }

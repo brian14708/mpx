@@ -166,11 +166,10 @@ async fn echo(limit: usize, request: Request<Full<Bytes>>) -> Response<Body> {
                     .messages
                     .first()
                     .and_then(|message| message.content.first())
-                    .map(|block| match block {
+                    .map_or_default(|block| match block {
                         mpx_protocol::ContentBlock::Text { text, .. } => text.clone(),
                         _ => String::new(),
-                    })
-                    .unwrap_or_default();
+                    });
                 Ok::<_, Infallible>(Response::new(ModelResponseBody::Complete(
                     mpx_protocol::ModelResponse::builder()
                         .id("r")
@@ -188,7 +187,11 @@ async fn echo(limit: usize, request: Request<Full<Bytes>>) -> Response<Body> {
 fn encoded_request(encoding: &str, json: &[u8]) -> Request<Full<Bytes>> {
     let compressed = match encoding {
         "zstd" => {
-            ruzstd::encoding::compress_to_vec(json, ruzstd::encoding::CompressionLevel::Fastest)
+            let (first, second) = json.split_at(json.len() / 2);
+            let mut body = zstd::bulk::compress(first, 1).unwrap();
+            body.extend_from_slice(b"\x50\x2a\x4d\x18\x01\0\0\0x");
+            body.extend(zstd::bulk::compress(second, 1).unwrap());
+            body
         }
         "gzip" => {
             let mut encoder =

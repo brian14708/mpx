@@ -13,8 +13,8 @@ use tower_layer::Layer;
 use tower_service::Service;
 
 use mpx_protocol::{
-    ApiError, ApiErrorKind, Body, BoxError, Error as ProtocolError, Protocol, ResponsesSocket,
-    ResponsesStore, Translator, prelude::*,
+    ApiError, ApiErrorKind, Body, BoxError, Endpoint, Error as ProtocolError, ModelRequest,
+    Protocol, ResponseScope, ResponsesSocket, ResponsesStore, Translator, prelude::*,
 };
 
 use crate::{ContinuationOrigin, ModelService, ServiceError};
@@ -31,6 +31,7 @@ pub struct IngressLayer {
     translator: Translator,
     max_body_bytes: usize,
     responses_store: Option<ResponsesStore>,
+    response_scope_resolver: Option<ResponseScopeResolver>,
     #[cfg(feature = "store")]
     capture: Option<crate::StoreCapture>,
     /// Custom mapper for inner-service errors; [`api_error`] when unset.
@@ -38,6 +39,8 @@ pub struct IngressLayer {
 }
 
 type ErrorMapper = Arc<dyn Fn(&BoxError) -> ApiError + Send + Sync>;
+type ResponseScopeResolver =
+    Arc<dyn Fn(&http::Request<ModelRequest>) -> Option<ResponseScope> + Send + Sync>;
 
 impl fmt::Debug for IngressLayer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -56,6 +59,7 @@ impl IngressLayer {
             translator,
             max_body_bytes: 16 * 1024 * 1024,
             responses_store: None,
+            response_scope_resolver: None,
             #[cfg(feature = "store")]
             capture: None,
             error_mapper: None,
@@ -73,6 +77,21 @@ impl IngressLayer {
     #[must_use]
     pub fn with_responses_store(mut self, store: ResponsesStore) -> Self {
         self.responses_store = Some(store);
+        self
+    }
+
+    /// Resolves a scope for normalized Responses generation after decoding.
+    ///
+    /// Install this resolver only behind authentication. It must check the caller's
+    /// access to the conversation before granting a scope. An explicit
+    /// [`ResponseScope`] extension on the request takes precedence. Resource
+    /// GET/DELETE requests require an explicit extension because they have no body.
+    #[must_use]
+    pub fn with_response_scope_resolver<F>(mut self, resolver: F) -> Self
+    where
+        F: Fn(&http::Request<ModelRequest>) -> Option<ResponseScope> + Send + Sync + 'static,
+    {
+        self.response_scope_resolver = Some(Arc::new(resolver));
         self
     }
 
@@ -223,7 +242,7 @@ where
                 && let Ok(Some(session_id)) =
                     translator.session_id_from_headers(protocol, &parts.headers)
             {
-                capture.use_session(&session_id, protocol);
+                capture.use_session(&session_id);
             }
             return result.map_err(|error| (protocol, error.to_api_error()));
         }
@@ -284,7 +303,15 @@ where
             }
         })?
         .to_bytes();
-    let bytes = decode_content_encoding(&mut parts.headers, bytes, limit)?;
+    let bytes = if parts
+        .extensions
+        .get::<Endpoint>()
+        .is_some_and(Endpoint::is_native)
+    {
+        bytes
+    } else {
+        decode_content_encoding(&mut parts.headers, bytes, limit)?
+    };
     let mut decoded = translator
         .decode_request(http::Request::from_parts(parts, bytes))
         .map_err(|error| error.to_api_error())?;
@@ -298,10 +325,19 @@ where
     let diagnostics = context.diagnostics().clone();
     #[cfg(feature = "store")]
     if let Some(capture) = capture {
-        let state = capture.submitted(decoded.body(), client.endpoint().protocol());
+        let state = capture.submitted(decoded.body(), client.endpoint());
         decoded.extensions_mut().insert(state);
     }
     let retention = if let Some(store) = responses_store {
+        if ResponsesStore::supports_turn(client.endpoint())
+            && decoded.extensions().get::<ResponseScope>().is_none()
+            && let Some(scope) = layer
+                .response_scope_resolver
+                .as_ref()
+                .and_then(|resolve| resolve(&decoded))
+        {
+            decoded.extensions_mut().insert(scope);
+        }
         let has_provider_origin = decoded.extensions().get::<ContinuationOrigin>().is_some();
         store.prepare_turn(&client, &mut decoded, has_provider_origin)?
     } else {
@@ -338,6 +374,11 @@ where
 }
 
 fn api_error(error: &BoxError) -> ApiError {
+    if let Some(error) = error.downcast_ref::<mpx_redact::Error>()
+        && let Some(error) = crate::redaction::classify_error(error)
+    {
+        return error;
+    }
     if let Some(error) = error.downcast_ref::<ProtocolError>() {
         return error.to_api_error();
     }
@@ -376,17 +417,18 @@ fn decode_content_encoding(
     let mut body = bytes;
     // Codings are listed in the order they were applied.
     for coding in codings.iter().rev() {
+        let invalid_encoding = |error| {
+            ApiError::new(
+                ApiErrorKind::InvalidRequest,
+                format!("request body is not valid {coding}: {error}"),
+            )
+        };
         let read_limited = |reader: &mut dyn Read| -> Result<Vec<u8>, ApiError> {
             let mut output = Vec::new();
             reader
                 .take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
                 .read_to_end(&mut output)
-                .map_err(|error| {
-                    ApiError::new(
-                        ApiErrorKind::InvalidRequest,
-                        format!("request body is not valid {coding}: {error}"),
-                    )
-                })?;
+                .map_err(invalid_encoding)?;
             if output.len() > limit {
                 return Err(ProtocolError::BodyTooLarge { limit }.to_api_error());
             }
@@ -403,7 +445,10 @@ fn decode_content_encoding(
                     read_limited(&mut flate2::read::DeflateDecoder::new(&body[..]))
                 })?
             }
-            "zstd" => read_limited(&mut ZstdFrames::new(&body))?,
+            "zstd" => read_limited(
+                &mut zstd::stream::read::Decoder::with_buffer(body.as_ref())
+                    .map_err(invalid_encoding)?,
+            )?,
             other => return Err(unsupported_encoding(other)),
         };
         body = Bytes::from(decoded);
@@ -418,40 +463,4 @@ fn unsupported_encoding(coding: &str) -> ApiError {
         ApiErrorKind::Unsupported,
         format!("unsupported request Content-Encoding: {coding}"),
     )
-}
-
-/// Reads every concatenated zstd frame of a body.
-struct ZstdFrames<'a> {
-    source: &'a [u8],
-    frame: Option<ruzstd::decoding::StreamingDecoder<&'a [u8], ruzstd::decoding::FrameDecoder>>,
-}
-
-impl<'a> ZstdFrames<'a> {
-    const fn new(source: &'a [u8]) -> Self {
-        Self {
-            source,
-            frame: None,
-        }
-    }
-}
-
-impl std::io::Read for ZstdFrames<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            if let Some(frame) = &mut self.frame {
-                let read = frame.read(buf)?;
-                if read > 0 || buf.is_empty() {
-                    return Ok(read);
-                }
-                self.source = frame.get_ref();
-                self.frame = None;
-            }
-            if self.source.is_empty() {
-                return Ok(0);
-            }
-            let decoder = ruzstd::decoding::StreamingDecoder::new(self.source)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-            self.frame = Some(decoder);
-        }
-    }
 }

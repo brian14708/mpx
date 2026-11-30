@@ -1,7 +1,4 @@
-use std::{
-    fmt,
-    sync::{Arc, OnceLock},
-};
+use std::{fmt, sync::Arc, time::Duration};
 
 use bon::Builder;
 use bytes::Bytes;
@@ -12,6 +9,7 @@ use crate::{
     ApiError, Diagnostic, DiagnosticKind, Diagnostics, Endpoint, Error, LossPolicy, ModelRequest,
     ModelResponse, Protocol, Result, StreamDecoder, StreamEncoder,
     http_headers::{forward_header, request_headers, strip_oauth_betas},
+    openai_responses::ResponseEcho,
 };
 
 /// Features an adapter can provide, queryable without matching protocol names.
@@ -39,6 +37,12 @@ pub struct Capabilities {
     /// Whether reasoning controls and blocks are supported.
     #[builder(default)]
     pub reasoning: bool,
+    /// Whether normalized logprob request controls are supported.
+    #[builder(default)]
+    pub logprob_requests: bool,
+    /// Whether buffered responses can carry normalized token scores.
+    #[builder(default)]
+    pub buffered_logprobs: bool,
     /// Whether the provider counts input tokens natively, through
     /// [`ProtocolAdapter::encode_count_tokens_request`].
     #[builder(default)]
@@ -70,18 +74,6 @@ impl fmt::Debug for ClientContext {
             .field("include_usage", &self.include_usage)
             .finish_non_exhaustive()
     }
-}
-
-#[derive(Debug)]
-struct RequestBody {
-    bytes: Bytes,
-    echo: OnceLock<Map<String, Value>>,
-}
-
-#[derive(Clone)]
-enum ResponseEcho {
-    Request(Arc<RequestBody>),
-    Fields(Arc<Map<String, Value>>),
 }
 
 impl ClientContext {
@@ -120,9 +112,8 @@ impl ClientContext {
     ///
     /// Only fields the Responses API echoes are retained.
     #[must_use]
-    pub fn with_response_echo(mut self, mut fields: Map<String, Value>) -> Self {
-        fields.retain(|key, _| ECHOED.contains(&key.as_str()));
-        self.response_echo = Some(ResponseEcho::Fields(Arc::new(fields)));
+    pub fn with_response_echo(mut self, fields: Map<String, Value>) -> Self {
+        self.response_echo = Some(ResponseEcho::from_fields(fields));
         self
     }
 
@@ -141,12 +132,8 @@ impl ClientContext {
                 crate::openai_chat::INCLUDE_USAGE,
             ),
             model: request.model.clone(),
-            response_echo: (endpoint.protocol() == Protocol::Responses).then(|| {
-                ResponseEcho::Request(Arc::new(RequestBody {
-                    bytes: wire,
-                    echo: OnceLock::new(),
-                }))
-            }),
+            response_echo: (endpoint.protocol() == Protocol::Responses)
+                .then(|| ResponseEcho::from_request(wire)),
             headers,
             ..Self::new(endpoint)
         }
@@ -174,74 +161,8 @@ impl ClientContext {
     ///
     /// Only the request's configuration is echoed, as `OpenAI` does: never its
     /// input or transport options.
-    pub(crate) fn responses_echo(&self) -> Map<String, Value> {
-        match &self.response_echo {
-            Some(ResponseEcho::Request(request)) => request
-                .echo
-                .get_or_init(|| {
-                    serde_json::from_slice::<EchoedFields>(&request.bytes)
-                        .map(|echoed| echoed.0)
-                        .unwrap_or_default()
-                })
-                .clone(),
-            Some(ResponseEcho::Fields(fields)) => fields.as_ref().clone(),
-            None => Map::new(),
-        }
-    }
-}
-
-/// Model request fields a Responses object echoes.
-const ECHOED: [&str; 15] = [
-    "model",
-    "instructions",
-    "tools",
-    "tool_choice",
-    "parallel_tool_calls",
-    "reasoning",
-    "text",
-    "temperature",
-    "top_p",
-    "max_output_tokens",
-    "previous_response_id",
-    "store",
-    "metadata",
-    "truncation",
-    "user",
-];
-
-/// The [`ECHOED`] fields of a JSON object, parsed without materializing the rest.
-struct EchoedFields(Map<String, Value>);
-
-impl<'de> serde::Deserialize<'de> for EchoedFields {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        struct Visitor;
-
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = EchoedFields;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a JSON object")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut access: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut fields = Map::new();
-                while let Some(key) = access.next_key::<String>()? {
-                    if ECHOED.contains(&key.as_str()) {
-                        fields.insert(key, access.next_value()?);
-                    } else {
-                        access.next_value::<serde::de::IgnoredAny>()?;
-                    }
-                }
-                Ok(EchoedFields(fields))
-            }
-        }
-
-        deserializer.deserialize_map(Visitor)
+    pub(crate) const fn responses_echo(&self) -> Option<&ResponseEcho> {
+        self.response_echo.as_ref()
     }
 }
 
@@ -258,6 +179,8 @@ pub struct AdapterOptions {
     ///
     /// `None` uses the model's known output limit, or 8192 for an unknown model.
     pub default_max_tokens: Option<u32>,
+    /// Preferred prompt-cache lifetime for translated requests without a client preference.
+    pub default_prompt_cache_duration: Option<Duration>,
     /// Whether to repair unmatched, split, and misplaced tool history for
     /// translated routes and for Messages, `generateContent`, and Chat
     /// Completions targets.
@@ -284,6 +207,7 @@ impl Default for AdapterOptions {
         Self {
             loss_policy: LossPolicy::Warn,
             default_max_tokens: None,
+            default_prompt_cache_duration: Some(Duration::from_hours(1)),
             repair_history: true,
             seal_reasoning_in_tool_ids: true,
             max_sealed_id_bytes: 2048,
@@ -402,12 +326,12 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
         self.protocol().capabilities()
     }
 
-    /// Lists provider session headers in descending priority.
+    /// Lists primary provider session headers.
     fn session_headers(&self) -> &[&str] {
         self.protocol().session_headers()
     }
 
-    /// Lists session headers consulted after the request body's session ID.
+    /// Lists session headers used when no primary session ID is present.
     fn fallback_session_headers(&self) -> &[&str] {
         self.protocol().fallback_session_headers()
     }
@@ -415,8 +339,7 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
     /// Lists session identifiers a decoded request body carries in addition to
     /// [`ModelRequest::session_id`], such as a session embedded in a user identifier.
     ///
-    /// The translator rejects a request whose body and headers name different
-    /// sessions, and adopts one of these when no other source names a session.
+    /// The translator reconciles these with the other body and primary header IDs.
     /// The default uses the built-in family's body fields.
     fn body_session_ids(&self, request: &ModelRequest) -> Vec<String> {
         self.protocol().body_session_ids(request)
@@ -429,6 +352,39 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
     /// protocol's built-in rules when the adapter advertises [`Capabilities::pause_turn`].
     fn prepare_continuation(&self, request: &mut ModelRequest, response: &ModelResponse) -> bool {
         self.capabilities().pause_turn && self.protocol().prepare_continuation(request, response)
+    }
+
+    /// Repairs a model request after the upstream rejects one of its parameters.
+    ///
+    /// Return `true` after editing the request for redispatch. Return `false`
+    /// without editing it when there is no known repair. The translator calls
+    /// this hook for generation requests rejected with HTTP 400.
+    fn prepare_retry(&self, _request: &mut http::Request<ModelRequest>, _error: &ApiError) -> bool {
+        false
+    }
+
+    /// Applies a learned upstream constraint before the first dispatch.
+    ///
+    /// Return true if the request was edited. The default makes no changes.
+    fn apply_cached_repair(
+        &self,
+        _request: &mut http::Request<ModelRequest>,
+        _upstream: &crate::UpstreamScope,
+    ) -> bool {
+        false
+    }
+
+    /// Repairs a rejected request and may learn constraints for this upstream.
+    ///
+    /// Return true if the request was edited. By default this delegates to
+    /// [`Self::prepare_retry`].
+    fn prepare_retry_for_upstream(
+        &self,
+        request: &mut http::Request<ModelRequest>,
+        _upstream: &crate::UpstreamScope,
+        error: &ApiError,
+    ) -> bool {
+        self.prepare_retry(request, error)
     }
 
     /// Returns the response extension field carrying a continuation token, when used.

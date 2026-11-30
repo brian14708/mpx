@@ -520,7 +520,7 @@ impl ChatStreamDecoder {
         scores: Option<&Value>,
         events: &mut Vec<StreamEvent>,
     ) {
-        let (text, thinking) = delta.content.map(content_text).unwrap_or_default();
+        let (text, thinking) = delta.content.map_or_default(content_text);
         let reasoning_content = delta.reasoning_content.filter(|text| !text.is_empty());
         // Some relays send the same thought under both names.
         let reasoning = delta.reasoning.filter(|value| match value {
@@ -531,8 +531,7 @@ impl ChatStreamDecoder {
             delta
                 .reasoning_details
                 .as_ref()
-                .map(reasoning_details_text)
-                .unwrap_or_default()
+                .map_or_default(reasoning_details_text)
         } else {
             String::new()
         };
@@ -647,12 +646,12 @@ impl StreamDecoder for ChatStreamDecoder {
                 // Usage before the finish (or before content) does not end
                 // the stream; its prompt counts are reported once, early.
                 if !self.early_usage
-                    && (usage.input_tokens != 0
+                    && (usage.input_tokens.is_some()
                         || usage.cached_input_tokens.is_some()
                         || !usage.cache_writes.is_empty())
                 {
                     self.early_usage = true;
-                    events.push(StreamEvent::Usage {
+                    events.push(StreamEvent::UsageUpdate {
                         usage: Usage {
                             input_tokens: usage.input_tokens,
                             cached_input_tokens: usage.cached_input_tokens,
@@ -1121,9 +1120,7 @@ impl StreamEncoder for ChatStreamEncoder {
                 Ok(Vec::new())
             }
             StreamEvent::Usage { usage } => {
-                self.pending_usage
-                    .get_or_insert_with(Usage::default)
-                    .merge_nonzero(usage);
+                self.pending_usage = Some(usage.clone());
                 Ok(Vec::new())
             }
             StreamEvent::MessageStop { stop_reason } => {

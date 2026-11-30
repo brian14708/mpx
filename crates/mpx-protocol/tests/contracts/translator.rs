@@ -164,6 +164,48 @@ async fn endpoints_round_trip_the_operation_and_native_target() {
 }
 
 #[test]
+fn interaction_resource_validation_yields_to_configured_routes() {
+    let translator = Translator::default();
+    let cursor_path = "/v1beta/interactions/int1?last_event_id=e%2F1";
+    for request in [
+        Request::get(cursor_path).body(Bytes::new()).unwrap(),
+        Request::get("/v1beta/interactions/%2E%2E")
+            .body(Bytes::new())
+            .unwrap(),
+        Request::post("/v1/interactions/int1/cancel")
+            .body(Bytes::from_static(b"{}"))
+            .unwrap(),
+    ] {
+        assert!(matches!(
+            translator.decode_request(request),
+            Err(mpx_protocol::Error::InvalidRequest {
+                protocol: Protocol::Interactions,
+                ..
+            })
+        ));
+    }
+
+    let translator = Translator::builder()
+        .routes(vec![mpx_protocol::Route::alias(
+            "/v1beta/interactions/{id}",
+            Protocol::Passthrough,
+        )])
+        .build();
+    let decoded = translator
+        .decode_request(
+            Request::get(cursor_path)
+                .body(Bytes::from_static(b"blob"))
+                .unwrap(),
+        )
+        .unwrap();
+    let encoded = translator
+        .encode_request(&decoded, Protocol::Messages)
+        .unwrap();
+    assert_eq!(encoded.wire.uri(), cursor_path);
+    assert_eq!(*encoded.wire.body(), "blob");
+}
+
+#[test]
 fn endpoints_reject_invalid_operations_and_native_paths() {
     for (protocol, operation) in [
         (Protocol::Messages, Operation::Compact),

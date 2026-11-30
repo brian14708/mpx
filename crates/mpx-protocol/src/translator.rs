@@ -1,4 +1,4 @@
-use std::{fmt, sync::Arc};
+use std::{fmt, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use futures_util::TryStreamExt;
@@ -11,6 +11,7 @@ use crate::{
     AdapterContext, ApiError, ApiErrorKind, BoxError, ClientContext, Diagnostic, DiagnosticKind,
     Diagnostics, Endpoint, Error, LossPolicy, ModelRequest, ModelResponseBody, Protocol,
     ProtocolAdapter, RequestContext, Result, Route, RouteCapabilities, Support, TokenCount,
+    UpstreamScope,
     anthropic_messages::MessagesAdapter,
     gemini::GenerateContentAdapter,
     http_headers::{forward_header, is_forbidden_request_header, request_headers},
@@ -24,10 +25,10 @@ use crate::{
     protocol_adapter::AdapterOptions,
     request_context::OriginalRequestBody,
     sse::{
-        StreamSnapshot, decode_event_stream, encode_event_body, encode_events,
+        StreamSnapshot, decode_event_stream, encode_event_body, encode_events, is_event_stream,
         prepend_buffered_response,
     },
-    validate::{needs_repair, repair_history, validate_request},
+    validate::{history_may_change, needs_repair, repair_history, validate_request},
 };
 
 /// HTTP body type returned by [`Translator`] response encoders.
@@ -165,15 +166,19 @@ enum CountMethod {
 
 /// Reconciles the decoded body's session identifiers with the session headers.
 ///
-/// Every non-empty identifier must agree; the adapter lists those its body
-/// carries beyond `ModelRequest::session_id`.
+/// Primary identifiers must agree. Fallback headers only participate when the
+/// request carries no primary session ID.
 fn request_session_id(
     protocol: Protocol,
     adapter: Option<&dyn ProtocolAdapter>,
     headers: &HeaderMap,
     request: Option<&ModelRequest>,
 ) -> Result<Option<String>> {
-    let mut session = request.and_then(|request| request.session_id.clone());
+    let mut session = request
+        .and_then(|request| request.session_id.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     let header_names = [
         "x-session-id",
         "x-session-affinity",
@@ -185,14 +190,8 @@ fn request_session_id(
             .map_or(&[][..], ProtocolAdapter::session_headers)
             .iter()
             .copied(),
-    )
-    .chain(
-        adapter
-            .map_or(&[][..], ProtocolAdapter::fallback_session_headers)
-            .iter()
-            .copied(),
     );
-    let mut check = |value: &str| {
+    let check = |session: &mut Option<String>, value: &str| {
         let value = value.trim();
         if !value.is_empty() {
             match session.as_deref() {
@@ -202,24 +201,33 @@ fn request_session_id(
                         message: "conflicting session identifiers".to_owned(),
                     });
                 }
-                None => session = Some(value.to_owned()),
+                None => *session = Some(value.to_owned()),
                 Some(_) => {}
             }
         }
         Ok(())
     };
-    for name in header_names {
+    let check_header = |session: &mut Option<String>, name: &str| -> Result<()> {
         for value in headers
             .get_all(name)
             .iter()
             .filter_map(|value| value.to_str().ok())
         {
-            check(value)?;
+            check(session, value)?;
         }
+        Ok(())
+    };
+    for name in header_names {
+        check_header(&mut session, name)?;
     }
     if let Some((adapter, request)) = adapter.zip(request) {
         for value in adapter.body_session_ids(request) {
-            check(&value)?;
+            check(&mut session, &value)?;
+        }
+    }
+    if session.is_none() {
+        for name in adapter.map_or(&[][..], ProtocolAdapter::fallback_session_headers) {
+            check_header(&mut session, name)?;
         }
     }
     Ok(session)
@@ -261,7 +269,8 @@ impl fmt::Debug for TranslatorInner {
 ///
 /// `Translator::default()` registers all built-in protocol adapters. Use
 /// [`Translator::builder`] to add routes, change translation policy, or replace a
-/// protocol adapter without changing middleware.
+/// protocol adapter without changing middleware. Clones share learned upstream
+/// capabilities.
 #[derive(Debug, Clone)]
 pub struct Translator {
     inner: Arc<TranslatorInner>,
@@ -278,15 +287,18 @@ impl Translator {
                 .iter()
                 .find_map(|route| route.detect(parts))
         });
-        let endpoint = configured
-            .or_else(|| Operation::detect_endpoint(parts))
-            .or_else(|| {
-                self.inner
-                    .adapters
-                    .iter()
-                    .find_map(|(_, adapter)| adapter.detect_endpoint(parts))
-            })
-            .unwrap_or_else(|| Protocol::Passthrough.into());
+        let endpoint = if let Some(endpoint) = configured {
+            endpoint
+        } else {
+            Operation::detect_endpoint(parts)?
+                .or_else(|| {
+                    self.inner
+                        .adapters
+                        .iter()
+                        .find_map(|(_, adapter)| adapter.detect_endpoint(parts))
+                })
+                .unwrap_or_else(|| Protocol::Passthrough.into())
+        };
         passthrough::resolve_endpoint(endpoint, &parts.method, &parts.uri)
     }
 
@@ -294,6 +306,80 @@ impl Translator {
     #[must_use]
     pub fn adapter(&self, protocol: Protocol) -> Option<Arc<dyn ProtocolAdapter>> {
         self.find_adapter(protocol).cloned()
+    }
+
+    /// Prepares a corrected generation request after an upstream HTTP 400.
+    ///
+    /// Returns true when the upstream adapter repaired the request and the
+    /// caller can dispatch it again. Strict loss policy leaves the original
+    /// request and error to the caller.
+    pub fn prepare_retry(
+        &self,
+        request: &mut http::Request<ModelRequest>,
+        upstream: Protocol,
+        status: StatusCode,
+        error: &ApiError,
+    ) -> bool {
+        self.repair_request(request, upstream, |adapter, request| {
+            status == StatusCode::BAD_REQUEST && adapter.prepare_retry(request, error)
+        })
+    }
+
+    /// Applies learned capabilities before the first upstream dispatch.
+    ///
+    /// Call after routing and model selection, on routes where request repair
+    /// is enabled. Returns true if the upstream adapter edited the request.
+    pub fn apply_cached_repair(
+        &self,
+        request: &mut http::Request<ModelRequest>,
+        upstream: &UpstreamScope,
+    ) -> bool {
+        self.repair_request(request, upstream.protocol, |adapter, request| {
+            adapter.apply_cached_repair(request, upstream)
+        })
+    }
+
+    /// Prepares a corrected request after an upstream HTTP 400 and allows the
+    /// adapter to learn capabilities for the selected upstream and model.
+    ///
+    /// Returns true if the request can be dispatched again. The caller
+    /// controls the retry budget.
+    pub fn prepare_retry_for_upstream(
+        &self,
+        request: &mut http::Request<ModelRequest>,
+        upstream: &UpstreamScope,
+        status: StatusCode,
+        error: &ApiError,
+    ) -> bool {
+        self.repair_request(request, upstream.protocol, |adapter, request| {
+            status == StatusCode::BAD_REQUEST
+                && adapter.prepare_retry_for_upstream(request, upstream, error)
+        })
+    }
+
+    fn repair_request(
+        &self,
+        request: &mut http::Request<ModelRequest>,
+        upstream: Protocol,
+        repair: impl FnOnce(&dyn ProtocolAdapter, &mut http::Request<ModelRequest>) -> bool,
+    ) -> bool {
+        if self.inner.options.loss_policy == LossPolicy::Reject
+            || request
+                .context()
+                .and_then(RequestContext::endpoint)
+                .is_some_and(|endpoint| {
+                    endpoint.is_native() || *endpoint.operation() != Operation::Generate
+                })
+        {
+            return false;
+        }
+        let repaired = self
+            .find_adapter(upstream)
+            .is_some_and(|adapter| repair(adapter.as_ref(), request));
+        if repaired {
+            request.context_mut().disable_replay();
+        }
+        repaired
     }
 
     /// Returns the capabilities of the registered adapter, including any overrides.
@@ -323,7 +409,7 @@ impl Translator {
     /// Resolves a session ID from HTTP headers for routes served without decoding a request body.
     ///
     /// # Errors
-    /// Returns an error if the recognized headers contain conflicting session IDs.
+    /// Returns an error if the applicable headers contain conflicting session IDs.
     pub fn session_id_from_headers(
         &self,
         protocol: Protocol,
@@ -344,6 +430,7 @@ impl Translator {
     ) -> Result<http::Request<ModelRequest>> {
         let (mut parts, body) = request.into_parts();
         let endpoint = self.detect(&parts)?;
+        crate::interactions::validate_resource_body(&endpoint, &body)?;
         let diagnostics = parts
             .extensions
             .get_or_insert_default::<RequestContext>()
@@ -505,6 +592,7 @@ impl Translator {
             )?
         } else {
             let adapter = self.protocol_adapter(protocol)?;
+            let adapter_capabilities = adapter.capabilities();
             // Copied only when a step below must change the client's request.
             let mut prepared = std::borrow::Cow::Borrowed(request.body());
             let count_tokens = endpoint.is_count_tokens();
@@ -512,7 +600,7 @@ impl Translator {
                 prepared.to_mut().stream = false;
             }
             if prepared.continuation.is_some()
-                && (!adapter.capabilities().server_continuation || source_protocol != protocol)
+                && (!adapter_capabilities.server_continuation || source_protocol != protocol)
             {
                 return Err(Error::InvalidRequest {
                     protocol,
@@ -524,10 +612,7 @@ impl Translator {
             if prepared
                 .logprobs
                 .is_some_and(|scores| scores.enabled.unwrap_or_else(|| scores.top.is_some()))
-                && matches!(
-                    protocol,
-                    Protocol::Messages | Protocol::Interactions | Protocol::GenerateContent
-                )
+                && !adapter_capabilities.logprob_requests
             {
                 cx.diagnose(
                     DiagnosticKind::Dropped,
@@ -536,17 +621,15 @@ impl Translator {
                     "the selected adapter has no normalized logprob request controls",
                 )?;
             }
-            if let Some(prefill) = prepared.assistant_prefill {
-                let capabilities = adapter.capabilities();
-                if !capabilities.assistant_prefill
+            if let Some(prefill) = prepared.assistant_prefill
+                && (!adapter_capabilities.assistant_prefill
                     || (prefill == crate::AssistantPrefill::Reasoning
-                        && !capabilities.reasoning_prefill)
-                {
-                    return Err(Error::InvalidRequest {
-                        protocol,
-                        message: "the adapter does not support this assistant prefill".to_owned(),
-                    });
-                }
+                        && !adapter_capabilities.reasoning_prefill))
+            {
+                return Err(Error::InvalidRequest {
+                    protocol,
+                    message: "the adapter does not support this assistant prefill".to_owned(),
+                });
             }
             if needs_media_normalization(&prepared) {
                 normalize_inline_media(prepared.to_mut(), protocol, &diagnostics);
@@ -564,7 +647,8 @@ impl Translator {
             }
             let repaired = self.inner.options.repair_history
                 && needs_repair(source_protocol, protocol)
-                && { repair_history(prepared.to_mut(), protocol, &cx)? };
+                && history_may_change(&prepared)
+                && repair_history(prepared.to_mut(), protocol, &cx)?;
             // Repairs must reach the wire, so a repaired request is not replayed.
             let replayable = !repaired && diagnostics.len() == recorded;
             validate_request(&prepared, protocol, source_protocol, &diagnostics)?;
@@ -702,6 +786,29 @@ impl Translator {
         }
     }
 
+    /// Observes token accounting on a successful native Messages or Responses reply.
+    ///
+    /// Feed the observer the bytes forwarded to the client, then finish at body EOF.
+    #[must_use]
+    pub fn observe_native_usage<B>(
+        &self,
+        protocol: Protocol,
+        response: &http::Response<B>,
+    ) -> Option<crate::NativeUsageObserver> {
+        if !matches!(protocol, Protocol::Messages | Protocol::Responses)
+            || !response.status().is_success()
+            || response
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .is_some_and(|value| value != "identity")
+        {
+            return None;
+        }
+        let adapter = self.find_adapter(protocol)?.clone();
+        let cx = AdapterContext::new(Arc::clone(&self.inner.options), Diagnostics::default());
+        Some(crate::NativeUsageObserver::new(adapter, cx, response))
+    }
+
     /// Decodes an upstream response using a protocol or the endpoint attached by
     /// [`Translator::encode_request`]. Use that endpoint for native passthrough routes.
     pub async fn decode_response<B>(
@@ -748,11 +855,6 @@ impl Translator {
                 ModelResponseBody::Error(error),
             ));
         }
-        let streaming = parts
-            .headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.trim_start().starts_with("text/event-stream"));
         let diagnostics = parts
             .extensions
             .get::<Diagnostics>()
@@ -760,7 +862,7 @@ impl Translator {
             .unwrap_or_default();
         parts.extensions.insert(diagnostics.clone());
         let cx = AdapterContext::new(Arc::clone(&self.inner.options), diagnostics);
-        if streaming {
+        if is_event_stream(&parts.headers) {
             return Ok(decoded_stream_response(parts, body, adapter, cx, protocol));
         }
         let bytes = collect_upstream(body, response_limit).await?;
@@ -831,7 +933,7 @@ impl Translator {
 
     async fn encode_model_response(
         &self,
-        parts: http::response::Parts,
+        mut parts: http::response::Parts,
         body: ModelResponseBody,
         client: &ClientContext,
     ) -> Result<http::Response<Body>> {
@@ -866,10 +968,7 @@ impl Translator {
                 let adapter = client_adapter()?;
                 if !client.endpoint().stream()
                     && !response.logprobs.is_empty()
-                    && matches!(
-                        client.endpoint().protocol(),
-                        Protocol::Messages | Protocol::Interactions | Protocol::GenerateContent
-                    )
+                    && !adapter.capabilities().buffered_logprobs
                 {
                     cx.diagnose(
                         DiagnosticKind::Dropped,
@@ -878,22 +977,35 @@ impl Translator {
                         "the client adapter cannot emit token scores",
                     )?;
                 }
+                let snapshots = self.inner.options.internal_stream_snapshots;
+                let stream = client.endpoint().stream();
                 let original = parts
                     .extensions
-                    .get::<OriginalBody<crate::ModelResponse>>()
+                    .remove::<OriginalBody<crate::ModelResponse>>()
                     .filter(|original| {
-                        original.protocol == client.endpoint().protocol()
+                        (!stream || snapshots)
+                            && original.protocol == client.endpoint().protocol()
                             && original.value.as_ref() == &response
                     })
-                    .map(|original| original.body.clone());
-                if client.endpoint().stream() {
-                    let snapshots = self.inner.options.internal_stream_snapshots;
+                    .map(|original| original.body);
+                if stream {
+                    // A complete response already knows the prompt counts Messages emits up front.
+                    let opening_usage =
+                        (client.endpoint().protocol() == Protocol::Messages).then(|| {
+                            crate::Usage {
+                                input_tokens: response.usage.input_tokens,
+                                cached_input_tokens: response.usage.cached_input_tokens,
+                                cache_writes: response.usage.cache_writes.clone(),
+                                ..crate::Usage::default()
+                            }
+                        });
                     // Snapshots re-encode the complete response below; otherwise it is consumed.
                     let stream_events = if snapshots {
-                        response.to_stream_events()
+                        response.clone()
                     } else {
-                        std::mem::take(&mut response).into_stream_events()
-                    };
+                        std::mem::take(&mut response)
+                    }
+                    .into_stream_events_with_opening_usage(opening_usage);
                     // Encode up front so failures surface before the response starts.
                     let events = bytes_body(encode_events(
                         stream_events,
@@ -933,13 +1045,12 @@ impl Translator {
                         error.status(),
                     ));
                 }
-                if let Some(original) = parts.extensions.get::<OriginalBody<ApiError>>()
+                if let Some(original) = parts.extensions.remove::<OriginalBody<ApiError>>()
                     && original.protocol == client.endpoint().protocol()
                     && original.value.as_ref() == &error
                 {
-                    let bytes = original.body.clone();
                     let content_type = parts.headers.get(header::CONTENT_TYPE).cloned();
-                    let mut response = replay_json_response(parts, bytes);
+                    let mut response = replay_json_response(parts, original.body);
                     if let Some(content_type) = content_type {
                         response
                             .headers_mut()
@@ -1213,6 +1324,9 @@ impl Translator {
         /// Fallback for the required Anthropic Messages `max_tokens` field. Unset, the
         /// model's known output limit is used, or 8192 for an unknown model.
         default_max_tokens: Option<u32>,
+        /// Preferred prompt-cache lifetime for translated requests. Each
+        /// adapter can map it to a lifetime supported by its protocol. Defaults to one hour.
+        default_prompt_cache_duration: Option<Duration>,
         /// Repairs tool history for translated routes and for Messages, Gemini
         /// `generateContent`, and Chat Completions targets.
         repair_history: Option<bool>,
@@ -1238,7 +1352,7 @@ impl Translator {
         let builtins = [
             Arc::new(InteractionsAdapter) as Arc<dyn ProtocolAdapter>,
             Arc::new(MessagesAdapter),
-            Arc::new(ResponsesAdapter),
+            Arc::new(ResponsesAdapter::default()),
             Arc::new(ChatCompletionsAdapter),
             Arc::new(GenerateContentAdapter),
         ];
@@ -1256,6 +1370,8 @@ impl Translator {
         let mut options = AdapterOptions {
             loss_policy: loss_policy.unwrap_or(defaults.loss_policy),
             default_max_tokens: default_max_tokens.or(defaults.default_max_tokens),
+            default_prompt_cache_duration: default_prompt_cache_duration
+                .or(defaults.default_prompt_cache_duration),
             repair_history: repair_history.unwrap_or(defaults.repair_history),
             seal_reasoning_in_tool_ids: seal_reasoning_in_tool_ids
                 .unwrap_or(defaults.seal_reasoning_in_tool_ids),
@@ -1351,7 +1467,7 @@ fn error_header_details(error: &mut ApiError, parts: &http::response::Parts) {
             text.parse::<f64>()
                 .ok()
                 .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-                .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
         };
         error.retry_after = header("retry-after-ms")
             .and_then(seconds)

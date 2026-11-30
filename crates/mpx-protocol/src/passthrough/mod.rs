@@ -1,14 +1,17 @@
 use bytes::Bytes;
-use futures_util::TryStreamExt;
 use http::{HeaderMap, Method, Uri, header, response, uri::PathAndQuery};
-use http_body::Body as HttpBody;
-use http_body_util::{BodyExt, BodyStream, StreamBody};
-use sync_wrapper::SyncStream;
+use http_body::{Body as HttpBody, Frame, SizeHint};
+use http_body_util::BodyExt;
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+};
+use sync_wrapper::SyncWrapper;
 
 use crate::{
     ApiError, Body, BoxError, Endpoint, Error, ModelResponseBody, NativeRoute, Operation, Protocol,
     Result,
-    http_headers::{request_headers, strip_connection_headers},
+    http_headers::{request_headers, strip_connection_headers, strip_oauth_betas},
     translator::{box_body_error, bytes_body},
 };
 
@@ -47,7 +50,8 @@ pub(crate) fn encode_request(
         .uri(uri)
         .body(body)
         .map_err(Error::http)?;
-    let headers = request_headers(headers);
+    let mut headers = request_headers(headers);
+    strip_oauth_betas(&mut headers);
     let outbound = request.headers_mut();
     if protocol == Protocol::Passthrough {
         for (name, value) in &headers {
@@ -60,7 +64,11 @@ pub(crate) fn encode_request(
             header::ACCEPT,
             http::HeaderValue::from_static(crate::translator::accept(stream)),
         );
-        for name in [header::ACCEPT, header::CONTENT_TYPE] {
+        for name in [
+            header::ACCEPT,
+            header::CONTENT_TYPE,
+            header::CONTENT_ENCODING,
+        ] {
             if let Some(value) = headers.get(&name) {
                 outbound.insert(name, value.clone());
             }
@@ -116,9 +124,49 @@ where
     B: HttpBody<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
-    let frames = TryStreamExt::map_err(BodyStream::new(body), box_body_error);
-    let body = BodyExt::boxed(StreamBody::new(SyncStream::new(frames)));
+    let body = RawBody {
+        end: body.is_end_stream(),
+        size: body.size_hint(),
+        inner: SyncWrapper::new(Box::pin(body)),
+    }
+    .boxed();
     http::Response::from_parts(parts, ModelResponseBody::Passthrough(body))
+}
+
+// Preserve framing and end-of-body signals without requiring the upstream body to be Sync.
+struct RawBody<B> {
+    inner: SyncWrapper<Pin<Box<B>>>,
+    end: bool,
+    size: SizeHint,
+}
+
+impl<B> HttpBody for RawBody<B>
+where
+    B: HttpBody<Data = Bytes>,
+    B::Error: Into<BoxError>,
+{
+    type Data = Bytes;
+    type Error = Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>>>> {
+        let this = self.get_mut();
+        let inner = this.inner.get_mut();
+        let frame = inner.as_mut().poll_frame(cx);
+        this.end = inner.is_end_stream();
+        this.size = inner.size_hint();
+        frame.map(|frame| frame.map(|frame| frame.map_err(box_body_error)))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.end
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.size
+    }
 }
 
 pub(crate) fn encode_response(mut parts: response::Parts, body: Body) -> http::Response<Body> {

@@ -148,50 +148,7 @@ pub(super) fn restore_function_name(name: &str) -> Cow<'_, str> {
 /// Type names are lowercased, `nullable: true` becomes a union with `null`,
 /// and Gemini-only `propertyOrdering` and `example` keywords are removed.
 pub(super) fn legacy_schema_to_json_schema(value: &Value) -> Value {
-    match value {
-        Value::Object(object) => {
-            let mut converted = Map::with_capacity(object.len());
-            let nullable = object.get("nullable").and_then(Value::as_bool) == Some(true);
-            for (key, value) in object {
-                match key.as_str() {
-                    "nullable" | "propertyOrdering" | "example" => {}
-                    "type" => {
-                        converted.insert(key.clone(), lowercase_type(value));
-                    }
-                    "properties" | "$defs" | "definitions" => {
-                        let properties = value.as_object().map_or_else(
-                            || value.clone(),
-                            |properties| {
-                                Value::Object(
-                                    properties
-                                        .iter()
-                                        .map(|(name, schema)| {
-                                            (name.clone(), legacy_schema_to_json_schema(schema))
-                                        })
-                                        .collect(),
-                                )
-                            },
-                        );
-                        converted.insert(key.clone(), properties);
-                    }
-                    "enum" | "required" | "default" | "const" => {
-                        converted.insert(key.clone(), value.clone());
-                    }
-                    _ => {
-                        converted.insert(key.clone(), legacy_schema_to_json_schema(value));
-                    }
-                }
-            }
-            if nullable {
-                add_null_type(&mut converted);
-            }
-            Value::Object(converted)
-        }
-        Value::Array(items) => {
-            Value::Array(items.iter().map(legacy_schema_to_json_schema).collect())
-        }
-        other => other.clone(),
-    }
+    SchemaDirection::ToJson.convert(value)
 }
 
 /// Converts JSON Schema back to Gemini's OpenAPI-subset schema.
@@ -200,64 +157,85 @@ pub(super) fn legacy_schema_to_json_schema(value: &Value) -> Value {
 /// legacy field: types are uppercased and a union with `null` becomes
 /// `nullable: true`. Other unions are left for Gemini to judge.
 pub(super) fn json_schema_to_legacy_schema(value: &Value) -> Value {
-    match value {
-        Value::Object(object) => {
-            let mut converted = Map::with_capacity(object.len());
-            for (key, value) in object {
-                match key.as_str() {
-                    "type" => match value {
-                        Value::String(kind) => {
-                            converted.insert(key.clone(), Value::String(kind.to_ascii_uppercase()));
+    SchemaDirection::ToLegacy.convert(value)
+}
+
+#[derive(Clone, Copy)]
+enum SchemaDirection {
+    ToJson,
+    ToLegacy,
+}
+
+impl SchemaDirection {
+    fn convert(self, value: &Value) -> Value {
+        match value {
+            Value::Object(object) => {
+                let mut converted = Map::with_capacity(object.len());
+                for (key, value) in object {
+                    let value = match key.as_str() {
+                        "nullable" | "propertyOrdering" | "example"
+                            if matches!(self, Self::ToJson) =>
+                        {
+                            continue;
                         }
-                        Value::Array(kinds) => {
-                            let named: Vec<_> = kinds
-                                .iter()
-                                .filter(|kind| kind.as_str() != Some("null"))
-                                .collect();
-                            if let [Value::String(kind)] = named.as_slice() {
-                                converted
-                                    .insert(key.clone(), Value::String(kind.to_ascii_uppercase()));
-                                if named.len() < kinds.len() {
-                                    converted.insert("nullable".to_owned(), Value::Bool(true));
-                                }
-                            } else {
-                                converted.insert(key.clone(), value.clone());
-                            }
+                        "type" => {
+                            self.insert_type(&mut converted, value);
+                            continue;
                         }
-                        other => {
-                            converted.insert(key.clone(), other.clone());
-                        }
-                    },
-                    "properties" | "$defs" | "definitions" => {
-                        let properties = value.as_object().map_or_else(
-                            || value.clone(),
-                            |properties| {
-                                Value::Object(
-                                    properties
-                                        .iter()
-                                        .map(|(name, schema)| {
-                                            (name.clone(), json_schema_to_legacy_schema(schema))
-                                        })
-                                        .collect(),
-                                )
-                            },
-                        );
-                        converted.insert(key.clone(), properties);
-                    }
-                    "enum" | "required" | "default" | "const" => {
-                        converted.insert(key.clone(), value.clone());
-                    }
-                    _ => {
-                        converted.insert(key.clone(), json_schema_to_legacy_schema(value));
-                    }
+                        "properties" | "$defs" | "definitions" => match value {
+                            Value::Object(properties) => Value::Object(
+                                properties
+                                    .iter()
+                                    .map(|(name, schema)| (name.clone(), self.convert(schema)))
+                                    .collect(),
+                            ),
+                            other => other.clone(),
+                        },
+                        "enum" | "required" | "default" | "const" => value.clone(),
+                        _ => self.convert(value),
+                    };
+                    converted.insert(key.clone(), value);
+                }
+                if matches!(self, Self::ToJson)
+                    && object.get("nullable").and_then(Value::as_bool) == Some(true)
+                {
+                    add_null_type(&mut converted);
+                }
+                Value::Object(converted)
+            }
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|item| self.convert(item)).collect())
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn insert_type(self, converted: &mut Map<String, Value>, value: &Value) {
+        let (kind, nullable) = match (self, value) {
+            (Self::ToJson, _) => (lowercase_type(value), false),
+            (Self::ToLegacy, Value::String(kind)) => {
+                (Value::String(kind.to_ascii_uppercase()), false)
+            }
+            (Self::ToLegacy, Value::Array(kinds)) => {
+                let named: Vec<_> = kinds
+                    .iter()
+                    .filter(|kind| kind.as_str() != Some("null"))
+                    .collect();
+                if let [Value::String(kind)] = named.as_slice() {
+                    (
+                        Value::String(kind.to_ascii_uppercase()),
+                        named.len() < kinds.len(),
+                    )
+                } else {
+                    (value.clone(), false)
                 }
             }
-            Value::Object(converted)
+            (Self::ToLegacy, _) => (value.clone(), false),
+        };
+        converted.insert("type".to_owned(), kind);
+        if nullable {
+            converted.insert("nullable".to_owned(), Value::Bool(true));
         }
-        Value::Array(items) => {
-            Value::Array(items.iter().map(json_schema_to_legacy_schema).collect())
-        }
-        other => other.clone(),
     }
 }
 

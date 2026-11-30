@@ -359,6 +359,18 @@ fn shared_openai_fields_cross_between_chat_and_responses() {
         .decode_request(request("/v1/responses", &responses))
         .expect("decodes");
     assert_eq!(decoded.body().prompt_cache_key.as_deref(), Some("thread-7"));
+    assert_eq!(
+        decoded.body().prompt_cache_retention,
+        Some(crate::PromptCacheRetention::Seconds(86_400))
+    );
+    let stored = serde_json::to_value(decoded.body()).expect("stores normalized request");
+    assert_eq!(stored["prompt_cache_retention"], "24h");
+    let restored: crate::ModelRequest =
+        serde_json::from_value(stored).expect("reads stored request");
+    assert_eq!(
+        restored.prompt_cache_retention,
+        decoded.body().prompt_cache_retention
+    );
     assert_eq!(decoded.body().service_tier.as_deref(), Some("flex"));
 }
 
@@ -451,7 +463,7 @@ fn responses_drops_url_citations_without_offsets() {
         ..crate::ModelResponse::default()
     };
     let output = crate::adapter_test_support::encode_response(
-        &crate::openai_responses::ResponsesAdapter,
+        &crate::openai_responses::ResponsesAdapter::default(),
         &response,
     );
     assert_eq!(

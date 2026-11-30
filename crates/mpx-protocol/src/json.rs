@@ -36,11 +36,6 @@ pub(crate) fn take_str(map: &mut Map<String, Value>, key: &str) -> Option<String
     }
 }
 
-/// Removes `key`, returning its unsigned integer value or zero.
-pub(crate) fn take_u64(map: &mut Map<String, Value>, key: &str) -> u64 {
-    take_opt_u64(map, key).unwrap_or_default()
-}
-
 /// Removes `key`, returning its unsigned integer value if it has one.
 pub(crate) fn take_opt_u64(map: &mut Map<String, Value>, key: &str) -> Option<u64> {
     map.remove(key).and_then(|value| value.as_u64())
@@ -56,6 +51,18 @@ pub(crate) fn take_object(map: &mut Map<String, Value>, key: &str) -> Map<String
         Some(Value::Object(fields)) => fields,
         _ => Map::new(),
     }
+}
+
+/// Removes `key` if it holds an array; otherwise returns an empty vector.
+pub(crate) fn take_array(map: &mut Map<String, Value>, key: &str) -> Vec<Value> {
+    match map.remove(key) {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn array(value: Option<&Value>) -> &[Value] {
+    value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
 pub(crate) fn insert_option(map: &mut Map<String, Value>, key: &str, value: Option<Value>) {

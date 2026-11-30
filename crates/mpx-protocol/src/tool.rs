@@ -263,3 +263,21 @@ pub struct OutputFormat {
     /// Unmodeled format fields.
     pub extra: Option<Extra>,
 }
+
+pub(crate) fn decode_flat_output_format(value: Value, protocol: Protocol) -> Option<OutputFormat> {
+    let Value::Object(mut map) = value else {
+        return None;
+    };
+    let kind = match crate::json::take_string(&mut map, "type").as_deref() {
+        Some("json_schema") => OutputFormatKind::JsonSchema,
+        Some("json_object") => OutputFormatKind::JsonObject,
+        _ => OutputFormatKind::Text,
+    };
+    Some(OutputFormat {
+        kind,
+        schema: map.remove("schema"),
+        name: crate::json::take_string(&mut map, "name"),
+        strict: crate::json::take_bool(&mut map, "strict"),
+        extra: Extra::from_unknown(protocol, map),
+    })
+}

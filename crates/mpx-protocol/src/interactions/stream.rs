@@ -440,9 +440,7 @@ impl StreamEncoder for Encoder {
                 Ok(Vec::new())
             }
             StreamEvent::Usage { usage } => {
-                self.usage
-                    .get_or_insert_with(Usage::default)
-                    .merge_nonzero(&usage);
+                self.usage = Some(usage);
                 Ok(Vec::new())
             }
             StreamEvent::ResponseId { id } => {

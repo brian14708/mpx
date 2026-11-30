@@ -10,8 +10,9 @@ use tower::{Layer, ServiceExt, service_fn};
 
 #[tokio::test]
 async fn interaction_retrieval_preserves_resumed_events_through_transport() {
-    const PATH: &str =
-        "/v1beta/interactions/int1?include_input=true&last_event_id=e%2F1&stream=true";
+    const PATH: &str = "/v1beta/interactions/int1?include_input=true&last_event_id=e%2F1&stream=true&feature=%2F&key=hidden";
+    const UPSTREAM_PATH: &str =
+        "/v1/interactions/int1?include_input=true&last_event_id=e%2F1&stream=true&feature=%2F";
     let resumed = Bytes::from_static(
         b"event: step.delta\ndata: {\"event_type\":\"step.delta\",\"event_id\":\"e2\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"hello\"}}\n\n",
     );
@@ -21,7 +22,10 @@ async fn interaction_retrieval_preserves_resumed_events_through_transport() {
         async move {
             assert_eq!(request.method(), Method::GET);
             assert_eq!(request.uri().host(), Some("gemini.example"));
-            assert_eq!(request.uri().path_and_query().unwrap().as_str(), PATH);
+            assert_eq!(
+                request.uri().path_and_query().unwrap().as_str(),
+                UPSTREAM_PATH
+            );
             assert_eq!(request.headers()[header::ACCEPT], "text/event-stream");
             assert!(!request.headers().contains_key("x-goog-api-key"));
             Ok::<_, BoxError>(
@@ -47,14 +51,19 @@ async fn interaction_retrieval_preserves_resumed_events_through_transport() {
     let decoded = translator
         .decode_request(request.clone())
         .expect("resource is detected");
-    assert_eq!(
-        decoded.context().unwrap().endpoint().unwrap().protocol(),
-        Protocol::Passthrough
+    let endpoint = decoded.context().unwrap().endpoint().unwrap();
+    assert_eq!(endpoint.protocol(), Protocol::Interactions);
+    assert!(endpoint.is_native());
+    assert!(endpoint.stream());
+    assert!(
+        translator
+            .encode_request(&decoded, Protocol::Messages)
+            .is_err()
     );
     let encoded = translator
         .encode_request(&decoded, Protocol::Interactions)
         .expect("resource request encodes");
-    assert_eq!(encoded.wire.uri(), PATH);
+    assert_eq!(encoded.wire.uri(), UPSTREAM_PATH);
 
     let response = service
         .oneshot(request.map(Full::new))
@@ -82,7 +91,7 @@ async fn interaction_cancel_and_delete_preserve_upstream_status_and_body() {
     let transport = service_fn(|request: HttpRequest<Body>| async move {
         let (status, text) = match (request.method(), request.uri().path()) {
             (&Method::DELETE, "/v1/interactions/int1") => (StatusCode::NO_CONTENT, ""),
-            (&Method::POST, "/v1beta/interactions/int1/cancel") => {
+            (&Method::POST, "/v1/interactions/int1/cancel") => {
                 (StatusCode::OK, r#"{"id":"int1","status":"cancelled"}"#)
             }
             other => panic!("unexpected operation {other:?}"),

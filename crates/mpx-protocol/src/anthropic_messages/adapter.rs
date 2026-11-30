@@ -9,9 +9,9 @@ use crate::json::{insert_option, nonempty, take_object};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, ClientContext, ContentBlock, DiagnosticKind, Endpoint,
     Error, Extra, MediaSource, Message, ModelRequest, ModelResponse, OutputFormat,
-    OutputFormatKind, Protocol, ProtocolAdapter, ReasoningParams, ReasoningSeal, Result, Role,
-    SamplingParams, SearchResult, StopReason, StreamDecoder, StreamEncoder, Tool, ToolArguments,
-    ToolCallId, ToolChoice, Usage,
+    OutputFormatKind, PromptCacheRetention, Protocol, ProtocolAdapter, ReasoningParams,
+    ReasoningSeal, Result, Role, SamplingParams, SearchResult, StopReason, StreamDecoder,
+    StreamEncoder, Tool, ToolArguments, ToolCallId, ToolChoice, Usage,
     anthropic_messages::{
         policy,
         stream::{MessagesStreamDecoder, MessagesStreamEncoder},
@@ -278,11 +278,7 @@ impl ProtocolAdapter for MessagesAdapter {
         for block in wire.content {
             content.push(decode_block(block, cx)?);
         }
-        let mut stop_reason = wire
-            .stop_reason
-            .as_ref()
-            .map(StopReason::from)
-            .unwrap_or_default();
+        let mut stop_reason = wire.stop_reason.as_ref().map_or_default(StopReason::from);
         stop_reason =
             normalize_tool_stop_reason(stop_reason, crate::response::has_tool_calls(&content));
         Ok(ModelResponse {
@@ -515,16 +511,48 @@ fn encode_messages_request(
     for block in &req.instructions {
         system.extend(encode_blocks(block, Target::Request, cx)?);
     }
+    let translated = source.is_some_and(|source| source != Protocol::Messages);
+    let mut messages = req.messages.as_slice();
+    if translated {
+        // Keep later instruction updates in the conversation so they don't
+        // rewrite the system prompt and invalidate earlier cached turns.
+        let (prefix, _) = Message::split_instruction_prefix(messages);
+        let leading = prefix
+            .iter()
+            .take_while(|message| {
+                message
+                    .content
+                    .iter()
+                    .all(|block| matches!(block, ContentBlock::Text { .. }))
+                    && !message.extra.as_ref().is_some_and(|extra| {
+                        extra.protocol == Protocol::Messages && !extra.is_empty()
+                    })
+            })
+            .count();
+        let (instructions, remaining) = messages.split_at(leading);
+        for block in instructions.iter().flat_map(|message| &message.content) {
+            system.extend(encode_blocks(block, Target::Request, cx)?);
+        }
+        messages = remaining;
+    }
     if let Some(text) = format_instruction {
         system.push(json!({"type":"text","text":text}));
     }
     if !system.is_empty() {
         object.insert("system".to_owned(), Value::Array(system));
     }
-    let messages = encode_messages(req, cx)?;
+    let messages = encode_messages(messages, translated, cx)?;
     object.insert("messages".to_owned(), Value::Array(messages));
-    if source.is_some_and(|source| source != Protocol::Messages) {
-        policy::add_cache_breakpoints(&mut object);
+    if translated && !cx.counts_tokens() {
+        let hour = match &req.prompt_cache_retention {
+            Some(PromptCacheRetention::Seconds(seconds)) => *seconds >= 3600,
+            Some(_) => false,
+            None => cx
+                .options
+                .default_prompt_cache_duration
+                .is_some_and(|duration| duration.as_secs() >= 3600),
+        };
+        policy::add_cache_breakpoints(&mut object, hour);
     }
 
     let bytes = Bytes::from(Value::Object(object).to_string());
@@ -1410,9 +1438,13 @@ fn encode_document_source(
     Ok(encoded)
 }
 
-fn encode_messages(req: &ModelRequest, cx: &AdapterContext) -> Result<Vec<Value>> {
+fn encode_messages(
+    history: &[Message],
+    translated: bool,
+    cx: &AdapterContext,
+) -> Result<Vec<Value>> {
     let mut seals = HashMap::new();
-    for message in &req.messages {
+    for message in history {
         for block in &message.content {
             if let ContentBlock::ToolCall {
                 id,
@@ -1425,10 +1457,10 @@ fn encode_messages(req: &ModelRequest, cx: &AdapterContext) -> Result<Vec<Value>
         }
     }
     let mut messages: Vec<WireMessage> = Vec::new();
-    for message in &req.messages {
+    for message in history {
         // A Messages-native mid-conversation system message (such as Claude
         // Code's effort-only `output_config` message) stays a system message.
-        let native_system = matches!(message.role, Role::System | Role::Developer)
+        let native_system = message.role.is_instruction()
             && message
                 .extra
                 .as_ref()
@@ -1467,6 +1499,19 @@ fn encode_messages(req: &ModelRequest, cx: &AdapterContext) -> Result<Vec<Value>
                     seals.get(call_id),
                     cx,
                 )?);
+            } else if translated
+                && !native_system
+                && message.role.is_instruction()
+                && let ContentBlock::Text { text, extra } = block
+            {
+                content.extend(encode_blocks(
+                    &ContentBlock::Text {
+                        text: format!("<system-reminder>\n{text}\n</system-reminder>"),
+                        extra: extra.clone(),
+                    },
+                    Target::Request,
+                    cx,
+                )?);
             } else {
                 content.extend(encode_blocks(block, Target::Request, cx)?);
             }
@@ -1497,9 +1542,7 @@ fn encode_messages(req: &ModelRequest, cx: &AdapterContext) -> Result<Vec<Value>
             if let Some(array) = last.content.as_array_mut() {
                 array.extend(content);
             }
-            for (key, value) in extra {
-                last.extra.entry(key).or_insert(value);
-            }
+            crate::json::merge_missing(&mut last.extra, extra);
             continue;
         }
         messages.push(WireMessage {
@@ -1932,26 +1975,10 @@ fn decode_output_config(
         return (None, None, Map::new());
     };
     let effort = wire::take_string(&mut map, "effort");
-    let format = map.remove("format").and_then(decode_output_format);
+    let format = map
+        .remove("format")
+        .and_then(|value| crate::tool::decode_flat_output_format(value, Protocol::Messages));
     (format, effort, map)
-}
-
-fn decode_output_format(value: Value) -> Option<OutputFormat> {
-    let Value::Object(mut map) = value else {
-        return None;
-    };
-    let kind = match wire::take_string(&mut map, "type").as_deref() {
-        Some("json_schema") => OutputFormatKind::JsonSchema,
-        Some("json_object") => OutputFormatKind::JsonObject,
-        _ => OutputFormatKind::Text,
-    };
-    Some(OutputFormat {
-        kind,
-        schema: map.remove("schema"),
-        name: wire::take_string(&mut map, "name"),
-        strict: wire::take_bool(&mut map, "strict"),
-        extra: wire::extra_fields(map),
-    })
 }
 
 /// How a requested output format reaches Anthropic.
@@ -1992,8 +2019,8 @@ pub(crate) fn decode_usage(mut usage: WireUsage) -> Usage {
     let reasoning_tokens = take_thinking_tokens(&mut usage.extra);
     let cache_writes = take_cache_writes(usage.cache_creation_input_tokens, &mut usage.extra);
     Usage {
-        input_tokens: usage.input_tokens.unwrap_or(0),
-        output_tokens: usage.output_tokens.unwrap_or(0),
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
         cached_input_tokens: usage.cache_read_input_tokens,
         cache_writes,
         reasoning_tokens,
@@ -2005,30 +2032,7 @@ pub(crate) fn take_cache_writes(
     total: Option<u64>,
     fields: &mut Map<String, Value>,
 ) -> Vec<crate::CacheWrite> {
-    let mut writes = Vec::new();
-    if let Some(split) = fields
-        .get_mut("cache_creation")
-        .and_then(Value::as_object_mut)
-    {
-        for (key, seconds) in CACHE_WRITE_LIFETIMES {
-            if let Some(tokens) = crate::json::take_opt_u64(split, key) {
-                writes.push(crate::CacheWrite::new(tokens, Some(seconds)));
-            }
-        }
-        if split.is_empty() {
-            fields.remove("cache_creation");
-        }
-    }
-    let known = writes
-        .iter()
-        .map(|write| write.tokens)
-        .fold(0, u64::saturating_add);
-    if let Some(total) = total
-        && (writes.is_empty() || total > known)
-    {
-        writes.push(crate::CacheWrite::new(total.saturating_sub(known), None));
-    }
-    writes
+    crate::usage::take_cache_writes(total, fields, "cache_creation", &CACHE_WRITE_LIFETIMES)
 }
 
 const CACHE_WRITE_LIFETIMES: [(&str, u64); 2] = [
@@ -2038,7 +2042,7 @@ const CACHE_WRITE_LIFETIMES: [(&str, u64); 2] = [
 
 /// Takes `output_tokens_details.thinking_tokens`, the output tokens Claude
 /// spent thinking, off a usage object's unmodeled fields.
-pub(crate) fn take_thinking_tokens(fields: &mut Map<String, Value>) -> Option<u64> {
+fn take_thinking_tokens(fields: &mut Map<String, Value>) -> Option<u64> {
     let details = fields.get_mut("output_tokens_details")?.as_object_mut()?;
     let tokens = details.get("thinking_tokens")?.as_u64()?;
     details.remove("thinking_tokens");
@@ -2050,8 +2054,14 @@ pub(crate) fn take_thinking_tokens(fields: &mut Map<String, Value>) -> Option<u6
 
 pub(crate) fn encode_usage(usage: &Usage, service_tier: Option<&str>) -> Value {
     let mut map = Extra::owned_fields(usage.extra.as_ref(), Protocol::Messages);
-    map.insert("input_tokens".to_owned(), json!(usage.input_tokens));
-    map.insert("output_tokens".to_owned(), json!(usage.output_tokens));
+    for (key, count) in [
+        ("input_tokens", usage.input_tokens),
+        ("output_tokens", usage.output_tokens),
+    ] {
+        if let Some(count) = count {
+            map.insert(key.to_owned(), json!(count));
+        }
+    }
     if let Some(tokens) = usage.reasoning_tokens {
         let details = map
             .entry("output_tokens_details".to_owned())
@@ -2062,8 +2072,7 @@ pub(crate) fn encode_usage(usage: &Usage, service_tier: Option<&str>) -> Value {
         details["thinking_tokens"] = json!(tokens);
     }
     // An unreported cache count is left out rather than reported as a miss.
-    if !usage.cache_writes.is_empty() {
-        let tokens = usage.cache_creation_input();
+    if let Some(tokens) = usage.reported_cache_writes() {
         map.insert("cache_creation_input_tokens".to_owned(), json!(tokens));
         let mut split = map
             .remove("cache_creation")
@@ -2192,7 +2201,7 @@ fn decode_call_id(id: ToolCallId) -> (ToolCallId, Option<ReasoningSeal>) {
     let Ok(Value::Object(mut map)) = serde_json::from_slice::<Value>(&bytes) else {
         return (id, None);
     };
-    if map.remove("v").and_then(|value| value.as_u64()) != Some(1) {
+    if crate::json::take_opt_u64(&mut map, "v") != Some(1) {
         return (id, None);
     }
     let Some(original) = wire::take_string(&mut map, "id") else {

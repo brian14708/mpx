@@ -223,3 +223,49 @@ fn generate_content_request(req: &ModelRequest, body: Bytes) -> Result<http::Req
     let uri = format!("/v1beta/models/{model}:{operation}");
     crate::translator::json_request(&uri, req.stream, body)
 }
+
+#[cfg(test)]
+mod regression_tests {
+    use bytes::Bytes;
+    use serde_json::{Value, json};
+
+    use crate::{Protocol, Translator};
+
+    #[test]
+    fn responses_history_omits_empty_gemini_text_parts() {
+        let request = http::Request::post("/v1/responses")
+            .body(Bytes::from_static(
+                br#"{
+                    "model": "gemini-3-pro-preview",
+                    "stream": true,
+                    "input": [
+                        {"role":"user","content":"First question"},
+                        {"type":"reasoning","id":"rs_1","summary":[
+                            {"type":"summary_text","text":"Considered the question."}
+                        ]},
+                        {"role":"assistant","content":[
+                            {"type":"output_text","text":"First answer","annotations":[]},
+                            {"type":"output_text","text":"","annotations":[],"logprobs":[]}
+                        ]},
+                        {"role":"user","content":"Follow-up"}
+                    ]
+                }"#,
+            ))
+            .unwrap();
+        let prepared = Translator::default()
+            .translate_request(request, Protocol::GenerateContent)
+            .unwrap();
+        let body: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+        assert_eq!(
+            body["contents"],
+            json!([
+                {"role":"user","parts":[{"text":"First question"}]},
+                {"role":"model","parts":[
+                    {"text":"Considered the question.","thought":true},
+                    {"text":"First answer"}
+                ]},
+                {"role":"user","parts":[{"text":"Follow-up"}]}
+            ])
+        );
+    }
+}

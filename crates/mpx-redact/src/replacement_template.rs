@@ -198,8 +198,15 @@ pub(crate) fn contains_replacement(text: &str, replacement: &str, framed: bool) 
 }
 
 pub(crate) fn contains_alias(text: &str, alias: &str) -> bool {
-    text.match_indices(alias)
-        .any(|(start, _)| bounded(text, start..start + alias.len()))
+    contains_alias_in(text, 0..text.len(), alias)
+}
+
+pub(crate) fn contains_alias_in(text: &str, window: Range<usize>, alias: &str) -> bool {
+    let offset = window.start;
+    text[window].match_indices(alias).any(|(start, _)| {
+        let start = offset + start;
+        bounded(text, start..start + alias.len())
+    })
 }
 
 pub(crate) fn joins_value(mut neighbors: impl Iterator<Item = char>) -> bool {

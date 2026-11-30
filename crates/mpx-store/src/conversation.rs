@@ -1,6 +1,6 @@
 //! Reconstructs conversation history from model calls supplied by an application.
 //!
-//! Use one graph per authorized conversation and response ID namespace. Supply the
+//! Use one graph per authorized conversation. Supply the
 //! client-facing model request and response, including the response ID and the
 //! reply the client can replay.
 //! The graph serializes as a sequence of call records in capture order and rebuilds
@@ -397,6 +397,11 @@ pub(crate) fn resolve_parents<'a>(
         .into_iter()
         .map(|id| responses.get(id?).copied().flatten())
         .collect();
+    remove_parent_cycles(&mut parents);
+    parents
+}
+
+pub(crate) fn remove_parent_cycles(parents: &mut [Option<usize>]) {
     let mut visited = vec![None; parents.len()];
     let mut path = Vec::new();
     for start in 0..parents.len() {
@@ -416,7 +421,6 @@ pub(crate) fn resolve_parents<'a>(
         }
         path.clear();
     }
-    parents
 }
 
 impl Serialize for ConversationGraph {

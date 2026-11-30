@@ -8,6 +8,15 @@ use crate::{
     Result, Role,
 };
 
+/// Wraps bare base64 in a data URL, leaving an existing data URL unchanged.
+pub(crate) fn ensure_base64_data_url(media_type: &str, data: &str) -> String {
+    if data.starts_with("data:") {
+        data.to_owned()
+    } else {
+        format!("data:{media_type};base64,{data}")
+    }
+}
+
 /// Splits a `data:<mime>[;params],<data>` URL into its media type and data.
 pub(crate) fn decode_data_url(url: &str) -> Option<(Option<&str>, &str)> {
     let (metadata, data) = url.strip_prefix("data:")?.split_once(',')?;
@@ -170,13 +179,17 @@ pub(crate) fn is_gemini_file_uri(uri: &str) -> bool {
         && path.split('/').any(|segment| segment == "files")
 }
 
+/// Splits a base64 data URL into its header (including `;base64`) and payload.
+pub(crate) fn split_base64_data_url(url: &str) -> Option<(&str, &str)> {
+    url.strip_prefix("data:")?
+        .split_once(',')
+        .filter(|(head, _)| head.ends_with(";base64"))
+}
+
 /// Decodes a client-supplied URL: a base64 data URL becomes inline bytes, a
 /// Gemini file URI a Gemini-owned file, and anything else a remote URL.
 pub(crate) fn url_source(url: String, media_type: Option<String>) -> MediaSource {
-    if let Some(rest) = url.strip_prefix("data:")
-        && let Some((head, data)) = rest.split_once(',')
-        && head.ends_with(";base64")
-    {
+    if let Some((head, data)) = split_base64_data_url(&url) {
         let named = head.trim_end_matches(";base64").split(';').next();
         return MediaSource::Base64 {
             media_type: named

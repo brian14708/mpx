@@ -7,7 +7,7 @@ use crate::{
     Protocol, ReasoningSeal, Result, SseEvent, StopReason, StreamDecoder, StreamEncoder,
     StreamEvent, Usage,
     openai_responses::{
-        ANNOTATION_ADDED,
+        ANNOTATION_ADDED, ResponseEcho,
         adapter::{self, DecodedItem},
         decode_text_annotation,
         wire::{self, ResponsesUsage},
@@ -70,11 +70,7 @@ impl ResponsesStreamDecoder {
         cx: &AdapterContext,
     ) -> Result<Vec<StreamEvent>> {
         let mut sent = self.arguments.remove(&index).unwrap_or_default();
-        let held = self
-            .held
-            .remove(&index)
-            .map(|(held, _)| held)
-            .unwrap_or_default();
+        let held = self.held.remove(&index).map_or_default(|(held, _)| held);
         let streamed = format!("{sent}{held}");
         let chosen = if custom {
             done
@@ -360,7 +356,7 @@ impl StreamDecoder for ResponsesStreamDecoder {
                 .collect()),
             "response.output_item.added" => {
                 let index = self.index(output, None);
-                let item = value.get_mut("item").map(Value::take).unwrap_or_default();
+                let item = value.get_mut("item").map_or_default(Value::take);
                 if item.get("type").and_then(Value::as_str) == Some("message") {
                     if let Some(id) = item.get("id").and_then(Value::as_str) {
                         self.message_ids
@@ -396,7 +392,7 @@ impl StreamDecoder for ResponsesStreamDecoder {
                         .entry(output)
                         .or_insert_with(|| id.to_owned());
                 }
-                let part = value.get_mut("part").map(Value::take).unwrap_or_default();
+                let part = value.get_mut("part").map_or_default(Value::take);
                 let block = self.decode_part(output, content, part);
                 self.started.insert(index);
                 match &block {
@@ -503,19 +499,16 @@ impl StreamDecoder for ResponsesStreamDecoder {
             "response.content_part.done" => self.finish_part(
                 output,
                 content.unwrap_or_default(),
-                value.get_mut("part").map(Value::take).unwrap_or_default(),
+                value.get_mut("part").map_or_default(Value::take),
                 cx,
             ),
             "response.output_item.done" => {
-                let item = value.get_mut("item").map(Value::take).unwrap_or_default();
+                let item = value.get_mut("item").map_or_default(Value::take);
                 self.finish_output_item(output, item, cx)
             }
             "response.completed" | "response.incomplete" => {
                 let incomplete = kind == "response.incomplete";
-                let mut response = value
-                    .get_mut("response")
-                    .map(Value::take)
-                    .unwrap_or_default();
+                let mut response = value.get_mut("response").map_or_default(Value::take);
                 // Moved out so starting the response and finishing items need no copy.
                 let output_items = response
                     .as_object_mut()
@@ -528,8 +521,7 @@ impl StreamDecoder for ResponsesStreamDecoder {
                         serde_json::from_value::<ResponsesUsage>(usage).map_err(wire::json_error)
                     })
                     .transpose()?
-                    .map(adapter::decode_usage)
-                    .unwrap_or_default();
+                    .map_or_default(adapter::decode_usage);
                 let mut events = Vec::new();
                 if !self.response_started
                     && let Some(response) = response.as_object()
@@ -556,7 +548,7 @@ impl StreamDecoder for ResponsesStreamDecoder {
                         ),
                     });
                 }
-                let reason = adapter::stop_reason(Some(incomplete), &response);
+                let reason = adapter::stop_reason(incomplete, response.get("incomplete_details"));
                 let reason = normalize_tool_stop_reason(reason, self.saw_tool_call);
                 self.stopped = true;
                 events.extend([
@@ -695,6 +687,17 @@ enum ItemKind {
     Other,
 }
 
+impl ItemKind {
+    const fn tool_call_type(self) -> &'static str {
+        match self {
+            Self::Custom => "custom_tool_call",
+            Self::Search => "tool_search_call",
+            Self::Function => "function_call",
+            _ => unreachable!(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct OpenItem {
     output_index: u32,
@@ -704,11 +707,8 @@ struct OpenItem {
     kind: ItemKind,
     /// Text, reasoning text, or arguments as received.
     text: String,
-    /// Provider reasoning summary as received.
-    summary: String,
     /// Reasoning shown to the client as its summary.
     shown: String,
-    summary_open: bool,
     /// Whether reasoning comes from another protocol and shows as a summary.
     foreign: bool,
     seal: Option<ReasoningSeal>,
@@ -740,7 +740,7 @@ const HELD_MOST: usize = 512;
 /// Stateful Responses lifecycle encoder.
 #[derive(Debug)]
 pub(crate) struct ResponsesStreamEncoder {
-    client: ClientContext,
+    echo: Option<ResponseEcho>,
     response_id: String,
     model: String,
     service_tier: Option<String>,
@@ -759,9 +759,9 @@ pub(crate) struct ResponsesStreamEncoder {
 }
 
 impl ResponsesStreamEncoder {
-    pub(crate) fn new(client: ClientContext) -> Self {
+    pub(crate) fn new(client: &ClientContext) -> Self {
         Self {
-            client,
+            echo: client.responses_echo().cloned(),
             response_id: String::new(),
             model: String::new(),
             service_tier: None,
@@ -866,7 +866,7 @@ impl ResponsesStreamEncoder {
             extra: self.extra.clone(),
             ..ModelResponse::default()
         };
-        let mut created = adapter::response_header(&response, &self.client, cx)?;
+        let mut created = adapter::response_header(&response, self.echo.as_ref(), cx)?;
         created.insert("status".to_owned(), Value::String("in_progress".to_owned()));
         created.insert("output".to_owned(), Value::Array(Vec::new()));
         created.insert("usage".to_owned(), Value::Null);
@@ -1002,9 +1002,7 @@ impl ResponsesStreamEncoder {
             native_message: parent_id.is_some(),
             kind,
             text: String::new(),
-            summary: String::new(),
             shown: String::new(),
-            summary_open: false,
             foreign,
             seal,
             redacted,
@@ -1029,17 +1027,10 @@ impl ResponsesStreamEncoder {
                 let ContentBlock::ToolCall { id, name, .. } = block else {
                     return Ok(frames);
                 };
-                let item = match kind {
-                    ItemKind::Custom => {
-                        json!({"id":item_id,"type":"custom_tool_call","status":"in_progress","call_id":id.as_str(),"name":name,"input":""})
-                    }
-                    ItemKind::Search => {
-                        json!({"id":item_id,"type":"tool_search_call","status":"in_progress","call_id":id.as_str(),"execution":"client","arguments":{}})
-                    }
-                    _ => {
-                        json!({"id":item_id,"type":"function_call","status":"in_progress","call_id":id.as_str(),"name":name,"arguments":""})
-                    }
-                };
+                let mut item =
+                    adapter::tool_call_item(kind.tool_call_type(), id.as_str(), name, None);
+                item["id"] = json!(item_id);
+                item["status"] = json!("in_progress");
                 let item = adapter::with_extra(item, extra.as_ref(), cx, "stream.function_call")?;
                 frames.push(Self::event(
                     "response.output_item.added",
@@ -1161,19 +1152,16 @@ impl ResponsesStreamEncoder {
         }
         let summarized = item.kind == ItemKind::Reasoning
             && (item.foreign || matches!(delta, BlockDelta::ReasoningSummary(_)));
-        if matches!(delta, BlockDelta::ReasoningSummary(_)) {
-            item.summary.push_str(text);
-        } else {
+        if !matches!(delta, BlockDelta::ReasoningSummary(_)) {
             item.text.push_str(text);
         }
         let mut frames = Vec::new();
         if summarized {
             // Reasoning a Responses client displays is its summary.
-            item.shown.push_str(text);
-            if !item.summary_open {
-                item.summary_open = true;
+            if item.shown.is_empty() {
                 frames.push(Self::event("response.reasoning_summary_part.added", json!({"item_id":item.item_id,"output_index":output_index,"summary_index":0,"part":{"type":"summary_text","text":""}})));
             }
+            item.shown.push_str(text);
             frames.push(Self::event("response.reasoning_summary_text.delta", json!({"item_id":item.item_id,"output_index":output_index,"summary_index":0,"delta":text})));
             return frames;
         }
@@ -1270,7 +1258,7 @@ impl ResponsesStreamEncoder {
                 json!({"id":item_id,"type":"message","status":"completed","role":"assistant","content":[part]})
             }
             ItemKind::Reasoning => {
-                if item.summary_open {
+                if !item.shown.is_empty() {
                     frames.push(Self::event("response.reasoning_summary_text.done", json!({"item_id":item_id,"output_index":output_index,"summary_index":0,"text":item.shown})));
                     frames.push(Self::event("response.reasoning_summary_part.done", json!({"item_id":item_id,"output_index":output_index,"summary_index":0,"part":{"type":"summary_text","text":item.shown}})));
                 }
@@ -1306,32 +1294,27 @@ impl ResponsesStreamEncoder {
             ItemKind::Function | ItemKind::Custom | ItemKind::Search => {
                 // IDs and names are captured at item start, so parallel calls
                 // cannot accidentally reuse the first call's identity.
-                let call_id = item
-                    .call_id
-                    .map(crate::ToolCallId::into_string)
-                    .unwrap_or_default();
+                let call_id = item.call_id.map_or_default(crate::ToolCallId::into_string);
                 let name = item.name.unwrap_or_default();
-                let value = match item.kind {
-                    ItemKind::Custom => {
-                        let input = item.text;
-                        frames.push(Self::event(
-                            "response.custom_tool_call_input.done",
-                            json!({"item_id":item_id,"output_index":output_index,"input":input}),
-                        ));
-                        json!({"id":item_id,"type":"custom_tool_call","status":"completed","call_id":call_id.as_str(),"name":name,"input":input})
-                    }
-                    ItemKind::Search => {
-                        json!({"id":item_id,"type":"tool_search_call","status":"completed","call_id":call_id.as_str(),"execution":"client","arguments":adapter::search_arguments(&item.text)})
-                    }
-                    _ => {
-                        let arguments = adapter::whole_arguments(&item.text);
-                        frames.push(Self::event(
-                            "response.function_call_arguments.done",
-                            json!({"item_id":item_id,"output_index":output_index,"arguments":arguments}),
-                        ));
-                        json!({"id":item_id,"type":"function_call","status":"completed","call_id":call_id.as_str(),"name":name,"arguments":arguments})
-                    }
-                };
+                let mut value = adapter::tool_call_item(
+                    item.kind.tool_call_type(),
+                    &call_id,
+                    &name,
+                    Some(&item.text),
+                );
+                value["id"] = json!(item_id);
+                value["status"] = json!("completed");
+                match item.kind {
+                    ItemKind::Custom => frames.push(Self::event(
+                        "response.custom_tool_call_input.done",
+                        json!({"item_id":item_id,"output_index":output_index,"input":item.text}),
+                    )),
+                    ItemKind::Function => frames.push(Self::event(
+                        "response.function_call_arguments.done",
+                        json!({"item_id":item_id,"output_index":output_index,"arguments":adapter::whole_arguments(&item.text)}),
+                    )),
+                    _ => {}
+                }
                 adapter::with_extra(value, item.extra.as_ref(), cx, "stream.function_call")?
             }
         };
@@ -1384,7 +1367,7 @@ impl ResponsesStreamEncoder {
             extra: self.extra.clone(),
             ..ModelResponse::default()
         };
-        let mut object = adapter::response_header(&response, &self.client, cx)?;
+        let mut object = adapter::response_header(&response, self.echo.as_ref(), cx)?;
         let mut output: Vec<Value> = std::mem::take(&mut self.completed_items)
             .into_values()
             .collect();
@@ -1406,23 +1389,23 @@ impl ResponsesStreamEncoder {
     }
 
     fn encode_frames(&mut self, event: StreamEvent, cx: &AdapterContext) -> Result<Vec<Frame>> {
-        match &event {
+        match event {
             StreamEvent::MessageStart { id, model, extra } => {
-                self.created_frames(id.clone(), model.clone(), extra.clone(), cx)
+                self.created_frames(id, model, extra, cx)
             }
-            StreamEvent::BlockStart { index, block } => self.start_item(*index, block, cx),
-            StreamEvent::BlockDelta { index, delta } => Ok(self.delta_item(*index, delta)),
-            StreamEvent::BlockStop { index } => self.stop_item(*index, cx),
+            StreamEvent::BlockStart { index, block } => self.start_item(index, &block, cx),
+            StreamEvent::BlockDelta { index, delta } => Ok(self.delta_item(index, &delta)),
+            StreamEvent::BlockStop { index } => self.stop_item(index, cx),
             StreamEvent::ServiceTier { service_tier } => {
-                self.service_tier.clone_from(service_tier);
+                self.service_tier = service_tier;
                 Ok(Vec::new())
             }
             StreamEvent::UsageUpdate { usage } => {
-                self.usage.apply_update(usage);
+                self.usage.apply_update(&usage);
                 Ok(Vec::new())
             }
             StreamEvent::Usage { usage } => {
-                self.usage.merge_nonzero(usage);
+                self.usage = usage;
                 Ok(Vec::new())
             }
             StreamEvent::ResponseMetadata { extra } if extra.protocol == Protocol::Responses => {
@@ -1432,7 +1415,7 @@ impl ResponsesStreamEncoder {
                 self.extra
                     .get_or_insert_with(|| crate::Extra::new(Protocol::Responses))
                     .fields
-                    .extend(extra.fields.clone());
+                    .extend(extra.fields);
                 Ok(Vec::new())
             }
             StreamEvent::Ping => {
@@ -1448,7 +1431,7 @@ impl ResponsesStreamEncoder {
             | StreamEvent::ResponseId { .. } => Ok(Vec::new()),
             StreamEvent::MessageStop { stop_reason } => {
                 let mut frames = self.stop_messages();
-                frames.push(self.final_frame(stop_reason.clone(), cx)?);
+                frames.push(self.final_frame(stop_reason, cx)?);
                 Ok(frames)
             }
             StreamEvent::Error { error } => {
@@ -1458,7 +1441,7 @@ impl ResponsesStreamEncoder {
                     service_tier: self.service_tier.clone(),
                     ..ModelResponse::default()
                 };
-                let mut object = adapter::response_header(&response, &self.client, cx)?;
+                let mut object = adapter::response_header(&response, self.echo.as_ref(), cx)?;
                 object.insert("status".to_owned(), Value::String("failed".to_owned()));
                 object.insert(
                     "output".to_owned(),
@@ -1468,7 +1451,7 @@ impl ResponsesStreamEncoder {
                             .collect(),
                     ),
                 );
-                let (_, code) = adapter::error_type_code(error);
+                let (_, code) = adapter::error_type_code(&error);
                 object.insert(
                     "error".to_owned(),
                     json!({"code":code,"message":error.message}),

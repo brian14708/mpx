@@ -171,7 +171,7 @@ pub enum StreamEvent {
     /// Updates the counters explicitly present in a partial usage report.
     UsageUpdate {
         /// Counts supplied by this report.
-        usage: crate::UsageUpdate,
+        usage: Usage,
     },
     /// Updates the provider's response identifier after the stream begins.
     ResponseId {
@@ -208,6 +208,10 @@ pub enum StreamEvent {
 }
 
 impl StreamEvent {
+    pub(crate) const fn is_terminal(&self) -> bool {
+        matches!(self, Self::MessageStop { .. } | Self::Error { .. })
+    }
+
     /// Returns whether this event carries model output a client would see.
     ///
     /// Block starts and non-empty text, reasoning, refusal, and tool-argument
@@ -356,13 +360,8 @@ impl EventStream {
     ) -> T {
         while !self.ended
             && !self.held.back().is_some_and(|item| {
-                item.as_ref().map_or(true, |event| {
-                    event.is_content()
-                        || matches!(
-                            event,
-                            StreamEvent::MessageStop { .. } | StreamEvent::Error { .. }
-                        )
-                })
+                item.as_ref()
+                    .map_or(true, |event| event.is_content() || event.is_terminal())
             })
         {
             self.read_ahead().await;

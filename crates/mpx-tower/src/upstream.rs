@@ -13,7 +13,7 @@ use tower_service::Service;
 use http_body_util::{BodyExt, Full};
 use mpx_protocol::{
     Body, BoxError, Error, ModelRequest, ModelResponseBody, PreparedRequest, Protocol,
-    ReplyTranslator, ResponseId, Translator, UpstreamBody, adapter::ProtocolAdapter,
+    ReplyTranslator, ResponseId, Translator, UpstreamBody, UpstreamScope, adapter::ProtocolAdapter,
 };
 
 use crate::ServiceError;
@@ -161,6 +161,36 @@ impl<C> UpstreamService<C> {
         adapter.capabilities().pause_turn.then_some(adapter)
     }
 
+    pub(crate) fn prepare_retry(
+        &self,
+        request: &mut http::Request<ModelRequest>,
+        status: http::StatusCode,
+        error: &mpx_protocol::ApiError,
+    ) -> bool {
+        self.scope_for(request).is_some_and(|upstream| {
+            self.translator
+                .prepare_retry_for_upstream(request, &upstream, status, error)
+        })
+    }
+
+    pub(crate) fn apply_cached_repair(&self, request: &mut http::Request<ModelRequest>) {
+        if let Some(upstream) = self.scope_for(request) {
+            self.translator.apply_cached_repair(request, &upstream);
+        }
+    }
+
+    fn scope_for(&self, request: &http::Request<ModelRequest>) -> Option<UpstreamScope> {
+        let upstream = self.upstream_for(request)?;
+        Some(UpstreamScope {
+            protocol: upstream.protocol,
+            base_uri: upstream.base_uri.clone(),
+            account_id: request
+                .extensions()
+                .get::<UpstreamIdentity>()
+                .map(|identity| identity.0.clone()),
+        })
+    }
+
     /// Encodes the request for its upstream, or answers it locally.
     fn prepare(&self, request: &http::Request<ModelRequest>) -> Result<Dispatch, ServiceError> {
         let upstream = self
@@ -214,20 +244,29 @@ where
                 #[cfg(not(feature = "store"))]
                 let _ = protocol;
                 #[cfg(feature = "store")]
-                let observation = request
-                    .extensions()
-                    .get::<crate::capture::RequestState>()
-                    .map(|state| {
-                        state.dispatch(
-                            protocol,
-                            request.body(),
-                            request.extensions().get::<crate::CaptureProvider>(),
-                            &wire,
-                        )
-                    });
+                let (wire, observation) = {
+                    let mut wire = wire;
+                    let observation = request
+                        .extensions()
+                        .get::<crate::capture::RequestState>()
+                        .map(|state| {
+                            state.dispatch(
+                                protocol,
+                                request.body(),
+                                request.extensions().get::<crate::CaptureProvider>(),
+                                &wire,
+                            )
+                        });
+                    if let Some(observation) = &observation {
+                        observation.attach(&mut wire);
+                    }
+                    (wire, observation)
+                };
                 let response = self.transport.call(
                     wire.map(|bytes| Full::new(bytes).map_err(|never| match never {}).boxed()),
                 );
+                #[cfg(feature = "store")]
+                let translator = self.translator.clone();
                 return Box::pin(async move {
                     let response = response.await.map_err(transport_error);
                     #[cfg(feature = "store")]
@@ -240,7 +279,7 @@ where
                             Err(error) => Err(error),
                         };
                         return match decoded {
-                            Ok(response) => Ok(observation.response(response)),
+                            Ok(response) => Ok(observation.response(response, &translator)),
                             Err(error) => {
                                 observation.error(&error.to_api_error());
                                 Err(error)

@@ -112,11 +112,36 @@ pub struct CallRecord {
     /// Original model request, including just the messages the caller submitted.
     #[builder(into)]
     pub request: ModelRequest,
+    /// User-Agent supplied with the submitted request, when captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(into)]
+    pub user_agent: Option<String>,
     /// Terminal or partial outcome as observed by the application.
     pub outcome: CallOutcome,
     /// Optional token data supplied by an inference backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<CallTokens>,
+}
+
+/// Infers the agent name and version from a recognized User-Agent product.
+/// A recognized product with an absent version reports `unknown`.
+#[must_use]
+pub fn agent_from_user_agent(user_agent: &str) -> Option<(&'static str, &str)> {
+    let product = user_agent.split_ascii_whitespace().next()?;
+    let (name, version) = product.split_once('/').unwrap_or((product, "unknown"));
+    let agent = match name.to_ascii_lowercase().as_str() {
+        "claude-cli" | "claude-code" => "claude-code",
+        "codex_cli_rs" | "codex_vscode" | "codex" => "codex",
+        _ => return None,
+    };
+    Some((
+        agent,
+        if version.is_empty() {
+            "unknown"
+        } else {
+            version
+        },
+    ))
 }
 
 /// Rendered and sampled token IDs and their attribution within a recorded call.

@@ -68,6 +68,8 @@ mod gemini;
 mod http_headers;
 mod interactions;
 mod json;
+mod native_usage;
+pub use native_usage::NativeUsageObserver;
 mod logprobs;
 mod media;
 mod message;
@@ -88,6 +90,7 @@ mod sse;
 mod stream;
 mod tool;
 mod translator;
+mod upstream_cache;
 mod usage;
 mod validate;
 
@@ -130,7 +133,7 @@ pub use operation::{ModelCatalog, Operation};
 pub use protocol::{InvalidProtocolName, Protocol};
 pub use protocol_adapter::ClientContext;
 pub use reasoning::{invalid_signature_position, strip_reasoning_from};
-pub use request::{AssistantPrefill, Continuation, ModelRequest, ResponseId};
+pub use request::{AssistantPrefill, Continuation, ModelRequest, PromptCacheRetention, ResponseId};
 pub use request_context::{RequestContext, RequestExt, ResponseExt};
 pub use response::{ModelResponse, ModelResponseBody, SafetyRating, StopReason, TokenCount};
 pub use retention::{ResponseRetention, ResponseScope, ResponsesStore};
@@ -141,6 +144,7 @@ pub use translator::{
     Body, PreparedRequest, ReplyTranslator, TokenCountPolicy, Translator, TranslatorBuilder,
     UpstreamBody,
 };
-pub use usage::{CacheWrite, Usage, UsageUpdate};
+pub use upstream_cache::UpstreamScope;
+pub use usage::{CacheWrite, CacheWriteHint, RequestUsageHints, Usage};
 
 pub(crate) use adapter::{AdapterContext, ProtocolAdapter, SseEvent, StreamDecoder, StreamEncoder};

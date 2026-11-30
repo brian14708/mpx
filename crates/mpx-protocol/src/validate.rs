@@ -100,6 +100,36 @@ pub(crate) fn needs_repair(source: Protocol, target: Protocol) -> bool {
         )
 }
 
+/// Whether repair could change this history. Plain messages need no rebuild.
+pub(crate) fn history_may_change(request: &ModelRequest) -> bool {
+    let prefill = prefill_index(request);
+    request.messages.iter().enumerate().any(|(index, message)| {
+        let previous = index.checked_sub(1).map(|index| &request.messages[index]);
+        previous.is_some_and(|previous| can_merge_assistant(prefill, index, previous, message))
+            || message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. }
+                )
+            })
+    })
+}
+
+fn prefill_index(request: &ModelRequest) -> Option<usize> {
+    request
+        .assistant_prefill
+        .map(|_| request.messages.len().saturating_sub(1))
+}
+
+fn can_merge_assistant(
+    prefill: Option<usize>,
+    index: usize,
+    previous: &Message,
+    message: &Message,
+) -> bool {
+    prefill != Some(index) && previous.role == Role::Assistant && message.role == Role::Assistant
+}
+
 /// Repairs tool history positionally while preserving exact call arguments.
 ///
 /// Afterwards every assistant message with client tool calls is immediately
@@ -399,14 +429,10 @@ fn unique_id(id: &ToolCallId, seen: &HashSet<ToolCallId>) -> ToolCallId {
 fn merge_split_assistant_messages(request: &mut ModelRequest) -> bool {
     let mut joined = false;
     let mut merged: Vec<Message> = Vec::with_capacity(request.messages.len());
-    let prefill_index = request
-        .assistant_prefill
-        .map(|_| request.messages.len().saturating_sub(1));
+    let prefill = prefill_index(request);
     for (index, message) in request.messages.drain(..).enumerate() {
-        if prefill_index != Some(index)
-            && message.role == Role::Assistant
-            && let Some(previous) = merged.last_mut()
-            && previous.role == Role::Assistant
+        if let Some(previous) = merged.last_mut()
+            && can_merge_assistant(prefill, index, previous, &message)
         {
             previous.content.extend(message.content);
             if previous.extra.is_none() {

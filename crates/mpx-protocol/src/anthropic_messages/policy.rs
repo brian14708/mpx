@@ -2,13 +2,10 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::{ApiErrorKind, tool::unique_tool_call_id};
+use crate::{ApiErrorKind, CacheWriteHint, json::array, tool::unique_tool_call_id};
 
 /// Model families whose versions select Anthropic request rules.
 const FAMILIES: [&str; 5] = ["opus", "sonnet", "haiku", "fable", "mythos"];
-
-/// Maximum number of prompt-cache breakpoints Anthropic accepts.
-const MAX_CACHE_BREAKPOINTS: usize = 4;
 
 /// Description given to tools declared only because history calls them.
 pub(super) const STUB_TOOL_DESCRIPTION: &str =
@@ -328,76 +325,85 @@ pub(super) fn message_id(id: &str) -> String {
     format!("msg_{}", id.strip_prefix("chatcmpl-").unwrap_or(id))
 }
 
-fn has_cache_control(value: &Value) -> bool {
-    value
-        .get("cache_control")
-        .is_some_and(|value| !value.is_null())
-}
-
-fn count_cache_controls(value: &Value) -> usize {
-    match value {
-        Value::Object(map) => {
-            usize::from(
-                map.get("cache_control")
-                    .is_some_and(|value| !value.is_null()),
-            ) + map.values().map(count_cache_controls).sum::<usize>()
-        }
-        Value::Array(values) => values.iter().map(count_cache_controls).sum(),
-        _ => 0,
-    }
-}
-
-/// Adds ephemeral cache breakpoints to a translated Messages request body.
-///
-/// Marks the last block of the final user message, the last system block,
-/// and the last tool, keeping client-supplied breakpoints and never exceeding
-/// Anthropic's limit of four.
-pub(super) fn add_cache_breakpoints(body: &mut Map<String, Value>) {
-    let mut total = ["system", "tools", "messages"]
+fn cache_controls(body: &Map<String, Value>) -> impl Iterator<Item = &Value> {
+    let content = array(body.get("messages"))
         .iter()
-        .filter_map(|key| body.get(*key))
-        .map(count_cache_controls)
-        .sum::<usize>();
-    let mut targets: Vec<&mut Value> = Vec::new();
-    let mut system = None;
-    let mut tools = None;
-    let mut tail = None;
-    for (key, value) in body.iter_mut() {
-        match key.as_str() {
-            "system" => system = value.as_array_mut().and_then(|blocks| blocks.last_mut()),
-            "tools" => tools = value.as_array_mut().and_then(|tools| tools.last_mut()),
-            "messages" => {
-                tail = value
-                    .as_array_mut()
-                    .and_then(|messages| messages.last_mut())
-                    .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
-                    .and_then(|message| message.get_mut("content"))
-                    .and_then(Value::as_array_mut)
-                    .and_then(|blocks| {
-                        blocks.iter_mut().rev().find(|block| {
-                            !matches!(
-                                block.get("type").and_then(Value::as_str),
-                                Some("thinking" | "redacted_thinking")
-                            )
-                        })
-                    });
-            }
-            _ => {}
-        }
+        .flat_map(|message| array(message.get("content")));
+    body.get("cache_control")
+        .into_iter()
+        .chain(
+            array(body.get("system"))
+                .iter()
+                .chain(array(body.get("tools")))
+                .chain(content)
+                .filter_map(|block| block.get("cache_control")),
+        )
+        .filter(|control| !control.is_null())
+}
+
+pub(crate) fn cache_write_hint(body: &Map<String, Value>) -> CacheWriteHint {
+    // Hosted tools can write cache entries with their own lifetime.
+    if array(body.get("tools"))
+        .iter()
+        .any(|tool| !matches!(tool["type"].as_str(), None | Some("custom")))
+        || !array(body.get("mcp_servers")).is_empty()
+    {
+        return CacheWriteHint::Unknown;
     }
-    targets.extend(tail);
-    targets.extend(system);
-    targets.extend(tools);
-    for target in targets {
-        if total >= MAX_CACHE_BREAKPOINTS {
-            break;
+    CacheWriteHint::from_lifetimes(cache_controls(body).map(|control| {
+        if control["type"] != "ephemeral" {
+            return None;
         }
-        if has_cache_control(target) {
-            continue;
+        match control.get("ttl") {
+            None => Some(300),
+            Some(ttl) if ttl == "5m" => Some(300),
+            Some(ttl) if ttl == "1h" => Some(3600),
+            _ => None,
         }
-        if let Some(map) = target.as_object_mut() {
-            map.insert("cache_control".to_owned(), json!({"type":"ephemeral"}));
-            total += 1;
-        }
+    }))
+}
+
+/// Marks the stable prefix and the conversation tail when the client
+/// has left breakpoint placement to the adapter.
+pub(super) fn add_cache_breakpoints(body: &mut Map<String, Value>, hour: bool) {
+    if cache_controls(body).next().is_some() {
+        return;
+    }
+
+    let mark = if hour {
+        json!({"type":"ephemeral","ttl":"1h"})
+    } else {
+        json!({"type":"ephemeral"})
+    };
+    let prefix = if body.contains_key("system") {
+        "system"
+    } else {
+        "tools"
+    };
+    if let Some(block) = body
+        .get_mut(prefix)
+        .and_then(Value::as_array_mut)
+        .and_then(|blocks| blocks.last_mut())
+        .and_then(Value::as_object_mut)
+    {
+        block.insert("cache_control".to_owned(), mark.clone());
+    }
+    if let Some(block) = body
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .and_then(|messages| messages.last_mut())
+        .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+        .and_then(|message| message.get_mut("content"))
+        .and_then(Value::as_array_mut)
+        .and_then(|blocks| blocks.last_mut())
+        .and_then(Value::as_object_mut)
+        .filter(|block| {
+            !matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("thinking" | "redacted_thinking")
+            )
+        })
+    {
+        block.insert("cache_control".to_owned(), mark);
     }
 }

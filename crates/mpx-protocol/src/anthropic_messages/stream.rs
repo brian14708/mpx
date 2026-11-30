@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use crate::{
     AdapterContext, ApiError, BlockDelta, ClientContext, ContentBlock, Protocol, ReasoningSeal,
     Result, SseEvent, StopReason, StreamDecoder, StreamEncoder, StreamEvent, ToolExecutor, Usage,
-    UsageUpdate,
     anthropic_messages::{
         adapter, policy,
         wire::{self, MessagesResponse, WireUsage},
@@ -195,18 +194,8 @@ fn push_usage(events: &mut Vec<StreamEvent>, mut usage: WireUsage) {
     if service_tier.is_some() {
         events.push(StreamEvent::ServiceTier { service_tier });
     }
-    let reasoning_tokens = adapter::take_thinking_tokens(&mut usage.extra);
-    let cache_writes =
-        adapter::take_cache_writes(usage.cache_creation_input_tokens, &mut usage.extra);
     events.push(StreamEvent::UsageUpdate {
-        usage: UsageUpdate {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cached_input_tokens: usage.cache_read_input_tokens,
-            cache_writes,
-            reasoning_tokens,
-            extra: wire::extra_fields(usage.extra),
-        },
+        usage: adapter::decode_usage(usage),
     });
 }
 
@@ -231,8 +220,8 @@ pub(crate) struct MessagesStreamEncoder {
     final_delta: serde_json::Map<String, Value>,
     /// Whether `message_start` was sent.
     started: bool,
-    /// A received start held until its input usage is known.
     service_tier: Option<String>,
+    /// A received start held until its input usage is known.
     pending_start: Option<(String, String, Option<crate::Extra>)>,
     /// The client's requested model, for a synthesized `message_start`.
     model: String,
@@ -267,7 +256,14 @@ impl MessagesStreamEncoder {
             .pending_start
             .take()
             .unwrap_or_else(|| (String::new(), self.model.clone(), None));
-        let mut message = json!({"id":policy::message_id(&id),"type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":adapter::encode_usage(&self.usage, self.service_tier.as_deref())});
+        let mut usage = adapter::encode_usage(&self.usage, self.service_tier.as_deref());
+        // Messages clients require both opening counters. These placeholders
+        // are only for the wire shape, not authoritative usage in message_delta.
+        if let Value::Object(fields) = &mut usage {
+            fields.entry("input_tokens").or_insert(json!(0));
+            fields.entry("output_tokens").or_insert(json!(0));
+        }
+        let mut message = json!({"id":policy::message_id(&id),"type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":usage});
         if let Some(extra) = extra
             .as_ref()
             .filter(|extra| extra.protocol == Protocol::Messages)
@@ -356,8 +352,6 @@ impl MessagesStreamEncoder {
                 ])
             }
             StreamEvent::BlockStart { index, block } => {
-                let client_index = self.client_index(*index);
-                self.active = Some(*index);
                 let content = match block {
                     ContentBlock::ToolCall {
                         id,
@@ -370,7 +364,7 @@ impl MessagesStreamEncoder {
                         let executor = block.tool_executor().unwrap_or_default();
                         self.saw_tool_call |= executor == ToolExecutor::Client;
                         if arguments.as_str().is_empty() {
-                            adapter::encode_tool_use(
+                            Some(adapter::encode_tool_use(
                                 id,
                                 name,
                                 json!({}),
@@ -378,20 +372,27 @@ impl MessagesStreamEncoder {
                                 extra.as_ref(),
                                 executor,
                                 cx,
-                            )?
+                            )?)
                         } else {
-                            adapter::encode_block(block, cx)?.unwrap_or(Value::Null)
+                            adapter::encode_block(block, cx)?
                         }
                     }
-                    _ => adapter::encode_block(block, cx)?.unwrap_or(Value::Null),
+                    _ => adapter::encode_block(block, cx)?,
                 };
+                let Some(content) = content else {
+                    return Ok(Vec::new());
+                };
+                let client_index = self.client_index(*index);
+                self.active = Some(*index);
                 Ok(vec![frame(
                     "content_block_start",
                     json!({"type":"content_block_start","index":client_index,"content_block":content}),
                 )])
             }
             StreamEvent::BlockDelta { index, delta } => {
-                let client_index = self.client_index(*index);
+                let Some(&client_index) = self.indices.get(index) else {
+                    return Ok(Vec::new());
+                };
                 let (kind, body) = match delta {
                     BlockDelta::ScoredText { text, .. } => {
                         cx.diagnose(
@@ -433,7 +434,9 @@ impl MessagesStreamEncoder {
                 )])
             }
             StreamEvent::BlockStop { index } => {
-                let client_index = self.client_index(*index);
+                let Some(client_index) = self.indices.remove(index) else {
+                    return Ok(Vec::new());
+                };
                 if self.active == Some(*index) {
                     self.active = None;
                 }
@@ -451,7 +454,7 @@ impl MessagesStreamEncoder {
                 Ok(Vec::new())
             }
             StreamEvent::Usage { usage } => {
-                self.usage.merge_nonzero(usage);
+                self.usage.clone_from(usage);
                 Ok(Vec::new())
             }
             StreamEvent::MessageStop { stop_reason } => {

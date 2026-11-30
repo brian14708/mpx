@@ -1,15 +1,22 @@
+use std::{
+    fmt::Write as _,
+    time::{Duration, Instant},
+};
+
 use bytes::Bytes;
 use http::StatusCode;
 use serde_json::{Map, Value, json};
 
-use crate::json::{insert_option, take_object};
+use crate::json::{insert_option, take_array, take_object};
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, ClientContext, ContentBlock, Continuation,
-    DiagnosticKind, Endpoint, Error, Extra, MediaSource, Message, ModelRequest, ModelResponse,
-    OutputFormat, OutputFormatKind, Protocol, ProtocolAdapter, ReasoningParams, ReasoningSeal,
-    ResponseId, Result, Role, SamplingParams, SearchResult, StopReason, StreamDecoder,
-    StreamEncoder, Tool, ToolArguments, ToolCallId, ToolChoice, Usage,
+    AdapterContext, ApiError, ApiErrorKind, CacheWrite, ClientContext, ContentBlock, Continuation,
+    Diagnostic, DiagnosticKind, Endpoint, Error, Extra, MediaSource, Message, ModelRequest,
+    ModelResponse, OutputFormat, OutputFormatKind, Protocol, ProtocolAdapter, ReasoningParams,
+    ReasoningSeal, RequestExt, ResponseId, Result, Role, SamplingParams, SearchResult, StopReason,
+    StreamDecoder, StreamEncoder, Tool, ToolArguments, ToolCallId, ToolChoice, UpstreamScope,
+    Usage,
     openai_responses::{
+        ResponseEcho,
         stream::{ResponsesStreamDecoder, ResponsesStreamEncoder},
         wire::{self, ResponsesRequest, ResponsesUsage},
     },
@@ -20,7 +27,13 @@ use crate::{
         wants_visible_reasoning,
     },
     translator::{json_response, unix_now},
+    upstream_cache::UpstreamCache,
 };
+
+const RETRY_EFFORT: &str = "retry_effort";
+const CACHE_CONTROL: &str = "cache_control";
+const CACHE_BREAKPOINT: &str = "prompt_cache_breakpoint";
+const CACHE_OPTIONS: &str = "prompt_cache_options";
 
 /// Lists the session identifiers a decoded request carries in its extension
 /// fields: a top-level `session_id` and `client_metadata.session_id`.
@@ -42,13 +55,64 @@ pub(crate) fn body_session_ids(request: &ModelRequest) -> Vec<String> {
 }
 
 /// Sans-IO adapter for `OpenAI` Responses.
-#[derive(Debug, Clone)]
-pub(crate) struct ResponsesAdapter;
+#[derive(Debug)]
+pub(crate) struct ResponsesAdapter {
+    // Each translator registers its own adapter. Its clones share this cache.
+    reasoning_efforts: UpstreamCache<String, SupportedEfforts>,
+    rejected_cache_breakpoints: UpstreamCache<String, ()>,
+}
+
+impl Default for ResponsesAdapter {
+    fn default() -> Self {
+        Self {
+            reasoning_efforts: UpstreamCache::new(256, Duration::from_mins(15)),
+            rejected_cache_breakpoints: UpstreamCache::new(256, Duration::from_mins(15)),
+        }
+    }
+}
 
 impl ProtocolAdapter for ResponsesAdapter {
     fn protocol(&self) -> Protocol {
         Protocol::Responses
     }
+
+    fn prepare_retry(&self, request: &mut http::Request<ModelRequest>, error: &ApiError) -> bool {
+        self.repair_rejection(request, error, None)
+    }
+
+    fn apply_cached_repair(
+        &self,
+        request: &mut http::Request<ModelRequest>,
+        upstream: &UpstreamScope,
+    ) -> bool {
+        let key = (upstream.clone(), request.body().model.clone());
+        let cache_repaired = self
+            .rejected_cache_breakpoints
+            .get(&key, Instant::now())
+            .is_some()
+            && remove_cache_breakpoint(request);
+        let Some(effort) = request_wire_effort(request) else {
+            return cache_repaired;
+        };
+        if !EFFORTS.contains(&effort) {
+            return cache_repaired;
+        }
+        let effort_repaired = self
+            .reasoning_efforts
+            .get(&key, Instant::now())
+            .is_some_and(|allowed| repair_effort(request, allowed, RepairSource::Cache));
+        cache_repaired || effort_repaired
+    }
+
+    fn prepare_retry_for_upstream(
+        &self,
+        request: &mut http::Request<ModelRequest>,
+        upstream: &UpstreamScope,
+        error: &ApiError,
+    ) -> bool {
+        self.repair_rejection(request, error, Some(upstream))
+    }
+
     fn decode_request(
         &self,
         _endpoint: &Endpoint,
@@ -210,33 +274,7 @@ impl ProtocolAdapter for ResponsesAdapter {
                 std::borrow::Cow::Borrowed(req.messages.as_slice()),
             )
         };
-        let mut input = Vec::new();
-        if instructions.iter().all(is_instruction_text) {
-            if !instructions.is_empty() {
-                object.insert(
-                    "instructions".to_owned(),
-                    Value::String(blocks_text(&instructions)),
-                );
-            }
-        } else {
-            // `instructions` is a string; images and files keep their place
-            // as a leading developer message.
-            cx.diagnose(
-                DiagnosticKind::Approximated,
-                Protocol::Responses,
-                "instructions",
-                "instructions with non-text content were sent as a developer message",
-            )?;
-            input.extend(encode_message_items(
-                &Message {
-                    role: Role::Developer,
-                    content: instructions.into_owned(),
-                    extra: None,
-                },
-                cx,
-                ItemTarget::Request,
-            )?);
-        }
+        let mut input = encode_instructions(req, client, &instructions, &mut object, cx)?;
         input.extend(encode_input(&messages, cx)?);
         object.insert("input".to_owned(), Value::Array(input));
         if !req.tools.is_empty() {
@@ -331,10 +369,7 @@ impl ProtocolAdapter for ResponsesAdapter {
         let model = wire::take_string(&mut map, "model").unwrap_or_default();
         let status = wire::take_string(&mut map, "status");
         let service_tier = crate::json::take_str(&mut map, "service_tier");
-        let output = map
-            .remove("output")
-            .and_then(|value| value.as_array().cloned())
-            .unwrap_or_default();
+        let output = take_array(&mut map, "output");
         let mut content = Vec::new();
         let mut logprobs = std::collections::BTreeMap::new();
         for item in output {
@@ -351,11 +386,10 @@ impl ProtocolAdapter for ResponsesAdapter {
             .filter(|value| !value.is_null())
             .map(|value| serde_json::from_value::<ResponsesUsage>(value).map_err(wire::json_error))
             .transpose()?
-            .map(decode_usage)
-            .unwrap_or_default();
+            .map_or_default(decode_usage);
         let mut stop_reason = stop_reason(
-            status.map(|status| status == "incomplete"),
-            &Value::Object(map.clone()),
+            status.as_deref() == Some("incomplete"),
+            map.get("incomplete_details"),
         );
         stop_reason = normalize_tool_stop_reason(stop_reason, has_tool_calls(&content));
         Ok(ModelResponse {
@@ -407,7 +441,7 @@ impl ProtocolAdapter for ResponsesAdapter {
         Box::new(ResponsesStreamDecoder::new())
     }
     fn stream_encoder(&self, client: &ClientContext) -> Box<dyn StreamEncoder> {
-        Box::new(ResponsesStreamEncoder::new(client.clone()))
+        Box::new(ResponsesStreamEncoder::new(client))
     }
 }
 
@@ -598,17 +632,11 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
             )
         }
         "reasoning" => {
-            let summary = map
-                .remove("summary")
-                .and_then(|value| value.as_array().cloned())
-                .unwrap_or_default()
+            let summary = take_array(&mut map, "summary")
                 .into_iter()
                 .filter_map(|value| value.get("text").and_then(Value::as_str).map(str::to_owned))
                 .collect();
-            let text = map
-                .remove("content")
-                .and_then(|value| value.as_array().cloned())
-                .unwrap_or_default()
+            let text = take_array(&mut map, "content")
                 .into_iter()
                 .filter_map(|value| value.get("text").and_then(Value::as_str).map(str::to_owned))
                 .collect::<String>();
@@ -650,7 +678,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
             let results = action
                 .get("sources")
                 .and_then(Value::as_array)
-                .map(|sources| {
+                .map_or_default(|sources| {
                     sources
                         .iter()
                         .map(|source| SearchResult {
@@ -663,8 +691,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                             extra: None,
                         })
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             DecodedItem(
                 Role::Assistant,
                 vec![ContentBlock::WebSearchResult {
@@ -1059,14 +1086,10 @@ fn encode_content_part(
                 MediaSource::Url { url, .. } => value["file_url"] = Value::String(url.clone()),
                 MediaSource::Base64 { data, .. } => {
                     // `file_data` is a data URL, not bare base64.
-                    value["file_data"] = Value::String(if data.starts_with("data:") {
-                        data.to_string()
-                    } else {
-                        format!(
-                            "data:{};base64,{data}",
-                            media_type.as_deref().unwrap_or("application/octet-stream")
-                        )
-                    });
+                    value["file_data"] = Value::String(crate::media::ensure_base64_data_url(
+                        media_type.as_deref().unwrap_or("application/octet-stream"),
+                        data,
+                    ));
                 }
                 MediaSource::File { file_id, .. } => {
                     value["file_id"] = Value::String(file_id.clone());
@@ -1132,7 +1155,7 @@ pub(crate) fn whole_arguments(arguments: &str) -> &str {
 }
 
 /// Returns `tool_search_call` arguments as the JSON object Responses sends.
-pub(crate) fn search_arguments(arguments: &str) -> Value {
+fn search_arguments(arguments: &str) -> Value {
     serde_json::from_str(whole_arguments(arguments))
         .unwrap_or_else(|_| Value::String(arguments.to_owned()))
 }
@@ -1144,19 +1167,33 @@ fn encode_tool_call(
     extra: Option<&Extra>,
     cx: &AdapterContext,
 ) -> Result<Option<Value>> {
-    let kind = call_kind(arguments, extra);
-    let value = match kind {
+    let value = tool_call_item(
+        call_kind(arguments, extra),
+        id.as_str(),
+        name,
+        Some(arguments.as_str()),
+    );
+    Ok(Some(with_extra(value, extra, cx, "output.function_call")?))
+}
+
+/// Builds a tool item with completed arguments, or empty arguments at stream start.
+pub(crate) fn tool_call_item(
+    kind: &str,
+    call_id: &str,
+    name: &str,
+    arguments: Option<&str>,
+) -> Value {
+    match kind {
         "custom_tool_call" => {
-            json!({"type":"custom_tool_call","call_id":id.as_str(),"name":name,"input":arguments.as_str()})
+            json!({"type":kind,"call_id":call_id,"name":name,"input":arguments.unwrap_or_default()})
         }
         "tool_search_call" => {
-            json!({"type":"tool_search_call","call_id":id.as_str(),"execution":"client","arguments":search_arguments(arguments.as_str())})
+            json!({"type":kind,"call_id":call_id,"execution":"client","arguments":arguments.map_or_else(|| json!({}), search_arguments)})
         }
         _ => {
-            json!({"type":"function_call","call_id":id.as_str(),"name":name,"arguments":whole_arguments(arguments.as_str())})
+            json!({"type":"function_call","call_id":call_id,"name":name,"arguments":arguments.map_or("", whole_arguments)})
         }
-    };
-    Ok(Some(with_extra(value, extra, cx, "output.function_call")?))
+    }
 }
 
 fn summary_parts(summary: &[String]) -> Vec<Value> {
@@ -1555,26 +1592,20 @@ fn encode_reasoning(
         }
         _ => Map::new(),
     };
-    let effort = if native {
-        reasoning.effort.clone()
-    } else {
-        if let Some(label) = reasoning.effort.as_deref()
-            && normalize_effort(label).is_none()
-        {
-            cx.diagnose(
-                DiagnosticKind::Dropped,
-                Protocol::Responses,
-                "reasoning.effort",
-                format!("unknown effort `{label}` was omitted"),
-            )?;
-        }
-        // `max` becomes `xhigh`, the highest level `OpenAI` accepts.
-        requested_effort(reasoning)
-            .map(|effort| if effort == "max" { "xhigh" } else { effort })
-            .map(str::to_owned)
-    };
-    if let Some(effort) = &effort {
-        map.insert("effort".to_owned(), Value::String(effort.clone()));
+    if !native
+        && let Some(label) = reasoning.effort.as_deref()
+        && normalize_effort(label).is_none()
+    {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            Protocol::Responses,
+            "reasoning.effort",
+            format!("unknown effort `{label}` was omitted"),
+        )?;
+    }
+    let effort = wire_effort(reasoning, native);
+    if let Some(effort) = effort {
+        map.insert("effort".to_owned(), Value::String(effort.to_owned()));
     }
     if let Some(summary) = &reasoning.summary {
         // Responses has no hidden mode: hiding is leaving the summary out.
@@ -1616,27 +1647,230 @@ fn encode_reasoning(
     Ok(Value::Object(map))
 }
 
+fn wire_effort(reasoning: &ReasoningParams, native: bool) -> Option<&str> {
+    if native
+        || reasoning
+            .extra
+            .as_ref()
+            .is_some_and(|extra| extra.nested.contains_key(RETRY_EFFORT))
+    {
+        return reasoning.effort.as_deref();
+    }
+    match requested_effort(reasoning) {
+        Some("max") => Some("xhigh"),
+        effort => effort,
+    }
+}
+
+const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+#[derive(Debug, Clone, Copy)]
+struct SupportedEfforts([bool; EFFORTS.len()]);
+
+impl SupportedEfforts {
+    fn replacement(self, effort: &str) -> Option<&'static str> {
+        let index = EFFORTS.iter().position(|candidate| *candidate == effort)?;
+        if self.0[index] {
+            return None;
+        }
+        EFFORTS
+            .into_iter()
+            .zip(self.0)
+            .find_map(|(effort, allowed)| allowed.then_some(effort))
+    }
+}
+
+impl ResponsesAdapter {
+    fn repair_rejection(
+        &self,
+        request: &mut http::Request<ModelRequest>,
+        error: &ApiError,
+        upstream: Option<&UpstreamScope>,
+    ) -> bool {
+        if rejects_cache_breakpoint(error) && remove_cache_breakpoint(request) {
+            if let Some(upstream) = upstream {
+                let key = (upstream.clone(), request.body().model.clone());
+                self.rejected_cache_breakpoints
+                    .insert(key, (), Instant::now());
+            }
+            return true;
+        }
+        let Some(allowed) =
+            request_wire_effort(request).and_then(|rejected| supported_efforts(error, rejected))
+        else {
+            return false;
+        };
+        if let Some(upstream) = upstream {
+            let key = (upstream.clone(), request.body().model.clone());
+            self.reasoning_efforts.insert(key, allowed, Instant::now());
+        }
+        repair_effort(request, allowed, RepairSource::Rejection)
+    }
+}
+
+fn request_wire_effort(request: &http::Request<ModelRequest>) -> Option<&str> {
+    wire_effort(
+        request.body().reasoning.as_ref()?,
+        responses_source(request),
+    )
+}
+
+fn responses_source(request: &http::Request<ModelRequest>) -> bool {
+    request
+        .context()
+        .and_then(crate::RequestContext::endpoint)
+        .is_some_and(|endpoint| endpoint.protocol() == Protocol::Responses)
+}
+
+fn rejects_cache_breakpoint(error: &ApiError) -> bool {
+    if error.kind != ApiErrorKind::InvalidRequest {
+        return false;
+    }
+    let names_field = |text: &str| text.contains(CACHE_BREAKPOINT) || text.contains(CACHE_OPTIONS);
+    if error.param.as_deref().is_some_and(names_field) {
+        return true;
+    }
+    let message = error.message.to_ascii_lowercase();
+    names_field(&message)
+        && [
+            "unknown",
+            "unrecognized",
+            "unsupported",
+            "not supported",
+            "unexpected",
+            "extra fields",
+        ]
+        .iter()
+        .any(|phrase| message.contains(phrase))
+}
+
+fn remove_cache_breakpoint(request: &mut http::Request<ModelRequest>) -> bool {
+    if !request
+        .context()
+        .and_then(crate::RequestContext::endpoint)
+        .is_some_and(|endpoint| endpoint.protocol() == Protocol::Messages)
+        || !supports_cache_breakpoints(&request.body().model)
+        || !request.body().instructions.iter().all(is_instruction_text)
+        || system_cache_breakpoint(&request.body().instructions).is_none()
+    {
+        return false;
+    }
+    for block in &mut request.body_mut().instructions {
+        if let ContentBlock::Text {
+            extra: Some(extra), ..
+        } = block
+            && extra.protocol == Protocol::Messages
+        {
+            extra.fields.remove(CACHE_CONTROL);
+        }
+    }
+    request.context_mut().diagnostics().push(
+        Diagnostic::builder()
+            .kind(DiagnosticKind::Dropped)
+            .protocol(Protocol::Responses)
+            .path(CACHE_BREAKPOINT)
+            .message("omitted an explicit cache breakpoint unsupported by the upstream")
+            .build(),
+    );
+    true
+}
+
+enum RepairSource {
+    Cache,
+    Rejection,
+}
+
+fn repair_effort(
+    request: &mut http::Request<ModelRequest>,
+    allowed: SupportedEfforts,
+    source: RepairSource,
+) -> bool {
+    let native = responses_source(request);
+    let Some(reasoning) = request.body_mut().reasoning.as_mut() else {
+        return false;
+    };
+    let Some(rejected) = wire_effort(reasoning, native) else {
+        return false;
+    };
+    let Some(replacement) = allowed.replacement(rejected) else {
+        return false;
+    };
+    let message = match source {
+        RepairSource::Cache => format!(
+            "upstream previously reported effort `{rejected}` as unsupported, using `{replacement}`"
+        ),
+        RepairSource::Rejection => {
+            format!("upstream rejected effort `{rejected}`; retrying at `{replacement}`")
+        }
+    };
+    if !native && rejected == "none" && reasoning.summary.is_none() {
+        // Preserve the client's original visibility on the repaired turn.
+        reasoning.summary = Some("none".to_owned());
+    }
+    reasoning.effort = Some(replacement.to_owned());
+    if replacement == "max" && !native {
+        // The provider explicitly advertised max, so send it verbatim.
+        let protocol = reasoning
+            .extra
+            .as_ref()
+            .map_or(Protocol::Responses, |extra| extra.protocol);
+        Extra::mark(&mut reasoning.extra, protocol, RETRY_EFFORT);
+    }
+    request.context_mut().diagnostics().push(
+        Diagnostic::builder()
+            .kind(DiagnosticKind::Approximated)
+            .protocol(Protocol::Responses)
+            .path("reasoning.effort")
+            .message(message)
+            .build(),
+    );
+    true
+}
+
+fn supported_efforts(error: &ApiError, rejected: &str) -> Option<SupportedEfforts> {
+    if error.kind != ApiErrorKind::InvalidRequest || !EFFORTS.contains(&rejected) {
+        return None;
+    }
+    let effort_param = match error.param.as_deref() {
+        Some("reasoning.effort" | "reasoning_effort") => true,
+        None | Some("None" | "null") => false,
+        Some(_) => return None,
+    };
+    let message = error.message.to_ascii_lowercase();
+    let (refusal, choices) = message
+        .split_once("supported values are:")
+        .or_else(|| message.split_once("expected one of"))?;
+    // Some OpenAI Responses errors report a placeholder param and identify
+    // the refused value in the message, followed by the allowed values.
+    if refusal.trim_start().starts_with("unsupported value:")
+        && refusal.contains("is not supported with the")
+    {
+        if refusal.split(['\'', '"', '`']).nth(1) != Some(rejected) {
+            return None;
+        }
+    } else if !effort_param {
+        return None;
+    }
+    let choices = choices.split(['.', '\n', ';', ']']).next()?;
+    let mut allowed = [false; EFFORTS.len()];
+    for word in choices.split(|ch: char| {
+        ch.is_ascii_whitespace() || matches!(ch, '[' | ',' | '\'' | '"' | '`' | ':' | '|')
+    }) {
+        if !matches!(word, "" | "and" | "or") {
+            allowed[EFFORTS.iter().position(|effort| *effort == word)?] = true;
+        }
+    }
+    let allowed = SupportedEfforts(allowed);
+    allowed.replacement(rejected).map(|_| allowed)
+}
+
 fn decode_text(value: Value) -> (Option<OutputFormat>, Map<String, Value>) {
     let Value::Object(mut map) = value else {
         return (None, Map::new());
     };
-    let format = map.remove("format").and_then(|value| {
-        let Value::Object(mut map) = value else {
-            return None;
-        };
-        let kind = match wire::take_string(&mut map, "type").as_deref() {
-            Some("json_schema") => OutputFormatKind::JsonSchema,
-            Some("json_object") => OutputFormatKind::JsonObject,
-            _ => OutputFormatKind::Text,
-        };
-        Some(OutputFormat {
-            kind,
-            schema: map.remove("schema"),
-            name: wire::take_string(&mut map, "name"),
-            strict: wire::take_bool(&mut map, "strict"),
-            extra: wire::extra_fields(map),
-        })
-    });
+    let format = map
+        .remove("format")
+        .and_then(|value| crate::tool::decode_flat_output_format(value, Protocol::Responses));
     (format, map)
 }
 
@@ -1665,7 +1899,10 @@ fn encode_output_format(format: &OutputFormat) -> Value {
     Value::Object(map)
 }
 
-pub(crate) fn decode_usage(usage: ResponsesUsage) -> Usage {
+const CACHE_WRITE_LIFETIMES: [(&str, u64); 2] =
+    [("ttl_30m_tokens", 1800), ("ttl_12h_tokens", 43200)];
+
+pub(crate) fn decode_usage(mut usage: ResponsesUsage) -> Usage {
     let cached = usage
         .input_tokens_details
         .as_ref()
@@ -1674,6 +1911,11 @@ pub(crate) fn decode_usage(usage: ResponsesUsage) -> Usage {
         .output_tokens_details
         .as_ref()
         .and_then(|details| details.reasoning_tokens);
+    let cache_writes = usage
+        .input_tokens_details
+        .as_mut()
+        .map_or_else(Vec::new, |details| decode_cache_writes(&mut details.extra));
+    let written = crate::usage::cache_write_tokens(&cache_writes);
     let mut extra = usage.extra;
     if let Some(details) = usage.input_tokens_details
         && !details.extra.is_empty()
@@ -1692,25 +1934,42 @@ pub(crate) fn decode_usage(usage: ResponsesUsage) -> Usage {
         );
     }
     Usage {
-        input_tokens: usage
-            .input_tokens
-            .unwrap_or(0)
-            .saturating_sub(cached.unwrap_or(0)),
-        output_tokens: usage.output_tokens.unwrap_or(0),
+        input_tokens: usage.input_tokens.map(|count| {
+            count
+                .saturating_sub(cached.unwrap_or(0))
+                .saturating_sub(written)
+        }),
+        output_tokens: usage.output_tokens,
         cached_input_tokens: cached,
-        cache_writes: Vec::new(),
+        cache_writes,
         reasoning_tokens: reasoning,
         extra: wire::extra_fields(extra),
     }
+}
+
+fn decode_cache_writes(fields: &mut Map<String, Value>) -> Vec<CacheWrite> {
+    let total = crate::json::take_opt_u64(fields, "cache_write_tokens");
+    crate::usage::take_cache_writes(
+        total,
+        fields,
+        "cache_write_tokens_details",
+        &CACHE_WRITE_LIFETIMES,
+    )
 }
 
 pub(crate) fn encode_usage(usage: &Usage) -> Value {
     let mut map = Extra::owned_fields(usage.extra.as_ref(), Protocol::Responses);
     // Responses counts every prompt token in input_tokens, cache reads and
     // writes included, and reasoning within output_tokens.
-    map.insert("input_tokens".to_owned(), json!(usage.prompt_tokens()));
-    map.insert("output_tokens".to_owned(), json!(usage.output_tokens));
-    map.insert("total_tokens".to_owned(), json!(usage.total_tokens()));
+    for (key, count) in [
+        ("input_tokens", usage.wire_prompt_tokens()),
+        ("output_tokens", usage.output_tokens),
+        ("total_tokens", usage.wire_total_tokens()),
+    ] {
+        if let Some(count) = count {
+            map.insert(key.to_owned(), json!(count));
+        }
+    }
     // An unreported count is left out rather than reported as zero.
     for (details, field, count) in [
         (
@@ -1728,6 +1987,33 @@ pub(crate) fn encode_usage(usage: &Usage) -> Value {
         if let Some(count) = count {
             object.insert(field.to_owned(), json!(count));
         }
+        if details == "input_tokens_details"
+            && let Some(total) = usage.reported_cache_writes()
+        {
+            object.insert("cache_write_tokens".to_owned(), json!(total));
+            let mut breakdown = take_object(&mut object, "cache_write_tokens_details");
+            if usage
+                .cache_writes
+                .iter()
+                .all(|write| matches!(write.lifetime_seconds, Some(1800 | 43200)))
+            {
+                for (field, seconds) in CACHE_WRITE_LIFETIMES {
+                    let count = usage
+                        .cache_writes
+                        .iter()
+                        .filter(|write| write.lifetime_seconds == Some(seconds))
+                        .map(|write| write.tokens)
+                        .fold(0, u64::saturating_add);
+                    breakdown.insert(field.to_owned(), json!(count));
+                }
+            }
+            if !breakdown.is_empty() {
+                object.insert(
+                    "cache_write_tokens_details".to_owned(),
+                    Value::Object(breakdown),
+                );
+            }
+        }
         if !object.is_empty() {
             map.insert(details.to_owned(), Value::Object(object));
         }
@@ -1740,7 +2026,7 @@ pub(crate) fn response_object(
     client: &ClientContext,
     cx: &AdapterContext,
 ) -> Result<Map<String, Value>> {
-    let mut object = response_header(response, client, cx)?;
+    let mut object = response_header(response, client.responses_echo(), cx)?;
     let message = Message {
         role: Role::Assistant,
         content: response.content.clone(),
@@ -1794,12 +2080,12 @@ pub(super) fn output_id(response_id: &str, prefix: &str, index: impl std::fmt::D
     }
 }
 
-pub(crate) fn stop_reason(incomplete: Option<bool>, response: &Value) -> StopReason {
-    if incomplete != Some(true) {
+pub(crate) fn stop_reason(incomplete: bool, details: Option<&Value>) -> StopReason {
+    if !incomplete {
         return StopReason::EndTurn;
     }
-    match response
-        .pointer("/incomplete_details/reason")
+    match details
+        .and_then(|details| details.get("reason"))
         .and_then(Value::as_str)
     {
         Some("max_output_tokens") => StopReason::MaxTokens,
@@ -1826,10 +2112,10 @@ pub(crate) fn apply_incomplete_details(reason: &StopReason, object: &mut Map<Str
 
 pub(crate) fn response_header(
     response: &ModelResponse,
-    client: &ClientContext,
+    echo: Option<&ResponseEcho>,
     cx: &AdapterContext,
 ) -> Result<Map<String, Value>> {
-    let mut object = client.responses_echo();
+    let mut object = echo.map_or_else(Map::new, ResponseEcho::fields);
     for (key, value) in extra_map(response.extra.as_ref(), cx, "response.extra")? {
         object.insert(key, value);
     }
@@ -1980,18 +2266,18 @@ type FoldedTurns<'a> = (
     std::borrow::Cow<'a, [Message]>,
 );
 
-/// Moves a translated request's system and developer messages out of `input`.
+/// Folds a translated request's system and developer messages into instructions.
 ///
 /// The `ChatGPT` backend takes user, assistant, and developer input items only,
 /// and another protocol's system message is its harness's prompt, not a
-/// Responses instruction item. Leading ones join `instructions`; later ones
+/// Responses instruction item. Leading ones join the request's instructions. Later ones
 /// keep their place as a user message holding a system reminder.
 fn fold_system_turns<'a>(req: &'a ModelRequest, cx: &AdapterContext) -> Result<FoldedTurns<'a>> {
     use std::borrow::Cow;
     if !req
         .messages
         .iter()
-        .any(|message| matches!(message.role, Role::System | Role::Developer))
+        .any(|message| message.role.is_instruction())
     {
         return Ok((
             Cow::Borrowed(req.instructions.as_slice()),
@@ -2000,13 +2286,13 @@ fn fold_system_turns<'a>(req: &'a ModelRequest, cx: &AdapterContext) -> Result<F
     }
     let mut instructions = req.instructions.clone();
     let mut messages = Vec::with_capacity(req.messages.len());
-    let mut leading = true;
+    let (prefix, _) = Message::split_instruction_prefix(&req.messages);
     for (index, message) in req.messages.iter().enumerate() {
-        if !matches!(message.role, Role::System | Role::Developer) {
-            leading = false;
+        if !message.role.is_instruction() {
             messages.push(message.clone());
             continue;
         }
+        let leading = index < prefix.len();
         let path = format!("input[{index}].role");
         if leading && message.content.iter().all(is_instruction_text) {
             cx.diagnose(
@@ -2049,15 +2335,143 @@ fn fold_system_turns<'a>(req: &'a ModelRequest, cx: &AdapterContext) -> Result<F
 }
 
 fn blocks_text(blocks: &[ContentBlock]) -> String {
-    blocks
+    let mut output = String::new();
+    for (index, block) in blocks.iter().enumerate() {
+        if index != 0 {
+            output.push('\n');
+        }
+        match block {
+            ContentBlock::Text { text, .. }
+            | ContentBlock::Refusal { text, .. }
+            | ContentBlock::Reasoning { text, .. } => output.push_str(text),
+            other => write!(output, "[{} content]", other.kind()).expect("writing to String"),
+        }
+    }
+    output
+}
+
+// GPT-5.6 introduced explicit cache breakpoints on input content blocks.
+pub(crate) fn supports_cache_breakpoints(model: &str) -> bool {
+    let model = model.rsplit('/').next().unwrap_or(model);
+    let Some((family, version)) = model.split_once('-') else {
+        return false;
+    };
+    if !family.eq_ignore_ascii_case("gpt") {
+        return false;
+    }
+    let version = version.split('-').next().unwrap_or_default();
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    match (major.parse::<u32>(), minor.parse::<u32>()) {
+        (Ok(major), Ok(minor)) => (major, minor) >= (5, 6),
+        _ => false,
+    }
+}
+
+pub(crate) fn cache_write_hint(body: &Map<String, Value>) -> crate::CacheWriteHint {
+    use crate::{CacheWriteHint, json::array};
+
+    let options = match body.get(CACHE_OPTIONS) {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(options)) => Some(options),
+        _ => return CacheWriteHint::Unknown,
+    };
+    let default = cache_ttl(options.and_then(|value| value.get("ttl")), Some(1800));
+    let implicit = match options.and_then(|value| value.get("mode")) {
+        None => Some(default),
+        Some(mode) if mode == "implicit" => Some(default),
+        Some(mode) if mode == "explicit" => None,
+        _ => return CacheWriteHint::Unknown,
+    };
+    let breakpoints = array(body.get("input"))
         .iter()
-        .map(|block| match block {
-            ContentBlock::Text { text, .. } | ContentBlock::Refusal { text, .. } => text.clone(),
-            ContentBlock::Reasoning { text, .. } => text.clone(),
-            other => format!("[{} content]", other.kind()),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .flat_map(|item| std::iter::once(item).chain(array(item.get("content"))))
+        .filter_map(|item| item.get(CACHE_BREAKPOINT))
+        .map(|breakpoint| cache_ttl(breakpoint.as_object()?.get("ttl"), default));
+    CacheWriteHint::from_lifetimes(implicit.into_iter().chain(breakpoints))
+}
+
+fn cache_ttl(value: Option<&Value>, default: Option<u64>) -> Option<u64> {
+    match value {
+        None => default,
+        Some(Value::String(ttl)) => match ttl.as_str() {
+            "30m" => Some(1800),
+            "12h" => Some(43200),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn system_cache_breakpoint(blocks: &[ContentBlock]) -> Option<usize> {
+    blocks.iter().rposition(|block| {
+        let ContentBlock::Text { extra, .. } = block else {
+            return false;
+        };
+        Extra::field_for(extra.as_ref(), Protocol::Messages, CACHE_CONTROL)
+            .and_then(|control| control.get("type"))
+            .and_then(Value::as_str)
+            == Some("ephemeral")
+    })
+}
+
+fn encode_instructions(
+    req: &ModelRequest,
+    client: Option<&ClientContext>,
+    instructions: &[ContentBlock],
+    body: &mut Map<String, Value>,
+    cx: &AdapterContext,
+) -> Result<Vec<Value>> {
+    if instructions.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !instructions.iter().all(is_instruction_text) {
+        cx.diagnose(
+            DiagnosticKind::Approximated,
+            Protocol::Responses,
+            "instructions",
+            "instructions with non-text content were sent as a developer message",
+        )?;
+        return encode_message_items(
+            &Message {
+                role: Role::Developer,
+                content: instructions.to_vec(),
+                extra: None,
+            },
+            cx,
+            ItemTarget::Request,
+        );
+    }
+    let source = client.map(|client| client.endpoint().protocol());
+    if !supports_cache_breakpoints(&req.model) || source == Some(Protocol::Responses) {
+        body.insert(
+            "instructions".to_owned(),
+            Value::String(blocks_text(instructions)),
+        );
+        return Ok(Vec::new());
+    }
+    let breakpoint = (source == Some(Protocol::Messages))
+        .then(|| system_cache_breakpoint(&req.instructions))
+        .flatten();
+    if breakpoint.is_some() {
+        body.insert(CACHE_OPTIONS.to_owned(), json!({"mode":"implicit"}));
+    }
+    Ok(vec![developer_instructions(instructions, breakpoint)])
+}
+
+fn developer_instructions(blocks: &[ContentBlock], breakpoint: Option<usize>) -> Value {
+    let content = if let Some(index) = breakpoint {
+        let (prefix, tail) = blocks.split_at(index + 1);
+        let mut marked = json!({"type":"input_text", "text":blocks_text(prefix)});
+        marked[CACHE_BREAKPOINT] = json!({"mode":"explicit"});
+        let mut content = vec![marked];
+        if !tail.is_empty() {
+            content.push(json!({"type":"input_text", "text":format!("\n{}", blocks_text(tail))}));
+        }
+        content
+    } else {
+        vec![json!({"type":"input_text", "text":blocks_text(blocks)})]
+    };
+    json!({"type":"message", "role":"developer", "content":content})
 }
 
 fn diagnose_unsupported_sampling(req: &ModelRequest, cx: &AdapterContext) -> Result<()> {
@@ -2160,7 +2574,7 @@ fn translated_defaults(req: &ModelRequest, object: &mut Map<String, Value>) {
             .iter()
             .flat_map(|message| &message.content)
             .any(|block| matches!(block, ContentBlock::Reasoning { .. }));
-    if reasoning {
+    if object.get("store") == Some(&Value::Bool(false)) || reasoning {
         const SEALED: &str = "reasoning.encrypted_content";
         let include = object
             .entry("include")

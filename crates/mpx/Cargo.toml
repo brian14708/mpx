@@ -1,0 +1,50 @@
+[package]
+name = "mpx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+flate2.workspace = true
+form_urlencoded = "1"
+hashlink = "0.12"
+http.workspace = true
+http-body-util.workspace = true
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12", "webpki-tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "server-graceful", "tokio"] }
+mpx-protocol.workspace = true
+mpx-store = { workspace = true, features = ["sqlite", "parquet"] }
+mpx-tower = { path = "../mpx-tower", features = ["store"] }
+nix = { version = "0.31", features = ["signal"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+signal-hook = { version = "0.4.6", features = ["extended-siginfo"], default-features = false }
+subtle = "2"
+tempfile = "3"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+topcoat = { version = "0.12.1", default-features = false, features = ["compression", "serve"] }
+tower = { workspace = true, features = ["util"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+sha2.workspace = true
+topcoat = { version = "0.12.1", default-features = false, features = ["tailwind"] }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "mpx"
+path = "src/main.rs"
+bench = false

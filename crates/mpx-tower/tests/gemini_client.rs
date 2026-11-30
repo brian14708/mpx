@@ -93,5 +93,5 @@ async fn generate_content_continuation_reuses_the_prompt_and_latest_token() {
         ["one", " two", " three"].map(ContentBlock::text)
     );
     assert_eq!(body.stop_reason, StopReason::EndTurn);
-    assert_eq!(body.usage.output_tokens, 3);
+    assert_eq!(body.usage.output_tokens, Some(3));
 }

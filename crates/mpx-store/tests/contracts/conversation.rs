@@ -215,7 +215,6 @@ fn reversible_atif_counts_rows_outside_the_selected_branch() -> mpx_store::Resul
     let mut snapshot = Conversation::new(ConversationKey {
         owner: "owner".into(),
         conversation: "conversation".into(),
-        namespace: "namespace".into(),
     });
     for id in ["first", "second"] {
         let record = record(
@@ -247,7 +246,6 @@ fn selecting_a_branch_rejects_mismatched_call_keys() -> mpx_store::Result<()> {
     let mut snapshot = Conversation::new(ConversationKey {
         owner: "owner".into(),
         conversation: "conversation".into(),
-        namespace: "namespace".into(),
     });
     let (call, _) = CompactCall::split(record(
         "call",

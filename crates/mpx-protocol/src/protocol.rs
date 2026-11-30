@@ -33,6 +33,7 @@ impl Protocol {
     #[must_use]
     pub(crate) const fn capabilities(self) -> crate::adapter::Capabilities {
         let model_api = !matches!(self, Self::Passthrough);
+        let logprobs = matches!(self, Self::ChatCompletions | Self::Responses);
         crate::adapter::Capabilities {
             assistant_prefill: matches!(self, Self::ChatCompletions | Self::Messages),
             reasoning_prefill: matches!(self, Self::ChatCompletions),
@@ -45,6 +46,8 @@ impl Protocol {
             streaming: true,
             tool_calls: model_api,
             reasoning: model_api,
+            logprob_requests: logprobs,
+            buffered_logprobs: logprobs,
         }
     }
 
@@ -58,6 +61,48 @@ impl Protocol {
             Self::GenerateContent => "generate_content",
             Self::Interactions => "interactions",
             Self::Passthrough => "passthrough",
+        }
+    }
+
+    /// Reads usage-related options from the encoded upstream request.
+    /// Unsupported formats and invalid bodies yield empty hints.
+    #[must_use]
+    pub fn request_usage_hints(self, body: &[u8]) -> crate::RequestUsageHints {
+        use crate::{CacheWriteHint, RequestUsageHints, json};
+
+        if !matches!(
+            self,
+            Self::Messages | Self::Responses | Self::ChatCompletions
+        ) {
+            return RequestUsageHints::default();
+        }
+        let Ok(mut body) =
+            json::from_slice::<serde_json::Map<String, serde_json::Value>>(self, body)
+        else {
+            return RequestUsageHints::default();
+        };
+        let cache_write = match self {
+            Self::Messages => crate::anthropic_messages::cache_write_hint(&body),
+            Self::Responses => crate::openai_responses::cache_write_hint(&body),
+            _ => CacheWriteHint::Unknown,
+        };
+        let speed = (self == Self::Messages)
+            .then(|| json::take_str(&mut body, "speed"))
+            .flatten();
+        RequestUsageHints {
+            model: json::take_str(&mut body, "model"),
+            service_tier: speed.or_else(|| json::take_str(&mut body, "service_tier")),
+            cache_write,
+        }
+    }
+
+    /// Whether the built-in wire format supports explicit prompt-cache breakpoints for this model.
+    #[must_use]
+    pub fn supports_cache_breakpoints(self, model: &str) -> bool {
+        match self {
+            Self::Messages => true,
+            Self::Responses => crate::openai_responses::supports_cache_breakpoints(model),
+            _ => false,
         }
     }
 }
@@ -81,7 +126,7 @@ impl Protocol {
         parts.uri.path().ends_with(suffix).then(|| (self).into())
     }
 
-    /// Lists the family's session headers in descending priority.
+    /// Lists the family's primary session headers.
     pub(crate) const fn session_headers(self) -> &'static [&'static str] {
         match self {
             Self::Responses | Self::ChatCompletions => &["session_id", "session-id"],
@@ -90,7 +135,7 @@ impl Protocol {
         }
     }
 
-    /// Lists the family's session headers consulted after the body's session ID.
+    /// Lists the family's session headers used when no primary session ID is present.
     pub(crate) const fn fallback_session_headers(self) -> &'static [&'static str] {
         match self {
             Self::Responses => &["thread-id"],
@@ -215,5 +260,22 @@ impl fmt::Display for Protocol {
 impl AsRef<str> for Protocol {
     fn as_ref(&self) -> &str {
         self.as_str()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Protocol;
+    use crate::CacheWriteHint;
+
+    #[test]
+    fn explicit_responses_cache_ignores_the_unused_default_lifetime() {
+        let hints = Protocol::Responses.request_usage_hints(
+            br#"{
+            "prompt_cache_options":{"mode":"explicit","ttl":"12h"},
+            "input":[{"content":[{"prompt_cache_breakpoint":{"ttl":"30m"}}]}]
+        }"#,
+        );
+        assert_eq!(hints.cache_write, CacheWriteHint::Uniform { seconds: 1800 });
     }
 }

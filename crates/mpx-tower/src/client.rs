@@ -13,9 +13,9 @@ use tower_layer::Layer;
 use tower_service::Service;
 
 use mpx_protocol::{
-    ApiError, ApiErrorKind, Body, BoxError, Endpoint, EventStream, Extra, ModelRequest,
-    ModelResponse, ModelResponseBody, Protocol, RequestContext, ResponseAccumulator, StreamEvent,
-    Translator, UpstreamBody, Usage, adapter::ProtocolAdapter, prelude::*,
+    ApiError, ApiErrorKind, Body, BoxError, Endpoint, EventStream, ModelRequest, ModelResponse,
+    ModelResponseBody, Protocol, RequestContext, ResponseAccumulator, StreamEvent, Translator,
+    UpstreamBody, Usage, adapter::ProtocolAdapter, prelude::*,
 };
 
 use crate::{ServiceError, Upstream, UpstreamService, upstream::ResponseFuture};
@@ -61,10 +61,13 @@ impl Default for ClientConfig {
 /// selected upstream. It retries HTTP 408, 429, and 5xx responses, as well as transient
 /// SSE errors and interrupted streams before any content event (see
 /// [`StreamEvent::is_content`]) is sent; events before the content are held back and
-/// replayed. A stream whose first content event takes longer than the first-event timeout
+/// replayed. It can also retry once after the upstream protocol repairs an HTTP
+/// 400 rejection, using the same retry budget. A stream whose first content
+/// event takes longer than the first-event timeout
 /// (three seconds by default) is committed to without retrying, so response headers are
 /// not held back. A valid `Retry-After` or `retry-after-ms` sets the
-/// delay. If it exceeds 60 seconds, the response is returned to the caller. A 429 that reports
+/// delay, otherwise a decoded provider retry hint is used if present. If the delay
+/// exceeds 60 seconds, the response is returned to the caller. A 429 that reports
 /// exhausted quota, credit, or billing is returned without retrying. Other retries use
 /// exponential backoff. Transport failures and native passthrough requests go directly to the
 /// caller.
@@ -165,7 +168,7 @@ where
         self.upstream.poll_ready(cx)
     }
 
-    fn call(&mut self, request: HttpRequest<ModelRequest>) -> Self::Future {
+    fn call(&mut self, mut request: HttpRequest<ModelRequest>) -> Self::Future {
         if request
             .context()
             .and_then(RequestContext::endpoint)
@@ -184,11 +187,15 @@ where
         if config.retry_limit == 0 && continuation_adapter.is_none() {
             return self.upstream.call(request);
         }
+        if config.retry_limit > 0 {
+            self.upstream.apply_cached_repair(&mut request);
+        }
         let first = self.upstream.dispatch(&request);
         let mut exchange = Exchange {
             upstream: self.upstream.clone(),
             request,
             retries: config.retry_limit,
+            repaired_request: false,
             continuation_adapter,
             continuations: config.continuation_limit,
             retry_delay: INITIAL_RETRY_DELAY,
@@ -224,6 +231,7 @@ struct Exchange<C> {
     upstream: UpstreamService<C>,
     request: HttpRequest<ModelRequest>,
     retries: usize,
+    repaired_request: bool,
     continuation_adapter: Option<Arc<dyn ProtocolAdapter>>,
     continuations: usize,
     retry_delay: Duration,
@@ -263,15 +271,29 @@ where
                 return Ok(response);
             }
             let status = response.status();
-            let retryable = match response.body_mut() {
-                ModelResponseBody::Error(error) => {
-                    (status.is_server_error()
-                        || matches!(
-                            status,
-                            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
-                        ))
-                        && !quota_exhausted(error)
-                }
+            if status == StatusCode::BAD_REQUEST
+                && !self.repaired_request
+                && let ModelResponseBody::Error(error) = response.body()
+                && self
+                    .upstream
+                    .prepare_retry(&mut self.request, status, error)
+            {
+                self.repaired_request = true;
+                self.retries -= 1;
+                drop(response);
+                attempt = self.dispatch().await?;
+                continue;
+            }
+            let retry = match response.body_mut() {
+                ModelResponseBody::Error(error) => ((status.is_server_error()
+                    || matches!(
+                        status,
+                        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                    ))
+                    && !quota_exhausted(error))
+                .then_some(Retry {
+                    provider_delay: error.retry_after,
+                }),
                 ModelResponseBody::Stream(events) => {
                     retryable_before_content(
                         events,
@@ -281,14 +303,16 @@ where
                     .await
                 }
                 ModelResponseBody::Complete(reply) => {
-                    self.retry_empty_replies && reply.is_empty_reply()
+                    (self.retry_empty_replies && reply.is_empty_reply()).then(Retry::default)
                 }
-                _ => false,
+                _ => None,
             };
-            if !retryable {
+            let Some(retry) = retry else {
                 return Ok(response);
-            }
-            let delay = retry_after(response.headers()).unwrap_or(self.retry_delay);
+            };
+            let delay = retry_after(response.headers())
+                .or(retry.provider_delay)
+                .unwrap_or(self.retry_delay);
             if delay > MAX_RETRY_DELAY {
                 return Ok(response);
             }
@@ -402,12 +426,11 @@ where
             let adapter = self.continuation_adapter.as_deref();
             let token_field = adapter.and_then(ProtocolAdapter::continuation_token_field);
             let use_final_id = adapter.is_some_and(ProtocolAdapter::continuation_uses_final_id);
-            let metadata_protocol = adapter.filter(|_| token_field.is_some() || use_final_id)
-                .map(ProtocolAdapter::protocol);
+            let rewrite_metadata = token_field.is_some() || use_final_id;
             let mut response_id = String::new();
             loop {
                 let mut indices = HashMap::new();
-                let mut segment = (self.continuations > 0 || metadata_protocol.is_some())
+                let mut segment = (self.continuations > 0 || rewrite_metadata)
                     .then(ResponseAccumulator::new);
                 let mut segment_usage = Usage::default();
                 loop {
@@ -433,7 +456,7 @@ where
                             continue;
                         }
                         StreamEvent::Usage { usage } => {
-                            segment_usage.merge_nonzero(usage);
+                            segment_usage.clone_from(usage);
                             continue;
                         }
                         StreamEvent::MessageStart { .. } if started => {
@@ -454,8 +477,8 @@ where
                         StreamEvent::ServiceTier { service_tier } => {
                             has_service_tier = service_tier.is_some();
                         }
-                        StreamEvent::ResponseMetadata { .. } if metadata_protocol.is_some() => continue,
-                        StreamEvent::ResponseId { .. } if metadata_protocol.is_some() && use_final_id => continue,
+                        StreamEvent::ResponseMetadata { .. } if rewrite_metadata => continue,
+                        StreamEvent::ResponseId { .. } if use_final_id => continue,
                         StreamEvent::BlockStart { index, .. }
                         | StreamEvent::BlockDelta { index, .. }
                         | StreamEvent::BlockStop { index } => {
@@ -467,24 +490,22 @@ where
                         }
                         StreamEvent::MessageStop { .. } => {
                             let current = segment.take().map(ResponseAccumulator::finish);
+                            usage.add_segment(&segment_usage);
                             if let Some(current) = &current
                                 && self.prepare_continuation(current)
                             {
-                                usage.add_segment(&segment_usage);
                                 break;
                             }
-                            if let Some(protocol) = metadata_protocol
+                            if rewrite_metadata
                                 && let Some(current) = current
                             {
-                                let extra = current.extra.unwrap_or_else(|| Extra::new(protocol));
                                 if use_final_id && !current.id.is_empty() && current.id != response_id {
                                     yield Ok(StreamEvent::ResponseId { id: current.id });
                                 }
-                                if !extra.is_empty() {
+                                if let Some(extra) = current.extra.filter(|extra| !extra.is_empty()) {
                                     yield Ok(StreamEvent::ResponseMetadata { extra });
                                 }
                             }
-                            usage.add_segment(&segment_usage);
                             yield Ok(StreamEvent::Usage { usage });
                             yield Ok(event);
                             return;
@@ -523,26 +544,33 @@ where
     }
 }
 
-/// Waits up to `timeout` for the first content event and reports whether the
-/// stream failed retryably before it: with a transient error, or, when
-/// `empty_replies` is set, by ending as an empty, uncounted reply. Events
-/// read ahead are replayed. On timeout the stream is committed to: its headers
-/// are returned at once and no retry happens.
+#[derive(Default)]
+struct Retry {
+    provider_delay: Option<Duration>,
+}
+
+/// Waits up to `timeout` for the first content event and returns a retry
+/// decision if the stream failed transiently before it or, when `empty_replies`
+/// is set, ended as an empty, uncounted reply. Events read ahead are replayed.
+/// On timeout the stream is committed to: its headers are returned at once
+/// and no retry happens.
 async fn retryable_before_content(
     events: &mut EventStream,
     timeout: Duration,
     empty_replies: bool,
-) -> bool {
+) -> Option<Retry> {
     let retryable = events.inspect_until_content(|held| match held.last() {
         Some(Ok(StreamEvent::Error { error })) => {
-            retryable_stream_error(error) && !quota_exhausted(error)
+            (retryable_stream_error(error) && !quota_exhausted(error)).then_some(Retry {
+                provider_delay: error.retry_after,
+            })
         }
         Some(Ok(StreamEvent::MessageStop { .. })) if empty_replies => {
             let mut reply = ResponseAccumulator::new();
             reply.extend(held.iter().filter_map(|item| item.as_ref().ok()).cloned());
-            reply.is_empty_reply()
+            reply.is_empty_reply().then(Retry::default)
         }
-        _ => false,
+        _ => None,
     });
     match futures_util::future::select(
         std::pin::pin!(retryable),
@@ -551,7 +579,7 @@ async fn retryable_before_content(
     .await
     {
         futures_util::future::Either::Left((retryable, _)) => retryable,
-        futures_util::future::Either::Right(_) => false,
+        futures_util::future::Either::Right(_) => None,
     }
 }
 

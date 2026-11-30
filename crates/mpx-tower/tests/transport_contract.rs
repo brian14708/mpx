@@ -25,9 +25,86 @@ use mpx_tower::{
     ClientConfig, ClientLayer, ContinuationOrigin, IngressLayer, ServiceError, Upstream,
     UpstreamIdentity, UpstreamService,
 };
+use serde_json::json;
 use tower::{Layer, Service, ServiceExt, buffer::Buffer, limit::ConcurrencyLimit, service_fn};
 
 const MESSAGES_SUCCESS: &[u8] = br#"{"id":"msg-done","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":7}}"#;
+
+#[tokio::test]
+async fn responses_retry_remembers_unsupported_cache_breakpoints_by_upstream() {
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let transport = service_fn({
+        let sent = Arc::clone(&sent);
+        move |request: HttpRequest<Body>| {
+            let sent = Arc::clone(&sent);
+            async move {
+                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                let marked = body["input"][0]["content"][0]
+                    .get("prompt_cache_breakpoint")
+                    .is_some();
+                sent.lock().unwrap().push(body);
+                let (status, body) = if marked {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        r#"{"error":{"message":"Unknown parameter: prompt_cache_breakpoint","type":"invalid_request_error","param":"input[0].content[0].prompt_cache_breakpoint"}}"#,
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        r#"{"id":"resp_done","model":"gpt-5.6-sol","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens":5,"output_tokens":7}}"#,
+                    )
+                };
+                Ok::<_, Infallible>(
+                    HttpResponse::builder()
+                        .status(status)
+                        .body(Full::new(Bytes::from_static(body.as_bytes())))
+                        .unwrap(),
+                )
+            }
+        }
+    });
+    let translator = Translator::default();
+    let client = ClientLayer::new()
+        .with_translator(translator.clone())
+        .layer(transport);
+    for origin in [
+        "https://relay.example",
+        "https://relay.example",
+        "https://other.example",
+    ] {
+        let mut request = translator.decode_request(
+            HttpRequest::post("/v1/messages").body(Bytes::from_static(
+                br#"{"model":"gpt-5.6-sol","max_tokens":32,"system":[{"type":"text","text":"Policy","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"Transcript"}]}"#
+            )).unwrap()
+        ).unwrap();
+        request
+            .extensions_mut()
+            .insert(Upstream::new(Protocol::Responses, Uri::from_static(origin)));
+        let response = client.clone().oneshot(request).await.unwrap();
+        assert!(matches!(
+            response.into_body(),
+            ModelResponseBody::Complete(_)
+        ));
+    }
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 5);
+    for (body, marked) in sent.iter().zip([true, false, false, true, false]) {
+        assert_eq!(body["input"][0]["role"], "developer");
+        assert_eq!(body["input"][0]["content"][0]["text"], "Policy");
+        assert_eq!(body["input"][1]["content"][0]["text"], "Transcript");
+        assert_eq!(body.get("prompt_cache_options").is_some(), marked);
+        assert_eq!(
+            body["input"][0]["content"][0]
+                .get("prompt_cache_breakpoint")
+                .is_some(),
+            marked
+        );
+    }
+}
 
 struct CountingModelService {
     calls: usize,
@@ -261,6 +338,74 @@ async fn client_retries_transient_http_errors_and_preserves_terminal_errors() {
             }
         } else {
             assert!(matches!(response.body(), ModelResponseBody::Complete(_)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn client_honors_provider_retry_delays_for_buffered_and_pre_content_errors() {
+    for stream in [false, true] {
+        for (retry_after, header, expected_attempts) in
+            [(120, None, 1), (0, None, 2), (120, Some("0"), 2)]
+        {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let transport = service_fn({
+                let attempts = Arc::clone(&attempts);
+                move |_: HttpRequest<Body>| {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        let error = json!({"type":"error","error":{
+                            "type":"rate_limit_error", "message":"try later", "retry_after":retry_after
+                        }});
+                        let (status, content_type, body) = if stream {
+                            (
+                                200,
+                                "text/event-stream",
+                                format!("event: error\ndata: {error}\n\n"),
+                            )
+                        } else {
+                            (429, "application/json", error.to_string())
+                        };
+                        let mut response = HttpResponse::builder()
+                            .status(status)
+                            .header(header::CONTENT_TYPE, content_type);
+                        if let Some(value) = header {
+                            response = response.header(header::RETRY_AFTER, value);
+                        }
+                        response.body(Full::new(Bytes::from(body)))
+                    }
+                }
+            });
+            let client = ClientLayer::new()
+                .default_upstream(Upstream::new(
+                    Protocol::Messages,
+                    Uri::from_static("https://upstream.example"),
+                ))
+                .with_config(ClientConfig {
+                    retry_limit: 1,
+                    ..ClientConfig::default()
+                })
+                .layer(transport);
+            let request = HttpRequest::new(
+                ModelRequest::builder()
+                    .model("claude")
+                    .stream(stream)
+                    .build(),
+            );
+            let response = client.oneshot(request).await.unwrap();
+            assert_eq!(attempts.load(Ordering::Relaxed), expected_attempts);
+            match response.into_body() {
+                ModelResponseBody::Error(error) if !stream => {
+                    assert_eq!(error.message, "try later");
+                }
+                ModelResponseBody::Stream(events) if stream => {
+                    let events = events.into_events().await.unwrap();
+                    assert!(
+                        matches!(events.as_slice(), [mpx_protocol::StreamEvent::Error { error }] if error.message == "try later")
+                    );
+                }
+                body => panic!("unexpected body: {body:?}"),
+            }
         }
     }
 }

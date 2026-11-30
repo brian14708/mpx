@@ -343,7 +343,10 @@ mod conformance {
     }
 
     fn encode_stream(client: ClientContext, events: Vec<StreamEvent>) -> Vec<SseEvent> {
-        crate::adapter_test_support::encode_stream(&mut ResponsesStreamEncoder::new(client), events)
+        crate::adapter_test_support::encode_stream(
+            &mut ResponsesStreamEncoder::new(&client),
+            events,
+        )
     }
 
     fn of_type<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
@@ -741,7 +744,7 @@ mod conformance {
             redacted: false,
             extra: None,
         });
-        let encoded = ResponsesAdapterRef
+        let encoded = ResponsesAdapterRef::default()
             .encode_request(&body, None, &AdapterContext::default())
             .unwrap();
         let wire: Value = serde_json::from_slice(encoded.body()).unwrap();
@@ -865,8 +868,8 @@ mod conformance {
     #[test]
     fn usage_reports_prompt_totals_and_details() {
         let usage = Usage {
-            input_tokens: 10,
-            output_tokens: 7,
+            input_tokens: Some(10),
+            output_tokens: Some(7),
             cached_input_tokens: Some(5),
             cache_writes: vec![crate::CacheWrite::new(3, None)],
             reasoning_tokens: Some(2),
@@ -876,7 +879,35 @@ mod conformance {
         assert_eq!(value["input_tokens"], 18);
         assert_eq!(value["total_tokens"], 25);
         assert_eq!(value["input_tokens_details"]["cached_tokens"], 5);
+        assert_eq!(value["input_tokens_details"]["cache_write_tokens"], 3);
         assert_eq!(value["output_tokens_details"]["reasoning_tokens"], 2);
+        let decoded = super::super::adapter::decode_usage(serde_json::from_value(value).unwrap());
+        assert_eq!(decoded.input_tokens, usage.input_tokens);
+        assert_eq!(decoded.cache_writes, usage.cache_writes);
+    }
+
+    #[test]
+    fn responses_cache_writes_round_trip_by_lifetime() {
+        let wire = json!({
+            "input_tokens": 12000, "output_tokens": 5, "total_tokens": 12005,
+            "input_tokens_details": {
+                "cached_tokens": 4000,
+                "cache_write_tokens": 7000,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 3000, "ttl_12h_tokens": 4000}
+            }
+        });
+        let usage =
+            super::super::adapter::decode_usage(serde_json::from_value(wire.clone()).unwrap());
+        assert_eq!(usage.input_tokens, Some(1000));
+        assert_eq!(usage.cached_input_tokens, Some(4000));
+        assert_eq!(
+            usage.cache_writes,
+            [
+                crate::CacheWrite::new(3000, Some(1800)),
+                crate::CacheWrite::new(4000, Some(43200)),
+            ]
+        );
+        assert_eq!(super::super::adapter::encode_usage(&usage), wire);
     }
 
     #[test]
@@ -904,7 +935,7 @@ mod conformance {
 
     #[tokio::test]
     async fn errors_use_openai_types_and_codes() {
-        let adapter = ResponsesAdapterRef;
+        let adapter = ResponsesAdapterRef::default();
         for (kind, status, kind_name, code) in [
             (
                 ApiErrorKind::ContextLengthExceeded,
@@ -1069,6 +1100,69 @@ mod conformance {
         );
         assert!(native.get("store").is_none());
         assert!(native.get("include").is_none());
+    }
+
+    #[test]
+    fn modern_gpt_translation_places_marked_system_prefix_before_the_user_input() {
+        let sol = "gpt-6.2-sol";
+        let synthetic_variant = format!("openai/{sol}-fixture");
+        for model in [
+            "gpt-5.6-sol",
+            "gpt-6-sol",
+            sol,
+            "gpt-6.2-astra",
+            synthetic_variant.as_str(),
+        ] {
+            let translated = |transcript| {
+                translate(
+                    "/v1/messages",
+                    &json!({
+                        "model":model,"max_tokens":64,
+                        "system":[
+                            {"type":"text","text":"First system block"},
+                            {"type":"text","text":"Stable policy","cache_control":{"type":"ephemeral"}},
+                            {"type":"text","text":"Extra instructions"}
+                        ],
+                        "messages":[{"role":"user","content":transcript}]
+                    }),
+                    Protocol::Responses,
+                )
+            };
+            let first = translated("First transcript");
+            let second = translated("Second transcript");
+            assert!(first.get("instructions").is_none());
+            assert_eq!(first["prompt_cache_options"], json!({"mode":"implicit"}));
+            assert_eq!(
+                first["input"][0],
+                json!({"type":"message","role":"developer","content":[
+                    {"type":"input_text","text":"First system block\nStable policy",
+                     "prompt_cache_breakpoint":{"mode":"explicit"}},
+                    {"type":"input_text","text":"\nExtra instructions"}
+                ]})
+            );
+            assert_eq!(first["input"][0], second["input"][0]);
+            assert_eq!(first["input"][1]["content"][0]["text"], "First transcript");
+        }
+
+        let older = translate(
+            "/v1/messages",
+            &json!({"model":"gpt-5.5","max_tokens":64,
+                "system":[{"type":"text","text":"Policy","cache_control":{"type":"ephemeral"}}],
+                "messages":[{"role":"user","content":"Transcript"}]}),
+            Protocol::Responses,
+        );
+        assert_eq!(older["instructions"], "Policy");
+        assert_eq!(older["input"][0]["role"], "user");
+        assert!(older.get("prompt_cache_options").is_none());
+
+        let native = translate(
+            "/v1/responses",
+            &json!({"model":"gpt-6.2-sol","instructions":"Per-request instructions",
+                "input":"Transcript","previous_response_id":"resp_earlier"}),
+            Protocol::Responses,
+        );
+        assert_eq!(native["instructions"], "Per-request instructions");
+        assert_eq!(native["input"], "Transcript");
     }
 
     #[tokio::test]
@@ -1275,7 +1369,7 @@ mod conformance {
             .reasoning(reasoning)
             .build();
         let cx = AdapterContext::default();
-        let encoded = super::super::ResponsesAdapter
+        let encoded = super::super::ResponsesAdapter::default()
             .encode_request(&request, Some(&ClientContext::new(client)), &cx)
             .expect("request encodes");
         let wire: Value = serde_json::from_slice(encoded.body()).expect("JSON body");

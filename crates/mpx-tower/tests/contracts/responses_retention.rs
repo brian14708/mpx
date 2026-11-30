@@ -4,10 +4,14 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt as _, TryStreamExt};
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
-use mpx_protocol::{Body, Protocol, ResponseScope, ResponsesSocket, ResponsesStore, Translator};
+use mpx_protocol::{
+    ApiError, ApiErrorKind, Body, ContentBlock, EventStream, ModelRequest, ModelResponse,
+    ModelResponseBody, Protocol, ResponseScope, ResponsesSocket, ResponsesStore, StopReason,
+    StreamEvent, Translator,
+};
 use mpx_tower::{ClientLayer, IngressLayer, Upstream};
 use serde_json::{Value, json};
 use tower::{Layer, ServiceExt, service_fn};
@@ -130,6 +134,263 @@ async fn responses_replay_and_resource_operations_require_matching_scope() {
 }
 
 #[tokio::test]
+async fn decoded_session_scope_is_opt_in_and_matches_resource_header_scope() {
+    let ingress = IngressLayer::new(Translator::default())
+        .with_responses_store(ResponsesStore::new(8, 64 * 1024))
+        .with_response_scope_resolver(|request| {
+            request
+                .body()
+                .session_id
+                .as_deref()
+                .map(|session| ResponseScope::new("alice", session))
+        })
+        .layer(service_fn(|request: Request<ModelRequest>| async move {
+            assert!(request.body().continuation.is_none());
+            let count = request.body().messages.len();
+            Ok::<_, Infallible>(Response::new(ModelResponseBody::Complete(reply(
+                StopReason::EndTurn,
+                &format!("{count} messages"),
+            ))))
+        }));
+    let request = post_json(
+        "/v1/responses",
+        &json!({"model":"m","input":"first","metadata":{"session_id":"conversation"}}),
+    );
+    let response = ingress.clone().oneshot(request).await.unwrap();
+    let original = collect_json(response.into_body()).await;
+    let id = original["id"].as_str().unwrap();
+    assert!(id.starts_with("resp_mpx_"));
+    let uri = format!("/v1/responses/{id}");
+    let response = ingress
+        .clone()
+        .oneshot(resource_request(Method::GET, &uri, "alice"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut request = post_json(
+        "/v1/responses",
+        &json!({"model":"m","input":"next","previous_response_id":id}),
+    );
+    request
+        .headers_mut()
+        .insert("x-session-id", "conversation".parse().unwrap());
+    let response = ingress.clone().oneshot(request).await.unwrap();
+    let replayed = collect_json(response.into_body()).await;
+    assert_eq!(replayed["output"][0]["content"][0]["text"], "3 messages");
+
+    let mut request = post_json(
+        "/v1/responses",
+        &json!({"model":"m","input":"next","previous_response_id":id,"session_id":"other"}),
+    );
+    request
+        .headers_mut()
+        .insert("x-session-id", "conversation".parse().unwrap());
+    let response = ingress.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error = collect_json(response.into_body()).await;
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("conflicting session")
+    );
+
+    let request = scoped(
+        "bob",
+        post_json(
+            "/v1/responses",
+            &json!({"model":"m","input":"next","previous_response_id":id,"session_id":"conversation"}),
+        ),
+    );
+    let response = ingress.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        collect_json(response.into_body()).await["error"]["code"],
+        "previous_response_not_found"
+    );
+}
+
+fn reply(stop_reason: StopReason, text: &str) -> ModelResponse {
+    ModelResponse::builder()
+        .id("provider-response")
+        .model("m")
+        .stop_reason(stop_reason)
+        .content(vec![ContentBlock::text(text)])
+        .build()
+}
+
+#[tokio::test]
+async fn buffered_retention_rejection_does_not_publish_an_unusable_id() {
+    let ingress = IngressLayer::new(Translator::default())
+        .with_responses_store(ResponsesStore::new(8, 1024))
+        .layer(service_fn(|request: Request<ModelRequest>| async move {
+            let reason = if request.body().model == "incomplete" {
+                StopReason::Incomplete
+            } else {
+                StopReason::EndTurn
+            };
+            Ok::<_, Infallible>(Response::new(ModelResponseBody::Complete(reply(
+                reason,
+                &"x".repeat(1024),
+            ))))
+        }));
+    let request = scoped(
+        "alice",
+        post_json("/v1/responses", &json!({"model":"m","input":"first"})),
+    );
+    let response = ingress.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = collect_json(response.into_body()).await;
+    assert_eq!(body["error"]["code"], "response_retention_limit_exceeded");
+    assert!(body.get("id").is_none());
+
+    for body in [
+        json!({"model":"m","input":"first","store":false}),
+        json!({"model":"incomplete","input":"first"}),
+    ] {
+        let request = scoped("alice", post_json("/v1/responses", &body));
+        let response = ingress.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            collect_json(response.into_body()).await["id"],
+            "provider-response"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stream_retention_rejects_at_terminal_without_buffering_live_deltas() {
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let wait = Arc::new(Mutex::new(Some(wait)));
+    let ingress = IngressLayer::new(Translator::default())
+        .with_responses_store(ResponsesStore::new(8, 1024))
+        .layer(service_fn(move |_: Request<ModelRequest>| {
+            let wait = wait.lock().unwrap().take().unwrap();
+            async move {
+                let mut events = reply(StopReason::EndTurn, "visible delta").into_stream_events();
+                let stop = events.pop().unwrap();
+                let stream = EventStream::from_stream(
+                    futures_util::stream::iter(events.into_iter().map(Ok)).chain(
+                        futures_util::stream::once(async move {
+                            wait.await.unwrap();
+                            Ok(stop)
+                        }),
+                    ),
+                );
+                Ok::<_, Infallible>(Response::new(ModelResponseBody::Stream(stream)))
+            }
+        }));
+    let request = scoped(
+        "alice",
+        post_json(
+            "/v1/responses",
+            &json!({"model":"m","input":"x".repeat(2048),"stream":true}),
+        ),
+    );
+    let response = ingress.clone().oneshot(request).await.unwrap();
+    let mut body = response.into_body();
+    let first_events = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut bytes = Vec::new();
+        loop {
+            bytes.extend(body.frame().await.unwrap().unwrap().into_data().unwrap());
+            let frames = sse_json(&bytes).await;
+            if frames
+                .iter()
+                .any(|frame| frame["type"] == "response.output_text.delta")
+            {
+                break frames;
+            }
+        }
+    })
+    .await
+    .expect("live events must not wait for completion");
+    let id = first_events[0]["response"]["id"].as_str().unwrap();
+    assert!(id.starts_with("resp_mpx_"));
+    release.send(()).unwrap();
+    let tail = sse_json(&body.collect().await.unwrap().to_bytes()).await;
+    let terminal = tail.last().unwrap();
+    assert_eq!(terminal["type"], "response.failed");
+    assert_eq!(terminal["response"]["id"], id);
+    assert_eq!(
+        terminal["response"]["error"]["code"],
+        "response_retention_limit_exceeded"
+    );
+    assert!(
+        terminal["response"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("storage limit")
+    );
+    assert!(
+        !tail
+            .iter()
+            .any(|frame| frame["type"] == "response.completed")
+    );
+    let uri = format!("/v1/responses/{id}");
+    let response = ingress
+        .oneshot(resource_request(Method::GET, &uri, "alice"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn interrupted_and_failed_streams_never_commit() {
+    let ingress = IngressLayer::new(Translator::default())
+        .with_responses_store(ResponsesStore::new(8, 64 * 1024))
+        .layer(service_fn(|request: Request<ModelRequest>| async move {
+            let mut events = reply(StopReason::EndTurn, "visible delta").into_stream_events();
+            let stop = events.pop().unwrap();
+            if request.body().model == "provider-error" {
+                events.push(StreamEvent::Error {
+                    error: ApiError::new(ApiErrorKind::Overloaded, "provider is busy"),
+                });
+                events.push(stop);
+            }
+            Ok::<_, Infallible>(Response::new(ModelResponseBody::Stream(
+                EventStream::from_events(events),
+            )))
+        }));
+    for (model, message) in [
+        ("eof", "without a terminal event"),
+        ("provider-error", "provider is busy"),
+    ] {
+        let request = scoped(
+            "alice",
+            post_json(
+                "/v1/responses",
+                &json!({"model":model,"input":"first","stream":true}),
+            ),
+        );
+        let response = ingress.clone().oneshot(request).await.unwrap();
+        let frames = sse_json(&response.into_body().collect().await.unwrap().to_bytes()).await;
+        let id = frames[0]["response"]["id"].as_str().unwrap();
+        let terminal = frames.last().unwrap();
+        assert_eq!(terminal["type"], "response.failed");
+        assert_eq!(terminal["response"]["id"], id);
+        assert!(
+            terminal["response"]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message)
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame["type"] == "response.completed")
+        );
+        let uri = format!("/v1/responses/{id}");
+        let response = ingress
+            .clone()
+            .oneshot(resource_request(Method::GET, &uri, "alice"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
 async fn retained_stream_resource_keeps_its_item_id() {
     let translator = Translator::default();
     let transport = service_fn(|_: Request<Body>| async move {
@@ -193,20 +454,16 @@ async fn responses_websocket_turn_is_available_in_the_scoped_store() {
         .unwrap();
     let ingress = IngressLayer::new(Translator::default())
         .with_responses_store(ResponsesStore::new(8, 64 * 1024))
-        .layer(service_fn(
-            |request: Request<mpx_protocol::ModelRequest>| async move {
-                assert!(request.body().stream);
-                assert!(request.extensions().get::<ResponseScope>().is_some());
-                let response = mpx_protocol::ModelResponse::builder()
-                    .id("provider-response")
-                    .model("m")
-                    .content(vec![mpx_protocol::ContentBlock::text("hello")])
-                    .build();
-                Ok::<_, Infallible>(Response::new(mpx_protocol::ModelResponseBody::Complete(
-                    response,
-                )))
-            },
-        ));
+        .layer(service_fn(|request: Request<ModelRequest>| async move {
+            assert!(request.body().stream);
+            assert!(request.extensions().get::<ResponseScope>().is_some());
+            let response = ModelResponse::builder()
+                .id("provider-response")
+                .model("m")
+                .content(vec![ContentBlock::text("hello")])
+                .build();
+            Ok::<_, Infallible>(Response::new(ModelResponseBody::Complete(response)))
+        }));
     let response = ingress.clone().oneshot(request).await.unwrap();
     let frames: Vec<_> = socket.frames(response).try_collect().await.unwrap();
     let terminal: Value = serde_json::from_slice(frames.last().unwrap()).unwrap();
@@ -222,7 +479,7 @@ async fn responses_websocket_turn_is_available_in_the_scoped_store() {
 }
 
 fn socket_ingress(
-    calls: Arc<Mutex<Vec<mpx_protocol::ModelRequest>>>,
+    calls: Arc<Mutex<Vec<ModelRequest>>>,
 ) -> impl tower::Service<
     Request<Body>,
     Response = Response<Body>,
@@ -231,22 +488,18 @@ fn socket_ingress(
 > + Clone {
     IngressLayer::new(Translator::default())
         .with_responses_store(ResponsesStore::new(8, 64 * 1024))
-        .layer(service_fn(
-            move |request: Request<mpx_protocol::ModelRequest>| {
-                let calls = Arc::clone(&calls);
-                async move {
-                    calls.lock().unwrap().push(request.body().clone());
-                    let response = mpx_protocol::ModelResponse::builder()
-                        .id("provider-response")
-                        .model("m")
-                        .content(vec![mpx_protocol::ContentBlock::text("answer")])
-                        .build();
-                    Ok::<_, Infallible>(Response::new(mpx_protocol::ModelResponseBody::Complete(
-                        response,
-                    )))
-                }
-            },
-        ))
+        .layer(service_fn(move |request: Request<ModelRequest>| {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.lock().unwrap().push(request.body().clone());
+                let response = ModelResponse::builder()
+                    .id("provider-response")
+                    .model("m")
+                    .content(vec![ContentBlock::text("answer")])
+                    .build();
+                Ok::<_, Infallible>(Response::new(ModelResponseBody::Complete(response)))
+            }
+        }))
 }
 
 fn socket_turn(socket: ResponsesSocket, uri: &str, frame: &Value) -> Request<Body> {
@@ -317,7 +570,7 @@ async fn responses_socket_warmup_is_local_and_unstored_turns_continue() {
         .iter()
         .flat_map(|message| &message.content)
         .filter_map(|block| match block {
-            mpx_protocol::ContentBlock::Text { text, .. } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();

@@ -286,7 +286,11 @@ impl Conversation {
         Ok(selected)
     }
 
-    pub(crate) fn branch(&self, id: &str) -> Result<(Vec<&CompactCall>, Option<&str>)> {
+    /// Get the ordered continuation calls and an unresolved parent response ID, if any.
+    ///
+    /// # Errors
+    /// Returns an error if the call ID or branch references are invalid.
+    pub fn branch(&self, id: &str) -> Result<(Vec<&CompactCall>, Option<&str>)> {
         if let Some(branch) = &self.resolved_branch
             && branch.selected_call == id
         {
@@ -441,7 +445,11 @@ pub(crate) fn digest(value: &impl Serialize) -> Result<String> {
     digest_counted(value).map(|(digest, _)| URL_SAFE_NO_PAD.encode(digest))
 }
 
-pub(crate) fn digest_counted(value: &impl Serialize) -> Result<([u8; 32], usize)> {
+/// Hash the serialized JSON with SHA-256 and return its encoded byte count.
+///
+/// # Errors
+/// Returns an error if the value cannot be serialized as JSON.
+pub fn digest_counted(value: &impl Serialize) -> Result<([u8; 32], usize)> {
     struct HashWriter(Sha256, usize);
     impl std::io::Write for HashWriter {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -455,7 +463,10 @@ pub(crate) fn digest_counted(value: &impl Serialize) -> Result<([u8; 32], usize)
         }
     }
 
-    let mut hash = HashWriter(Sha256::new(), 0);
+    let mut hash = std::io::BufWriter::new(HashWriter(Sha256::new(), 0));
     serde_json::to_writer(&mut hash, value)?;
+    let hash = hash
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)?;
     Ok((hash.0.finalize().into(), hash.1))
 }

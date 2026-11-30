@@ -215,6 +215,17 @@ fn mask_request(
 }
 
 fn redaction_error(error: RedactionError) -> BoxError {
+    let Some(api_error) = classify_error(&error) else {
+        return error.into();
+    };
+    ServiceError::Api {
+        error: Box::new(api_error),
+        source: error.into(),
+    }
+    .into()
+}
+
+pub(crate) fn classify_error(error: &RedactionError) -> Option<ApiError> {
     let (kind, code) = match error {
         RedactionError::Blocked => (ApiErrorKind::Permission, "redaction_blocked"),
         RedactionError::ReplacementUnavailable { .. } => (
@@ -227,18 +238,15 @@ fn redaction_error(error: RedactionError) -> BoxError {
         RedactionError::DetectorFailed { .. } => {
             (ApiErrorKind::Internal, "redaction_detector_failed")
         }
-        _ => return error.into(),
+        _ => return None,
     };
-    let api_error = ApiError::builder()
-        .kind(kind)
-        .message(error.to_string())
-        .code(code)
-        .build();
-    ServiceError::Api {
-        error: Box::new(api_error),
-        source: error.into(),
-    }
-    .into()
+    Some(
+        ApiError::builder()
+            .kind(kind)
+            .message(error.to_string())
+            .code(code)
+            .build(),
+    )
 }
 
 enum RequestPass {
@@ -429,6 +437,19 @@ impl RequestFieldVisitor<'_> {
         for value in request.metadata.values_mut() {
             changed |= self.json_value(value)?;
         }
+        for field in [
+            &mut request.prompt_cache_key,
+            &mut request.safety_identifier,
+            &mut request.user,
+            &mut request.service_tier,
+        ] {
+            changed |= self.optional_string(field)?;
+        }
+        if let Some(mpx_protocol::PromptCacheRetention::Other(value)) =
+            &mut request.prompt_cache_retention
+        {
+            changed |= self.string(value)?;
+        }
         if let Some(output_format) = &mut request.output_format {
             if let Some(schema) = &mut output_format.schema {
                 changed |= self.json_value(schema)?;
@@ -500,6 +521,7 @@ fn restore_response(
         ModelResponseBody::Complete(mut response) if has_replacements => {
             let mut restore = restoring(&session);
             let mut changed = restore.blocks(&mut response.content)?;
+            changed |= restore.optional_string(&mut response.service_tier)?;
             changed |= restore.extra(response.extra.as_mut())?;
             changed |= restore.extra(response.usage.extra.as_mut())?;
             changed |= restore_safety_extras(&session, &mut response.safety)?;
@@ -751,10 +773,10 @@ fn restore_event(
         StreamEvent::ResponseMetadata { extra } => {
             restoring(session).extra(Some(extra))?;
         }
-        StreamEvent::UsageUpdate { usage } => {
-            restoring(session).extra(usage.extra.as_mut())?;
+        StreamEvent::ServiceTier { service_tier } => {
+            restoring(session).optional_string(service_tier)?;
         }
-        StreamEvent::Usage { usage } => {
+        StreamEvent::UsageUpdate { usage } | StreamEvent::Usage { usage } => {
             restoring(session).extra(usage.extra.as_mut())?;
         }
         StreamEvent::Safety { ratings } => {

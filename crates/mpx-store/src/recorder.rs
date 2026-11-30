@@ -248,7 +248,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{Counters, Instant, Item, RecorderConfig, Relaxed, mpsc, worker};
-    use crate::{Bundle, Event, Outcome, RequestLog, Result, TokenUsage, encoded_size};
+    use crate::{Bundle, Event, HttpMetadata, Outcome, RequestLog, Result, encoded_size};
 
     #[test]
     fn expired_backlog_still_fills_batches() -> Result<()> {
@@ -269,17 +269,22 @@ mod tests {
                         started_at: 1,
                         observed_at: 2,
                         duration_ns: 1,
+                        time_to_first_token_ns: None,
+                        time_per_output_token_ns: None,
                         protocol: None,
                         operation: None,
                         provider: None,
                         model: None,
                         response_model: None,
                         service_tier: None,
-                        status: Some(200),
+                        http: HttpMetadata {
+                            status: Some(200),
+                            ..Default::default()
+                        },
                         outcome: Outcome::Complete,
                         error: None,
                         streaming: false,
-                        usage: TokenUsage::default(),
+                        usage: mpx_protocol::Usage::default(),
                         trace: None,
                         attributes: BTreeMap::new(),
                         source: None,

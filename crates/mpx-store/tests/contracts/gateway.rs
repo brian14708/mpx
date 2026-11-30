@@ -1,5 +1,4 @@
 //! Capture flows through the public Tower integration.
-#![cfg(feature = "sqlite")]
 
 use std::{
     convert::Infallible,
@@ -17,10 +16,13 @@ use mpx_protocol::{
     ModelResponse, ModelResponseBody, Protocol, Role, Route, StopReason, StreamEvent, Translator,
 };
 use mpx_store::{
-    AttemptLog, CallOutcome, ConversationKey, HTTP_RESPONSE_CONTENT_TYPE, LogValue, Outcome,
-    ReadLimits, Recorder, RecorderConfig, RequestQuery, Sqlite, StoreBackend,
+    AttemptLog, Bundle, CallOutcome, ConversationKey, Outcome, ReadLimits, Recorder,
+    RecorderConfig, RequestLog, RequestQuery, Sqlite, StoreBackend,
 };
-use mpx_tower::{CaptureScope, ClientLayer, IngressLayer, StoreCapture, Upstream, UpstreamService};
+use mpx_tower::{
+    CaptureProvider, CaptureScope, ClientLayer, IngressLayer, StoreCapture, Upstream,
+    UpstreamService,
+};
 use tower::{Layer, ServiceExt as _, service_fn};
 
 const REQUEST: &[u8] =
@@ -38,13 +40,13 @@ const STREAM: &[u8] = concat!(
 #[tokio::test]
 async fn streamed_served_tier_and_cache_write_lifetimes_survive_export()
 -> Result<(), mpx_protocol::BoxError> {
-    const SSE: &[u8] = br#"data: {"type":"message_start","message":{"id":"msg_1","model":"served","usage":{"input_tokens":3,"cache_creation_input_tokens":11,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":6}}}}
+    const SSE: &[u8] = br#"data: {"type":"message_start","message":{"id":"msg_1","model":"served","usage":{"input_tokens":3,"speed":"fast","cache_creation_input_tokens":11,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":6}}}}
 
 data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hello"}}
 
 data: {"type":"content_block_stop","index":0}
 
-data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2,"service_tier":"standard"}}
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2,"service_tier":"standard","cache_creation_input_tokens":11}}
 
 data: {"type":"message_stop"}
 
@@ -101,25 +103,34 @@ data: {"type":"message_stop"}
     ];
     for event in [&bundle.request.event, &bundle.attempts[0].event] {
         assert_eq!(event.response_model.as_deref(), Some("served"));
-        assert_eq!(event.service_tier.as_deref(), Some("standard"));
         assert_eq!(event.usage.cache_writes, writes);
     }
+    assert_eq!(
+        bundle.attempts[0].event.service_tier.as_deref(),
+        Some("fast")
+    );
     let summaries = db.request_summaries("owner", query.clone()).await?;
-    assert_eq!(summaries[0].service_tier.as_deref(), Some("standard"));
+    assert_eq!(summaries[0].service_tier.as_deref(), Some("fast"));
     assert_eq!(summaries[0].usage.cache_writes, writes);
     assert_eq!(
-        db.usage_summary("owner", query.clone())
-            .await?
-            .cache_write_tokens,
+        db.usage_summary("owner", query).await?.cache_write_tokens,
         Some(11)
     );
 
+    assert_jsonl_round_trip(&bundles).await?;
+    Ok(())
+}
+
+async fn assert_jsonl_round_trip(bundles: &[Bundle]) -> mpx_store::Result<()> {
     let mut jsonl = Vec::new();
-    mpx_store::write_bundle(&mut jsonl, bundle)?;
+    for bundle in bundles {
+        mpx_store::write_bundle(&mut jsonl, bundle)?;
+    }
     let copy = Sqlite::memory()?;
     mpx_store::import_jsonl(&copy, "owner", &mut jsonl.as_slice()).await?;
     assert_eq!(
-        copy.bundles("owner", query, ReadLimits::default()).await?,
+        copy.bundles("owner", RequestQuery::default(), ReadLimits::default())
+            .await?,
         bundles
     );
     Ok(())
@@ -129,7 +140,6 @@ fn scope() -> ConversationKey {
     ConversationKey {
         owner: "owner".into(),
         conversation: "conversation".into(),
-        namespace: "test".into(),
     }
 }
 
@@ -176,6 +186,19 @@ async fn session_ids_group_captured_requests() -> Result<(), mpx_protocol::BoxEr
     let mut from_body =
         request(br#"{"model":"example","messages":[],"metadata":{"session_id":"session-1"}}"#);
     from_body.extensions_mut().insert(session_scope.clone());
+    let mut from_responses = request(
+        br#"{"model":"example","input":"hello","client_metadata":{"session_id":"session-1"}}"#,
+    );
+    *from_responses.uri_mut() = "/v1/responses".parse()?;
+    from_responses
+        .headers_mut()
+        .insert("session-id", "session-1".parse()?);
+    from_responses
+        .headers_mut()
+        .insert("thread-id", "thread-1".parse()?);
+    from_responses
+        .extensions_mut()
+        .insert(session_scope.clone());
     let mut explicit = request(REQUEST);
     explicit
         .headers_mut()
@@ -184,15 +207,14 @@ async fn session_ids_group_captured_requests() -> Result<(), mpx_protocol::BoxEr
         .header("session-id", "session-1")
         .body(Full::new(Bytes::new()))?;
     local.extensions_mut().insert(session_scope);
-    for request in [from_header, from_body, explicit, local] {
+    for request in [from_header, from_body, from_responses, explicit, local] {
         let response = gateway.clone().oneshot(request).await?;
         assert_eq!(response.status(), StatusCode::OK);
         let _ = response.into_body().collect().await?;
     }
-    assert_eq!(recorder.shutdown().await.committed, 4);
+    assert_eq!(recorder.shutdown().await.committed, 5);
 
-    let key =
-        ConversationKey::from_session("owner", "session-1", Protocol::ChatCompletions).unwrap();
+    let key = ConversationKey::from_session("owner", "session-1").unwrap();
     assert_eq!(key.conversation, "session-1");
     let bundles = db
         .bundles("owner", RequestQuery::default(), ReadLimits::default())
@@ -216,109 +238,15 @@ async fn session_ids_group_captured_requests() -> Result<(), mpx_protocol::BoxEr
             operation => panic!("unexpected operation: {operation:?}"),
         }
     }
-    assert_eq!(session_calls, 2);
+    assert_eq!(session_calls, 3);
     assert_eq!(db.conversations("owner", None, 10).await?.len(), 2);
     Ok(())
 }
 
 #[tokio::test]
-async fn retries_and_rejected_requests_capture_http_bodies() -> Result<(), mpx_protocol::BoxError> {
-    let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let transport = service_fn(move |_: Request<Body>| {
-        let number = attempts.fetch_add(1, Relaxed);
-        async move {
-            let response = if number == 0 {
-                Response::builder()
-                    .status(StatusCode::TOO_MANY_REQUESTS)
-                    .header("retry-after-ms", "0")
-                    .body(Full::new(Bytes::from_static(
-                        br#"{"error":{"message":"provider-private"}}"#,
-                    )))?
-            } else {
-                Response::new(Full::new(Bytes::from_static(REPLY)))
-            };
-            Ok::<_, http::Error>(response)
-        }
-    });
-    let client = ClientLayer::new()
-        .default_upstream(Upstream::new(
-            Protocol::ChatCompletions,
-            "https://example.test".parse()?,
-        ))
-        .layer(transport);
-    let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()))
-        .layer(client);
-    let reply = gateway.clone().oneshot(request(REQUEST)).await?;
-    assert_eq!(reply.status(), StatusCode::OK);
-    assert_eq!(
-        reply.into_body().collect().await?.to_bytes().as_ref(),
-        REPLY
-    );
-    let invalid = b"not JSON: \xff";
-    let malformed = gateway.oneshot(request(invalid)).await?;
-    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
-    let error_body = malformed.into_body().collect().await?.to_bytes();
-    assert_eq!(recorder.shutdown().await.committed, 2);
-    let logs = db.requests("owner", RequestQuery::default()).await?;
-    let request = logs
-        .iter()
-        .find(|log| log.event.status == Some(200))
-        .unwrap();
-    assert_eq!(request.event.outcome, Outcome::Complete);
-    assert_eq!(request.event.usage.output, Some(2));
-    let trace = request.event.trace.unwrap();
-    assert_eq!(
-        trace.trace_id,
-        0x4bf9_2f35_77b3_4da6_a3ce_929d_0e0e_4736_u128.to_be_bytes()
-    );
-    assert_eq!(trace.flags, 1);
-    assert_eq!(trace.span_id, None);
-    let (_, attempts) = db.request("owner", &request.request_id).await?.unwrap();
-    assert_eq!(attempts.len(), 2);
-    assert_eq!(attempts[0].event.outcome, Outcome::Error);
-    assert_eq!(attempts[1].event.outcome, Outcome::Complete);
-    assert!(attempts.iter().all(|attempt| attempt.raw.is_some()));
-    assert!(
-        attempts
-            .iter()
-            .all(|attempt| attempt.event.trace == Some(trace))
-    );
-    assert!(
-        db.call(&scope(), &request.request_id, ReadLimits::default())
-            .await?
-            .is_some()
-    );
-    let rows = serde_json::to_string(&logs)?;
-    for secret in [
-        "private-prompt",
-        "private-answer",
-        "outside-allowlist",
-        "provider-private",
-    ] {
-        assert!(!rows.contains(secret), "captured {secret}");
-    }
-    assert!(!serde_json::to_string(&attempts)?.contains("outside-allowlist"));
-    let rejected = logs
-        .iter()
-        .find(|log| log.event.status == Some(400))
-        .unwrap();
-    let (rejected, rejected_attempts) = db.request("owner", &rejected.request_id).await?.unwrap();
-    assert_eq!(rejected_attempts, [] as [AttemptLog; 0]);
-    let rejected = rejected.raw.unwrap();
-    let request_body = rejected.request.unwrap();
-    assert_eq!(request_body.bytes, invalid);
-    assert!(request_body.complete);
-    assert_eq!(rejected.response.unwrap().bytes, error_body.as_ref());
-    Ok(())
-}
-
-#[tokio::test]
-async fn raw_bodies_capture_actual_dispatches_and_round_trip() -> Result<(), mpx_protocol::BoxError>
-{
-    const RETRY_REPLY: &[u8] = b"{ \"error\": { \"message\": \"try again\" } }\n";
+async fn retried_requests_preserve_capture_metadata_and_round_trip()
+-> Result<(), mpx_protocol::BoxError> {
+    const RETRY_REPLY: &[u8] = b"{ \"error\": { \"message\": \"provider-private\" } }\n";
     let db = Sqlite::memory()?;
     let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
     let dispatches = Arc::new(Mutex::new(Vec::new()));
@@ -363,13 +291,16 @@ async fn raw_bodies_capture_actual_dispatches_and_round_trip() -> Result<(), mpx
     let response = gateway.oneshot(request(REQUEST)).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let response_bytes = response.into_body().collect().await?.to_bytes();
+    assert_eq!(response_bytes.as_ref(), REPLY);
     assert_eq!(recorder.shutdown().await.committed, 1);
 
     let query = RequestQuery::default();
     let bundles = db
         .bundles("owner", query.clone(), ReadLimits::default())
         .await?;
-    let bundle = &bundles[0];
+    let [bundle] = bundles.as_slice() else {
+        panic!("expected one captured request");
+    };
     let (request, attempts) = db
         .request("owner", &bundle.request.request_id)
         .await?
@@ -377,14 +308,23 @@ async fn raw_bodies_capture_actual_dispatches_and_round_trip() -> Result<(), mpx
     assert_eq!(attempts, bundle.attempts);
     assert_eq!(attempts.len(), 2);
     assert_eq!(request, bundle.request);
+    assert_retry_metadata(&request, &attempts);
+    let rows = serde_json::to_string(&db.requests("owner", query).await?)?;
+    for secret in [
+        "private-prompt",
+        "private-answer",
+        "outside-allowlist",
+        "provider-private",
+    ] {
+        assert!(!rows.contains(secret), "captured {secret}");
+    }
+    assert!(!serde_json::to_string(&attempts)?.contains("outside-allowlist"));
     let raw = request.raw.unwrap();
     assert_eq!(raw.request.unwrap().bytes, REQUEST);
     assert_eq!(raw.response.unwrap().bytes, response_bytes.as_ref());
-    for ((attempt, dispatch), reply) in attempts
-        .iter()
-        .zip(dispatches.lock().unwrap().iter())
-        .zip([RETRY_REPLY, REPLY])
-    {
+    let dispatches = dispatches.lock().unwrap().clone();
+    assert_eq!(dispatches.len(), 2);
+    for ((attempt, dispatch), reply) in attempts.iter().zip(dispatches).zip([RETRY_REPLY, REPLY]) {
         let raw = attempt.raw.as_ref().unwrap();
         let request = raw.request.as_ref().unwrap();
         assert_eq!(request.bytes, dispatch.as_ref());
@@ -398,14 +338,65 @@ async fn raw_bodies_capture_actual_dispatches_and_round_trip() -> Result<(), mpx
         [Message::text(Role::User, "private-prompt")]
     );
 
-    let mut jsonl = Vec::new();
-    mpx_store::write_bundle(&mut jsonl, bundle)?;
-    let copy = Sqlite::memory()?;
-    mpx_store::import_jsonl(&copy, "owner", &mut jsonl.as_slice()).await?;
     assert_eq!(
-        copy.bundles("owner", query, ReadLimits::default()).await?,
-        bundles
+        db.call(&scope(), &request.request_id, ReadLimits::default())
+            .await?,
+        bundle.call
     );
+
+    assert_jsonl_round_trip(&bundles).await?;
+    Ok(())
+}
+
+fn assert_retry_metadata(request: &RequestLog, attempts: &[AttemptLog]) {
+    assert_eq!(request.event.http.status, Some(200));
+    assert_eq!(request.event.outcome, Outcome::Complete);
+    assert_eq!(request.event.usage.output_tokens, Some(2));
+    let trace = request.event.trace.unwrap();
+    assert_eq!(
+        trace.trace_id,
+        0x4bf9_2f35_77b3_4da6_a3ce_929d_0e0e_4736_u128.to_be_bytes()
+    );
+    assert_eq!(trace.flags, 1);
+    assert_eq!(trace.span_id, None);
+    assert_eq!(attempts[0].event.outcome, Outcome::Error);
+    assert_eq!(attempts[1].event.outcome, Outcome::Complete);
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt.event.trace == Some(trace))
+    );
+}
+
+#[tokio::test]
+async fn rejected_requests_capture_http_bodies() -> Result<(), mpx_protocol::BoxError> {
+    let db = Sqlite::memory()?;
+    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let gateway = IngressLayer::new(Translator::default())
+        .with_store_capture(StoreCapture::new(recorder.clone()))
+        .layer(service_fn(|_: Request<ModelRequest>| async {
+            Err::<Response<ModelResponseBody>, _>(std::io::Error::other(
+                "malformed JSON was dispatched",
+            ))
+        }));
+
+    let invalid = b"not JSON: \xff";
+    let malformed = gateway.oneshot(request(invalid)).await?;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    let error_body = malformed.into_body().collect().await?.to_bytes();
+    assert_eq!(recorder.shutdown().await.committed, 1);
+    let logs = db.requests("owner", RequestQuery::default()).await?;
+    let [rejected] = logs.as_slice() else {
+        panic!("expected one rejected request");
+    };
+    assert_eq!(rejected.event.http.status, Some(400));
+    let (rejected, attempts) = db.request("owner", &rejected.request_id).await?.unwrap();
+    assert_eq!(attempts, [] as [AttemptLog; 0]);
+    let raw = rejected.raw.unwrap();
+    let request_body = raw.request.unwrap();
+    assert_eq!(request_body.bytes, invalid);
+    assert!(request_body.complete);
+    assert_eq!(raw.response.unwrap().bytes, error_body.as_ref());
     Ok(())
 }
 
@@ -450,9 +441,9 @@ async fn buffered_upstream_preserves_client_streaming_and_explicit_zero_usage()
     assert!(log.event.streaming);
     let (_, attempts) = db.request("owner", &log.request_id).await?.unwrap();
     for usage in [&log.event.usage, &attempts[0].event.usage] {
-        assert_eq!(usage.cache_read, Some(0));
-        assert_eq!(usage.cache_write_tokens(), Some(0));
-        assert_eq!(usage.reasoning, Some(0));
+        assert_eq!(usage.cached_input_tokens, Some(0));
+        assert_eq!(usage.reported_cache_writes(), Some(0));
+        assert_eq!(usage.reasoning_tokens, Some(0));
     }
     Ok(())
 }
@@ -546,24 +537,18 @@ async fn stream_completion_interruption_and_unpolled_drop_finalize_once()
     assert_eq!(committed[0].event.outcome, Outcome::Interrupted);
     assert_eq!(committed[1].event.error.as_deref(), Some("interrupted"));
     assert_eq!(committed[2].event.outcome, Outcome::Complete);
-    let first_token = "gen_ai.server.time_to_first_token";
-    let tpot = "gen_ai.server.time_per_output_token";
-    assert!(!committed[0].event.attributes.contains_key(first_token));
-    assert!(!committed[1].event.attributes.contains_key(tpot));
+    assert_eq!(committed[0].event.time_to_first_token_ns, None);
+    assert_eq!(committed[1].event.time_per_output_token_ns, None);
     let complete = &committed[2];
     let (_, attempts) = db.request("owner", &complete.request_id).await?.unwrap();
     for event in [&complete.event, &attempts[0].event] {
-        let Some(LogValue::Integer(token)) = event.attributes.get(first_token) else {
-            panic!("expected first-token timing");
-        };
-        let token = u64::try_from(*token)?;
+        let token = event
+            .time_to_first_token_ns
+            .expect("expected first-token timing");
         assert!(token <= event.duration_ns);
-        assert_eq!(event.usage.output, Some(3));
-        let expected = i64::try_from((event.duration_ns - token) / 2)?;
-        assert_eq!(
-            event.attributes.get(tpot),
-            Some(&LogValue::Integer(expected))
-        );
+        assert_eq!(event.usage.output_tokens, Some(3));
+        let expected = (event.duration_ns - token) / 2;
+        assert_eq!(event.time_per_output_token_ns, Some(expected));
     }
     let snapshot = db.conversation(&scope(), ReadLimits::default()).await?;
     assert_eq!(snapshot.nodes.len(), 1);
@@ -662,15 +647,11 @@ async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_pr
         .await?;
     let bundle = &bundles[0];
     let attempt = &bundle.attempts[0];
-    let content_type = LogValue::Array(vec![LogValue::String(CONTENT_TYPE.into())]);
     for (event, raw) in [
         (&bundle.request.event, &bundle.request.raw),
         (&attempt.event, &attempt.raw),
     ] {
-        assert_eq!(
-            event.attributes.get(HTTP_RESPONSE_CONTENT_TYPE),
-            Some(&content_type)
-        );
+        assert_eq!(event.http.response_content_types, [CONTENT_TYPE]);
         let body = raw.as_ref().unwrap().response.as_ref().unwrap();
         assert_eq!(body.bytes, MULTIPART);
         assert!(body.complete);
@@ -747,8 +728,198 @@ async fn empty_stream_blocks_do_not_record_first_token() -> Result<(), mpx_proto
     let _ = reply.into_body().collect().await?;
     assert_eq!(recorder.shutdown().await.committed, 1);
     let logs = db.requests("owner", RequestQuery::default()).await?;
-    let attributes = &logs[0].event.attributes;
-    assert!(!attributes.contains_key("gen_ai.server.time_to_first_token"));
-    assert!(!attributes.contains_key("gen_ai.server.time_per_output_token"));
+    assert_eq!(logs[0].event.time_to_first_token_ns, None);
+    assert_eq!(logs[0].event.time_per_output_token_ns, None);
     Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn native_usage_forwards_original_frames() -> Result<(), mpx_protocol::BoxError> {
+    use http_body::Frame;
+    use http_body_util::StreamBody;
+
+    const MESSAGES: &[u8] = br#"{"id":"msg_1","type":"message","role":"assistant","model":"served","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":0}}"#;
+    const RESPONSES: &[u8] = br#"data: {"type":"response.created","response":{"id":"resp_1","model":"served","output":[]}}
+
+data: {"type":"response.completed","response":{"id":"resp_1","model":"served","status":"completed","output":[],"usage":{"input_tokens":4,"output_tokens":5}}}
+
+"#;
+    const PARTIAL: &[u8] = br#"data: {"type":"message_start","message":{"id":"msg_1","model":"served","usage":{"input_tokens":3,"output_tokens":0}}}
+
+data: {invalid}
+
+"#;
+    const FAILED: &[u8] = br#"data: {"type":"message_start","message":{"id":"msg_1","model":"served","usage":{"input_tokens":3,"output_tokens":0}}}
+
+event: error
+data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}
+
+"#;
+    let oversized = [
+        PARTIAL.split(|byte| *byte == b'\n').next().unwrap(),
+        b"\n\n: ",
+        &[b'x'; 512],
+        b"\n\n",
+    ]
+    .concat();
+    for (provider, reply, content_type, expected, cancel, error) in [
+        (
+            "anthropic",
+            MESSAGES,
+            "application/json",
+            (3, 0),
+            false,
+            None,
+        ),
+        (
+            "openai",
+            RESPONSES,
+            "text/event-stream",
+            (4, 5),
+            false,
+            None,
+        ),
+        (
+            "anthropic",
+            PARTIAL,
+            "text/event-stream",
+            (3, 0),
+            false,
+            None,
+        ),
+        (
+            "anthropic",
+            PARTIAL,
+            "text/event-stream",
+            (3, 0),
+            true,
+            None,
+        ),
+        (
+            "anthropic",
+            FAILED,
+            "text/event-stream",
+            (3, 0),
+            false,
+            Some(ApiErrorKind::Overloaded),
+        ),
+        (
+            "anthropic",
+            oversized.as_slice(),
+            "text/event-stream",
+            (3, 0),
+            false,
+            None,
+        ),
+    ] {
+        let reply = Bytes::copy_from_slice(reply);
+        let route = if provider == "openai" {
+            "/v1/responses"
+        } else {
+            "/v1/messages"
+        };
+        let db = Sqlite::memory()?;
+        let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+        let transport = service_fn({
+            let reply = reply.clone();
+            move |_: Request<Body>| {
+                let reply = reply.clone();
+                async move {
+                    let frames = futures_util::stream::iter((0..reply.len()).step_by(7).map(
+                        move |offset| {
+                            Ok::<_, Infallible>(Frame::data(
+                                reply.slice(offset..(offset + 7).min(reply.len())),
+                            ))
+                        },
+                    ));
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, content_type)
+                        .body(StreamBody::new(frames))
+                }
+            }
+        });
+        let translator = Translator::builder().max_sse_event_bytes(256).build();
+        let client = ClientLayer::new()
+            .with_translator(translator.clone())
+            .default_upstream(Upstream::new(
+                Protocol::Passthrough,
+                "https://example.test".parse()?,
+            ))
+            .layer(transport);
+        let gateway = IngressLayer::new(translator)
+            .with_store_capture(StoreCapture::new(recorder.clone()).with_limits(1, 1))
+            .layer(client);
+        let request = native_request(route, provider)?;
+        let response = gateway.oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let actual = read_native_reply(response.into_body(), cancel).await?;
+        if cancel {
+            assert!(reply.starts_with(&actual));
+        } else {
+            assert_eq!(actual, reply);
+        }
+        assert_eq!(recorder.shutdown().await.committed, 1);
+        let bundles = db
+            .bundles("owner", RequestQuery::default(), ReadLimits::default())
+            .await?;
+        let request = &bundles[0].request.event;
+        let attempt = &bundles[0].attempts[0];
+        assert!(attempt.raw.is_none());
+        assert_eq!(attempt.event.http.status, Some(200));
+        assert_eq!(
+            attempt.event.error.as_deref(),
+            error.map(ApiErrorKind::as_str)
+        );
+        assert_eq!(
+            attempt.event.outcome,
+            if error.is_some() {
+                Outcome::Error
+            } else if cancel {
+                Outcome::Interrupted
+            } else {
+                Outcome::Complete
+            }
+        );
+        assert_eq!(request.http.status, Some(200));
+        assert_eq!(request.error, attempt.event.error);
+        assert_eq!(request.outcome, attempt.event.outcome);
+        assert_eq!(attempt.event.model.as_deref(), Some("submitted"));
+        assert_eq!(attempt.event.response_model.as_deref(), Some("served"));
+        assert_eq!(attempt.event.usage.input_tokens, Some(expected.0));
+        assert_eq!(attempt.event.usage.output_tokens, Some(expected.1));
+    }
+    Ok(())
+}
+
+fn native_request(route: &str, provider: &str) -> Result<Request<Full<Bytes>>, http::Error> {
+    let mut request =
+        Request::post(route).body(Full::new(Bytes::from_static(br#"{"model":"submitted"}"#)))?;
+    request
+        .extensions_mut()
+        .insert(Endpoint::from(Protocol::Passthrough));
+    request
+        .extensions_mut()
+        .insert(CaptureProvider(provider.into()));
+    request.extensions_mut().insert(CaptureScope {
+        owner: "owner".into(),
+        conversation: Some(scope()),
+    });
+    Ok(request)
+}
+
+async fn read_native_reply(mut body: Body, cancel: bool) -> mpx_protocol::Result<Bytes> {
+    if !cancel {
+        return Ok(body.collect().await?.to_bytes());
+    }
+    let mut captured = bytes::BytesMut::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame?.into_data() {
+            captured.extend_from_slice(&data);
+            if captured.windows(2).any(|bytes| bytes == b"\n\n") {
+                break;
+            }
+        }
+    }
+    Ok(captured.freeze())
 }

@@ -81,7 +81,11 @@ impl PreparedAliases {
     }
 }
 
-fn has_reserved_alias(texts: &HashSet<String>, exposed: &ExposedOutputs, alias: &str) -> bool {
+pub(crate) fn has_reserved_alias(
+    texts: &HashSet<String>,
+    exposed: &ExposedOutputs,
+    alias: &str,
+) -> bool {
     texts.iter().any(|text| contains_alias(text, alias)) || exposed.contains_alias(alias)
 }
 

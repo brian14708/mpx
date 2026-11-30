@@ -105,8 +105,9 @@ impl ToolArguments {
         }
     }
 
-    /// Whether the arguments carry nothing: empty text or `{}`.
-    pub(crate) fn is_trivial(&self) -> bool {
+    /// Whether the arguments are empty or contain only the JSON placeholder `{}`.
+    #[must_use]
+    pub fn is_trivial(&self) -> bool {
         self.as_str().is_empty() || (!self.is_text() && self.as_str() == "{}")
     }
 
@@ -175,6 +176,12 @@ pub enum Role {
     Assistant,
     /// Output from a previously requested tool.
     Tool,
+}
+
+impl Role {
+    pub(crate) const fn is_instruction(self) -> bool {
+        matches!(self, Self::System | Self::Developer)
+    }
 }
 
 /// Location and encoding of media content.
@@ -253,6 +260,12 @@ impl ImageDetail {
 }
 
 impl MediaSource {
+    /// Returns the supplied media type or infers it from the source when possible.
+    #[must_use]
+    pub fn effective_media_type(&self) -> Option<String> {
+        crate::media::effective_media_type(self)
+    }
+
     /// Rewrites inline URL-safe or unpadded base64 as standard, padded base64.
     ///
     /// Google's SDKs write inline bytes with the URL-safe alphabet, which
@@ -261,7 +274,8 @@ impl MediaSource {
     pub(crate) fn needs_base64_normalization(&self) -> bool {
         match self {
             Self::Base64 { data, .. } => base64_needs_fix(data),
-            Self::Url { url, .. } => data_url_payload(url).is_some_and(base64_needs_fix),
+            Self::Url { url, .. } => crate::media::split_base64_data_url(url)
+                .is_some_and(|(_, payload)| base64_needs_fix(payload)),
             Self::File { .. } => false,
         }
     }
@@ -272,11 +286,7 @@ impl MediaSource {
                 .map(|fixed| *data = fixed.into())
                 .is_some(),
             Self::Url { url, .. } => {
-                let Some((head, payload)) = url
-                    .strip_prefix("data:")
-                    .and_then(|rest| rest.split_once(','))
-                    .filter(|(head, _)| head.ends_with(";base64"))
-                else {
+                let Some((head, payload)) = crate::media::split_base64_data_url(url) else {
                     return false;
                 };
                 let Some(fixed) = standard_base64(payload) else {
@@ -288,14 +298,6 @@ impl MediaSource {
             Self::File { .. } => false,
         }
     }
-}
-
-/// The payload of a base64 `data:` URL.
-fn data_url_payload(url: &str) -> Option<&str> {
-    url.strip_prefix("data:")
-        .and_then(|rest| rest.split_once(','))
-        .filter(|(head, _)| head.ends_with(";base64"))
-        .map(|(_, payload)| payload)
 }
 
 /// Whether `data` uses the URL-safe alphabet or omits padding and can be
@@ -630,6 +632,15 @@ pub struct Message {
 }
 
 impl Message {
+    /// Separates the instruction prefix from the ordered conversation.
+    pub(crate) fn split_instruction_prefix(messages: &[Self]) -> (&[Self], &[Self]) {
+        let end = messages
+            .iter()
+            .position(|message| !message.role.is_instruction())
+            .unwrap_or(messages.len());
+        messages.split_at(end)
+    }
+
     /// Creates a plain-text message with no extension fields.
     pub fn text(role: Role, text: impl Into<String>) -> Self {
         Self {

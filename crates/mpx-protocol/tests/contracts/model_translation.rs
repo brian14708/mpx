@@ -175,7 +175,13 @@ async fn token_scores_survive_live_buffered_and_synthesized_replies() {
         .encode_request(&decoded, Protocol::Responses)
         .unwrap();
     let encoded: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
-    assert_eq!(encoded["include"], json!(["message.output_text.logprobs"]));
+    assert_eq!(
+        encoded["include"],
+        json!([
+            "message.output_text.logprobs",
+            "reasoning.encrypted_content"
+        ])
+    );
     assert_eq!(encoded["top_logprobs"], 1);
 
     let score = json!({"token":"é","bytes":[195,169],"logprob":-0.1,"top_logprobs":[{"token":"è","bytes":[195,168],"logprob":-2.2}]});

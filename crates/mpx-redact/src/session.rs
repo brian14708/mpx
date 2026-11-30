@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256, digest::Update};
 use crate::{
     Error, Replacement, ReplacementMap, Restorer, Rules,
     exposed_outputs::ExposedOutputs,
-    prepared_aliases::PreparedAliases,
+    prepared_aliases::{PreparedAliases, has_reserved_alias},
     replacement_map::Undo,
     replacement_template::{ReplacementTemplate, contains_replacement, is_alias, joins_value},
     reserved_filter::ReservedFilter,
@@ -446,10 +446,7 @@ impl RedactionSession {
         if template.framed() {
             markers.contains(candidate, template)
         } else {
-            self.reserved
-                .iter()
-                .any(|text| contains_replacement(text, candidate, false))
-                || self.exposed.contains_alias(candidate)
+            has_reserved_alias(&self.reserved, &self.exposed, candidate)
         }
     }
 

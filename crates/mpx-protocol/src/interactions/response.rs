@@ -163,18 +163,18 @@ pub(super) fn status_from_stop(reason: &StopReason, cx: &AdapterContext) -> Resu
 }
 
 pub(super) fn decode_usage(mut wire: Map<String, Value>) -> Usage {
-    let input = crate::json::take_u64(&mut wire, "total_input_tokens");
+    let input = crate::json::take_opt_u64(&mut wire, "total_input_tokens");
     let cached = crate::json::take_opt_u64(&mut wire, "total_cached_tokens");
     let thoughts = crate::json::take_opt_u64(&mut wire, "total_thought_tokens");
     // `total_tokens` is derived from the counts on encode.
     wire.remove("total_tokens");
     Usage {
-        input_tokens: input.saturating_sub(cached.unwrap_or(0)),
+        input_tokens: input.map(|count| count.saturating_sub(cached.unwrap_or(0))),
         cached_input_tokens: cached,
         // Thought tokens are counted apart from the output; the model response's output
         // includes reasoning.
-        output_tokens: crate::json::take_u64(&mut wire, "total_output_tokens")
-            .saturating_add(thoughts.unwrap_or(0)),
+        output_tokens: crate::json::take_opt_u64(&mut wire, "total_output_tokens")
+            .map(|count| count.saturating_add(thoughts.unwrap_or(0))),
         reasoning_tokens: thoughts,
         extra: extra(wire),
         ..Usage::default()
@@ -185,11 +185,11 @@ pub(super) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<Value> 
     let mut wire = fields(usage.extra.as_ref(), cx, "usage")?;
     // An unreported count is left out rather than reported as zero.
     for (key, count) in [
-        ("total_input_tokens", Some(usage.prompt_tokens())),
+        ("total_input_tokens", usage.wire_prompt_tokens()),
         ("total_cached_tokens", usage.cached_input_tokens),
-        ("total_output_tokens", Some(usage.visible_output_tokens())),
+        ("total_output_tokens", usage.wire_visible_output_tokens()),
         ("total_thought_tokens", usage.reasoning_tokens),
-        ("total_tokens", Some(usage.total_tokens())),
+        ("total_tokens", usage.wire_total_tokens()),
     ] {
         if let Some(count) = count {
             wire.insert(key.to_owned(), json!(count));

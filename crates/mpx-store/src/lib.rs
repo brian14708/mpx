@@ -11,32 +11,33 @@ pub mod conformance;
 pub mod conversation;
 mod graph;
 mod jsonl;
+#[cfg(feature = "parquet")]
+pub mod parquet;
 mod recorder;
 
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
 pub use atif::{AtifMode, restore_atif};
-pub use call::{CallOutcome, CallRecord, CallTokens};
-pub use graph::{CallHeader, CompactCall, Conversation, MessageNode, StoredMessage};
+pub use call::{CallOutcome, CallRecord, CallTokens, agent_from_user_agent};
+pub use graph::{
+    CallHeader, CompactCall, Conversation, MessageNode, StoredMessage, digest_counted,
+};
 pub use jsonl::{import_jsonl, write_bundle};
 pub use recorder::{Recorder, RecorderConfig, RecorderStats};
 #[cfg(feature = "sqlite")]
-pub use sqlite::Sqlite;
+pub use sqlite::{
+    BodyAvailability, CapturedAttemptRequest, HttpExchange, Sqlite, SqliteChangeReader,
+};
 
 use std::{collections::BTreeMap, io::Write};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-/// OpenTelemetry `GenAI` time-to-first-token attribute, stored in nanoseconds.
-pub const TIME_TO_FIRST_TOKEN_NS: &str = "gen_ai.server.time_to_first_token";
-/// OpenTelemetry `GenAI` time-per-output-token attribute, stored in nanoseconds.
-pub const TIME_PER_OUTPUT_TOKEN_NS: &str = "gen_ai.server.time_per_output_token";
-/// Captured HTTP request Content-Type values, including MIME parameters.
-pub const HTTP_REQUEST_CONTENT_TYPE: &str = "http.request.header.content-type";
-/// Captured HTTP response Content-Type values, including MIME parameters.
-pub const HTTP_RESPONSE_CONTENT_TYPE: &str = "http.response.header.content-type";
+/// Current SQLite and Parquet schema version in `YYYYMMDD` format.
+pub const SCHEMA_VERSION: i32 = 20_261_203;
 
 const MAX_INGEST_BUNDLES: usize = 1024;
 const MAX_INGEST_BYTES: usize = 16 * 1024 * 1024;
@@ -97,6 +98,8 @@ pub struct StorageStats {
 pub struct RequestSummary {
     /// Request ID within the queried owner.
     pub request_id: String,
+    /// Stored session or conversation identifier, when available.
+    pub session_id: Option<String>,
     /// Request start in Unix nanoseconds.
     pub started_at: u64,
     /// Completion observation in Unix nanoseconds.
@@ -109,6 +112,10 @@ pub struct RequestSummary {
     pub operation: Option<String>,
     /// Requested model.
     pub model: Option<String>,
+    /// Model submitted to the most recent upstream attempt.
+    pub upstream_model: Option<String>,
+    /// Protocol used by the most recent upstream attempt.
+    pub upstream_protocol: Option<String>,
     /// Service tier reported by the upstream response.
     pub service_tier: Option<String>,
     /// Client HTTP status, when available.
@@ -116,7 +123,7 @@ pub struct RequestSummary {
     /// Terminal outcome.
     pub outcome: Outcome,
     /// Reported token accounting.
-    pub usage: TokenUsage,
+    pub usage: mpx_protocol::Usage,
     /// Whether this request captured a transcript.
     pub has_call: bool,
 }
@@ -145,45 +152,52 @@ pub struct UsageSummary {
     pub reasoning_tokens: Option<u128>,
 }
 
-/// Authenticated conversation and response ID namespace.
+impl UsageSummary {
+    /// Total reported input tokens, including cache reads and writes.
+    #[must_use]
+    pub fn prompt_tokens(&self) -> Option<u128> {
+        [
+            self.input_tokens,
+            self.cache_read_tokens,
+            self.cache_write_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(u128::saturating_add)
+    }
+}
+
+/// Authenticated conversation identity.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ConversationKey {
     /// Authenticated owner, assigned by the application.
     pub owner: String,
     /// Authorized conversation identifier.
     pub conversation: String,
-    /// Namespace in which provider response identifiers are comparable.
-    pub namespace: String,
 }
 
 impl ConversationKey {
     /// Build a conversation key from an authenticated owner and a client session ID.
     ///
-    /// Blank IDs return `None`. The namespace identifies the client protocol.
-    /// IDs that exceed the storage limit use a SHA-256 digest in a separate namespace.
+    /// Blank IDs return `None`. Oversized IDs and IDs starting with `sha256:` are hashed.
     ///
     /// # Panics
     /// Panics if serialization of the session ID fails.
     #[must_use]
-    pub fn from_session(
-        owner: &str,
-        session_id: &str,
-        protocol: mpx_protocol::Protocol,
-    ) -> Option<Self> {
+    pub fn from_session(owner: &str, session_id: &str) -> Option<Self> {
         let session_id = session_id.trim();
         if session_id.is_empty() {
             return None;
         }
-        let (conversation, namespace) = if key_part(session_id).is_ok() {
-            (session_id.to_owned(), format!("session:{protocol}"))
+        let conversation = if key_part(session_id).is_ok() && !session_id.starts_with("sha256:") {
+            session_id.to_owned()
         } else {
             let digest = graph::digest(&session_id).expect("serializing a session ID cannot fail");
-            (digest, format!("session-sha256:{protocol}"))
+            format!("sha256:{digest}")
         };
         Some(Self {
             owner: owner.to_owned(),
             conversation,
-            namespace,
         })
     }
 
@@ -193,12 +207,11 @@ impl ConversationKey {
     /// Returns an error for empty or oversized identifiers.
     pub fn validate(&self) -> Result<()> {
         key_part(&self.owner)?;
-        key_part(&self.conversation)?;
-        key_part(&self.namespace)
+        key_part(&self.conversation)
     }
 }
 
-/// Checks one identifier (owner, conversation, namespace, or request ID) for use as a storage key.
+/// Checks an owner, conversation, or request identifier for use as a storage key.
 ///
 /// # Errors
 /// Returns an error for an empty or oversized identifier.
@@ -245,33 +258,6 @@ impl std::str::FromStr for Outcome {
     }
 }
 
-/// Reported usage. An absent count differs from an explicit zero.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenUsage {
-    /// Uncached input.
-    pub input: Option<u64>,
-    /// Generated output, including reasoning.
-    pub output: Option<u64>,
-    /// Input read from cache.
-    pub cache_read: Option<u64>,
-    /// Input written to cache, grouped by reported lifetime.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cache_writes: Vec<mpx_protocol::CacheWrite>,
-    /// Reasoning output.
-    pub reasoning: Option<u64>,
-}
-
-impl TokenUsage {
-    /// Total input tokens written to cache, when reported.
-    #[must_use]
-    pub fn cache_write_tokens(&self) -> Option<u64> {
-        self.cache_writes
-            .iter()
-            .map(|write| write.tokens)
-            .reduce(u64::saturating_add)
-    }
-}
-
 /// Trace context attached by the host or extracted at ingress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceContext {
@@ -283,33 +269,11 @@ pub struct TraceContext {
     pub flags: u8,
 }
 
-/// A typed attribute on a stored event.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
-pub enum LogValue {
-    /// UTF-8 text.
-    String(String),
-    /// Boolean.
-    Bool(bool),
-    /// Signed integer.
-    Integer(i64),
-    /// IEEE 754 binary64 bits.
-    Double(u64),
-    /// Binary value.
-    Bytes(Vec<u8>),
-    /// Ordered list of values.
-    Array(Vec<Self>),
-    /// Map with unique keys.
-    Map(BTreeMap<String, Self>),
-    /// Empty value.
-    Empty,
-}
-
 /// Resource and instrumentation scope for a set of logs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogSource {
     /// Resource attributes.
-    pub resource: BTreeMap<String, LogValue>,
+    pub resource: BTreeMap<String, Value>,
     /// Resource schema address.
     pub resource_schema: String,
     /// Instrumentation scope name.
@@ -317,9 +281,62 @@ pub struct LogSource {
     /// Instrumentation scope version.
     pub scope_version: String,
     /// Instrumentation scope attributes.
-    pub scope_attributes: BTreeMap<String, LogValue>,
+    pub scope_attributes: BTreeMap<String, Value>,
     /// Instrumentation scope schema address.
     pub scope_schema: String,
+}
+
+/// One HTTP header field, including repeated occurrences of the same name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpHeader {
+    /// Header name normalized by the HTTP transport.
+    pub name: String,
+    /// Header bytes as ISO-8859-1 text, or a redaction marker for credentials.
+    pub value: String,
+}
+
+/// HTTP request and response fields recorded at one exchange boundary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpMetadata {
+    /// Request method.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Full request URL or origin-form path, with query strings and user information omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Host header for an origin-form request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Transport scheme for an origin-form request, when supplied by the gateway.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    /// HTTP version observed at this boundary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// HTTP status when a response head was received.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// Request Content-Type values, including MIME parameters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_content_types: Vec<String>,
+    /// Response Content-Type values, including MIME parameters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_content_types: Vec<String>,
+    /// Original User-Agent header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    /// Request headers, if observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_headers: Option<Vec<HttpHeader>>,
+    /// Observed response headers, if a response head was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_headers: Option<Vec<HttpHeader>>,
+}
+
+impl HttpMetadata {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Structured fields common to request and upstream completion events.
@@ -331,6 +348,12 @@ pub struct Event {
     pub observed_at: u64,
     /// Elapsed monotonic time in nanoseconds.
     pub duration_ns: u64,
+    /// Elapsed time to the first generated token, in nanoseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_to_first_token_ns: Option<u64>,
+    /// Average time per output token after the first, in nanoseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_per_output_token_ns: Option<u64>,
     /// Protocol name when known.
     pub protocol: Option<String>,
     /// Operation name.
@@ -345,8 +368,9 @@ pub struct Event {
     /// Service tier reported by the upstream response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
-    /// HTTP status when a response head was received.
-    pub status: Option<u16>,
+    /// Captured HTTP request and response metadata.
+    #[serde(default, skip_serializing_if = "HttpMetadata::is_empty")]
+    pub http: HttpMetadata,
     /// Terminal outcome.
     pub outcome: Outcome,
     /// Normalized error category, when available.
@@ -354,12 +378,12 @@ pub struct Event {
     /// Whether this event involved a stream.
     pub streaming: bool,
     /// Reported token accounting.
-    pub usage: TokenUsage,
+    pub usage: mpx_protocol::Usage,
     /// Trace correlation.
     pub trace: Option<TraceContext>,
     /// Additional trusted metadata supplied during programmatic ingestion.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub attributes: BTreeMap<String, LogValue>,
+    pub attributes: BTreeMap<String, Value>,
     /// Optional resource and instrumentation scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<LogSource>,
@@ -552,6 +576,7 @@ impl Bundle {
 
 fn validate_event(event: &Event) -> Result<()> {
     if event
+        .http
         .status
         .is_some_and(|status| !(100..=999).contains(&status))
         || event
@@ -581,6 +606,8 @@ pub struct RequestQuery {
     pub before: Option<u64>,
     /// Authorized conversation.
     pub conversation: Option<ConversationKey>,
+    /// Session identifier within the supplied owner.
+    pub session_id: Option<String>,
     /// Client protocol name.
     pub protocol: Option<String>,
     /// Operation name.
@@ -624,6 +651,22 @@ pub struct ConversationEntry {
     pub key: ConversationKey,
     /// Most recent captured request start.
     pub started_at: u64,
+    /// Model from the latest request with model metadata, preferring the upstream model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// A session within one owner's trace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    /// Session identifier.
+    pub id: String,
+    /// Latest captured request start in Unix nanoseconds.
+    pub started_at: u64,
+    /// Number of saved requests in the session.
+    pub requests: u64,
+    /// Model from the latest request with model metadata, preferring the upstream model.
+    pub model: Option<String>,
 }
 
 /// Backends implement scoped snapshot queries and atomic ingestion.

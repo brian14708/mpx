@@ -86,6 +86,74 @@ async fn masks_and_restores_provider_extension_values() {
 }
 
 #[tokio::test]
+async fn masks_promoted_request_fields_and_restores_service_tier() {
+    const FIELDS: [&str; 5] = [
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "safety_identifier",
+        "user",
+        "service_tier",
+    ];
+    for stream in [false, true] {
+        let transport = service_fn(move |request: Request<Body>| async move {
+            let bytes = request.into_body().collect().await.unwrap().to_bytes();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            let alias = request["service_tier"].as_str().unwrap();
+            assert_ne!(alias, SECRET);
+            for field in FIELDS {
+                assert_eq!(request[field], alias, "{field} bypassed redaction");
+            }
+            let response = json!({
+                "id":"r","model":"m","service_tier":alias,
+                "choices":[{"index":0,"finish_reason":"stop",
+                    "message":{"role":"assistant","content":"hi"},
+                    "delta":{"role":"assistant","content":"hi"}}]
+            });
+            let mut wire = Response::builder();
+            let body = if stream {
+                wire = wire.header(header::CONTENT_TYPE, "text/event-stream");
+                format!("data: {response}\n\ndata: [DONE]\n\n")
+            } else {
+                response.to_string()
+            };
+            Ok::<_, mpx_protocol::BoxError>(wire.body(Full::new(Bytes::from(body))).unwrap())
+        });
+        let service = gateway(
+            transport,
+            RedactionLayer::new(Rules::new([(Matcher::literal(SECRET), replacement())])),
+            Protocol::ChatCompletions,
+        );
+        let mut input =
+            json!({"model":"m","stream":stream,"messages":[{"role":"user","content":"hi"}]});
+        for field in FIELDS {
+            input[field] = json!(SECRET);
+        }
+        let response = service
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .body(Full::new(Bytes::from(input.to_string())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        if stream {
+            let has_restored_tier = std::str::from_utf8(&bytes)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                .any(|event| event["service_tier"] == SECRET);
+            assert!(has_restored_tier, "{bytes:?}");
+        } else {
+            let output: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(output["service_tier"], SECRET);
+        }
+    }
+}
+
+#[tokio::test]
 async fn session_id_scopes_redaction_markers_and_aliases() {
     let rules = Rules::new([
         (Matcher::literal(SECRET), replacement()),

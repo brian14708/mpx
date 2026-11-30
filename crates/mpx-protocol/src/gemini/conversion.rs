@@ -246,15 +246,12 @@ pub(super) fn encode_request(
         // The JSON instruction decode added is implied by responseMimeType.
         instructions = rest;
     }
-    let system_instruction = if instructions.is_empty() {
-        None
-    } else {
-        Some(Content {
-            role: None,
-            parts: encode_blocks(instructions, "systemInstruction.parts", cx)?,
-            extra: Map::new(),
-        })
-    };
+    let parts = encode_blocks(instructions, "systemInstruction.parts", Target::Request, cx)?;
+    let system_instruction = (!parts.is_empty()).then_some(Content {
+        role: None,
+        parts,
+        extra: Map::new(),
+    });
     let generation_config = encode_generation_config(req, translated, cx)?;
     if let Some(config) = &generation_config {
         validate_candidate_count(config)?;
@@ -559,7 +556,12 @@ pub(super) fn encode_response(
         candidates: vec![Candidate {
             content: Some(Content {
                 role: Some(WireRole::Model),
-                parts: encode_blocks(&content, "candidates[0].content.parts", cx)?,
+                parts: encode_blocks(
+                    &content,
+                    "candidates[0].content.parts",
+                    Target::Response,
+                    cx,
+                )?,
                 extra: Map::new(),
             }),
             finish_reason: stop_reason,
@@ -763,35 +765,43 @@ fn push_content(contents: &mut Vec<Content>, content: Content, multimodal: bool)
 fn order_function_responses(contents: &mut [Content]) {
     for index in 1..contents.len() {
         let (before, after) = contents.split_at_mut(index);
-        let calls: Vec<&FunctionCall> = before[index - 1]
+        let responses = &mut after[0].parts;
+        if !is_response_turn(responses) {
+            continue;
+        }
+        let mut by_id: HashMap<&str, VecDeque<usize>> = HashMap::new();
+        let mut by_name: HashMap<&str, VecDeque<usize>> = HashMap::new();
+        for (position, call) in before[index - 1]
             .parts
             .iter()
             .filter_map(|part| part.function_call.as_ref())
-            .collect();
-        let responses = &mut after[0].parts;
-        if calls.is_empty() || !is_response_turn(responses) {
+            .enumerate()
+        {
+            if let Some(id) = &call.id {
+                by_id.entry(id).or_default().push_back(position);
+            } else {
+                by_name.entry(&call.name).or_default().push_back(position);
+            }
+        }
+        if by_id.is_empty() && by_name.is_empty() {
             continue;
         }
-        let mut used = vec![false; calls.len()];
         let mut keyed = Vec::with_capacity(responses.len());
         for part in responses.drain(..) {
             let position = part.function_response.as_ref().and_then(|response| {
-                let unused = |call: &usize| !used[*call];
-                let by_id = response.id.as_ref().and_then(|id| {
-                    (0..calls.len())
-                        .filter(unused)
-                        .find(|call| calls[*call].id.as_ref() == Some(id))
-                });
-                by_id.or_else(|| {
-                    (0..calls.len()).filter(unused).find(|call| {
-                        calls[*call].id.is_none()
-                            && Some(&calls[*call].name) == response.name.as_ref()
+                response
+                    .id
+                    .as_deref()
+                    .and_then(|id| by_id.get_mut(id))
+                    .and_then(VecDeque::pop_front)
+                    .or_else(|| {
+                        response
+                            .name
+                            .as_deref()
+                            .and_then(|name| by_name.get_mut(name))
+                            .and_then(VecDeque::pop_front)
                     })
-                })
             });
-            if let Some(position) = position {
-                used[position] = true;
-            }
             keyed.push((position.unwrap_or(usize::MAX), part));
         }
         keyed.sort_by_key(|(position, _)| *position);
@@ -842,6 +852,7 @@ fn encode_message(message: &Message, message_index: usize, cx: &AdapterContext) 
         parts: encode_blocks(
             &message.content,
             &format!("contents[{message_index}].parts"),
+            Target::Request,
             cx,
         )?,
         extra: take_extra(
@@ -1142,14 +1153,29 @@ fn decode_function_result(
     Ok(content)
 }
 
-pub(super) fn encode_blocks(
+#[derive(Clone, Copy)]
+enum Target {
+    Request,
+    Response,
+}
+
+fn encode_blocks(
     blocks: &[ContentBlock],
     path: &str,
+    target: Target,
     cx: &AdapterContext,
 ) -> Result<Vec<Part>> {
     let mut parts = Vec::with_capacity(blocks.len());
     for (index, block) in blocks.iter().enumerate() {
         if let Some(part) = encode_part(block, &format!("{path}[{index}]"), cx)? {
+            // Gemini relays can treat empty text as an unset data field. Keep
+            // signed parts so Gemini's thought signatures survive replay.
+            if matches!(target, Target::Request)
+                && part.text.as_deref() == Some("")
+                && part.thought_signature.as_ref().is_none_or(String::is_empty)
+            {
+                continue;
+            }
             parts.push(part);
         }
     }
@@ -1954,14 +1980,17 @@ pub(super) fn decode_usage(usage: Option<UsageMetadata>) -> Usage {
         Usage {
             input_tokens: usage
                 .prompt_token_count
-                .unwrap_or(0)
-                .saturating_sub(cached.unwrap_or(0)),
+                .map(|count| count.saturating_sub(cached.unwrap_or(0))),
             // Gemini counts thoughts apart from the candidates; the model response's
             // output includes reasoning.
             output_tokens: usage
                 .candidates_token_count
-                .unwrap_or(0)
-                .saturating_add(thoughts.unwrap_or(0)),
+                .or_else(|| {
+                    let input = usage.prompt_token_count?;
+                    let total = usage.total_token_count?;
+                    (input.checked_add(thoughts.unwrap_or(0))? == total).then_some(0)
+                })
+                .map(|count| count.saturating_add(thoughts.unwrap_or(0))),
             cached_input_tokens: cached,
             cache_writes: Vec::new(),
             reasoning_tokens: thoughts,
@@ -1982,11 +2011,11 @@ pub(super) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<UsageMe
     let mut extra = take_extra(usage.extra.as_ref(), cx, "usage.extra")?;
     extra.remove("totalTokenCount");
     Ok(UsageMetadata {
-        prompt_token_count: Some(usage.prompt_tokens()),
-        candidates_token_count: Some(usage.visible_output_tokens()),
+        prompt_token_count: usage.wire_prompt_tokens(),
+        candidates_token_count: usage.wire_visible_output_tokens(),
         cached_content_token_count: usage.cached_input_tokens,
         thoughts_token_count: usage.reasoning_tokens,
-        total_token_count: Some(usage.total_tokens()),
+        total_token_count: usage.wire_total_tokens(),
         extra,
     })
 }
@@ -2070,16 +2099,13 @@ pub(super) fn encode_error_value(error: &ApiError) -> ErrorEnvelope {
                     .unwrap_or_else(|| error_status(error.kind))
                     .to_owned(),
             ),
-            extra: error
-                .retry_after
-                .map(|delay| {
-                    let detail = serde_json::json!({
-                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
-                        "retryDelay": crate::error::protobuf_duration(delay),
-                    });
-                    Map::from_iter([("details".to_owned(), Value::Array(vec![detail]))])
-                })
-                .unwrap_or_default(),
+            extra: error.retry_after.map_or_default(|delay| {
+                let detail = serde_json::json!({
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": crate::error::protobuf_duration(delay),
+                });
+                Map::from_iter([("details".to_owned(), Value::Array(vec![detail]))])
+            }),
         },
     }
 }

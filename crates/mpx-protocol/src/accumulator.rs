@@ -49,7 +49,7 @@ impl ResponseAccumulator {
             StreamEvent::BlockStart { index, block } => self.start_block(index, block),
             StreamEvent::BlockDelta { index, delta } => self.apply_delta(index, delta),
             StreamEvent::BlockStop { .. } | StreamEvent::Ping => {}
-            StreamEvent::Usage { usage } => self.response.usage.merge_nonzero(&usage),
+            StreamEvent::Usage { usage } => self.response.usage = usage,
             StreamEvent::UsageUpdate { usage } => self.response.usage.apply_update(&usage),
             StreamEvent::ResponseId { id } => self.response.id = id,
             StreamEvent::ServiceTier { service_tier } => self.response.service_tier = service_tier,

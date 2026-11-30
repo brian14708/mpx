@@ -1,11 +1,11 @@
-CREATE TABLE IF NOT EXISTS conversations (
+CREATE TABLE conversations (
     scope BLOB PRIMARY KEY NOT NULL, owner TEXT NOT NULL, conversation TEXT NOT NULL,
-    namespace TEXT NOT NULL, started INTEGER
+    started INTEGER, UNIQUE (owner, conversation)
 ) STRICT;
-CREATE INDEX IF NOT EXISTS conversations_owner_started
-    ON conversations(owner, started, conversation, namespace) WHERE started IS NOT NULL;
+CREATE INDEX conversations_owner_started
+    ON conversations(owner, started, conversation) WHERE started IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS requests (
+CREATE TABLE requests (
     key BLOB PRIMARY KEY NOT NULL,
     owner TEXT NOT NULL, id TEXT NOT NULL,
     scope BLOB REFERENCES conversations(scope) ON DELETE CASCADE,
@@ -15,44 +15,49 @@ CREATE TABLE IF NOT EXISTS requests (
     trace BLOB, service_tier TEXT, has_call INTEGER NOT NULL CHECK (has_call IN (0, 1)),
     input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
     cache_write_tokens INTEGER, reasoning_tokens INTEGER, cache_writes BLOB NOT NULL,
-    digest BLOB NOT NULL, payload BLOB NOT NULL, bytes INTEGER NOT NULL CHECK (bytes >= 0),
+    ttft_ns INTEGER, tpot_ns INTEGER,
+    bundle_digest BLOB NOT NULL, payload BLOB NOT NULL, bytes INTEGER NOT NULL CHECK (bytes >= 0),
     CHECK (has_call = 0 OR scope IS NOT NULL)
 ) STRICT;
-CREATE INDEX IF NOT EXISTS requests_owner_started ON requests(owner, started, id);
-CREATE INDEX IF NOT EXISTS requests_scope_started ON requests(scope, started, id) WHERE scope IS NOT NULL;
-CREATE INDEX IF NOT EXISTS requests_owner_trace_started
+CREATE INDEX requests_owner_started ON requests(owner, started, id);
+CREATE INDEX requests_owner_observed ON requests(owner, (observed < 0), observed, id);
+CREATE INDEX requests_owner_model_started
+    ON requests(owner, model, started, id) WHERE model IS NOT NULL;
+CREATE INDEX requests_owner_outcome_started ON requests(owner, outcome, started, id);
+CREATE INDEX requests_scope_started ON requests(scope, started, id);
+CREATE INDEX requests_owner_trace_started
     ON requests(owner, trace, started, id) WHERE trace IS NOT NULL;
-CREATE TABLE IF NOT EXISTS attempts (
+CREATE TABLE attempts (
     request_key BLOB NOT NULL REFERENCES requests(key) ON DELETE CASCADE,
     ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
     payload BLOB NOT NULL, bytes INTEGER NOT NULL CHECK (bytes >= 0),
     PRIMARY KEY (request_key, ordinal)
 ) WITHOUT ROWID, STRICT;
-CREATE TABLE IF NOT EXISTS raw_exchanges (
+CREATE TABLE raw_exchanges (
     request_key BLOB NOT NULL REFERENCES requests(key) ON DELETE CASCADE,
     ordinal INTEGER NOT NULL CHECK (ordinal >= -1),
-    request BLOB, request_complete INTEGER CHECK (request_complete IN (0, 1)),
-    response BLOB, response_complete INTEGER CHECK (response_complete IN (0, 1)),
+    request_frame BLOB, request_complete INTEGER CHECK (request_complete IN (0, 1)),
+    response_frame BLOB, response_complete INTEGER CHECK (response_complete IN (0, 1)),
     PRIMARY KEY (request_key, ordinal),
-    CONSTRAINT raw_request_capture CHECK (request IS NULL OR request_complete IS NOT NULL),
-    CHECK (ordinal >= 0 OR request_complete IS NULL OR request IS NOT NULL),
-    CHECK ((response IS NULL) = (response_complete IS NULL))
+    CONSTRAINT raw_request_capture CHECK (request_frame IS NULL OR request_complete IS NOT NULL),
+    CHECK (ordinal >= 0 OR request_complete IS NULL OR request_frame IS NOT NULL),
+    CHECK ((response_frame IS NULL) = (response_complete IS NULL))
 ) STRICT;
-CREATE TABLE IF NOT EXISTS calls (
+CREATE TABLE calls (
     scope BLOB NOT NULL REFERENCES conversations(scope) ON DELETE CASCADE,
     id TEXT NOT NULL, tip TEXT, payload BLOB NOT NULL,
     header BLOB NOT NULL, bytes INTEGER NOT NULL CHECK (bytes >= 0),
     header_bytes INTEGER NOT NULL CHECK (header_bytes >= 0),
     PRIMARY KEY (scope, id)
 ) WITHOUT ROWID, STRICT;
-CREATE INDEX IF NOT EXISTS calls_scope_tip ON calls(scope, tip);
-CREATE TABLE IF NOT EXISTS nodes (
+CREATE INDEX calls_scope_tip ON calls(scope, tip);
+CREATE TABLE nodes (
     scope BLOB NOT NULL REFERENCES conversations(scope) ON DELETE CASCADE,
     id TEXT NOT NULL, parent TEXT, payload BLOB NOT NULL, bytes INTEGER NOT NULL CHECK (bytes >= 0),
     PRIMARY KEY (scope, id)
 ) WITHOUT ROWID, STRICT;
-CREATE INDEX IF NOT EXISTS nodes_scope_parent ON nodes(scope, parent);
-CREATE TABLE IF NOT EXISTS gc (
+CREATE INDEX nodes_scope_parent ON nodes(scope, parent);
+CREATE TABLE gc (
     scope BLOB NOT NULL REFERENCES conversations(scope) ON DELETE CASCADE,
     id TEXT NOT NULL, PRIMARY KEY (scope, id)
 ) WITHOUT ROWID, STRICT;

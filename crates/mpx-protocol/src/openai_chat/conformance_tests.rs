@@ -390,8 +390,8 @@ async fn vendor_thinking_toggles_are_reasoning() {
 #[test]
 fn usage_reports_cache_writes_and_vendor_cache_names() {
     let usage = Usage {
-        input_tokens: 10,
-        output_tokens: 5,
+        input_tokens: Some(10),
+        output_tokens: Some(5),
         cached_input_tokens: Some(20),
         cache_writes: vec![crate::CacheWrite::new(30, None)],
         reasoning_tokens: Some(2),
@@ -411,7 +411,7 @@ fn usage_reports_cache_writes_and_vendor_cache_names() {
         decode(json!({"prompt_tokens":100,"completion_tokens":5,"prompt_cache_hit_tokens":60}));
     assert_eq!(
         (deepseek.input_tokens, deepseek.cached_input_tokens),
-        (40, Some(60))
+        (Some(40), Some(60))
     );
     let anthropic = decode(json!({"prompt_tokens":10,"completion_tokens":5,
         "cache_read_input_tokens":50,"cache_creation_input_tokens":7}));
@@ -421,7 +421,7 @@ fn usage_reports_cache_writes_and_vendor_cache_names() {
             anthropic.cached_input_tokens,
             anthropic.cache_writes.first().map(|write| write.tokens)
         ),
-        (10, Some(50), Some(7))
+        (Some(10), Some(50), Some(7))
     );
     let copilot = decode(json!({"prompt_tokens":1,"completion_tokens":88,"reasoning_tokens":48}));
     assert_eq!(copilot.reasoning_tokens, Some(48));
@@ -432,7 +432,7 @@ fn usage_reports_cache_writes_and_vendor_cache_names() {
             openrouter.input_tokens,
             openrouter.cache_writes.first().map(|write| write.tokens)
         ),
-        (50, Some(40))
+        (Some(50), Some(40))
     );
 }
 
@@ -448,13 +448,16 @@ fn early_prompt_usage_is_reported() {
     let usages: Vec<&Usage> = events
         .iter()
         .filter_map(|event| match event {
-            StreamEvent::Usage { usage } => Some(usage),
+            StreamEvent::Usage { usage } | StreamEvent::UsageUpdate { usage } => Some(usage),
             _ => None,
         })
         .collect();
     assert_eq!(usages.len(), 2);
-    assert_eq!((usages[0].input_tokens, usages[0].output_tokens), (12, 0));
-    assert_eq!(usages[1].output_tokens, 3);
+    assert_eq!(
+        (usages[0].input_tokens, usages[0].output_tokens),
+        (Some(12), None)
+    );
+    assert_eq!(usages[1].output_tokens, Some(3));
 }
 
 // 8. Only the four contract finish reasons are encoded.

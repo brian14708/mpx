@@ -1,3 +1,5 @@
+use std::fmt;
+
 use bon::Builder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -15,6 +17,69 @@ pub(crate) fn take_session_id(fields: &mut Map<String, Value>) -> Option<String>
     let session_id = session_id_field(fields)?;
     fields.remove("session_id");
     Some(session_id)
+}
+
+/// A client's prompt-cache retention preference.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum PromptCacheRetention {
+    /// Use the provider's short-lived in-memory cache.
+    InMemory,
+    /// Request a specific lifetime in seconds.
+    Seconds(u64),
+    /// A provider value the translator does not interpret.
+    Other(String),
+}
+
+impl From<String> for PromptCacheRetention {
+    fn from(value: String) -> Self {
+        if value == "in_memory" {
+            return Self::InMemory;
+        }
+        let duration = [("h", 3600), ("m", 60), ("s", 1)]
+            .into_iter()
+            .find_map(|(unit, seconds)| {
+                value
+                    .strip_suffix(unit)?
+                    .parse::<u64>()
+                    .ok()?
+                    .checked_mul(seconds)
+            })
+            .map(Self::Seconds);
+        // Preserve provider strings that do not round-trip in canonical form.
+        match duration {
+            Some(duration) if duration.to_string() == value => duration,
+            _ => Self::Other(value),
+        }
+    }
+}
+
+impl From<PromptCacheRetention> for String {
+    fn from(retention: PromptCacheRetention) -> Self {
+        match retention {
+            PromptCacheRetention::Other(value) => value,
+            retention => retention.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for PromptCacheRetention {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InMemory => f.write_str("in_memory"),
+            Self::Seconds(seconds) => {
+                if *seconds > 0 && seconds.is_multiple_of(3600) {
+                    write!(f, "{}h", seconds / 3600)
+                } else if *seconds > 0 && seconds.is_multiple_of(60) {
+                    write!(f, "{}m", seconds / 60)
+                } else {
+                    write!(f, "{seconds}s")
+                }
+            }
+            Self::Other(value) => f.write_str(value),
+        }
+    }
 }
 
 /// A provider response identifier used for server-side continuation.
@@ -59,8 +124,8 @@ impl AsRef<str> for ResponseId {
     }
 }
 
-impl std::fmt::Display for ResponseId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for ResponseId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
@@ -166,7 +231,7 @@ pub struct ModelRequest {
     /// `24h` (`prompt_cache_retention`).
     #[builder(into)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_retention: Option<String>,
+    pub prompt_cache_retention: Option<PromptCacheRetention>,
     /// Stable, hashed end-user identifier for abuse detection (`safety_identifier`).
     #[builder(into)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,18 +252,16 @@ pub struct ModelRequest {
 
 impl ModelRequest {
     /// Fields shared by Chat Completions and Responses, by wire name.
-    const OPENAI_SHARED: [&'static str; 5] = [
+    const OPENAI_SHARED: [&'static str; 4] = [
         "prompt_cache_key",
-        "prompt_cache_retention",
         "safety_identifier",
         "user",
         "service_tier",
     ];
 
-    const fn openai_shared_mut(&mut self) -> [&mut Option<String>; 5] {
+    const fn openai_shared_mut(&mut self) -> [&mut Option<String>; 4] {
         [
             &mut self.prompt_cache_key,
-            &mut self.prompt_cache_retention,
             &mut self.safety_identifier,
             &mut self.user,
             &mut self.service_tier,
@@ -208,6 +271,10 @@ impl ModelRequest {
     /// Moves the string fields Chat Completions and Responses share out of
     /// a decoded body's unmodeled fields.
     pub(crate) fn take_openai_shared(&mut self, fields: &mut Map<String, Value>) {
+        if let Some(Value::String(value)) = fields.get("prompt_cache_retention") {
+            self.prompt_cache_retention = Some(value.clone().into());
+            fields.remove("prompt_cache_retention");
+        }
         for (name, slot) in Self::OPENAI_SHARED
             .into_iter()
             .zip(self.openai_shared_mut())
@@ -223,7 +290,6 @@ impl ModelRequest {
     pub(crate) fn put_openai_shared(&self, fields: &mut Map<String, Value>) {
         let values = [
             &self.prompt_cache_key,
-            &self.prompt_cache_retention,
             &self.safety_identifier,
             &self.user,
             &self.service_tier,
@@ -232,6 +298,12 @@ impl ModelRequest {
             if let Some(value) = value {
                 fields.insert(name.to_owned(), Value::String(value.clone()));
             }
+        }
+        if let Some(retention) = &self.prompt_cache_retention {
+            fields.insert(
+                "prompt_cache_retention".to_owned(),
+                Value::String(retention.to_string()),
+            );
         }
     }
 

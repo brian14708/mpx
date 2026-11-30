@@ -1,6 +1,5 @@
 use mpx_protocol::{
     BlockDelta, CacheWrite, ContentBlock, ResponseAccumulator, StopReason, StreamEvent, Usage,
-    UsageUpdate,
 };
 use mpx_protocol::{ModelResponseBody, Protocol, Translator};
 use serde_json::{Value, json};
@@ -8,21 +7,16 @@ use serde_json::{Value, json};
 use super::body;
 
 #[test]
-fn usage_nonzero_merge_is_idempotent() {
-    for (first, second, expected) in [
-        (0, 0, 0),
-        (0, 1, 1),
-        (u64::MAX, 0, u64::MAX),
-        (u64::MAX, 1, 1),
-    ] {
+fn usage_updates_replace_reported_counts() {
+    for (first, second, expected) in [(0, 0, 0), (0, 1, 1), (u64::MAX, 0, 0), (u64::MAX, 1, 1)] {
         let mut merged = Usage::builder().input_tokens(first).build();
         let second = Usage::builder().input_tokens(second).build();
-        merged.merge_nonzero(&second);
-        assert_eq!(merged.input_tokens, expected);
-        merged.merge_nonzero(&second);
-        assert_eq!(merged.input_tokens, expected);
-        merged.merge_nonzero(&Usage::default());
-        assert_eq!(merged.input_tokens, expected);
+        merged.apply_update(&second);
+        assert_eq!(merged.input_tokens, Some(expected));
+        merged.apply_update(&second);
+        assert_eq!(merged.input_tokens, Some(expected));
+        merged.apply_update(&Usage::default());
+        assert_eq!(merged.input_tokens, Some(expected));
     }
 }
 
@@ -39,8 +33,8 @@ fn cache_write_reports_replace_and_continuations_sum_by_lifetime() {
             CacheWrite::new(6, Some(3600)),
         ])
         .build();
-    usage.merge_nonzero(&split);
-    usage.merge_nonzero(&split);
+    usage.apply_update(&split);
+    usage.apply_update(&split);
     assert_eq!(usage.cache_writes, split.cache_writes);
     assert_eq!(usage.prompt_tokens(), 18);
 
@@ -62,10 +56,10 @@ fn cache_write_reports_replace_and_continuations_sum_by_lifetime() {
         ]
     );
     assert_eq!(usage.prompt_tokens(), 29);
-    usage.apply_update(&UsageUpdate::default());
+    usage.apply_update(&Usage::default());
     assert_eq!(usage.cache_creation_input(), 21);
     usage.apply_update(
-        &UsageUpdate::builder()
+        &Usage::builder()
             .cache_writes(vec![CacheWrite::new(0, None)])
             .build(),
     );
@@ -126,8 +120,8 @@ fn accumulator_merges_segments_and_renumbers_independent_indices() {
         response.content,
         vec![ContentBlock::text("one one continued!")]
     );
-    assert_eq!(response.usage.input_tokens, 6);
-    assert_eq!(response.usage.output_tokens, 8);
+    assert_eq!(response.usage.input_tokens, Some(6));
+    assert_eq!(response.usage.output_tokens, Some(8));
     assert_eq!(response.stop_reason, StopReason::EndTurn);
 }
 
@@ -141,7 +135,7 @@ async fn cached_usage_keeps_reads_writes_and_generated_tokens_distinct() {
                 "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
                 "usage":{"prompt_tokens":1000,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":800}}
             }),
-            (200, Some(800), None, 5),
+            (Some(200), Some(800), None, Some(5)),
         ),
         (
             Protocol::Responses,
@@ -149,7 +143,7 @@ async fn cached_usage_keeps_reads_writes_and_generated_tokens_distinct() {
                 "id":"resp_1","model":"m","status":"completed","output":[],
                 "usage":{"input_tokens":1000,"output_tokens":5,"input_tokens_details":{"cached_tokens":800}}
             }),
-            (200, Some(800), None, 5),
+            (Some(200), Some(800), None, Some(5)),
         ),
         (
             Protocol::Messages,
@@ -157,7 +151,7 @@ async fn cached_usage_keeps_reads_writes_and_generated_tokens_distinct() {
                 "id":"msg_1","model":"m","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
                 "usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":800,"cache_creation_input_tokens":100}
             }),
-            (10, Some(800), Some(100), 5),
+            (Some(10), Some(800), Some(100), Some(5)),
         ),
         (
             Protocol::GenerateContent,
@@ -165,7 +159,7 @@ async fn cached_usage_keeps_reads_writes_and_generated_tokens_distinct() {
                 "candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":"ok"}]}}],
                 "usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":800,"candidatesTokenCount":5}
             }),
-            (200, Some(800), None, 5),
+            (Some(200), Some(800), None, Some(5)),
         ),
     ];
     let translator = Translator::default();

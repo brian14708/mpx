@@ -10,20 +10,23 @@ use std::{
 };
 
 use bytes::Bytes;
-use http::{HeaderMap, Request, Response, header, request::Parts};
+use http::{
+    HeaderMap, Method, Request, Response, Uri, Version, header,
+    request::Parts,
+    uri::{Authority, Scheme},
+};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt as _;
 use mpx_protocol::{
     ApiError, ApiErrorKind, BlockDelta, Body, ContentBlock, Endpoint, ModelRequest, ModelResponse,
-    ModelResponseBody, Operation, Protocol, ResponseAccumulator, StopReason, StreamEvent, Usage,
+    ModelResponseBody, NativeUsageObserver, Operation, Protocol, ResponseAccumulator, StopReason,
+    StreamEvent, Translator, Usage,
 };
 use mpx_store::{
-    AttemptLog, Bundle, CallOutcome, CallRecord, ConversationKey, Event, HTTP_REQUEST_CONTENT_TYPE,
-    HTTP_RESPONSE_CONTENT_TYPE, LogSource, LogValue, Outcome, RawExchange, Recorder, RequestLog,
-    TIME_PER_OUTPUT_TOKEN_NS, TIME_TO_FIRST_TOKEN_NS, TokenUsage, TraceContext,
+    AttemptLog, Bundle, CallOutcome, CallRecord, ConversationKey, Event, HttpHeader, HttpMetadata,
+    LogSource, Outcome, RawExchange, Recorder, RequestLog, TraceContext,
     encoded_size_within as measure, key_part,
 };
-
 mod raw;
 
 use raw::{Direction, RawCapture, RawObserver};
@@ -52,6 +55,7 @@ pub struct StoreCapture {
     sequence: Arc<AtomicU64>,
     project: Option<Arc<Project>>,
     source: Option<LogSource>,
+    gateway_scheme: Option<Scheme>,
 }
 
 impl fmt::Debug for StoreCapture {
@@ -75,6 +79,7 @@ impl StoreCapture {
             sequence: Arc::new(AtomicU64::new(unix_ns())),
             project: None,
             source: None,
+            gateway_scheme: None,
         }
     }
 
@@ -100,11 +105,43 @@ impl StoreCapture {
         self
     }
 
+    fn complete_accounting(request: &mut RequestLog, attempts: &[AttemptLog]) {
+        if request.event.protocol.as_deref() == Some(Protocol::Passthrough.as_str())
+            && let Some(attempt) = attempts.last()
+            && attempt.event.operation.as_deref() == Some(Operation::Generate.as_str())
+        {
+            let event = &mut request.event;
+            event.operation.clone_from(&attempt.event.operation);
+            event.model.clone_from(&attempt.event.model);
+            event
+                .response_model
+                .clone_from(&attempt.event.response_model);
+            event.service_tier.clone_from(&attempt.event.service_tier);
+            event.usage.clone_from(&attempt.event.usage);
+            event.streaming = attempt.event.streaming;
+        }
+    }
+
     /// Attach trusted resource and instrumentation scope metadata to captured events.
     #[must_use]
     pub fn with_log_source(mut self, source: LogSource) -> Self {
         self.source = Some(source);
         self
+    }
+
+    /// Supply the listener's scheme for incoming requests that carry only a path.
+    #[must_use]
+    pub fn with_gateway_scheme(mut self, scheme: Scheme) -> Self {
+        self.gateway_scheme = Some(scheme);
+        self
+    }
+
+    /// Record the final upstream headers after transport middleware has modified them.
+    /// Call immediately before sending the request. Credential values are redacted.
+    pub fn record_upstream_headers<B>(request: &mut Request<B>) {
+        if let Some(attempt) = request.extensions_mut().remove::<CapturedAttempt>() {
+            attempt.edit(|event| record_request_headers(&mut event.http, request.headers()));
+        }
     }
 
     pub(crate) fn begin(&self, parts: &Parts) -> Option<RequestGuard> {
@@ -125,13 +162,19 @@ impl StoreCapture {
                 .ok()
                 .and_then(parse_traceparent)
         });
-        let mut event = new_event(trace, self.source.clone());
-        record_content_type(&mut event, HTTP_REQUEST_CONTENT_TYPE, &parts.headers);
+        let mut http = request_head(&parts.method, &parts.uri, &parts.headers);
+        if parts.uri.scheme().is_none() {
+            http.scheme = self
+                .gateway_scheme
+                .as_ref()
+                .map(|scheme| scheme.as_str().into());
+        }
+        http.version = http_version(parts.version);
         let log = RequestLog {
             owner: scope.owner,
             request_id: uuid::Uuid::new_v4().to_string(),
             conversation: scope.conversation,
-            event,
+            event: new_event(trace, self.source.clone(), http),
             transcript_omission: None,
             raw: None,
             raw_omission: None,
@@ -143,7 +186,6 @@ impl StoreCapture {
                 attempts: Vec::new(),
                 raw_limits: self.raw_limits.clone(),
                 attempt_reservations: Vec::new(),
-                generate: false,
                 recording: None,
                 call: None,
                 awaiting_stream: false,
@@ -162,20 +204,17 @@ struct Pending {
     attempts: Vec<AttemptLog>,
     raw_limits: TranscriptLimits,
     attempt_reservations: Vec<Reservation>,
-    /// Whether the endpoint generates a model response, so transcripts apply.
-    generate: bool,
     recording: Option<Transcript>,
     call: Option<CallOutcome>,
     awaiting_stream: bool,
 }
 
 impl Pending {
-    fn use_session(&mut self, session_id: Option<&str>, protocol: Protocol) {
+    fn use_session(&mut self, session_id: Option<&str>) {
         if self.log.conversation.is_none()
             && let Some(session_id) = session_id
         {
-            self.log.conversation =
-                ConversationKey::from_session(&self.log.owner, session_id, protocol);
+            self.log.conversation = ConversationKey::from_session(&self.log.owner, session_id);
         }
     }
 
@@ -263,6 +302,28 @@ impl RequestState {
         provider: Option<&CaptureProvider>,
         wire: &Request<Bytes>,
     ) -> AttemptGuard {
+        let native = if protocol == Protocol::Passthrough && wire.method() == Method::POST {
+            match (
+                provider.map(|provider| provider.0.as_str()),
+                wire.uri().path(),
+            ) {
+                (Some("anthropic"), path) if path.ends_with("/v1/messages") => {
+                    Some(Protocol::Messages)
+                }
+                (Some("openai"), path) if path.ends_with("/v1/responses") => {
+                    Some(Protocol::Responses)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let wire_protocol = native.unwrap_or(protocol);
+        let wire_model = native
+            .and_then(|protocol| protocol.request_usage_hints(wire.body()).model)
+            .as_deref()
+            .and_then(label);
+        let http = request_head(wire.method(), wire.uri(), wire.headers());
         let (index, raw) = self.edit(|pending| {
             let index = pending.attempts.len();
             let ordinal = u32::try_from(index).expect("attempts bounded by client");
@@ -271,12 +332,15 @@ impl RequestState {
                 span_id: None,
                 ..trace
             });
-            let mut event = new_event(trace, request.source.clone());
-            event.protocol = Some(protocol.as_str().into());
-            event.operation.clone_from(&request.operation);
-            event.model = label(&submitted.model);
+            let mut event = new_event(trace, request.source.clone(), http);
+            event.protocol = Some(wire_protocol.as_str().into());
+            event.operation = if native.is_some() {
+                Some(Operation::Generate.as_str().into())
+            } else {
+                request.operation.clone()
+            };
+            event.model = wire_model.or_else(|| label(&submitted.model));
             event.provider = provider.and_then(|provider| label(&provider.0));
-            record_content_type(&mut event, HTTP_REQUEST_CONTENT_TYPE, wire.headers());
             request.provider.clone_from(&event.provider);
             pending.attempts.push(AttemptLog {
                 ordinal,
@@ -288,10 +352,13 @@ impl RequestState {
         });
         raw.record(Direction::Request, wire.body(), true);
         AttemptGuard {
-            state: self.clone(),
-            index,
+            attempt: CapturedAttempt {
+                state: self.clone(),
+                index,
+            },
             started: Instant::now(),
             raw,
+            native,
         }
     }
 }
@@ -319,17 +386,16 @@ impl RequestGuard {
             pending.log.event.protocol = Some(endpoint.protocol().as_str().into());
             pending.log.event.streaming = endpoint.stream();
             let operation = endpoint.operation();
-            pending.generate = matches!(operation, Operation::Generate);
             pending.log.event.operation = Some(operation.as_str().into());
         });
     }
 
-    pub(crate) fn submitted(&self, request: &ModelRequest, protocol: Protocol) -> RequestState {
+    pub(crate) fn submitted(&self, request: &ModelRequest, endpoint: &Endpoint) -> RequestState {
         self.state.edit(|pending| {
             pending.log.event.model = label(&request.model);
             pending.log.event.streaming = request.stream;
-            pending.use_session(request.session_id.as_deref(), protocol);
-            if !pending.generate {
+            pending.use_session(request.session_id.as_deref());
+            if !matches!(endpoint.operation(), Operation::Generate) {
                 return;
             }
             if pending.log.conversation.is_none() {
@@ -344,9 +410,9 @@ impl RequestGuard {
         self.state.clone()
     }
 
-    pub(crate) fn use_session(&self, session_id: &str, protocol: Protocol) {
+    pub(crate) fn use_session(&self, session_id: &str) {
         self.state
-            .edit(|pending| pending.use_session(Some(session_id), protocol));
+            .edit(|pending| pending.use_session(Some(session_id)));
     }
 
     pub(crate) fn reject(&self, error: &ApiError) {
@@ -411,9 +477,8 @@ impl RequestGuard {
     }
 
     pub(crate) fn wrap(mut self, response: Response<Body>) -> Response<Body> {
-        let status = response.status();
         self.state.edit(|pending| {
-            record_response_head(&mut pending.log.event, status, response.headers());
+            record_response_head(&mut pending.log.event, &response);
         });
         let complete = response.body().is_end_stream();
         self.raw.record(Direction::Response, &[], complete);
@@ -451,7 +516,7 @@ impl RequestGuard {
         if std::mem::replace(&mut self.finished, true) {
             return;
         }
-        let (mut bundle, recording, mut reservations) = self.state.edit(|pending| {
+        let (mut request, attempts, recording, mut reservations) = self.state.edit(|pending| {
             let event = &mut pending.log.event;
             if event.outcome != Outcome::Error {
                 event.outcome = if completed && !pending.awaiting_stream {
@@ -468,21 +533,25 @@ impl RequestGuard {
                 });
             }
             (
-                Bundle {
-                    request: pending.log.clone(),
-                    attempts: std::mem::take(&mut pending.attempts),
-                    call: None,
-                },
+                pending.log.clone(),
+                std::mem::take(&mut pending.attempts),
                 pending.recording.take().zip(pending.call.take()),
                 std::mem::take(&mut pending.attempt_reservations),
             )
         });
+        StoreCapture::complete_accounting(&mut request, &attempts);
+        let mut bundle = Bundle {
+            request,
+            attempts,
+            call: None,
+        };
         if let Some((transcript, outcome)) = recording {
             reservations.push(transcript.allocation);
             let mut call = CallRecord::builder()
                 .id(bundle.request.request_id.clone())
                 .sequence(self.sequence)
                 .request(transcript.request)
+                .maybe_user_agent(bundle.request.event.http.user_agent.clone())
                 .outcome(outcome)
                 .build();
             if self.capture.project.as_ref().is_some_and(|project| {
@@ -670,22 +739,15 @@ impl StreamTranscript {
     }
 }
 
-fn token_usage(usage: &Usage) -> TokenUsage {
-    TokenUsage {
-        input: Some(usage.input_tokens),
-        output: Some(usage.output_tokens),
-        cache_read: usage.cached_input_tokens,
-        cache_writes: usage.cache_writes.clone(),
-        reasoning: usage.reasoning_tokens,
-    }
-}
-
 fn record_buffered_response(event: &mut Event, response: &ModelResponse) {
     event.response_model = label(&response.model);
-    event.service_tier.clone_from(&response.service_tier);
+    event.service_tier = response
+        .usage
+        .reported_speed()
+        .and_then(label)
+        .or_else(|| response.service_tier.clone());
     event.outcome = Outcome::Complete;
-    // A decoded buffered response always carries usage, so its zero counts were reported.
-    event.usage = token_usage(&response.usage);
+    event.usage = response.usage.counters_only();
 }
 
 #[derive(Default)]
@@ -694,18 +756,16 @@ struct StreamMetadata {
     error: Option<ApiErrorKind>,
     model: Option<String>,
     service_tier: Option<String>,
+    speed: Option<String>,
     usage: Usage,
-    /// Whether any report carried input and output counts, so absent counts stay unknown.
-    input_reported: bool,
-    output_reported: bool,
-    first_token_ns: Option<i64>,
+    first_token_ns: Option<u64>,
 }
 
 impl StreamMetadata {
     fn observe(&mut self, event: &mpx_protocol::Result<StreamEvent>, started: Instant) {
         if self.first_token_ns.is_none() && event.as_ref().is_ok_and(has_generated_text) {
             self.first_token_ns =
-                Some(i64::try_from(started.elapsed().as_nanos()).unwrap_or(i64::MAX));
+                Some(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
         }
         match event {
             Ok(StreamEvent::MessageStart { model, .. }) => self.model = label(model),
@@ -713,15 +773,15 @@ impl StreamMetadata {
                 self.service_tier.clone_from(service_tier);
             }
             Ok(StreamEvent::MessageStop { .. }) => self.complete = true,
-            Ok(StreamEvent::Usage { usage }) => {
-                self.usage.merge_nonzero(usage);
-                self.input_reported = true;
-                self.output_reported = true;
-            }
-            Ok(StreamEvent::UsageUpdate { usage }) => {
-                self.usage.apply_update(usage);
-                self.input_reported |= usage.input_tokens.is_some();
-                self.output_reported |= usage.output_tokens.is_some();
+            Ok(event @ (StreamEvent::Usage { usage } | StreamEvent::UsageUpdate { usage })) => {
+                if let Some(speed) = usage.reported_speed().and_then(label) {
+                    self.speed = Some(speed);
+                }
+                if matches!(event, StreamEvent::Usage { .. }) {
+                    self.usage = usage.counters_only();
+                } else {
+                    self.usage.apply_counters(usage);
+                }
             }
             Ok(StreamEvent::Error { error }) => self.error = Some(error.kind),
             Err(error) => self.error = Some(error.to_api_error().kind),
@@ -729,22 +789,15 @@ impl StreamMetadata {
         }
     }
 
-    fn apply(&mut self, event: &mut Event) {
+    fn apply_accounting(&mut self, event: &mut Event) {
         event.response_model = self.model.take();
-        event.service_tier = self.service_tier.take();
-        let usage = std::mem::take(&mut self.usage);
-        event.usage = TokenUsage {
-            input: std::mem::take(&mut self.input_reported).then_some(usage.input_tokens),
-            output: std::mem::take(&mut self.output_reported).then_some(usage.output_tokens),
-            cache_read: usage.cached_input_tokens,
-            cache_writes: usage.cache_writes,
-            reasoning: usage.reasoning_tokens,
-        };
-        if let Some(nanos) = self.first_token_ns {
-            event
-                .attributes
-                .insert(TIME_TO_FIRST_TOKEN_NS.into(), LogValue::Integer(nanos));
-        }
+        event.service_tier = self.speed.take().or_else(|| self.service_tier.take());
+        event.usage = std::mem::take(&mut self.usage);
+        event.time_to_first_token_ns = self.first_token_ns.or(event.time_to_first_token_ns);
+    }
+
+    fn apply(&mut self, event: &mut Event) {
+        self.apply_accounting(event);
         if let Some(kind) = self.error {
             event.error = Some(kind.as_str().into());
         }
@@ -767,10 +820,7 @@ fn has_generated_text(event: &StreamEvent) -> bool {
             ContentBlock::Reasoning { text, summary, .. } => {
                 !text.is_empty() || summary.iter().any(|part| !part.is_empty())
             }
-            ContentBlock::ToolCall { arguments, .. } => {
-                let text = arguments.as_str();
-                !text.is_empty() && (arguments.is_text() || text != "{}")
-            }
+            ContentBlock::ToolCall { arguments, .. } => !arguments.is_trivial(),
             _ => false,
         },
         StreamEvent::BlockDelta {
@@ -787,14 +837,13 @@ fn has_generated_text(event: &StreamEvent) -> bool {
     }
 }
 
-pub(crate) struct AttemptGuard {
+#[derive(Debug, Clone)]
+struct CapturedAttempt {
     state: RequestState,
     index: usize,
-    started: Instant,
-    raw: RawCapture,
 }
 
-impl AttemptGuard {
+impl CapturedAttempt {
     fn edit(&self, edit: impl FnOnce(&mut Event)) {
         self.state.edit(|state| {
             if let Some(attempt) = state.attempts.get_mut(self.index) {
@@ -802,13 +851,32 @@ impl AttemptGuard {
             }
         });
     }
+}
+
+pub(crate) struct AttemptGuard {
+    attempt: CapturedAttempt,
+    started: Instant,
+    raw: RawCapture,
+    native: Option<Protocol>,
+}
+
+impl AttemptGuard {
+    fn edit(&self, edit: impl FnOnce(&mut Event)) {
+        self.attempt.edit(edit);
+    }
+
+    pub(crate) fn attach(&self, request: &mut Request<Bytes>) {
+        request.extensions_mut().insert(self.attempt.clone());
+    }
 
     pub(crate) fn observe_response<B: HttpBody<Data = Bytes>>(
         &self,
         response: Response<B>,
     ) -> Response<RawObserver<Pin<Box<B>>>> {
-        let status = response.status();
-        self.edit(|event| record_response_head(event, status, response.headers()));
+        self.edit(|event| {
+            record_response_head(event, &response);
+            event.http.version = http_version(response.version());
+        });
         response.map(|body| RawObserver::new(Box::pin(body), Some(&self.raw), Direction::Response))
     }
 
@@ -831,7 +899,11 @@ impl AttemptGuard {
     pub(crate) fn response(
         self,
         response: Response<ModelResponseBody>,
+        translator: &Translator,
     ) -> Response<ModelResponseBody> {
+        let native = self
+            .native
+            .and_then(|protocol| translator.observe_native_usage(protocol, &response));
         response.map(|body| match body {
             ModelResponseBody::Complete(response) => {
                 self.edit(|event| record_buffered_response(event, &response));
@@ -854,10 +926,17 @@ impl AttemptGuard {
                 }))
             }
             ModelResponseBody::Passthrough(body) if !body.is_end_stream() => {
+                if native.as_ref().is_some_and(NativeUsageObserver::is_stream) {
+                    self.edit(|event| event.streaming = true);
+                }
                 ModelResponseBody::Passthrough(
                     UpstreamBody {
                         inner: body,
                         attempt: self,
+                        native: native.map(|observer| NativeCapture {
+                            observer: Some(observer),
+                            metadata: StreamMetadata::default(),
+                        }),
                     }
                     .boxed(),
                 )
@@ -873,6 +952,33 @@ impl AttemptGuard {
 struct UpstreamBody {
     inner: Body,
     attempt: AttemptGuard,
+    native: Option<NativeCapture>,
+}
+
+struct NativeCapture {
+    observer: Option<NativeUsageObserver>,
+    metadata: StreamMetadata,
+}
+
+impl Drop for UpstreamBody {
+    fn drop(&mut self) {
+        if let Some(native) = &mut self.native {
+            let index = self.attempt.attempt.index;
+            self.attempt.attempt.state.edit(|pending| {
+                if let Some(attempt) = pending.attempts.get_mut(index) {
+                    native.metadata.apply_accounting(&mut attempt.event);
+                    if let Some(kind) = native.metadata.error
+                        && attempt.event.error.is_none()
+                    {
+                        // A native SSE error is a provider failure even though the
+                        // byte-preserving HTTP response can finish normally with 200.
+                        record_failure(&mut attempt.event, kind);
+                        record_failure(&mut pending.log.event, kind);
+                    }
+                }
+            });
+        }
+    }
 }
 
 impl HttpBody for UpstreamBody {
@@ -884,11 +990,24 @@ impl HttpBody for UpstreamBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let result = Pin::new(&mut self.inner).poll_frame(cx);
-        match &result {
-            Poll::Ready(Some(Err(error))) => self.attempt.failure(error.to_api_error().kind),
-            Poll::Ready(None) => self.attempt.complete(),
-            Poll::Ready(Some(Ok(_))) if self.inner.is_end_stream() => self.attempt.complete(),
-            _ => {}
+        let complete = matches!(&result, Poll::Ready(None))
+            || matches!(&result, Poll::Ready(Some(Ok(_)))) && self.inner.is_end_stream();
+        let started = self.attempt.started;
+        if let Some(native) = &mut self.native {
+            if let Some(observer) = &mut native.observer
+                && let Poll::Ready(Some(Ok(frame))) = &result
+                && let Some(data) = frame.data_ref()
+            {
+                observer.push(data, |event| native.metadata.observe(&Ok(event), started));
+            }
+            if complete && let Some(observer) = native.observer.take() {
+                observer.finish(|event| native.metadata.observe(&Ok(event), started));
+            }
+        }
+        if let Poll::Ready(Some(Err(error))) = &result {
+            self.attempt.failure(error.to_api_error().kind);
+        } else if complete {
+            self.attempt.complete();
         }
         result
     }
@@ -914,8 +1033,8 @@ impl Drop for AttemptStream {
 
 impl Drop for AttemptGuard {
     fn drop(&mut self) {
-        self.state.edit(|pending| {
-            let Some(attempt) = pending.attempts.get_mut(self.index) else {
+        self.attempt.state.edit(|pending| {
+            let Some(attempt) = pending.attempts.get_mut(self.attempt.index) else {
                 return;
             };
             finish_time(&mut attempt.event, self.started);
@@ -929,44 +1048,130 @@ impl Drop for AttemptGuard {
     }
 }
 
-fn new_event(trace: Option<TraceContext>, source: Option<LogSource>) -> Event {
+fn new_event(trace: Option<TraceContext>, source: Option<LogSource>, http: HttpMetadata) -> Event {
     Event {
         started_at: unix_ns(),
         observed_at: 0,
         duration_ns: 0,
+        time_to_first_token_ns: None,
+        time_per_output_token_ns: None,
         protocol: None,
         operation: None,
         provider: None,
         model: None,
         response_model: None,
         service_tier: None,
-        status: None,
+        http,
         outcome: Outcome::Interrupted,
         error: None,
         streaming: false,
-        usage: TokenUsage::default(),
+        usage: Usage::default(),
         trace,
         attributes: std::collections::BTreeMap::new(),
         source,
     }
 }
 
-fn record_content_type(event: &mut Event, key: &str, headers: &HeaderMap) {
-    let values: Vec<_> = headers
+fn request_head(method: &Method, uri: &Uri, headers: &HeaderMap) -> HttpMetadata {
+    let path = uri.path();
+    // Query parameters may carry credentials. Keep the path and any available
+    // scheme and authority, without serializing the original request URI.
+    let (url, host) = if let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) {
+        let authority = authority_without_userinfo(authority);
+        (Some(format!("{scheme}://{authority}{path}")), None)
+    } else {
+        let host = headers
+            .get(header::HOST)
+            .filter(|value| !value.is_sensitive())
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<Authority>().ok())
+            .map(|host| authority_without_userinfo(&host).to_owned());
+        ((!path.is_empty()).then(|| path.to_owned()), host)
+    };
+    let mut http = HttpMetadata {
+        method: Some(method.as_str().to_owned()),
+        url,
+        host,
+        ..HttpMetadata::default()
+    };
+    record_request_headers(&mut http, headers);
+    http
+}
+
+fn record_request_headers(http: &mut HttpMetadata, headers: &HeaderMap) {
+    http.request_content_types = content_types(headers);
+    http.user_agent = headers
+        .get(header::USER_AGENT)
+        .filter(|value| !value.is_sensitive())
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    http.request_headers = Some(capture_headers(headers));
+}
+
+fn authority_without_userinfo(authority: &Authority) -> &str {
+    let authority = authority.as_str();
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+}
+
+fn http_version(version: Version) -> Option<String> {
+    let version = match version {
+        Version::HTTP_09 => "0.9",
+        Version::HTTP_10 => "1.0",
+        Version::HTTP_11 => "1.1",
+        Version::HTTP_2 => "2",
+        Version::HTTP_3 => "3",
+        _ => return None,
+    };
+    Some(version.into())
+}
+
+fn content_types(headers: &HeaderMap) -> Vec<String> {
+    headers
         .get_all(header::CONTENT_TYPE)
         .iter()
+        .filter(|value| !value.is_sensitive())
         .filter_map(|value| value.to_str().ok())
-        .map(|value| LogValue::String(value.to_owned()))
-        .collect();
-    if !values.is_empty() {
-        event.attributes.insert(key.into(), LogValue::Array(values));
-    }
+        .map(str::to_owned)
+        .collect()
+}
+
+fn capture_headers(headers: &HeaderMap) -> Vec<HttpHeader> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let name = name.as_str();
+            let redact = value.is_sensitive()
+                || matches!(
+                    name,
+                    "authorization"
+                        | "proxy-authorization"
+                        | "cookie"
+                        | "set-cookie"
+                        | "x-api-key"
+                        | "api-key"
+                        | "x-goog-api-key"
+                        | "x-auth-token"
+                );
+            HttpHeader {
+                name: name.to_owned(),
+                value: if redact {
+                    "[redacted]".to_owned()
+                } else {
+                    value.as_bytes().iter().copied().map(char::from).collect()
+                },
+            }
+        })
+        .collect()
 }
 
 /// Records the response status and content type, keeping any error already observed.
-fn record_response_head(event: &mut Event, status: http::StatusCode, headers: &HeaderMap) {
-    record_content_type(event, HTTP_RESPONSE_CONTENT_TYPE, headers);
-    event.status = Some(status.as_u16());
+fn record_response_head<B>(event: &mut Event, response: &Response<B>) {
+    let status = response.status();
+    event.http.response_content_types = content_types(response.headers());
+    event.http.response_headers = Some(capture_headers(response.headers()));
+    event.http.status = Some(status.as_u16());
     if status.is_client_error() || status.is_server_error() {
         event.outcome = Outcome::Error;
         event
@@ -984,15 +1189,11 @@ fn finish_time(event: &mut Event, started: Instant) {
     event.observed_at = unix_ns();
     event.duration_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     if event.outcome == Outcome::Complete
-        && let Some(output) = event.usage.output.filter(|output| *output > 1)
-        && let Some(LogValue::Integer(first_token)) = event.attributes.get(TIME_TO_FIRST_TOKEN_NS)
-        && let Ok(first_token) = u64::try_from(*first_token)
+        && let Some(output) = event.usage.output_tokens.filter(|output| *output > 1)
+        && let Some(first_token) = event.time_to_first_token_ns
         && let Some(window) = event.duration_ns.checked_sub(first_token)
-        && let Ok(tpot) = i64::try_from(window / (output - 1))
     {
-        event
-            .attributes
-            .insert(TIME_PER_OUTPUT_TOKEN_NS.into(), LogValue::Integer(tpot));
+        event.time_per_output_token_ns = Some(window / (output - 1));
     }
 }
 
@@ -1047,4 +1248,68 @@ fn parse_traceparent(value: &str) -> Option<TraceContext> {
         span_id: None,
         flags,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers_keep_repeated_values_and_redact_credentials() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-repeat", http::HeaderValue::from_static("first"));
+        headers.append("x-repeat", http::HeaderValue::from_static("second"));
+        headers.insert(
+            header::AUTHORIZATION,
+            http::HeaderValue::from_static("test-token"),
+        );
+        headers.insert(
+            header::SET_COOKIE,
+            http::HeaderValue::from_static("session=test"),
+        );
+        let mut sensitive = http::HeaderValue::from_static("test-secret");
+        sensitive.set_sensitive(true);
+        headers.insert("x-custom-secret", sensitive);
+        headers.insert("x-octets", http::HeaderValue::from_bytes(&[0xff]).unwrap());
+
+        let captured = capture_headers(&headers);
+        let values = |name| {
+            captured
+                .iter()
+                .filter(|header| header.name == name)
+                .map(|header| header.value.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values("x-repeat"), ["first", "second"]);
+        assert_eq!(values("x-octets"), ["ÿ"]);
+        for name in ["authorization", "set-cookie", "x-custom-secret"] {
+            assert_eq!(values(name), ["[redacted]"]);
+        }
+    }
+
+    #[test]
+    fn request_url_capture_omits_query_strings_and_user_info() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, http::HeaderValue::from_static("[::1]:8080"));
+        let http = request_head(
+            &Method::POST,
+            &"/v1/messages?key=fixture-only".parse().unwrap(),
+            &headers,
+        );
+        assert_eq!(http.method.as_deref(), Some("POST"));
+        assert_eq!(http.url.as_deref(), Some("/v1/messages"));
+        assert_eq!(http.host.as_deref(), Some("[::1]:8080"));
+
+        let upstream = request_head(
+            &Method::POST,
+            &"https://user:pass@example.test:8443/v1/responses?key=fixture-only"
+                .parse()
+                .unwrap(),
+            &HeaderMap::new(),
+        );
+        assert_eq!(
+            upstream.url.as_deref(),
+            Some("https://example.test:8443/v1/responses"),
+        );
+    }
 }
