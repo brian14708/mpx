@@ -17,6 +17,16 @@ use nix::{
 #[test]
 fn pid_directed_interrupt_reaches_the_agent() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
+    let state = directory.path().join("mpx");
+    fs::create_dir(&state)?;
+    fs::write(
+        state.join("models.json"),
+        r#"{
+            "anthropic": {"models": {"test": {"cost": {"input": 1, "output": 1}}}},
+            "openai": {"models": {"test": {"cost": {"input": 1, "output": 1}}}},
+            "google": {"models": {"test": {"cost": {"input": 1, "output": 1}}}}
+        }"#,
+    )?;
     let agent = directory.path().join("codex");
     let ready = directory.path().join("ready");
     fs::write(

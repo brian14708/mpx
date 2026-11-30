@@ -8,7 +8,7 @@ use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use mpx_store::{RawBody, RawExchange};
 
-use super::{Reservation, TranscriptLimits};
+use super::{CaptureLimits, Reservation};
 
 #[derive(Clone, Copy)]
 pub(super) enum Direction {
@@ -22,40 +22,74 @@ pub(super) struct RawCapture(Arc<Mutex<Result<Recording, &'static str>>>);
 #[derive(Debug)]
 struct Recording {
     exchange: RawExchange,
-    remaining: usize,
     allocation: Reservation,
 }
 
-impl RawCapture {
-    pub(super) fn new(limits: &TranscriptLimits) -> Self {
-        Self(Arc::new(Mutex::new(limits.allocate().map(|allocation| {
-            Recording {
-                exchange: RawExchange::default(),
-                remaining: allocation.capacity,
-                allocation,
+impl Recording {
+    fn record(
+        &mut self,
+        direction: Direction,
+        data: &[u8],
+        complete: bool,
+    ) -> Result<(), &'static str> {
+        let slot = match direction {
+            Direction::Request => &mut self.exchange.request,
+            Direction::Response => &mut self.exchange.response,
+        };
+        let body = slot.get_or_insert_with(RawBody::default);
+        let len = body
+            .bytes
+            .len()
+            .checked_add(data.len())
+            .ok_or("size_limit")?;
+        let capacity = body.bytes.capacity();
+        if len > capacity {
+            let required = len - capacity;
+            // Grow geometrically when the budget allows it, and use just enough at the limit.
+            let preferred = capacity.max(required).min(self.allocation.remaining());
+            let growth = if preferred > required && self.allocation.grow(preferred).is_ok() {
+                preferred
+            } else {
+                self.allocation.grow(required)?;
+                required
+            };
+            let target = capacity + growth;
+            body.bytes
+                .try_reserve_exact(target - body.bytes.len())
+                .map_err(|_| "allocation_failed")?;
+            let extra = body.bytes.capacity() - target;
+            if extra > 0 {
+                self.allocation.grow(extra)?;
             }
+        }
+        body.bytes.extend_from_slice(data);
+        if complete && !body.complete {
+            body.complete = true;
+            let capacity = body.bytes.capacity();
+            body.bytes.shrink_to_fit();
+            self.allocation.release(capacity - body.bytes.capacity());
+        }
+        Ok(())
+    }
+}
+
+impl RawCapture {
+    pub(super) fn new(limits: &CaptureLimits) -> Self {
+        Self(Arc::new(Mutex::new(Ok(Recording {
+            exchange: RawExchange::default(),
+            allocation: limits.reservation(),
         }))))
     }
 
     pub(super) fn record(&self, direction: Direction, data: &[u8], complete: bool) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let Ok(recording) = &mut *state else {
-            return;
-        };
-        let Some(remaining) = recording.remaining.checked_sub(data.len()) else {
-            let discarded = std::mem::replace(&mut *state, Err("size_limit"));
+        if let Ok(recording) = &mut *state
+            && let Err(reason) = recording.record(direction, data, complete)
+        {
+            let discarded = std::mem::replace(&mut *state, Err(reason));
             drop(state);
             drop(discarded);
-            return;
-        };
-        recording.remaining = remaining;
-        let slot = match direction {
-            Direction::Request => &mut recording.exchange.request,
-            Direction::Response => &mut recording.exchange.response,
-        };
-        let body = slot.get_or_insert_with(RawBody::default);
-        body.bytes.extend_from_slice(data);
-        body.complete |= complete;
+        }
     }
 
     pub(super) fn observe<E>(
@@ -131,5 +165,32 @@ impl<B: Body<Data = Bytes> + Unpin> Body for RawObserver<B> {
 
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CaptureLimits, Direction, RawCapture};
+
+    #[test]
+    fn raw_capture_reclaims_capacity_after_an_overflow() {
+        let limits = CaptureLimits {
+            per_transcript: 8,
+            in_flight: 10,
+            ..CaptureLimits::default()
+        };
+        let first = RawCapture::new(&limits);
+        first.record(Direction::Request, b"123", false);
+        first.record(Direction::Request, b"456", true);
+
+        let overflow = RawCapture::new(&limits);
+        overflow.record(Direction::Request, b"123", true);
+        overflow.record(Direction::Response, b"45", true);
+        assert_eq!(overflow.take().unwrap_err(), "in_flight_limit");
+
+        let next = RawCapture::new(&limits);
+        next.record(Direction::Request, b"1234", true);
+        assert_eq!(next.take().unwrap().0.request.unwrap().bytes, b"1234");
+        assert_eq!(first.take().unwrap().0.request.unwrap().bytes, b"123456");
     }
 }

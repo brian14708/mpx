@@ -88,6 +88,7 @@ fn bundle(key: &ConversationKey, id: &str, sequence: u64, messages: Vec<Message>
                 error: None,
                 streaming: false,
                 usage: mpx_protocol::Usage::default(),
+                cost: None,
                 trace: None,
                 attributes: std::collections::BTreeMap::new(),
                 source: None,

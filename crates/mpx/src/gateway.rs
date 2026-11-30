@@ -28,6 +28,7 @@ pub(crate) fn build(
     protocol: Protocol,
     token: &str,
     recorder: Recorder,
+    pricing: crate::pricing::Pricing,
 ) -> Result<Gateway, BoxError> {
     let mut token = HeaderValue::from_str(&format!("Bearer {token}"))?;
     token.set_sensitive(true);
@@ -69,7 +70,11 @@ pub(crate) fn build(
         }
         client.clone().oneshot(request)
     });
-    let capture = StoreCapture::new(recorder).with_gateway_scheme(Scheme::HTTP);
+    let capture = StoreCapture::from_sink(move |mut bundle| {
+        pricing.price_bundle(&mut bundle);
+        let _ = recorder.try_record(bundle);
+    })
+    .with_gateway_scheme(Scheme::HTTP);
     let mut ingress = IngressLayer::new(translator.clone()).with_store_capture(capture);
     if translated && protocol == Protocol::Responses {
         ingress = ingress

@@ -6,7 +6,7 @@ use std::{
 
 use http::{HeaderValue, header};
 use mpx_protocol::BoxError;
-use mpx_store::{Outcome, Sqlite};
+use mpx_store::{CostSummary, Outcome, Sqlite};
 use serde::de::DeserializeOwned;
 use tokio::{net::TcpListener, signal};
 use topcoat::{
@@ -211,6 +211,32 @@ fn document(
                 </main>
             </body>
         </html>
+    }
+}
+
+fn usd(nano: u128) -> String {
+    let fraction = format!("{:09}", nano % 1_000_000_000);
+    let fraction = fraction.trim_end_matches('0');
+    let whole = nano / 1_000_000_000;
+    if fraction.is_empty() {
+        format!("${whole}")
+    } else {
+        format!("${whole}.{fraction}")
+    }
+}
+
+const fn has_incomplete_attempts(cost: &CostSummary) -> bool {
+    cost.partial > 0 || cost.unavailable > 0
+}
+
+fn cost_label(cost: Option<&CostSummary>) -> String {
+    match cost.and_then(|cost| cost.units.map(|amount| (cost, amount))) {
+        Some((cost, amount)) if has_incomplete_attempts(cost) => {
+            format!("{} · Partial", usd(amount))
+        }
+        Some((_, amount)) => usd(amount),
+        None if cost.is_some_and(|cost| cost.unavailable > 0) => "Unavailable".into(),
+        None => "—".into(),
     }
 }
 

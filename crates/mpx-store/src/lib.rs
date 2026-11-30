@@ -37,10 +37,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Current SQLite and Parquet schema version in `YYYYMMDD` format.
-pub const SCHEMA_VERSION: i32 = 20_261_203;
+pub const SCHEMA_VERSION: i32 = 20_261_204;
 
 const MAX_INGEST_BUNDLES: usize = 1024;
-const MAX_INGEST_BYTES: usize = 16 * 1024 * 1024;
+// A full-size gateway request can appear at both HTTP boundaries and in the
+// normalized call. The two raw copies expand further when exported as base64.
+const MAX_INGEST_BYTES: usize = 64 * 1024 * 1024;
 
 /// A store or interchange failure.
 #[derive(Debug, thiserror::Error)]
@@ -124,6 +126,8 @@ pub struct RequestSummary {
     pub outcome: Outcome,
     /// Reported token accounting.
     pub usage: mpx_protocol::Usage,
+    /// Estimated token cost and generation attempt coverage.
+    pub cost: Option<CostSummary>,
     /// Whether this request captured a transcript.
     pub has_call: bool,
 }
@@ -132,6 +136,8 @@ pub struct RequestSummary {
 /// Token totals are absent when no matching request reported that count.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageSummary {
+    /// Sum and coverage of the matching attempts.
+    pub cost: CostSummary,
     /// Total matching gateway requests.
     pub requests: u64,
     /// Requests that completed successfully.
@@ -379,6 +385,9 @@ pub struct Event {
     pub streaming: bool,
     /// Reported token accounting.
     pub usage: mpx_protocol::Usage,
+    /// Estimated token cost and generation attempt coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<CostSummary>,
     /// Trace correlation.
     pub trace: Option<TraceContext>,
     /// Additional trusted metadata supplied during programmatic ingestion.
@@ -471,13 +480,85 @@ mod body_base64 {
     }
 }
 
+/// Estimated token cost and coverage across generation attempts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CostSummary {
+    /// Sum of available estimates in the caller's cost unit.
+    pub units: Option<u128>,
+    /// Generation attempts whose reported usage could be priced in full.
+    pub complete: u64,
+    /// Generation attempts with an estimate for observed, incomplete usage.
+    pub partial: u64,
+    /// Generation attempts without a usable estimate.
+    pub unavailable: u64,
+}
+
+impl CostSummary {
+    /// Add another set of non-overlapping generation attempts.
+    pub fn add(&mut self, other: &Self) {
+        if let Some(amount) = other.units {
+            let total = self.units.get_or_insert(0);
+            *total = total.saturating_add(amount);
+        }
+        self.complete = self.complete.saturating_add(other.complete);
+        self.partial = self.partial.saturating_add(other.partial);
+        self.unavailable = self.unavailable.saturating_add(other.unavailable);
+    }
+}
+
+/// Frozen pricing for an upstream attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptCost {
+    /// Estimated cost in the caller's cost unit.
+    pub units: u64,
+    /// Whether some reported usage could not be priced.
+    #[serde(default)]
+    pub partial: bool,
+    /// Catalog model ID matched by pricing lookup.
+    pub model: String,
+    /// Catalog revision or local override fingerprint.
+    pub source: String,
+    /// Rates by token bucket, in the estimator's chosen scale.
+    pub rates: BTreeMap<String, u64>,
+    /// Token quantities charged at the selected rates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied: Vec<AppliedRate>,
+}
+
+/// One token quantity used to compute an attempt's estimate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedRate {
+    /// Key in [`AttemptCost::rates`].
+    pub bucket: String,
+    /// Number of tokens priced at this rate.
+    pub tokens: u64,
+    /// The cache lifetime used for this rate came from the outbound request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inferred_lifetime: bool,
+}
+
 /// One upstream dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptLog {
     /// Dispatch order, starting at zero.
     pub ordinal: u32,
+    /// Frozen estimate and rate provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<AttemptCost>,
     /// Completion metadata.
     pub event: Event,
+    /// Service tier or speed on the outbound request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_tier: Option<String>,
+    /// Cache-write options on the outbound request.
+    #[serde(
+        default,
+        skip_serializing_if = "mpx_protocol::CacheWriteHint::is_unknown"
+    )]
+    pub cache_write_hint: mpx_protocol::CacheWriteHint,
+    /// Whether capture detected that the upstream usage report was incomplete.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub usage_incomplete: bool,
     /// HTTP bodies observed at the upstream boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<RawExchange>,

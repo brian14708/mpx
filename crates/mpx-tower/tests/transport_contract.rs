@@ -479,7 +479,15 @@ async fn native_gemini_streams_continue_and_return_the_final_status() {
                 Uri::from_static("https://upstream.example"),
             ))
             .layer(transport);
-        let service = IngressLayer::new(translator).layer(client);
+        let ingress = IngressLayer::new(translator);
+        #[cfg(feature = "store")]
+        let bundles = Arc::new(std::sync::Mutex::new(Vec::new()));
+        #[cfg(feature = "store")]
+        let ingress = ingress.with_store_capture(mpx_tower::StoreCapture::from_sink({
+            let bundles = Arc::clone(&bundles);
+            move |bundle| bundles.lock().unwrap().push(bundle)
+        }));
+        let service = ingress.layer(client);
         let body: &[u8] = if protocol == Protocol::Interactions {
             br#"{"model":"gemini","input":"go","stream":true,"previous_interaction_id":"int_parent","store":true}"#
         } else {
@@ -488,11 +496,30 @@ async fn native_gemini_streams_continue_and_return_the_final_status() {
         let request = HttpRequest::post(path)
             .body(Full::new(Bytes::from_static(body)))
             .unwrap();
+        #[cfg(feature = "store")]
+        let request = {
+            let mut request = request;
+            request.extensions_mut().insert(mpx_tower::CaptureScope {
+                owner: "owner".into(),
+                conversation: None,
+            });
+            request
+        };
         let response = service.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let wire = std::str::from_utf8(&bytes).unwrap();
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        #[cfg(feature = "store")]
+        {
+            let bundles = bundles.lock().unwrap();
+            let [bundle] = bundles.as_slice() else {
+                panic!("expected one bundle for the continuation")
+            };
+            assert_eq!(bundle.attempts.len(), 2);
+            assert_eq!(bundle.attempts[0].ordinal, 0);
+            assert_eq!(bundle.attempts[1].ordinal, 1);
+        }
         assert!(wire.contains("\"text\":\"one\""));
         assert!(wire.contains("\"text\":\" two\""));
         assert!(!wire.contains("resume+/="));

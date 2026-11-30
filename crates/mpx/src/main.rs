@@ -2,6 +2,7 @@
 
 mod agent;
 mod gateway;
+mod pricing;
 mod provider;
 mod trace;
 
@@ -33,11 +34,22 @@ struct Cli {
 enum Action {
     /// Launch an agent and capture its API traffic.
     Run(Run),
+    /// Manage the downloaded model pricing catalog.
+    Pricing {
+        #[command(subcommand)]
+        action: PricingAction,
+    },
     /// Inspect an existing SQLite trace.
     Trace {
         #[command(subcommand)]
         action: TraceAction,
     },
+}
+
+#[derive(Subcommand)]
+enum PricingAction {
+    /// Download the latest models.dev rates to the MPX state directory.
+    Refresh,
 }
 
 #[derive(Args)]
@@ -130,6 +142,9 @@ async fn main() -> ExitCode {
 
     let result = match action {
         Action::Run(run) => agent::run(run).await,
+        Action::Pricing {
+            action: PricingAction::Refresh,
+        } => pricing::refresh().await.map(|()| ExitCode::SUCCESS),
         Action::Trace { action } => trace::inspect(action).await.map(|()| ExitCode::SUCCESS),
     };
     match result {
@@ -139,6 +154,16 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(hex, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    hex
 }
 
 fn invalid(message: impl Into<String>) -> BoxError {

@@ -24,9 +24,9 @@ use self::graph::{
 };
 use self::raw::StoredExchange;
 use crate::{
-    AttemptLog, Bundle, CallRecord, Conversation, ConversationEntry, ConversationKey, Error, Event,
-    MAX_INGEST_BUNDLES, MAX_INGEST_BYTES, RawBody, RawExchange, ReadLimits, RequestLog,
-    RequestQuery, RequestSummary, Result, SCHEMA_VERSION, SessionSummary, StorageStats,
+    AttemptLog, Bundle, CallRecord, Conversation, ConversationEntry, ConversationKey, CostSummary,
+    Error, Event, MAX_INGEST_BUNDLES, MAX_INGEST_BYTES, RawBody, RawExchange, ReadLimits,
+    RequestLog, RequestQuery, RequestSummary, Result, SCHEMA_VERSION, SessionSummary, StorageStats,
     StoreBackend, UsageSummary,
     graph::{MessageInterner, digest_counted},
     key_part,
@@ -43,7 +43,7 @@ const SUMMARY_COLUMNS: &str =
      reasoning_tokens, has_call,
      (SELECT conversation FROM conversations WHERE conversations.scope = requests.scope),
      (SELECT json_array(payload ->> '$.event.model', payload ->> '$.event.protocol')
-      FROM attempts WHERE request_key = requests.key ORDER BY ordinal DESC LIMIT 1)";
+      FROM attempts WHERE request_key = requests.key ORDER BY ordinal DESC LIMIT 1), cost_summary";
 
 const SESSION_MODEL: &str = "(SELECT coalesce(
     (SELECT json_extract(a.payload, '$.event.model')
@@ -605,7 +605,7 @@ impl Sqlite {
     /// Returns an error if filters are invalid or the query fails.
     pub async fn usage_summary(&self, owner: &str, query: RequestQuery) -> Result<UsageSummary> {
         let columns = "outcome, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                       reasoning_tokens";
+                       reasoning_tokens, cost_summary";
         let (sql, args) = request_query(owner, query, columns, None)?;
         run(&self.readers, move |db| {
             let mut statement = db.prepare_cached(&sql)?;
@@ -613,6 +613,9 @@ impl Sqlite {
             let mut total = UsageSummary::default();
             while let Some(row) = rows.next()? {
                 total.requests += 1;
+                if let Some(cost) = read_cost(row, 6)? {
+                    total.cost.add(&cost);
+                }
                 match row
                     .get_ref(0)?
                     .as_str()
@@ -1157,6 +1160,14 @@ fn request_filter(
     Ok((sql, args))
 }
 
+fn read_cost(row: &Row<'_>, column: usize) -> Result<Option<CostSummary>> {
+    let json = row
+        .get_ref(column)?
+        .as_str_or_null()
+        .map_err(rusqlite::Error::from)?;
+    Ok(json.map(serde_json::from_str).transpose()?)
+}
+
 fn read_summary(row: &Row<'_>) -> Result<RequestSummary> {
     let (upstream_model, upstream_protocol) = row
         .get::<_, Option<String>>(17)?
@@ -1191,6 +1202,7 @@ fn read_summary(row: &Row<'_>) -> Result<RequestSummary> {
             )?)
             .maybe_reasoning_tokens(token_count(row, 14)?)
             .build(),
+        cost: read_cost(row, 18)?,
         has_call: row.get(15)?,
     })
 }
@@ -1340,9 +1352,9 @@ fn write_request(
             key, owner, id, scope, started, observed, duration_ns, protocol, operation, model,
             status, outcome, trace, service_tier, has_call, input_tokens, output_tokens,
             cache_read_tokens, cache_write_tokens, reasoning_tokens, cache_writes,
-            ttft_ns, tpot_ns, bundle_digest, payload, bytes
+            cost_summary, ttft_ns, tpot_ns, bundle_digest, payload, bytes
          ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, jsonb(?), ?, ?, ?, jsonb(?), ?
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, jsonb(?), ?, ?, ?, ?, jsonb(?), ?
          )",
     )?
     .execute(params![
@@ -1367,6 +1379,7 @@ fn write_request(
         usage.reported_cache_writes().map(u64::cast_signed),
         usage.reasoning_tokens.map(u64::cast_signed),
         serde_json::to_string(&usage.cache_writes)?,
+        event.cost.as_ref().map(serde_json::to_string).transpose()?,
         event.time_to_first_token_ns.map(u64::cast_signed),
         event.time_per_output_token_ns.map(u64::cast_signed),
         digest,

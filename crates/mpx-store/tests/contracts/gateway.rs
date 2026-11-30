@@ -12,8 +12,9 @@ use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header, uri::PathAndQuery};
 use http_body_util::{BodyExt as _, Full};
 use mpx_protocol::{
-    ApiErrorKind, Body, CacheWrite, ContentBlock, Endpoint, EventStream, Message, ModelRequest,
-    ModelResponse, ModelResponseBody, Protocol, Role, Route, StopReason, StreamEvent, Translator,
+    ApiErrorKind, Body, CacheWrite, CacheWriteHint, ContentBlock, Endpoint, EventStream, Message,
+    ModelRequest, ModelResponse, ModelResponseBody, Protocol, Role, Route, StopReason, StreamEvent,
+    Translator,
 };
 use mpx_store::{
     AttemptLog, Bundle, CallOutcome, ConversationKey, Outcome, ReadLimits, Recorder,
@@ -121,6 +122,220 @@ data: {"type":"message_stop"}
     Ok(())
 }
 
+#[tokio::test]
+async fn bundle_sink_receives_native_responses_options() -> Result<(), mpx_protocol::BoxError> {
+    const REPLY: &[u8] = br#"{"id":"resp_1","model":"served","status":"completed","output":[],"usage":{"input_tokens":8500,"output_tokens":200,"input_tokens_details":{"cached_tokens":500,"cache_write_tokens":7000}}}"#;
+    let db = Sqlite::memory()?;
+    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let transport = service_fn(|_: Request<Body>| async {
+        Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(REPLY)))
+    });
+    let client = ClientLayer::new()
+        .default_upstream(Upstream::new(
+            Protocol::Passthrough,
+            "https://example.test".parse()?,
+        ))
+        .layer(transport);
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let evidence = Arc::clone(&captured);
+    let sink_recorder = recorder.clone();
+    let gateway = IngressLayer::new(Translator::default())
+        .with_store_capture(StoreCapture::from_sink(move |bundle| {
+            let [attempt] = bundle.attempts.as_slice() else {
+                panic!("expected one attempt")
+            };
+            let event = &attempt.event;
+            assert_eq!(
+                event.protocol.as_deref(),
+                Some(Protocol::Responses.as_str())
+            );
+            assert_eq!(event.provider.as_deref(), Some("openai"));
+            assert_eq!(event.model.as_deref(), Some("submitted"));
+            assert_eq!(event.response_model.as_deref(), Some("served"));
+            assert_eq!(attempt.sent_tier.as_deref(), Some("priority"));
+            assert_eq!(event.service_tier, None);
+            assert_eq!(event.usage.input_tokens, Some(1_000));
+            assert_eq!(event.usage.cache_writes, [CacheWrite::new(7_000, None)]);
+            assert!(bundle.request.raw.is_some());
+            evidence.lock().unwrap().push(attempt.cache_write_hint);
+            assert!(sink_recorder.try_record(bundle));
+        }))
+        .layer(client);
+    for body in [
+        br#"{"model":"submitted","input":"hello","service_tier":"priority","prompt_cache_options":{"ttl":"12h"}}"#.as_slice(),
+        br#"{"model":"submitted","service_tier":"priority","prompt_cache_options":{"ttl":"12h"},"input":[{"role":"user","content":[{"type":"input_text","text":"hello","prompt_cache_breakpoint":{"mode":"explicit","ttl":"30m"}}]}]}"#,
+    ] {
+        let request = native_request("/v1/responses", "openai")?.map(|_| Full::new(Bytes::from_static(body)));
+        let response = gateway.clone().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.into_body().collect().await?.to_bytes(), REPLY);
+    }
+    assert_eq!(recorder.shutdown().await.committed, 2);
+    assert_eq!(
+        *captured.lock().unwrap(),
+        [
+            CacheWriteHint::Uniform { seconds: 43200 },
+            CacheWriteHint::Mixed
+        ]
+    );
+    let bundles = db
+        .bundles("owner", RequestQuery::default(), ReadLimits::default())
+        .await?;
+    for hint in [
+        CacheWriteHint::Uniform { seconds: 43200 },
+        CacheWriteHint::Mixed,
+    ] {
+        assert!(bundles.iter().any(|bundle| {
+            let attempt = &bundle.attempts[0];
+            attempt.cache_write_hint == hint && attempt.sent_tier.as_deref() == Some("priority")
+        }));
+    }
+    assert_jsonl_round_trip(&bundles).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_cache_writes_are_captured_per_attempt() -> Result<(), mpx_protocol::BoxError> {
+    const FIRST: &[u8] = br#"data: {"type":"message_start","message":{"id":"first","model":"served","usage":{"input_tokens":3,"output_tokens":0,"cache_creation_input_tokens":6,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":6}}}}
+
+data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}
+
+"#;
+    const SECOND: &[u8] = br#"{"id":"second","model":"served","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2,"cache_creation_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":0}}}"#;
+    let db = Sqlite::memory()?;
+    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let transport = service_fn(move |_: Request<Body>| {
+        let first = dispatches.fetch_add(1, Relaxed) == 0;
+        async move {
+            let (kind, data) = if first {
+                ("text/event-stream", FIRST)
+            } else {
+                ("application/json", SECOND)
+            };
+            Response::builder()
+                .header(header::CONTENT_TYPE, kind)
+                .header("retry-after-ms", "0")
+                .body(Full::new(Bytes::from_static(data)))
+        }
+    });
+    let client = ClientLayer::new()
+        .default_upstream(Upstream::new(
+            Protocol::Messages,
+            "https://example.test".parse()?,
+        ))
+        .layer(transport);
+    let gateway = IngressLayer::new(Translator::default())
+        .with_store_capture(StoreCapture::new(recorder.clone()))
+        .layer(client);
+    let response = gateway.oneshot(request(REQUEST)).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await?;
+    assert_eq!(recorder.shutdown().await.committed, 1);
+    let bundles = db
+        .bundles("owner", RequestQuery::default(), ReadLimits::default())
+        .await?;
+    let [bundle] = bundles.as_slice() else {
+        panic!("expected one request")
+    };
+    let [first, second] = bundle.attempts.as_slice() else {
+        panic!("expected two attempts")
+    };
+    assert_eq!(
+        first.event.usage.cache_writes,
+        [
+            CacheWrite::new(0, Some(300)),
+            CacheWrite::new(6, Some(3600))
+        ]
+    );
+    assert_eq!(
+        second.event.usage.cache_writes,
+        [
+            CacheWrite::new(4, Some(300)),
+            CacheWrite::new(0, Some(3600))
+        ]
+    );
+    assert_eq!(first.event.outcome, Outcome::Error);
+    assert_eq!(second.event.outcome, Outcome::Complete);
+    Ok(())
+}
+
+#[tokio::test]
+async fn captures_outbound_cache_lifetimes_without_raw_bodies() -> Result<(), mpx_protocol::BoxError>
+{
+    const REPLY: &[u8] = br#"{"id":"msg_1","type":"message","role":"assistant","model":"served","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":20,"cache_creation_input_tokens":24806}}"#;
+    let db = Sqlite::memory()?;
+    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let transport = service_fn(|_: Request<Body>| async {
+        Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(REPLY)))
+    });
+    let client = ClientLayer::new()
+        .default_upstream(Upstream::new(
+            Protocol::Messages,
+            "https://example.test".parse()?,
+        ))
+        .layer(transport);
+    let gateway = IngressLayer::new(Translator::default())
+        .with_store_capture(StoreCapture::new(recorder.clone()).with_limits(1, 1))
+        .layer(client);
+    let hour = serde_json::json!({"type": "ephemeral", "ttl": "1h"});
+    let five_minutes = serde_json::json!({"type": "ephemeral", "ttl": "5m"});
+    let default = serde_json::json!({"type": "ephemeral"});
+    let cases = [
+        (
+            "one-hour",
+            &hour,
+            &hour,
+            CacheWriteHint::Uniform { seconds: 3600 },
+        ),
+        (
+            "five-minute",
+            &default,
+            &five_minutes,
+            CacheWriteHint::Uniform { seconds: 300 },
+        ),
+        ("mixed", &hour, &default, CacheWriteHint::Mixed),
+    ];
+    for (model, system_control, message_control, _) in cases {
+        let body = serde_json::json!({
+            "model": model,
+            "max_tokens": 32,
+            "system": [{"type": "text", "text": "Policy", "cache_control": system_control}],
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "text", "text": "Hi", "cache_control": message_control}],
+            }],
+        });
+        let mut request = request(b"").map(|_| Full::new(Bytes::from(body.to_string())));
+        *request.uri_mut() = "/v1/messages".parse()?;
+        let response = gateway.clone().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body().collect().await?;
+    }
+    assert_eq!(recorder.shutdown().await.committed, 3);
+    let bundles = db
+        .bundles("owner", RequestQuery::default(), ReadLimits::default())
+        .await?;
+    for (model, _, _, hint) in cases {
+        let bundle = bundles
+            .iter()
+            .find(|bundle| bundle.request.event.model.as_deref() == Some(model))
+            .unwrap();
+        assert_eq!(
+            bundle.attempts[0].event.usage.cache_writes,
+            [CacheWrite::new(24_806, None)],
+            "{model}",
+        );
+        assert_eq!(bundle.attempts[0].cache_write_hint, hint, "{model}");
+        assert!(bundle.attempts[0].raw.is_none(), "{model}");
+    }
+    Ok(())
+}
+
 async fn assert_jsonl_round_trip(bundles: &[Bundle]) -> mpx_store::Result<()> {
     let mut jsonl = Vec::new();
     for bundle in bundles {
@@ -144,13 +359,17 @@ fn scope() -> ConversationKey {
 }
 
 fn request(raw: &'static [u8]) -> Request<Full<Bytes>> {
+    request_with_body(Bytes::from_static(raw))
+}
+
+fn request_with_body(raw: Bytes) -> Request<Full<Bytes>> {
     let mut request = Request::post("/v1/chat/completions")
         .header(header::AUTHORIZATION, "outside-allowlist")
         .header(
             "traceparent",
             "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
         )
-        .body(Full::new(Bytes::from_static(raw)))
+        .body(Full::new(raw))
         .unwrap();
     request.extensions_mut().insert(CaptureScope {
         owner: "owner".into(),
@@ -360,6 +579,7 @@ fn assert_retry_metadata(request: &RequestLog, attempts: &[AttemptLog]) {
     assert_eq!(trace.flags, 1);
     assert_eq!(trace.span_id, None);
     assert_eq!(attempts[0].event.outcome, Outcome::Error);
+    assert_eq!(attempts[0].event.http.status, Some(429));
     assert_eq!(attempts[1].event.outcome, Outcome::Complete);
     assert!(
         attempts
@@ -660,6 +880,101 @@ async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_pr
 }
 
 #[tokio::test]
+async fn concurrent_exchanges_share_the_capture_budget() -> Result<(), mpx_protocol::BoxError> {
+    let db = Sqlite::memory()?;
+    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let transport = service_fn(|_: Request<Body>| async {
+        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(REPLY))))
+    });
+    let client = ClientLayer::new()
+        .default_upstream(Upstream::new(
+            Protocol::ChatCompletions,
+            "https://example.test".parse()?,
+        ))
+        .layer(transport);
+    let gateway = IngressLayer::new(Translator::default())
+        .with_store_capture(StoreCapture::new(recorder.clone()).with_limits(8192, 8192))
+        .layer(client);
+
+    // Keep all four exchanges open while both requests have reached the upstream.
+    let responses = tokio::try_join!(
+        gateway.clone().oneshot(request(REQUEST)),
+        gateway.oneshot(request(REQUEST)),
+    )?;
+    for response in <[_; 2]>::from(responses) {
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body().collect().await?;
+    }
+    assert_eq!(recorder.shutdown().await.committed, 2);
+    let bundles = db
+        .bundles("owner", RequestQuery::default(), ReadLimits::default())
+        .await?;
+    assert_eq!(bundles.len(), 2);
+    for bundle in bundles {
+        assert!(bundle.call.is_some());
+        for raw in [bundle.request.raw.as_ref(), bundle.attempts[0].raw.as_ref()] {
+            let exchange = raw.unwrap();
+            assert_eq!(exchange.request.as_ref().unwrap().bytes, REQUEST);
+            assert_eq!(exchange.response.as_ref().unwrap().bytes, REPLY);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn capture_retains_requests_at_the_gateway_body_limit() -> Result<(), mpx_protocol::BoxError>
+{
+    const BODY_LIMIT: usize = 16 * 1024 * 1024;
+    let prefix = br#"{"model":"example","messages":[{"role":"user","content":""#;
+    let suffix = br#""}]}"#;
+    let mut body = Vec::with_capacity(BODY_LIMIT);
+    body.extend_from_slice(prefix);
+    body.resize(BODY_LIMIT - suffix.len(), b'x');
+    body.extend_from_slice(suffix);
+    let body = Bytes::from(body);
+
+    let db = Sqlite::memory()?;
+    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let transport = service_fn(|_: Request<Body>| async {
+        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(REPLY))))
+    });
+    let client = ClientLayer::new()
+        .default_upstream(Upstream::new(
+            Protocol::ChatCompletions,
+            "https://example.test".parse()?,
+        ))
+        .layer(transport);
+    let gateway = IngressLayer::new(Translator::default())
+        .with_store_capture(StoreCapture::new(recorder.clone()))
+        .layer(client);
+
+    let response = gateway.oneshot(request_with_body(body.clone())).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await?;
+    assert_eq!(recorder.shutdown().await.committed, 1);
+    let mut bundles = db
+        .bundles("owner", RequestQuery::default(), ReadLimits::default())
+        .await?;
+    let bundle = bundles.pop().unwrap();
+    assert!(bundle.call.is_some());
+    for raw in [bundle.request.raw.as_ref(), bundle.attempts[0].raw.as_ref()] {
+        let captured = raw.unwrap().request.as_ref().unwrap();
+        assert!(captured.complete);
+        assert!(captured.bytes == body.as_ref());
+    }
+    let counted = db
+        .fold_session_attempt_requests("owner", "conversation", 0, |count, capture| {
+            let (_, request) = capture.read()?;
+            assert_eq!(request.bytes.len(), BODY_LIMIT);
+            *count += 1;
+            Ok(())
+        })
+        .await?;
+    assert_eq!(counted, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn raw_size_limit_keeps_attempt_metadata_and_normalized_call()
 -> Result<(), mpx_protocol::BoxError> {
     let db = Sqlite::memory()?;
@@ -695,6 +1010,45 @@ async fn raw_size_limit_keeps_attempt_metadata_and_normalized_call()
     assert_eq!(attempt.event.outcome, Outcome::Complete);
     assert!(attempt.raw.is_none());
     assert_eq!(attempt.raw_omission.as_deref(), Some("size_limit"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn stream_transcript_limit_keeps_response_and_metadata() -> Result<(), mpx_protocol::BoxError>
+{
+    let db = Sqlite::memory()?;
+    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let service = service_fn(|_: Request<ModelRequest>| async {
+        let reply = ModelResponse::builder()
+            .id("large")
+            .model("example")
+            .content(vec![ContentBlock::text("x".repeat(4096))])
+            .build();
+        let stream = EventStream::from_events(reply.into_stream_events());
+        Ok::<_, Infallible>(Response::new(ModelResponseBody::Stream(stream)))
+    });
+    let gateway = IngressLayer::new(Translator::default())
+        .with_store_capture(StoreCapture::new(recorder.clone()).with_limits(2048, 8192))
+        .layer(service);
+
+    let reply = gateway.oneshot(request(STREAM_REQUEST)).await?;
+    let bytes = reply.into_body().collect().await?.to_bytes();
+    assert!(
+        bytes
+            .windows(4096)
+            .any(|chunk| chunk.iter().all(|&byte| byte == b'x'))
+    );
+    assert_eq!(recorder.shutdown().await.committed, 1);
+    let bundles = db
+        .bundles("owner", RequestQuery::default(), ReadLimits::default())
+        .await?;
+    let bundle = &bundles[0];
+    assert_eq!(bundle.request.event.outcome, Outcome::Complete);
+    assert_eq!(
+        bundle.request.transcript_omission.as_deref(),
+        Some("size_limit")
+    );
+    assert!(bundle.call.is_none());
     Ok(())
 }
 
@@ -763,12 +1117,13 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}
         b"\n\n",
     ]
     .concat();
-    for (provider, reply, content_type, expected, cancel, error) in [
+    for (provider, reply, content_type, expected, partial, cancel, error) in [
         (
             "anthropic",
             MESSAGES,
             "application/json",
             (3, 0),
+            false,
             false,
             None,
         ),
@@ -778,13 +1133,6 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}
             "text/event-stream",
             (4, 5),
             false,
-            None,
-        ),
-        (
-            "anthropic",
-            PARTIAL,
-            "text/event-stream",
-            (3, 0),
             false,
             None,
         ),
@@ -794,6 +1142,16 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}
             "text/event-stream",
             (3, 0),
             true,
+            false,
+            None,
+        ),
+        (
+            "anthropic",
+            PARTIAL,
+            "text/event-stream",
+            (3, 0),
+            true,
+            true,
             None,
         ),
         (
@@ -801,6 +1159,7 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}
             FAILED,
             "text/event-stream",
             (3, 0),
+            true,
             false,
             Some(ApiErrorKind::Overloaded),
         ),
@@ -809,6 +1168,7 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}
             oversized.as_slice(),
             "text/event-stream",
             (3, 0),
+            true,
             false,
             None,
         ),
@@ -888,6 +1248,7 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}
         assert_eq!(attempt.event.response_model.as_deref(), Some("served"));
         assert_eq!(attempt.event.usage.input_tokens, Some(expected.0));
         assert_eq!(attempt.event.usage.output_tokens, Some(expected.1));
+        assert_eq!(attempt.usage_incomplete, partial);
     }
     Ok(())
 }

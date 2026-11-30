@@ -86,7 +86,8 @@
     .request-data th:nth-child(2) { width: 12%; }
     .request-data th:nth-child(3) { width: 19%; }
     .request-data th:nth-child(4) { width: 14%; }
-    .request-data th:nth-child(5) { width: 33%; }
+    .request-data th:nth-child(5) { width: 18%; }
+    .request-data th:last-child { width: 15%; }
     .request-table th { @apply bg-inset text-xs font-semibold whitespace-nowrap text-muted; }
     .request-table :is(td, th) { @apply px-2.5 py-1.5 sm:px-3; }
     .request-table td { @apply border-t border-edge align-middle; }
@@ -98,7 +99,6 @@
     .session-table .table-id { @apply max-w-[min(30rem,48vw)]; }
     .cell-stack > :not(.outcome) { @apply block; }
     .cell-secondary { @apply text-xs leading-4 text-muted; }
-    .cell-stack .secondary-link { @apply text-xs; }
     .cell-model { @apply font-medium wrap-anywhere; }
     .data-value { @apply font-mono text-[0.8125rem] tabular-nums; }
     .recorded-time { @apply block whitespace-nowrap; }

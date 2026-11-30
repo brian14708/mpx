@@ -108,7 +108,7 @@ pub(super) async fn request_snapshot(cx: &Cx) -> Result<Html<String>> {
     let store = &context::<Viewer>(cx).store;
     let rows = store.recent_request_summaries(OWNER, query).await?;
     Ok(Html(
-        request_rows(cx, rows, true, false, filters.clear_url("/requests"), None)
+        request_rows(cx, rows, true, filters.clear_url("/requests"), None)
             .single()
             .await?
             .render(cx),
@@ -380,14 +380,15 @@ fn request_results(
                 <table class="request-table request-data">
                     <thead>
                         <tr>
-                            <th scope="col">(if is_session { "Request" } else { "Request / Session" })</th>
+                            <th scope="col">"Request"</th>
                             <th scope="col">"Started"</th>
                             <th scope="col">"Model"</th>
                             <th scope="col" class="text-right">"Duration"</th>
                             <th scope="col">"Tokens"</th>
+                            <th scope="col" class="text-right">"Estimated cost"</th>
                         </tr>
                     </thead>
-                    (request_rows(cx, rows, false, is_session, clear, reuse).boxed())
+                    (request_rows(cx, rows, false, clear, reuse).boxed())
                 </table>
             </div>
             if count > 1 {
@@ -401,7 +402,6 @@ fn request_rows(
     cx: &Cx,
     rows: Vec<RequestSummary>,
     by_completion: bool,
-    is_session: bool,
     clear: Option<String>,
     mut reuse: Option<reuse::AttemptRows>,
 ) -> impl View {
@@ -418,7 +418,7 @@ fn request_rows(
     view! {
         <tbody id="request-rows">
             if rows.is_empty() {
-                <tr><td colspan="5">
+                <tr><td colspan="6">
                     <p class="table-empty">
                         "No matching requests."
                         if let Some(clear) = clear { <a class="trace-link" href=(clear)>"Clear filters"</a> }
@@ -435,18 +435,15 @@ fn request_rows(
                 } else {
                     exact_duration.clone()
                 };
+                let cost = row.cost.as_ref();
                 let status = row.status.map_or_else(
                     || row.outcome.as_str().to_owned(),
                     |http| format!("{} · HTTP {http}", row.outcome.as_str()),
                 );
                 <tr id=(request_anchor(&row.request_id))>
-                    <td class="cell-stack">
+                    <td>
                         <a class="trace-link table-id" title=(&row.request_id)
                             href=(url("/request", [("id", row.request_id.as_str())]))>(&row.request_id)</a>
-                        if !is_session && let Some(session) = &row.session_id {
-                            <a class="secondary-link table-id" title=(session)
-                                href=(url("/session", [("id", session.as_str())]))>(session)</a>
-                        }
                     </td>
                     <td>(recorded_time(cx, if by_completion { row.observed_at } else { row.started_at }, true).boxed())</td>
                     <td class="cell-stack">
@@ -479,6 +476,16 @@ fn request_rows(
                             for (estimate, label_attempt) in estimates.into_iter().map(move |estimate| (estimate, label_attempt)) {
                                 (usage::attempt_hit_rate(cx, &row.request_id, estimate, label_attempt).boxed())
                             }
+                        }
+                    </td>
+                    <td class="cell-stack text-right">
+                        if let Some(amount) = cost.and_then(|cost| cost.units) {
+                            <span class="data-value wrap-anywhere">(super::usd(amount))</span>
+                            if cost.is_some_and(super::has_incomplete_attempts) {
+                                <span class="cell-secondary text-warning">"Partial"</span>
+                            }
+                        } else {
+                            <span class="cell-secondary">(super::cost_label(cost))</span>
                         }
                     </td>
                 </tr>
@@ -680,6 +687,7 @@ mod tests {
                 .input_tokens(input_tokens)
                 .maybe_cached_input_tokens(cache_reads)
                 .build(),
+            cost: None,
             trace: None,
             attributes: BTreeMap::new(),
             source: None,
@@ -707,7 +715,11 @@ mod tests {
             },
             attempts: vec![AttemptLog {
                 ordinal: 0,
+                estimate: None,
                 event,
+                sent_tier: None,
+                cache_write_hint: Default::default(),
+                usage_incomplete: false,
                 raw: Some(raw),
                 raw_omission: None,
             }],

@@ -19,8 +19,8 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt as _;
 use mpx_protocol::{
     ApiError, ApiErrorKind, BlockDelta, Body, ContentBlock, Endpoint, ModelRequest, ModelResponse,
-    ModelResponseBody, NativeUsageObserver, Operation, Protocol, ResponseAccumulator, StopReason,
-    StreamEvent, Translator, Usage,
+    ModelResponseBody, NativeUsageObserver, Operation, Protocol, RequestUsageHints,
+    ResponseAccumulator, StopReason, StreamEvent, Translator, Usage,
 };
 use mpx_store::{
     AttemptLog, Bundle, CallOutcome, CallRecord, ConversationKey, Event, HttpHeader, HttpMetadata,
@@ -49,9 +49,9 @@ type Project = dyn Fn(&mut CallRecord) -> bool + Send + Sync;
 /// Attaches HTTP exchanges and normalized conversation calls to a store recorder.
 #[derive(Clone)]
 pub struct StoreCapture {
-    recorder: Recorder,
-    limits: TranscriptLimits,
-    raw_limits: TranscriptLimits,
+    sink: Arc<dyn Fn(Bundle) + Send + Sync>,
+    limits: CaptureLimits,
+    raw_limits: CaptureLimits,
     sequence: Arc<AtomicU64>,
     project: Option<Arc<Project>>,
     source: Option<LogSource>,
@@ -68,14 +68,23 @@ impl fmt::Debug for StoreCapture {
 }
 
 impl StoreCapture {
-    /// Create capture with an 8 MiB per-record limit and 64 MiB of in-flight reservations
+    /// Create capture with a 32 MiB per-record limit and 64 MiB of in-flight reservations
     /// each for raw exchanges and normalized conversation calls.
     #[must_use]
     pub fn new(recorder: Recorder) -> Self {
+        Self::from_sink(move |bundle| {
+            let _ = recorder.try_record(bundle);
+        })
+    }
+
+    /// Deliver each finalized capture bundle to a host-supplied sink.
+    /// The sink runs synchronously and should return promptly.
+    #[must_use]
+    pub fn from_sink(sink: impl Fn(Bundle) + Send + Sync + 'static) -> Self {
         Self {
-            recorder,
-            limits: TranscriptLimits::default(),
-            raw_limits: TranscriptLimits::default(),
+            sink: Arc::new(sink),
+            limits: CaptureLimits::default(),
+            raw_limits: CaptureLimits::default(),
             sequence: Arc::new(AtomicU64::new(unix_ns())),
             project: None,
             source: None,
@@ -103,23 +112,6 @@ impl StoreCapture {
     ) -> Self {
         self.project = Some(Arc::new(project));
         self
-    }
-
-    fn complete_accounting(request: &mut RequestLog, attempts: &[AttemptLog]) {
-        if request.event.protocol.as_deref() == Some(Protocol::Passthrough.as_str())
-            && let Some(attempt) = attempts.last()
-            && attempt.event.operation.as_deref() == Some(Operation::Generate.as_str())
-        {
-            let event = &mut request.event;
-            event.operation.clone_from(&attempt.event.operation);
-            event.model.clone_from(&attempt.event.model);
-            event
-                .response_model
-                .clone_from(&attempt.event.response_model);
-            event.service_tier.clone_from(&attempt.event.service_tier);
-            event.usage.clone_from(&attempt.event.usage);
-            event.streaming = attempt.event.streaming;
-        }
     }
 
     /// Attach trusted resource and instrumentation scope metadata to captured events.
@@ -181,15 +173,16 @@ impl StoreCapture {
         };
         Some(RequestGuard {
             started: Instant::now(),
-            state: RequestState(Arc::new(Mutex::new(Pending {
-                log,
-                attempts: Vec::new(),
-                raw_limits: self.raw_limits.clone(),
-                attempt_reservations: Vec::new(),
-                recording: None,
-                call: None,
-                awaiting_stream: false,
-            }))),
+            state: RequestState {
+                pending: Arc::new(Mutex::new(Pending {
+                    log,
+                    attempts: Vec::new(),
+                    raw_limits: self.raw_limits.clone(),
+                    attempt_reservations: Vec::new(),
+                    recording: None,
+                    awaiting_stream: false,
+                })),
+            },
             raw: RawCapture::new(&self.raw_limits),
             capture: self.clone(),
             sequence: self.sequence.fetch_add(1, Relaxed),
@@ -202,10 +195,9 @@ impl StoreCapture {
 struct Pending {
     log: RequestLog,
     attempts: Vec<AttemptLog>,
-    raw_limits: TranscriptLimits,
+    raw_limits: CaptureLimits,
     attempt_reservations: Vec<Reservation>,
     recording: Option<Transcript>,
-    call: Option<CallOutcome>,
     awaiting_stream: bool,
 }
 
@@ -225,74 +217,113 @@ impl Pending {
 }
 
 #[derive(Debug, Clone)]
-struct TranscriptLimits {
+struct CaptureLimits {
     per_transcript: usize,
     in_flight: usize,
     reserved: Arc<AtomicUsize>,
 }
 
-impl Default for TranscriptLimits {
+impl Default for CaptureLimits {
     fn default() -> Self {
         Self {
-            per_transcript: 8 * 1024 * 1024,
+            per_transcript: 32 * 1024 * 1024,
             in_flight: 64 * 1024 * 1024,
             reserved: Arc::default(),
         }
     }
 }
 
-impl TranscriptLimits {
+impl CaptureLimits {
     fn reserve(&self, request: &ModelRequest) -> Result<Transcript, &'static str> {
-        let request_size = measure(request, self.per_transcript).ok_or("size_limit")?;
-        let allocation = self.allocate()?;
+        let mut allocation = self.reservation();
+        allocation.grow_for(request)?;
         Ok(Transcript {
             request: request.clone(),
-            remaining: self.per_transcript - request_size,
+            request_bytes: allocation.bytes,
+            outcome: None,
             allocation,
         })
     }
 
-    fn allocate(&self) -> Result<Reservation, &'static str> {
-        let capacity = self.per_transcript;
-        self.reserved
-            .try_update(Relaxed, Relaxed, |bytes| {
-                bytes
-                    .checked_add(capacity)
-                    .filter(|sum| *sum <= self.in_flight)
-            })
-            .map_err(|_| "in_flight_limit")?;
-        Ok(Reservation {
-            reserved: Arc::clone(&self.reserved),
-            capacity,
-        })
+    fn reservation(&self) -> Reservation {
+        Reservation {
+            limits: self.clone(),
+            bytes: 0,
+        }
     }
 }
 
 #[derive(Debug)]
 struct Transcript {
     request: ModelRequest,
-    remaining: usize,
+    request_bytes: usize,
+    outcome: Option<CallOutcome>,
     allocation: Reservation,
 }
 
 #[derive(Debug)]
 struct Reservation {
-    reserved: Arc<AtomicUsize>,
-    capacity: usize,
+    limits: CaptureLimits,
+    bytes: usize,
+}
+
+impl Reservation {
+    const fn remaining(&self) -> usize {
+        self.limits.per_transcript - self.bytes
+    }
+
+    fn grow_for(&mut self, value: &impl serde::Serialize) -> Result<(), &'static str> {
+        self.grow(measure(value, self.remaining()).ok_or("size_limit")?)
+    }
+
+    fn fit(&mut self, value: &impl serde::Serialize) -> Result<(), &'static str> {
+        let bytes = measure(value, self.limits.per_transcript).ok_or("size_limit")?;
+        if bytes > self.bytes {
+            self.grow(bytes - self.bytes)?;
+        } else {
+            self.release(self.bytes - bytes);
+        }
+        Ok(())
+    }
+
+    fn grow(&mut self, additional: usize) -> Result<(), &'static str> {
+        if additional > self.remaining() {
+            return Err("size_limit");
+        }
+        self.limits
+            .reserved
+            .try_update(Relaxed, Relaxed, |bytes| {
+                bytes
+                    .checked_add(additional)
+                    .filter(|sum| *sum <= self.limits.in_flight)
+            })
+            .map_err(|_| "in_flight_limit")?;
+        self.bytes += additional;
+        Ok(())
+    }
+
+    fn release(&mut self, bytes: usize) {
+        if bytes != 0 {
+            self.bytes -= bytes;
+            self.limits.reserved.fetch_sub(bytes, Relaxed);
+        }
+    }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.reserved.fetch_sub(self.capacity, Relaxed);
+        self.release(self.bytes);
     }
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RequestState(Arc<Mutex<Pending>>);
+pub(crate) struct RequestState {
+    pending: Arc<Mutex<Pending>>,
+}
 
 impl RequestState {
     fn edit<T>(&self, f: impl FnOnce(&mut Pending) -> T) -> T {
-        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        f(&mut self.pending.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub(crate) fn dispatch(
@@ -319,10 +350,16 @@ impl RequestState {
             None
         };
         let wire_protocol = native.unwrap_or(protocol);
-        let wire_model = native
-            .and_then(|protocol| protocol.request_usage_hints(wire.body()).model)
-            .as_deref()
-            .and_then(label);
+        let RequestUsageHints {
+            model,
+            service_tier,
+            cache_write,
+        } = if wire.method() == Method::POST {
+            wire_protocol.request_usage_hints(wire.body())
+        } else {
+            RequestUsageHints::default()
+        };
+        let wire_model = model.filter(|value| valid_label(value));
         let http = request_head(wire.method(), wire.uri(), wire.headers());
         let (index, raw) = self.edit(|pending| {
             let index = pending.attempts.len();
@@ -344,7 +381,11 @@ impl RequestState {
             request.provider.clone_from(&event.provider);
             pending.attempts.push(AttemptLog {
                 ordinal,
+                estimate: None,
                 event,
+                sent_tier: service_tier.filter(|value| valid_label(value)),
+                cache_write_hint: cache_write,
+                usage_incomplete: false,
                 raw: None,
                 raw_omission: None,
             });
@@ -420,7 +461,10 @@ impl RequestGuard {
             record_failure(&mut pending.log.event, error.kind);
             if let Some(CallOutcome::Interrupted {
                 error: reported, ..
-            }) = &mut pending.call
+            }) = pending
+                .recording
+                .as_mut()
+                .and_then(|recording| recording.outcome.as_mut())
             {
                 *reported = Some(error.clone());
             } else {
@@ -455,22 +499,19 @@ impl RequestGuard {
                 ModelResponseBody::Error(error)
             }
             ModelResponseBody::Stream(events) => {
-                let remaining = self.state.edit(|pending| {
+                let recording = self.state.edit(|pending| {
                     pending.awaiting_stream = true;
                     pending.log.event.streaming = true;
-                    pending.recording.as_ref().map(|record| record.remaining)
+                    pending.recording.take()
                 });
                 let mut observer = StreamCapture {
                     state: self.state.clone(),
-                    stream: StreamObserver::new(self.started, remaining),
+                    started: self.started,
+                    transcript: recording.map(|recording| (recording, ResponseAccumulator::new())),
+                    omission: None,
+                    metadata: StreamMetadata::default(),
                 };
-                ModelResponseBody::Stream(events.observe(move |event| {
-                    if !observer.stream.observe(event) {
-                        observer
-                            .state
-                            .edit(|pending| pending.omit_transcript("size_limit"));
-                    }
-                }))
+                ModelResponseBody::Stream(events.observe(move |event| observer.observe(event)))
             }
             other => other,
         })
@@ -498,14 +539,17 @@ impl RequestGuard {
     fn body_failed(&self, error: &ApiError) {
         self.state.edit(|pending| {
             record_failure(&mut pending.log.event, error.kind);
-            let Some(CallOutcome::Complete { mut response, .. }) = pending
-                .call
+            let Some(recording) = &mut pending.recording else {
+                return;
+            };
+            let Some(CallOutcome::Complete { mut response, .. }) = recording
+                .outcome
                 .take_if(|outcome| matches!(outcome, CallOutcome::Complete { .. }))
             else {
                 return;
             };
             response.stop_reason = StopReason::Incomplete;
-            pending.call = Some(CallOutcome::Interrupted {
+            recording.outcome = Some(CallOutcome::Interrupted {
                 partial: Some(response),
                 error: Some(error.clone()),
             });
@@ -526,33 +570,43 @@ impl RequestGuard {
                 };
             }
             finish_time(event, self.started);
-            if pending.call.is_none() && pending.recording.is_some() {
-                pending.call = Some(CallOutcome::Interrupted {
-                    partial: None,
-                    error: None,
-                });
-            }
             (
                 pending.log.clone(),
                 std::mem::take(&mut pending.attempts),
-                pending.recording.take().zip(pending.call.take()),
+                pending.recording.take(),
                 std::mem::take(&mut pending.attempt_reservations),
             )
         });
-        StoreCapture::complete_accounting(&mut request, &attempts);
+        if request.event.protocol.as_deref() == Some(Protocol::Passthrough.as_str())
+            && let Some(attempt) = attempts.last()
+            && attempt.event.operation.as_deref() == Some(Operation::Generate.as_str())
+        {
+            let event = &mut request.event;
+            event.operation.clone_from(&attempt.event.operation);
+            event.model.clone_from(&attempt.event.model);
+            event
+                .response_model
+                .clone_from(&attempt.event.response_model);
+            event.service_tier.clone_from(&attempt.event.service_tier);
+            event.usage.clone_from(&attempt.event.usage);
+            event.streaming = attempt.event.streaming;
+        }
         let mut bundle = Bundle {
             request,
             attempts,
             call: None,
         };
-        if let Some((transcript, outcome)) = recording {
-            reservations.push(transcript.allocation);
+        if let Some(transcript) = recording {
+            let mut allocation = transcript.allocation;
             let mut call = CallRecord::builder()
                 .id(bundle.request.request_id.clone())
                 .sequence(self.sequence)
                 .request(transcript.request)
                 .maybe_user_agent(bundle.request.event.http.user_agent.clone())
-                .outcome(outcome)
+                .outcome(transcript.outcome.unwrap_or(CallOutcome::Interrupted {
+                    partial: None,
+                    error: None,
+                }))
                 .build();
             if self.capture.project.as_ref().is_some_and(|project| {
                 !project(&mut call)
@@ -560,10 +614,11 @@ impl RequestGuard {
                     || call.sequence != self.sequence
             }) {
                 bundle.request.transcript_omission = Some("projection".into());
-            } else if measure(&call, self.capture.limits.per_transcript).is_none() {
-                bundle.request.transcript_omission = Some("size_limit".into());
+            } else if let Err(reason) = allocation.fit(&call) {
+                bundle.request.transcript_omission = Some(reason.into());
             } else {
                 bundle.call = Some(call);
+                reservations.push(allocation);
             }
         }
         finish_raw(
@@ -572,7 +627,7 @@ impl RequestGuard {
             &mut bundle.request.raw_omission,
             &mut reservations,
         );
-        let _ = self.capture.recorder.try_record(bundle);
+        (self.capture.sink)(bundle);
         drop(reservations);
     }
 }
@@ -588,13 +643,18 @@ fn capture_outcome(
     value: &impl serde::Serialize,
     capture: impl FnOnce() -> CallOutcome,
 ) {
-    let Some(recording) = &pending.recording else {
+    let Some(recording) = &mut pending.recording else {
         return;
     };
-    if measure(value, recording.remaining).is_some() {
-        pending.call = Some(capture());
-    } else {
-        pending.omit_transcript("size_limit");
+    // An encoding error can replace an already captured model response.
+    if recording.outcome.take().is_some() {
+        recording
+            .allocation
+            .release(recording.allocation.bytes - recording.request_bytes);
+    }
+    match recording.allocation.grow_for(value) {
+        Ok(()) => recording.outcome = Some(capture()),
+        Err(reason) => pending.omit_transcript(reason),
     }
 }
 
@@ -659,83 +719,45 @@ fn finish_raw(
 }
 
 /// Captures metadata and the normalized conversation response from a client stream.
-struct StreamObserver {
+struct StreamCapture {
+    state: RequestState,
     started: Instant,
-    transcript: Option<StreamTranscript>,
+    transcript: Option<(Transcript, ResponseAccumulator)>,
+    omission: Option<&'static str>,
     metadata: StreamMetadata,
 }
 
-impl StreamObserver {
-    fn new(started: Instant, remaining: Option<usize>) -> Self {
-        Self {
-            started,
-            transcript: remaining.map(StreamTranscript::new),
-            metadata: StreamMetadata::default(),
-        }
-    }
-
-    /// Returns false when this event dropped the transcript for exceeding its budget.
-    fn observe(&mut self, event: &mpx_protocol::Result<StreamEvent>) -> bool {
+impl StreamCapture {
+    fn observe(&mut self, event: &mpx_protocol::Result<StreamEvent>) {
         self.metadata.observe(event, self.started);
-        if let Ok(event) = event
-            && self
-                .transcript
-                .as_mut()
-                .is_some_and(|transcript| !transcript.push(event))
-        {
-            self.transcript = None;
-            return false;
+        let (Ok(event), Some((recording, transcript))) = (event, &mut self.transcript) else {
+            return;
+        };
+        match recording.allocation.grow_for(event) {
+            Ok(()) => transcript.push_ref(event),
+            Err(reason) => {
+                self.transcript = None;
+                self.omission = Some(reason);
+            }
         }
-        true
     }
-
-    /// Applies stream metadata to `event` and classifies any captured transcript.
-    fn finish(&mut self, event: &mut Event) -> Option<CallOutcome> {
-        self.metadata.apply(event);
-        let transcript = self.transcript.take()?;
-        Some(CallOutcome::from_accumulator(
-            transcript.accumulator,
-            self.metadata.error,
-        ))
-    }
-}
-
-struct StreamCapture {
-    state: RequestState,
-    stream: StreamObserver,
 }
 
 impl Drop for StreamCapture {
     fn drop(&mut self) {
         self.state.edit(|pending| {
-            if let Some(outcome) = self.stream.finish(&mut pending.log.event) {
-                pending.call = Some(outcome);
+            self.metadata.apply(&mut pending.log.event);
+            if let Some((mut recording, transcript)) = self.transcript.take() {
+                recording.outcome = Some(CallOutcome::from_accumulator(
+                    transcript,
+                    self.metadata.error,
+                ));
+                pending.recording = Some(recording);
+            } else if let Some(reason) = self.omission {
+                pending.omit_transcript(reason);
             }
-            pending.awaiting_stream = !self.stream.metadata.complete;
+            pending.awaiting_stream = !self.metadata.complete;
         });
-    }
-}
-
-struct StreamTranscript {
-    accumulator: ResponseAccumulator,
-    remaining: usize,
-}
-
-impl StreamTranscript {
-    fn new(remaining: usize) -> Self {
-        Self {
-            accumulator: ResponseAccumulator::new(),
-            remaining,
-        }
-    }
-
-    fn push(&mut self, event: &StreamEvent) -> bool {
-        let Some(size) = measure(event, self.remaining) else {
-            return false;
-        };
-        self.remaining -= size;
-        self.accumulator.push_ref(event);
-        true
     }
 }
 
@@ -966,6 +988,8 @@ impl Drop for UpstreamBody {
             let index = self.attempt.attempt.index;
             self.attempt.attempt.state.edit(|pending| {
                 if let Some(attempt) = pending.attempts.get_mut(index) {
+                    attempt.usage_incomplete =
+                        !native.metadata.complete || native.metadata.error.is_some();
                     native.metadata.apply_accounting(&mut attempt.event);
                     if let Some(kind) = native.metadata.error
                         && attempt.event.error.is_none()
@@ -1066,6 +1090,7 @@ fn new_event(trace: Option<TraceContext>, source: Option<LogSource>, http: HttpM
         error: None,
         streaming: false,
         usage: Usage::default(),
+        cost: None,
         trace,
         attributes: std::collections::BTreeMap::new(),
         source,
@@ -1208,12 +1233,15 @@ fn unix_ns() -> u64 {
 }
 
 fn label(value: &str) -> Option<String> {
-    (value.len() <= 512
+    valid_label(value).then(|| value.to_owned())
+}
+
+fn valid_label(value: &str) -> bool {
+    value.len() <= 512
         && !value.is_empty()
         && value
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"./_:-".contains(&byte)))
-    .then(|| value.to_owned())
+            .all(|byte| byte.is_ascii_alphanumeric() || b"./_:-".contains(&byte))
 }
 
 fn parse_traceparent(value: &str) -> Option<TraceContext> {

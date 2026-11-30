@@ -199,6 +199,7 @@ pub(crate) async fn run(run: Run) -> Result<ExitCode, BoxError> {
     let executable = find_executable(run.agent.executable())?;
     let protocol = run.agent.protocol();
     let target = Target::resolve(protocol, run.model, run.upstream, run.key_env)?;
+    let pricing = crate::pricing::Pricing::load().await?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let url = format!("http://{}", listener.local_addr()?);
     let token = Uuid::new_v4().to_string();
@@ -214,7 +215,7 @@ pub(crate) async fn run(run: Run) -> Result<ExitCode, BoxError> {
     let mut terminate = signal(SignalKind::terminate())?;
     let (path, database) = trace::create(run.trace_db)?;
     let recorder = Recorder::new(std::sync::Arc::new(database), RecorderConfig::default())?;
-    let gateway = gateway::build(target, protocol, &token, recorder.clone())?;
+    let gateway = gateway::build(target, protocol, &token, recorder.clone(), pricing)?;
     let (stop, stopped) = oneshot::channel();
     let mut server = tokio::spawn(gateway::serve(listener, gateway, stopped));
     tracing::info!(path = %path.display(), "recording trace");

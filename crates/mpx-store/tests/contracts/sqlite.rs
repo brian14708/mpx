@@ -45,6 +45,7 @@ fn bundle(scope: &ConversationKey, id: &str, sequence: u64, messages: Vec<Messag
         error: None,
         streaming: false,
         usage: mpx_protocol::Usage::default(),
+        cost: None,
         trace: None,
         attributes: std::collections::BTreeMap::new(),
         source: None,
@@ -78,7 +79,11 @@ fn bundle(scope: &ConversationKey, id: &str, sequence: u64, messages: Vec<Messag
         },
         attempts: vec![AttemptLog {
             ordinal: 0,
+            estimate: None,
             event,
+            sent_tier: None,
+            cache_write_hint: Default::default(),
+            usage_incomplete: false,
             raw: None,
             raw_omission: None,
         }],
@@ -245,11 +250,23 @@ async fn summaries_preserve_typed_usage_and_request_pagination() -> mpx_store::R
 }
 
 #[tokio::test]
-async fn request_metadata_preserves_rejected_attempts() -> mpx_store::Result<()> {
+async fn summaries_preserve_recorded_costs() -> mpx_store::Result<()> {
     let db = Sqlite::memory()?;
+    let unavailable = mpx_store::CostSummary {
+        unavailable: 1,
+        ..mpx_store::CostSummary::default()
+    };
     let mut rejected = bundle(&key("owner"), "rejected", 1, vec![]);
+    rejected.request.event.cost = Some(unavailable.clone());
     rejected.attempts[0].event.http.status = Some(400);
+    rejected.attempts[0].event.cost = Some(unavailable.clone());
     db.ingest(vec![rejected.clone()]).await?;
+
+    let query = RequestQuery::default();
+    let summaries = db.request_summaries("owner", query.clone()).await?;
+    assert_eq!(summaries[0].cost.as_ref(), Some(&unavailable));
+    let usage = db.usage_summary("owner", query).await?;
+    assert_eq!(usage.cost, unavailable);
 
     assert_eq!(
         db.gateway_request("owner", "rejected").await?,
@@ -348,7 +365,7 @@ async fn usage_summary_counts_requests_once_and_preserves_missing_usage() -> mpx
 
 #[tokio::test]
 async fn jsonl_round_trip_checks_export_and_import_limits() -> mpx_store::Result<()> {
-    const MAX_LINE_BYTES: usize = 16 * 1024 * 1024 + b"{\"version\":1,\"bundle\":}\r\n".len();
+    const MAX_LINE_BYTES: usize = 64 * 1024 * 1024 + b"{\"version\":1,\"bundle\":}\r\n".len();
     let db = Sqlite::memory()?;
     let mut record = bundle(&key("owner"), "id", 1, vec![]);
     record.call = None;
@@ -403,7 +420,7 @@ async fn jsonl_round_trip_checks_export_and_import_limits() -> mpx_store::Result
     let mut jsonl = Vec::new();
     write_bundle(&mut jsonl, &exported[0])?;
     assert_eq!(jsonl.pop(), Some(b'\n'));
-    // Exercise the line limit without serializing a 16 MiB bundle.
+    // Exercise the line limit without serializing a maximum-size bundle.
     jsonl.resize(MAX_LINE_BYTES - 2, b' ');
     jsonl.extend_from_slice(b"\r\n");
 
@@ -1060,6 +1077,22 @@ async fn upstream_request_frames_can_reuse_the_gateway_request() -> mpx_store::R
     Ok(())
 }
 
+#[cfg(feature = "parquet")]
+fn archive_price_estimate() -> mpx_store::AttemptCost {
+    mpx_store::AttemptCost {
+        units: 42,
+        partial: false,
+        model: "upstream".into(),
+        source: "fixture".into(),
+        rates: [("cache_write_43200s".into(), 3_000)].into(),
+        applied: vec![mpx_store::AppliedRate {
+            bucket: "cache_write_43200s".into(),
+            tokens: 14,
+            inferred_lifetime: true,
+        }],
+    }
+}
+
 #[tokio::test]
 #[cfg(feature = "parquet")]
 async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_store::Result<()> {
@@ -1077,6 +1110,13 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
         vec![Message::text(Role::User, "hello")],
     );
     selected.attempts[0].event.model = Some("upstream".to_owned());
+    selected.attempts[0].event.cost = Some(mpx_store::CostSummary {
+        units: Some(42),
+        complete: 1,
+        ..mpx_store::CostSummary::default()
+    });
+    let estimate = archive_price_estimate();
+    selected.attempts[0].estimate = Some(estimate.clone());
     selected.request.raw = Some(RawExchange {
         request: Some(RawBody {
             bytes: vec![0, 255],
@@ -1086,6 +1126,9 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
     });
     db.ingest(vec![selected, bundle(&key("other"), "other", 2, vec![])])
         .await?;
+    let (_, attempts) = db.request("owner", "selected").await?.unwrap();
+    assert_eq!(attempts[0].estimate.as_ref(), Some(&estimate));
+
     let archive = tempfile::tempdir()?;
     db.export_sessions_parquet(archive.path(), &scope.owner, &[&scope.conversation])
         .await?;
@@ -1130,6 +1173,13 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
     assert!(!request.get_bool(column(&request, "request_complete"))?);
     let attempt = one_row("attempts.parquet")?;
     assert_eq!(attempt.get_ulong(column(&attempt, "attempt_index"))?, 0);
+    assert_eq!(attempt.get_ulong(column(&attempt, "cost_units"))?, 42);
+    assert_eq!(
+        serde_json::from_str::<mpx_store::AttemptCost>(
+            attempt.get_string(column(&attempt, "price_estimate"))?,
+        )?,
+        estimate,
+    );
     assert_eq!(
         attempt.get_string(column(&attempt, "request_id"))?,
         "selected"

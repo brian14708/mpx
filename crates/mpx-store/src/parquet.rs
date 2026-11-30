@@ -41,9 +41,12 @@ const REQUEST_FIELDS: [Field; 5] = [
     optional("transcript_omission", Text),
 ];
 
-const ATTEMPT_FIELDS: [Field; 1] = [required("attempt_index", Unsigned)];
+const ATTEMPT_FIELDS: [Field; 2] = [
+    required("attempt_index", Unsigned),
+    optional("price_estimate", Json),
+];
 
-const EVENT_FIELDS: [Field; 19] = [
+const EVENT_FIELDS: [Field; 23] = [
     required("started_at_ns", Unsigned),
     required("observed_at_ns", Unsigned),
     required("duration_ns", Unsigned),
@@ -61,6 +64,10 @@ const EVENT_FIELDS: [Field; 19] = [
     optional("cache_read_tokens", Unsigned),
     optional("cache_write_tokens", Unsigned),
     optional("reasoning_tokens", Unsigned),
+    optional("cost_units", Unsigned),
+    optional("cost_complete_attempts", Unsigned),
+    optional("cost_partial_attempts", Unsigned),
+    optional("cost_unavailable_attempts", Unsigned),
     optional("capture_omission", Text),
     required("event", Json),
 ];
@@ -191,7 +198,10 @@ impl ArchiveWriter {
             self.attempts.write_row(
                 key()
                     .into_iter()
-                    .chain([Cell::Unsigned(u64::from(attempt.ordinal))])
+                    .chain([
+                        Cell::Unsigned(u64::from(attempt.ordinal)),
+                        Cell::optional_json(attempt.estimate.as_ref())?,
+                    ])
                     .chain(event_cells(
                         &attempt.event,
                         attempt.raw_omission.as_deref(),
@@ -298,6 +308,7 @@ fn event_cells(
     capture_omission: Option<&str>,
 ) -> Result<[Cell; EVENT_FIELDS.len()]> {
     let usage = &event.usage;
+    let cost = event.cost.as_ref();
     Ok([
         Cell::Unsigned(event.started_at),
         Cell::Unsigned(event.observed_at),
@@ -316,6 +327,13 @@ fn event_cells(
         Cell::number(usage.cached_input_tokens),
         Cell::number(usage.reported_cache_writes()),
         Cell::number(usage.reasoning_tokens),
+        Cell::number(
+            cost.and_then(|cost| cost.units)
+                .and_then(|units| u64::try_from(units).ok()),
+        ),
+        Cell::number(cost.map(|cost| cost.complete)),
+        Cell::number(cost.map(|cost| cost.partial)),
+        Cell::number(cost.map(|cost| cost.unavailable)),
         Cell::optional_text(capture_omission),
         Cell::json(event)?,
     ])

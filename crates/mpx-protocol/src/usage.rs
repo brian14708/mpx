@@ -16,7 +16,8 @@ pub struct RequestUsageHints {
 }
 
 /// Lifetime evidence from a request's cache-write options.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CacheWriteHint {
     /// Every eligible cache write uses the same lifetime.
     Uniform {
@@ -31,6 +32,12 @@ pub enum CacheWriteHint {
 }
 
 impl CacheWriteHint {
+    /// Returns whether the request supplied no usable lifetime evidence.
+    #[must_use]
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
     pub(crate) fn from_lifetimes(lifetimes: impl IntoIterator<Item = Option<u64>>) -> Self {
         let mut lifetimes = lifetimes.into_iter();
         let Some(Some(seconds)) = lifetimes.next() else {

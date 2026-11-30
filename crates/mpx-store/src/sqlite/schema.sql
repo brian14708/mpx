@@ -15,7 +15,7 @@ CREATE TABLE requests (
     trace BLOB, service_tier TEXT, has_call INTEGER NOT NULL CHECK (has_call IN (0, 1)),
     input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
     cache_write_tokens INTEGER, reasoning_tokens INTEGER, cache_writes BLOB NOT NULL,
-    ttft_ns INTEGER, tpot_ns INTEGER,
+    cost_summary TEXT, ttft_ns INTEGER, tpot_ns INTEGER,
     bundle_digest BLOB NOT NULL, payload BLOB NOT NULL, bytes INTEGER NOT NULL CHECK (bytes >= 0),
     CHECK (has_call = 0 OR scope IS NOT NULL)
 ) STRICT;

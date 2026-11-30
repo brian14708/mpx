@@ -74,7 +74,7 @@ waits for the backend to commit.
 
 `parquet::ArchiveWriter` writes five Zstd-compressed tables. Requests and
 attempts join by `(owner, request_id)` and carry typed usage, latency,
-and optional HTTP bodies. Sessions, calls, and
+estimator-defined cost units, and optional HTTP bodies. Sessions, calls, and
 messages join by `(owner, session_id)`. A call's `input_tip_id` and each
 message's `parent_message_id` link its submitted history.
 

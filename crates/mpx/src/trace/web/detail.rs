@@ -13,7 +13,7 @@ use super::{
     Viewer, document, duration, identifier, number, outcome_badge, query, recorded_time,
     token_percentage, url,
 };
-use crate::OWNER;
+use crate::{OWNER, hex_bytes};
 
 #[derive(Debug, Deserialize)]
 struct RequestId {
@@ -86,6 +86,9 @@ pub(super) async fn request_page(cx: &Cx) -> Result<impl View> {
                         </header>
                         (http_details(cx, &attempt.event).boxed())
                         (event_fields(cx, &attempt.event, true).boxed())
+                        if let Some(estimate) = attempt.estimate {
+                            (attempt_rates(cx, estimate).boxed())
+                        }
                         if let Some(reason) = attempt.raw_omission {
                             <p class="notice">"Upstream bodies omitted (" (reason) ")."</p>
                         }
@@ -172,6 +175,53 @@ fn http_details(cx: &Cx, event: &Event) -> impl View + use<> {
     }
 }
 
+fn attempt_rates(cx: &Cx, estimate: mpx_store::AttemptCost) -> impl View + use<> {
+    let cx = cx.clone();
+    let rows = if estimate.applied.is_empty() {
+        estimate
+            .rates
+            .into_iter()
+            .map(|(bucket, rate)| (bucket, rate, None, false))
+            .collect::<Vec<_>>()
+    } else {
+        estimate
+            .applied
+            .into_iter()
+            .filter_map(|applied| {
+                let &rate = estimate.rates.get(&applied.bucket)?;
+                Some((
+                    applied.bucket,
+                    rate,
+                    Some(applied.tokens),
+                    applied.inferred_lifetime,
+                ))
+            })
+            .collect()
+    };
+    view! {
+        <dl class="event-fields">
+            <div class="min-w-0">
+                <dt class="field-label">"Priced model"</dt>
+                <dd class="data-value wrap-anywhere">(estimate.model)</dd>
+            </div>
+            <div class="min-w-0">
+                <dt class="field-label">"Rate source"</dt>
+                <dd class="data-value wrap-anywhere">(estimate.source)</dd>
+            </div>
+            for (bucket, rate, tokens, inferred) in rows {
+                <div class="min-w-0">
+                    <dt class="field-label">(bucket.replace('_', " ")) " per 1M tokens"</dt>
+                    <dd class="data-value wrap-anywhere">
+                        (super::usd(u128::from(rate) * 1_000))
+                        if let Some(tokens) = tokens { " · " (tokens) " tokens" }
+                        if inferred { " · TTL inferred from request" }
+                    </dd>
+                </div>
+            }
+        </dl>
+    }
+}
+
 fn token_fields(usage: &mpx_protocol::Usage) -> [(&'static str, String); 7] {
     let prompt = usage.reported_prompt_tokens();
     [
@@ -211,6 +261,7 @@ fn event_fields(cx: &Cx, event: &Event, show_primary: bool) -> impl View + use<>
             }
             .to_owned(),
         ),
+        ("Estimated cost", super::cost_label(event.cost.as_ref())),
     ];
     let timings = [
         (
@@ -230,11 +281,16 @@ fn event_fields(cx: &Cx, event: &Event, show_primary: bool) -> impl View + use<>
         .chain(token_fields(&event.usage))
         .chain(timings);
     let cache_writes = event.usage.cache_writes.clone();
-    let trace_id = event.trace.map(|trace| hex_id(&trace.trace_id));
+    let cost_coverage = event
+        .cost
+        .as_ref()
+        .filter(|cost| super::has_incomplete_attempts(cost))
+        .map(|cost| (cost.complete, cost.partial, cost.unavailable));
+    let trace_id = event.trace.map(|trace| hex_bytes(&trace.trace_id));
     let span_id = event
         .trace
         .and_then(|trace| trace.span_id)
-        .map(|id| hex_id(&id));
+        .map(|id| hex_bytes(&id));
     let correlation = [("Trace ID", trace_id), ("Span ID", span_id)];
     let error = event.error.clone();
     let cx = cx.clone();
@@ -263,6 +319,12 @@ fn event_fields(cx: &Cx, event: &Event, show_primary: bool) -> impl View + use<>
                     </div>
                 }
             }
+            if let Some((priced, partial, unavailable)) = cost_coverage {
+                <div>
+                    <dt class="field-label">"Cost coverage"</dt>
+                    <dd class="data-value">(priced) " priced · " (partial) " partial · " (unavailable) " unavailable"</dd>
+                </div>
+            }
             for (label, id) in correlation {
                 if let Some(id) = id {
                     <div>
@@ -273,16 +335,6 @@ fn event_fields(cx: &Cx, event: &Event, show_primary: bool) -> impl View + use<>
             }
         </dl>
     }
-}
-
-fn hex_id(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(hex, "{byte:02x}").expect("writing to a string cannot fail");
-    }
-    hex
 }
 
 async fn request_metadata(cx: &Cx, id: &str) -> Result<(RequestLog, Vec<AttemptLog>)> {

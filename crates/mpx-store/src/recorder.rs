@@ -28,7 +28,7 @@ impl Default for RecorderConfig {
     fn default() -> Self {
         Self {
             queue_bundles: 4096,
-            queue_bytes: 64 * 1024 * 1024,
+            queue_bytes: 2 * MAX_INGEST_BYTES,
             batch_bundles: MAX_INGEST_BUNDLES,
             batch_bytes: MAX_INGEST_BYTES,
             batch_age: Duration::from_millis(100),
@@ -285,6 +285,7 @@ mod tests {
                         error: None,
                         streaming: false,
                         usage: mpx_protocol::Usage::default(),
+                        cost: None,
                         trace: None,
                         attributes: BTreeMap::new(),
                         source: None,

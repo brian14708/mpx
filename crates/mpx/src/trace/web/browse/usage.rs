@@ -20,6 +20,25 @@ pub(super) fn session_metrics(
         .into_iter()
         .flatten()
         .reduce(u128::saturating_add);
+    let cost = &usage.cost;
+    let estimated = cost
+        .units
+        .map_or_else(|| super::super::cost_label(Some(cost)), super::super::usd);
+    let coverage = [
+        (cost.complete, "fully priced"),
+        (cost.partial, "partially priced"),
+        (cost.unavailable, "unpriced"),
+    ]
+    .into_iter()
+    .filter(|&(count, _)| count > 0)
+    .map(|(count, label)| format!("{count} {label}"))
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let coverage_class = if super::super::has_incomplete_attempts(cost) {
+        "section-meta text-warning"
+    } else {
+        "section-meta"
+    };
     let output = usage.output_tokens;
     let has_comparison = reuse.prompt > 0;
     let compared_prompt = Some(reuse.prompt);
@@ -29,7 +48,14 @@ pub(super) fn session_metrics(
     view! {
         <section class="space-y-3" aria-labelledby="session-metrics-title">
             <h2 id="session-metrics-title" class="section-title">"Session metrics"</h2>
-            <dl class="grid gap-3 sm:grid-cols-2">
+            <dl class="grid gap-3 sm:grid-cols-3">
+                <div class="panel metric">
+                    <dt class="field-label">"Estimated cost"</dt>
+                    <dd class="metric-value">(estimated)</dd>
+                    if !coverage.is_empty() {
+                        <dd class=(coverage_class)>"Attempts · " (coverage)</dd>
+                    }
+                </div>
                 <div class="panel metric">
                     <dt class="field-label">"Total tokens"</dt>
                     <dd class="metric-value">(token_count(cx, total).boxed())</dd>
