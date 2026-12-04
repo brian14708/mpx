@@ -1,5 +1,6 @@
 mod adapter;
 mod policy;
+mod signature;
 mod stream;
 mod wire;
 

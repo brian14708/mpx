@@ -208,7 +208,7 @@ impl Extra {
 /// A reasoning signature or encrypted reasoning payload.
 ///
 /// The value is opaque. Its origin protocol controls whether it can be emitted
-/// directly or must be sealed into a tool-call identifier.
+/// directly or needs to be carried in another protocol's opaque fields.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Builder, Serialize, Deserialize)]
 pub struct ReasoningSeal {
@@ -217,6 +217,9 @@ pub struct ReasoningSeal {
     /// Signature, `thoughtSignature`, or encrypted reasoning text.
     #[builder(into)]
     pub value: String,
+    /// ID of the Responses reasoning item, when available for replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
 }
 
 impl ReasoningSeal {
@@ -225,6 +228,7 @@ impl ReasoningSeal {
         Self {
             protocol,
             value: value.into(),
+            item_id: None,
         }
     }
 }

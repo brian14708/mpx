@@ -218,13 +218,19 @@ impl ProtocolAdapter for ResponsesAdapter {
             .iter()
             .flat_map(|message| &message.content)
             .chain(&request.instructions)
-            .any(|block| {
-                let ContentBlock::Text { extra, .. } = block else {
-                    return false;
-                };
-                Extra::field_for(extra.as_ref(), Protocol::Responses, "annotations")
-                    .and_then(Value::as_array)
-                    .is_some_and(|annotations| annotations.iter().any(is_offsetless_citation))
+            .any(|block| match block {
+                ContentBlock::Reasoning {
+                    seal: Some(seal), ..
+                } => {
+                    // The client can replay a wrapper, but an upstream cannot read it.
+                    seal.protocol != Protocol::Responses
+                }
+                ContentBlock::Text { extra, .. } => {
+                    Extra::field_for(extra.as_ref(), Protocol::Responses, "annotations")
+                        .and_then(Value::as_array)
+                        .is_some_and(|annotations| annotations.iter().any(is_offsetless_citation))
+                }
+                _ => false,
             }) {
             ReplayPolicy::Reencode
         } else {
@@ -681,7 +687,11 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                     None,
                 );
             }
-            let seal = encrypted.map(|value| ReasoningSeal::new(Protocol::Responses, value));
+            let seal = encrypted.map(|value| {
+                let mut seal = ReasoningSeal::new(Protocol::Responses, value);
+                seal.item_id = map.get("id").and_then(Value::as_str).map(str::to_owned);
+                seal
+            });
             DecodedItem(
                 Role::Assistant,
                 vec![ContentBlock::Reasoning {
@@ -1272,9 +1282,24 @@ fn encode_reasoning_item(
             )?;
             return Ok(None);
         }
-        let mut value = json!({"type":"reasoning","summary":summary_parts(summary)});
+        let summary = if own_seal.is_some()
+            && summary.is_empty()
+            && !text.is_empty()
+            && extra
+                .as_ref()
+                .is_none_or(|extra| extra.protocol != Protocol::Responses)
+        {
+            // A Messages client replays the displayed reasoning as thinking text.
+            summary_parts(std::slice::from_ref(text))
+        } else {
+            summary_parts(summary)
+        };
+        let mut value = json!({"type":"reasoning","summary":summary});
         if let Some(seal) = own_seal {
             value["encrypted_content"] = Value::String(seal.value.clone());
+            if !has_id && let Some(id) = &seal.item_id {
+                value["id"] = Value::String(id.clone());
+            }
         }
         let mut extra = extra.clone();
         if let Some(extra) = &mut extra {

@@ -6,10 +6,166 @@ use futures_util::{FutureExt, StreamExt, stream};
 use http::{Response, header};
 use http_body::Frame;
 use http_body_util::{BodyDataStream, StreamBody};
-use mpx_protocol::{ClientContext, Endpoint, Protocol, Translator};
+use mpx_protocol::{
+    ClientContext, DiagnosticKind, Endpoint, Protocol, RequestExt as _, Translator,
+};
 use serde_json::{Value, json};
 
 use super::{body, collect_body, request, sse_data, sse_frames, sse_json, transcode_sse};
+
+#[tokio::test]
+async fn messages_tool_id_marks_thinking_replay_without_carrying_the_seal() {
+    let translator = Translator::default();
+    let reasoning = json!({"type":"reasoning","id":"rs_original","summary":[],
+        "encrypted_content":"x".repeat(20_000)});
+    let function = json!({"type":"function_call","id":"fc_original","call_id":"call_original",
+        "name":"lookup","arguments":"{}"});
+    let completed = json!({"id":"resp_1","model":"m","status":"completed",
+        "output":[reasoning, function]});
+    let events = sse_frames(&[
+        json!({"type":"response.created","response":{"id":"resp_1","model":"m","output":[]}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+        json!({"type":"response.output_item.done","output_index":1,"item":function}),
+        json!({"type":"response.completed","response":completed}),
+    ]);
+    for stream in [false, true] {
+        let upstream = if stream {
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(body(events.clone()))
+                .unwrap()
+        } else {
+            Response::new(body(completed.to_string()))
+        };
+        let normalized = translator
+            .decode_response(upstream, Protocol::Responses)
+            .await
+            .unwrap();
+        let client = ClientContext::new(Endpoint::from(Protocol::Messages).with_stream(stream));
+        let reply = translator
+            .encode_response(normalized, &client)
+            .await
+            .unwrap();
+        let wire = collect_body(reply.into_body()).await;
+        let content = if stream {
+            let frames = sse_json(&wire).await;
+            let mut blocks: Vec<_> = frames
+                .iter()
+                .filter_map(|event| event.get("content_block").cloned())
+                .collect();
+            let delta = frames
+                .iter()
+                .find(|event| event["delta"]["type"] == "signature_delta")
+                .unwrap();
+            blocks[0]["signature"] = delta["delta"]["signature"].clone();
+            blocks
+        } else {
+            serde_json::from_slice::<Value>(&wire).unwrap()["content"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let call = &content[1];
+        assert_eq!(call["type"], "tool_use");
+        let id = call["id"].as_str().unwrap();
+        assert_eq!(id, "mpxrt_call_original");
+
+        let missing = translator
+            .decode_request(messages_tool_request(&json!([call]), id))
+            .unwrap();
+        assert!(
+            missing
+                .context()
+                .unwrap()
+                .diagnostics()
+                .entries()
+                .iter()
+                .any(|entry| {
+                    entry.kind == DiagnosticKind::Dropped
+                        && entry.message.contains("without its sealed thinking block")
+                })
+        );
+        let encoded = translator
+            .encode_request(&missing, Protocol::Responses)
+            .unwrap();
+        let encoded: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        let items = encoded["input"].as_array().unwrap();
+        assert!(items.iter().all(|item| item["type"] != "reasoning"));
+        assert_eq!(items[items.len() - 2]["call_id"], "call_original");
+        assert_eq!(items[items.len() - 1]["call_id"], "call_original");
+
+        let next_request =
+            replay_messages_tool(&translator, &json!(content), id, Protocol::Responses);
+        let seals: Vec<_> = next_request["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .collect();
+        assert_eq!(seals, vec![&reasoning]);
+    }
+}
+
+#[tokio::test]
+async fn messages_tool_id_replays_gemini_call_signature() {
+    let translator = Translator::default();
+    let signed_call = json!({"functionCall":{"id":"call_original","name":"lookup","args":{}},
+        "thoughtSignature":"c2ln"});
+    let upstream = Response::new(body(
+        json!({"candidates":[{
+            "content":{"role":"model","parts":[signed_call]},"finishReason":"STOP"
+        }]})
+        .to_string(),
+    ));
+    let response = translator
+        .decode_response(upstream, Protocol::GenerateContent)
+        .await
+        .unwrap();
+    let reply = translator
+        .encode_response(response, &ClientContext::new(Protocol::Messages))
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&collect_body(reply.into_body()).await).unwrap();
+    let call = &reply["content"][0];
+    assert_ne!(call["id"], "call_original");
+    let next_gemini_request = replay_messages_tool(
+        &translator,
+        &json!([call]),
+        call["id"].as_str().unwrap(),
+        Protocol::GenerateContent,
+    );
+    assert_eq!(next_gemini_request["contents"][1]["parts"][0], signed_call);
+    assert_eq!(
+        next_gemini_request["contents"][2]["parts"][0]["functionResponse"]["id"],
+        "call_original"
+    );
+}
+
+fn replay_messages_tool(
+    translator: &Translator,
+    content: &Value,
+    id: &str,
+    protocol: Protocol,
+) -> Value {
+    let next = translator
+        .decode_request(messages_tool_request(content, id))
+        .unwrap();
+    let replay = translator.encode_request(&next, protocol).unwrap();
+    serde_json::from_slice(replay.wire.body()).unwrap()
+}
+
+fn messages_tool_request(content: &Value, id: &str) -> http::Request<Bytes> {
+    request(
+        "/v1/messages",
+        &json!({
+            "model":"m","max_tokens":100,
+            "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+            "messages":[{"role":"user","content":"hello"},
+                {"role":"assistant","content":content},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"found"}]}]
+        }),
+    )
+}
 
 fn interleaved_tools() -> String {
     let mut stream = String::new();

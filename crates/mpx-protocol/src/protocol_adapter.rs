@@ -185,9 +185,9 @@ pub struct AdapterOptions {
     /// translated routes and for Messages, `generateContent`, and Chat
     /// Completions targets.
     pub repair_history: bool,
-    /// Whether a cross-protocol reasoning seal may be carried in a call ID.
+    /// Whether call IDs may carry a reasoning seal or mark a thinking block for replay.
     pub seal_reasoning_in_tool_ids: bool,
-    /// Maximum encoded size of a sealed tool-call identifier.
+    /// Maximum encoded size of a sealed or marked tool-call identifier.
     pub max_sealed_id_bytes: usize,
     /// Whether unsupported rich content may become descriptive text.
     pub content_fallbacks: bool,

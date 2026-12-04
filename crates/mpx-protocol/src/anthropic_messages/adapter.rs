@@ -13,7 +13,7 @@ use crate::{
     SamplingParams, SearchResult, StopReason, StreamDecoder, StreamEncoder, Tool, ToolArguments,
     ToolCallId, ToolChoice, Usage,
     anthropic_messages::{
-        policy,
+        policy, signature,
         stream::{MessagesStreamDecoder, MessagesStreamEncoder},
         wire::{self, MessagesRequest, MessagesResponse, WireMessage, WireUsage},
     },
@@ -28,6 +28,8 @@ use crate::{
 /// The effort stays in that message, so the encoder does not repeat it at the
 /// top level.
 const TURN_EFFORT: &str = "__mpx_turn_effort";
+const LEGACY_REASONING_CALL_ID_PREFIX: &str = "mpxr_";
+const THINKING_REPLAY_MARK: &str = "mpxrt_";
 
 /// Whether a block is encoded for an upstream request or a client response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +114,12 @@ impl ProtocolAdapter for MessagesAdapter {
     ) -> Result<(ModelRequest, crate::adapter::ReplayPolicy)> {
         use crate::adapter::ReplayPolicy;
         let request = self.decode_request(endpoint, parts, body, cx)?;
-        let replay = if request.sampling.max_output_tokens.is_some() {
+        let wrapped_seal = contains_foreign_seal(&request.instructions)
+            || request
+                .messages
+                .iter()
+                .any(|message| contains_foreign_seal(&message.content));
+        let replay = if request.sampling.max_output_tokens.is_some() && !wrapped_seal {
             ReplayPolicy::Unchanged
         } else {
             ReplayPolicy::Reencode
@@ -265,9 +272,7 @@ impl ProtocolAdapter for MessagesAdapter {
             .as_mut()
             .and_then(|usage| crate::json::take_str(&mut usage.extra, "service_tier"));
         let mut content = Vec::new();
-        for block in wire.content {
-            content.push(decode_block(block, cx)?);
-        }
+        decode_blocks(wire.content, &mut content, cx)?;
         let mut stop_reason = wire.stop_reason.as_ref().map_or_default(StopReason::from);
         stop_reason =
             normalize_tool_stop_reason(stop_reason, crate::response::has_tool_calls(&content));
@@ -305,8 +310,17 @@ impl ProtocolAdapter for MessagesAdapter {
         cx: &AdapterContext,
     ) -> Result<http::Response<Bytes>> {
         let mut content = Vec::new();
+        let mut expects_thinking = false;
         for block in &response.content {
-            content.extend(encode_blocks(block, Target::Response, cx)?);
+            let mut blocks = encode_blocks(block, Target::Response, cx)?;
+            expects_thinking |= has_responses_reasoning(block);
+            if block.tool_executor() == Some(crate::ToolExecutor::Client)
+                && let Some(wire) = blocks.first_mut()
+                && std::mem::take(&mut expects_thinking)
+            {
+                mark_thinking_replay(wire, cx)?;
+            }
+            content.extend(blocks);
         }
         let mut object = response_extra(response.extra.as_ref(), cx)?;
         object.insert(
@@ -643,16 +657,89 @@ fn turn_effort(messages: &[Message]) -> Option<String> {
 pub(crate) fn decode_content(value: Value, cx: &AdapterContext) -> Result<Vec<ContentBlock>> {
     match value {
         Value::String(text) => Ok(vec![ContentBlock::text(text)]),
-        Value::Array(blocks) => blocks
-            .into_iter()
-            .map(|block| decode_block(block, cx))
-            .collect(),
+        Value::Array(blocks) => {
+            let mut content = Vec::with_capacity(blocks.len());
+            decode_blocks(blocks, &mut content, cx)?;
+            Ok(content)
+        }
         Value::Null => Ok(Vec::new()),
         other => Err(Error::Protocol {
             protocol: Protocol::Messages,
             message: format!("message content must be text or an array, got {other}"),
         }),
     }
+}
+
+fn decode_blocks(
+    blocks: Vec<Value>,
+    content: &mut Vec<ContentBlock>,
+    cx: &AdapterContext,
+) -> Result<()> {
+    for block in blocks {
+        if block["type"] == "tool_use"
+            && let Some(id) = block["id"].as_str()
+        {
+            if id.starts_with(THINKING_REPLAY_MARK)
+                && !content
+                    .iter()
+                    .rev()
+                    .take_while(|block| block.tool_executor() != Some(crate::ToolExecutor::Client))
+                    .any(has_responses_reasoning)
+            {
+                cx.diagnose(
+                    DiagnosticKind::Dropped,
+                    Protocol::Messages,
+                    "content.tool_use.id",
+                    "the client replayed a marked tool call without its sealed thinking block",
+                )?;
+            } else if id.starts_with(LEGACY_REASONING_CALL_ID_PREFIX) {
+                recover_legacy_reasoning(id, content, cx)?;
+            }
+        }
+        content.push(decode_block(block, cx)?);
+    }
+    Ok(())
+}
+
+fn recover_legacy_reasoning(
+    id: &str,
+    content: &mut Vec<ContentBlock>,
+    cx: &AdapterContext,
+) -> Result<()> {
+    let seals = call_id_fields(id)
+        .and_then(|mut fields| fields.remove("reasoning"))
+        .and_then(|reasoning| serde_json::from_value::<Vec<ReasoningSeal>>(reasoning).ok());
+    if let Some(seals) = seals
+        && !seals.is_empty()
+        && seals.iter().all(carries_reasoning)
+    {
+        for seal in seals {
+            let already_present = content.iter().any(|block| match block {
+                ContentBlock::Reasoning {
+                    seal: Some(existing),
+                    ..
+                } => existing == &seal,
+                _ => false,
+            });
+            if !already_present {
+                content.push(ContentBlock::Reasoning {
+                    text: String::new(),
+                    summary: Vec::new(),
+                    extra: None,
+                    seal: Some(seal),
+                    redacted: false,
+                });
+            }
+        }
+    } else {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            Protocol::Messages,
+            "content.tool_use.id",
+            "could not recover reasoning from an invalid MPX tool-call ID payload",
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentBlock> {
@@ -720,7 +807,8 @@ pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentB
             summary: Vec::new(),
             seal: wire::take_string(&mut map, "signature")
                 .filter(|value| !value.is_empty())
-                .map(|value| ReasoningSeal::new(Protocol::Messages, value)),
+                .map(signature::decode_signature)
+                .transpose()?,
             redacted: false,
             extra: wire::extra_fields(map),
         }),
@@ -728,7 +816,8 @@ pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentB
             text: String::new(),
             summary: Vec::new(),
             seal: wire::take_string(&mut map, "data")
-                .map(|value| ReasoningSeal::new(Protocol::Messages, value)),
+                .map(signature::decode_signature)
+                .transpose()?,
             redacted: true,
             extra: wire::extra_fields(map),
         }),
@@ -738,7 +827,7 @@ pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentB
                     .filter(|id| !id.is_empty())
                     .unwrap_or_else(|| synthesized_tool_call_id(0)),
             );
-            let (id, seal) = decode_call_id(id);
+            let (id, seal) = decode_call_id(id, cx)?;
             let input = map.remove("input").unwrap_or_else(|| json!({}));
             Ok(ContentBlock::ToolCall {
                 executor: if kind == "server_tool_use" {
@@ -760,7 +849,7 @@ pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentB
                     .filter(|id| !id.is_empty())
                     .unwrap_or_else(|| synthesized_tool_call_id(0)),
             );
-            let (call_id, _) = decode_call_id(call_id);
+            let (call_id, _) = decode_call_id(call_id, cx)?;
             Ok(ContentBlock::ToolResult {
                 call_id,
                 name: wire::take_string(&mut map, "name"),
@@ -1227,9 +1316,18 @@ fn encode_reasoning_block(
     target: Target,
     cx: &AdapterContext,
 ) -> Result<Option<Value>> {
-    let signature = seal
-        .filter(|seal| seal.protocol == Protocol::Messages && !seal.value.is_empty())
-        .map(|seal| seal.value.clone());
+    let foreign_seal =
+        seal.filter(|seal| target == Target::Response && signature::is_foreign_seal(seal));
+    let signature = if let Some(seal) = foreign_seal {
+        Some(signature::wrap_foreign_seal(seal, extra))
+    } else {
+        seal.filter(|seal| seal.protocol == Protocol::Messages && !seal.value.is_empty())
+            .map(|seal| seal.value.clone())
+    };
+    // The Responses item ID is carried in the signature. Responses item
+    // metadata does not belong on the Messages thinking block itself.
+    let extra =
+        extra.filter(|extra| target != Target::Response || extra.protocol != Protocol::Responses);
     if redacted {
         if let Some(data) = signature {
             return Ok(Some(with_extra(
@@ -1287,6 +1385,16 @@ fn encode_reasoning_block(
         "signature": signature.unwrap_or_default(),
     });
     Ok(Some(with_extra(value, extra, cx, "content.thinking")?))
+}
+
+fn contains_foreign_seal(blocks: &[ContentBlock]) -> bool {
+    blocks.iter().any(|block| match block {
+        ContentBlock::Reasoning {
+            seal: Some(seal), ..
+        } => signature::is_foreign_seal(seal),
+        ContentBlock::ToolResult { content, .. } => contains_foreign_seal(content),
+        _ => false,
+    })
 }
 
 pub(super) fn encode_tool_use(
@@ -2028,30 +2136,39 @@ fn encode_call_id(
     cx: &AdapterContext,
 ) -> Result<String> {
     let valid = !id.as_str().is_empty()
+        && !id.as_str().starts_with(THINKING_REPLAY_MARK)
         && id
             .as_str()
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
-    let seal = seal.filter(|seal| seal.protocol != Protocol::Messages);
-    if valid && seal.is_none() {
-        return Ok(id.as_str().to_owned());
-    }
     let seal = match seal {
-        Some(seal) if cx.options.seal_reasoning_in_tool_ids => Some(seal),
-        Some(_) => {
+        Some(seal)
+            if cx.options.seal_reasoning_in_tool_ids && seal.protocol != Protocol::Messages =>
+        {
+            Some(seal)
+        }
+        Some(seal) => {
+            let message = if seal.protocol == Protocol::Messages {
+                "Messages cannot represent a native reasoning seal on a tool call"
+            } else {
+                "reasoning seal was omitted because tool-call ID sealing is disabled"
+            };
             cx.diagnose(
                 DiagnosticKind::Dropped,
                 Protocol::Messages,
                 "content.tool_use.id",
-                "reasoning seal could not be sealed into the tool-call ID",
+                message,
             )?;
             None
         }
         None => None,
     };
+    if valid && seal.is_none() {
+        return Ok(id.as_str().to_owned());
+    }
     let payload = json!({"v":1,"id":id.as_str(),"seal":seal});
     let encoded = format!("mp_{}", URL_SAFE_NO_PAD.encode(payload.to_string()));
-    if encoded.len() > cx.options.max_sealed_id_bytes {
+    if seal.is_some() && encoded.len() > cx.options.max_sealed_id_bytes {
         cx.diagnose(
             DiagnosticKind::Dropped,
             Protocol::Messages,
@@ -2070,24 +2187,76 @@ fn encode_call_id(
     Ok(encoded)
 }
 
-fn decode_call_id(id: ToolCallId) -> (ToolCallId, Option<ReasoningSeal>) {
-    let Some(encoded) = id.as_str().strip_prefix("mp_") else {
-        return (id, None);
-    };
-    let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded) else {
-        return (id, None);
-    };
-    let Ok(Value::Object(mut map)) = serde_json::from_slice::<Value>(&bytes) else {
-        return (id, None);
-    };
-    if crate::json::take_opt_u64(&mut map, "v") != Some(1) {
-        return (id, None);
+pub(super) fn carries_reasoning(seal: &ReasoningSeal) -> bool {
+    seal.protocol == Protocol::Responses && !seal.value.is_empty()
+}
+
+fn has_responses_reasoning(block: &ContentBlock) -> bool {
+    matches!(block, ContentBlock::Reasoning { seal: Some(seal), .. } if carries_reasoning(seal))
+}
+
+pub(super) fn mark_thinking_replay(block: &mut Value, cx: &AdapterContext) -> Result<()> {
+    let id = block["id"].as_str().unwrap_or_default();
+    if !cx.options.seal_reasoning_in_tool_ids {
+        return Ok(());
     }
-    let Some(original) = wire::take_string(&mut map, "id") else {
-        return (id, None);
+    if id.len().saturating_add(THINKING_REPLAY_MARK.len()) > cx.options.max_sealed_id_bytes {
+        cx.diagnose(
+            DiagnosticKind::Fallback,
+            Protocol::Messages,
+            "content.tool_use.id",
+            "cannot track whether the client replays thinking because the marked tool-call ID would exceed max_sealed_id_bytes",
+        )?;
+    } else {
+        block["id"] = Value::String(format!("{THINKING_REPLAY_MARK}{id}"));
+    }
+    Ok(())
+}
+
+fn call_id_fields(id: &str) -> Option<Map<String, Value>> {
+    let encoded = id
+        .strip_prefix(LEGACY_REASONING_CALL_ID_PREFIX)
+        .or_else(|| id.strip_prefix("mp_"))?;
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    let fields: Map<String, Value> = serde_json::from_slice(&bytes).ok()?;
+    (fields.get("v").and_then(Value::as_u64) == Some(1)
+        && fields.get("id").is_some_and(Value::is_string))
+    .then_some(fields)
+}
+
+fn decode_call_id(
+    id: ToolCallId,
+    cx: &AdapterContext,
+) -> Result<(ToolCallId, Option<ReasoningSeal>)> {
+    let id = if let Some(unmarked) = id
+        .as_str()
+        .strip_prefix(THINKING_REPLAY_MARK)
+        .filter(|id| !id.is_empty())
+    {
+        ToolCallId::new(unmarked)
+    } else {
+        id
     };
-    let seal = map
-        .remove("seal")
-        .and_then(|value| serde_json::from_value::<ReasoningSeal>(value).ok());
-    (ToolCallId::new(original), seal)
+    let Some(mut map) = call_id_fields(id.as_str()) else {
+        return Ok((id, None));
+    };
+    let Some(original) = wire::take_string(&mut map, "id") else {
+        return Ok((id, None));
+    };
+    let seal = map.remove("seal").filter(|value| !value.is_null());
+    let seal = seal
+        .map(serde_json::from_value::<ReasoningSeal>)
+        .transpose();
+    let seal = if let Ok(seal) = seal {
+        seal
+    } else {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            Protocol::Messages,
+            "content.tool_use.id",
+            "could not recover a reasoning seal from an invalid MPX tool-call ID payload",
+        )?;
+        None
+    };
+    Ok((ToolCallId::new(original), seal))
 }

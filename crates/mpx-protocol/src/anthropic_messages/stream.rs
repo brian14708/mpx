@@ -3,10 +3,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use serde_json::{Value, json};
 
 use crate::{
-    AdapterContext, ApiError, BlockDelta, ClientContext, ContentBlock, Protocol, ReasoningSeal,
-    Result, SseEvent, StopReason, StreamDecoder, StreamEncoder, StreamEvent, ToolExecutor, Usage,
+    AdapterContext, ApiError, BlockDelta, ClientContext, ContentBlock, Protocol, Result, SseEvent,
+    StopReason, StreamDecoder, StreamEncoder, StreamEvent, ToolExecutor, Usage,
     anthropic_messages::{
-        adapter, policy,
+        adapter, policy, signature,
         wire::{self, MessagesResponse, WireUsage},
     },
     response::normalize_tool_stop_reason,
@@ -19,6 +19,7 @@ pub(crate) struct MessagesStreamDecoder {
     saw_tool_call: bool,
     stopped: bool,
     complete_arguments: HashSet<u32>,
+    signatures: HashMap<u32, String>,
 }
 
 impl MessagesStreamDecoder {
@@ -28,6 +29,7 @@ impl MessagesStreamDecoder {
             saw_tool_call: false,
             stopped: false,
             complete_arguments: HashSet::new(),
+            signatures: HashMap::new(),
         }
     }
 
@@ -115,10 +117,13 @@ impl StreamDecoder for MessagesStreamDecoder {
                 let delta = match kind {
                     "text_delta" => BlockDelta::Text(take_text(&mut delta, "text")),
                     "thinking_delta" => BlockDelta::Reasoning(take_text(&mut delta, "thinking")),
-                    "signature_delta" => BlockDelta::Seal(ReasoningSeal::new(
-                        Protocol::Messages,
-                        take_text(&mut delta, "signature"),
-                    )),
+                    "signature_delta" => {
+                        self.signatures
+                            .entry(index)
+                            .or_default()
+                            .push_str(&take_text(&mut delta, "signature"));
+                        return Ok(Vec::new());
+                    }
                     "input_json_delta" if self.complete_arguments.contains(&index) => {
                         return Ok(Vec::new());
                     }
@@ -132,9 +137,20 @@ impl StreamDecoder for MessagesStreamDecoder {
                 };
                 Ok(vec![StreamEvent::BlockDelta { index, delta }])
             }
-            "content_block_stop" => Ok(vec![StreamEvent::BlockStop {
-                index: event_index(&value)?,
-            }]),
+            "content_block_stop" => {
+                let index = event_index(&value)?;
+                let mut events = Vec::new();
+                if let Some(signature) = self.signatures.remove(&index)
+                    && !signature.is_empty()
+                {
+                    events.push(StreamEvent::BlockDelta {
+                        index,
+                        delta: BlockDelta::Seal(signature::decode_signature(signature)?),
+                    });
+                }
+                events.push(StreamEvent::BlockStop { index });
+                Ok(events)
+            }
             "message_delta" => {
                 if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
                     let wire_reason = wire::StopReason::from(reason.to_owned());
@@ -213,6 +229,11 @@ pub(crate) struct MessagesStreamEncoder {
     indices: HashMap<u32, u32>,
     next_index: u32,
     active: Option<u32>,
+    active_thinking: bool,
+    active_has_responses_seal: bool,
+    expects_thinking: bool,
+    /// Foreign seal for the active thinking block, sent before its stop.
+    foreign_signature: Option<String>,
     pending: VecDeque<(u32, Vec<StreamEvent>)>,
     usage: Usage,
     stopped: bool,
@@ -233,6 +254,10 @@ impl MessagesStreamEncoder {
             indices: HashMap::new(),
             next_index: 0,
             active: None,
+            active_thinking: false,
+            active_has_responses_seal: false,
+            expects_thinking: false,
+            foreign_signature: None,
             pending: VecDeque::new(),
             usage: Usage::default(),
             stopped: false,
@@ -379,9 +404,25 @@ impl MessagesStreamEncoder {
                     }
                     _ => adapter::encode_block(block, cx)?,
                 };
-                let Some(content) = content else {
+                let Some(mut content) = content else {
                     return Ok(Vec::new());
                 };
+                self.active_thinking = content["type"] == "thinking";
+                if let ContentBlock::Reasoning {
+                    seal: Some(seal), ..
+                } = block
+                    && signature::is_foreign_seal(seal)
+                {
+                    self.active_has_responses_seal = adapter::carries_reasoning(seal);
+                    if let Some(Value::String(signature)) = content.get_mut("signature") {
+                        self.foreign_signature = Some(std::mem::take(signature));
+                    }
+                }
+                if block.tool_executor() == Some(ToolExecutor::Client)
+                    && std::mem::take(&mut self.expects_thinking)
+                {
+                    adapter::mark_thinking_replay(&mut content, cx)?;
+                }
                 let client_index = self.client_index(*index);
                 self.active = Some(*index);
                 Ok(vec![frame(
@@ -410,10 +451,28 @@ impl MessagesStreamEncoder {
                     BlockDelta::ToolArguments(text) => {
                         ("input_json_delta", json!({"partial_json":text}))
                     }
-                    BlockDelta::Seal(seal) if seal.protocol == Protocol::Messages => {
+                    BlockDelta::Seal(seal)
+                        if self.active_thinking && seal.protocol == Protocol::Messages =>
+                    {
+                        self.active_has_responses_seal = false;
+                        self.foreign_signature = None;
                         ("signature_delta", json!({"signature":seal.value}))
                     }
-                    BlockDelta::Seal(_) => return Ok(Vec::new()),
+                    BlockDelta::Seal(seal) if self.active_thinking => {
+                        self.active_has_responses_seal = adapter::carries_reasoning(seal);
+                        self.foreign_signature = signature::is_foreign_seal(seal)
+                            .then(|| signature::wrap_foreign_seal(seal, None));
+                        return Ok(Vec::new());
+                    }
+                    BlockDelta::Seal(_) => {
+                        cx.diagnose(
+                            crate::DiagnosticKind::Dropped,
+                            Protocol::Messages,
+                            "stream.content.signature",
+                            "reasoning seal arrived after the tool-call ID or block was emitted",
+                        )?;
+                        return Ok(Vec::new());
+                    }
                     BlockDelta::Redacted => return Ok(Vec::new()),
                     BlockDelta::Refusal(text) => ("text_delta", json!({"text":text})),
                     BlockDelta::Native { protocol, json } if *protocol == Protocol::Messages => {
@@ -439,11 +498,21 @@ impl MessagesStreamEncoder {
                 };
                 if self.active == Some(*index) {
                     self.active = None;
+                    self.active_thinking = false;
+                    self.expects_thinking |= std::mem::take(&mut self.active_has_responses_seal);
                 }
-                Ok(vec![frame(
+                let mut frames = Vec::new();
+                if let Some(signature) = self.foreign_signature.take() {
+                    frames.push(frame(
+                        "content_block_delta",
+                        json!({"type":"content_block_delta","index":client_index,"delta":{"type":"signature_delta","signature":signature}}),
+                    ));
+                }
+                frames.push(frame(
                     "content_block_stop",
                     json!({"type":"content_block_stop","index":client_index}),
-                )])
+                ));
+                Ok(frames)
             }
             StreamEvent::ServiceTier { service_tier } => {
                 self.service_tier.clone_from(service_tier);

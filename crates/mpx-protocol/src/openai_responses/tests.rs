@@ -686,6 +686,26 @@ mod conformance {
         assert_eq!(thinking["type"], "thinking");
         assert_eq!(thinking["thinking"], "think");
         assert_eq!(thinking["signature"], "sig");
+
+        let native = json!({"type":"reasoning","id":"rs_native","summary":[],"encrypted_content":"native-seal"});
+        let wire = translate(
+            "/v1/responses",
+            &json!({"model":"m","input":[
+                {"role":"user","content":"hi"},
+                item,
+                native,
+                {"role":"assistant","content":"answer"},
+                {"role":"user","content":"more"}
+            ]}),
+            Protocol::Responses,
+        );
+        let reasoning: Vec<_> = wire["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .collect();
+        assert_eq!(reasoning, vec![&native]);
     }
 
     #[test]

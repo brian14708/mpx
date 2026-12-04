@@ -1438,9 +1438,9 @@ impl Translator {
         /// Repairs tool history for translated routes and for Messages, Gemini
         /// `generateContent`, and Chat Completions targets.
         repair_history: Option<bool>,
-        /// Allows translated tool-call IDs to carry reasoning seals.
+        /// Allows translated tool-call IDs to carry reasoning seals or mark thinking for replay.
         seal_reasoning_in_tool_ids: Option<bool>,
-        /// Maximum encoded size of a sealed tool-call ID.
+        /// Maximum encoded size of a sealed or marked tool-call ID.
         max_sealed_id_bytes: Option<usize>,
         /// Allows descriptive text fallbacks for unsupported content.
         content_fallbacks: Option<bool>,

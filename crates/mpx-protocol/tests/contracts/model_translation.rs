@@ -10,6 +10,173 @@ use serde_json::{Value, json};
 use super::{body, request, sse_frames, sse_json, transcode_sse};
 
 #[tokio::test]
+async fn fragmented_messages_signature_is_reassembled() {
+    let wire = transcode_sse(
+        &Translator::default(),
+        Protocol::Messages,
+        Protocol::Messages,
+        sse_frames(&[
+            json!({"type":"message_start","message":{"id":"msg_1","model":"m","content":[]}}),
+            json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"thinking","thinking":"plan","signature":""}}),
+            json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"signature_delta","signature":"c2"}}),
+            json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"signature_delta","signature":"ln"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_stop"}),
+        ]),
+        false,
+    )
+    .await;
+    let response: Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(
+        response["content"][0],
+        json!({"type":"thinking","thinking":"plan","signature":"c2ln"})
+    );
+}
+
+#[tokio::test]
+async fn responses_reasoning_seal_round_trips_through_messages() {
+    let translator = Translator::default();
+    let reasoning = json!({
+        "id":"rs_original", "type":"reasoning",
+        "summary":[{"type":"summary_text","text":"I checked the input."}],
+        "encrypted_content":"opaque-openai-state"
+    });
+    let answer = json!({"id":"msg_original","type":"message","role":"assistant",
+        "content":[{"type":"output_text","text":"answer","annotations":[]}]});
+    let completed = json!({"id":"r","model":"m","status":"completed","output":[reasoning,answer]});
+    let frames = sse_frames(&[
+        json!({"type":"response.created","response":{"id":"r","model":"m","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,
+            "item":{"id":"rs_original","type":"reasoning","summary":[]}}),
+        json!({"type":"response.reasoning_summary_text.delta","output_index":0,
+            "delta":"I checked the input."}),
+        json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+        json!({"type":"response.completed","response":completed}),
+    ]);
+
+    for upstream_stream in [false, true] {
+        for client_stream in [false, true] {
+            let wire = if upstream_stream {
+                transcode_sse(
+                    &translator,
+                    Protocol::Responses,
+                    Protocol::Messages,
+                    frames.clone(),
+                    client_stream,
+                )
+                .await
+            } else {
+                let upstream = HttpResponse::new(body(completed.to_string()));
+                let response = translator
+                    .decode_response(upstream, Protocol::Responses)
+                    .await
+                    .unwrap();
+                let client = ClientContext::new(
+                    Endpoint::from(Protocol::Messages).with_stream(client_stream),
+                );
+                let wire = translator.encode_response(response, &client).await.unwrap();
+                super::collect_body(wire.into_body()).await
+            };
+            let thinking = if client_stream {
+                let frames = sse_json(&wire).await;
+                let start = frames
+                    .iter()
+                    .find(|frame| frame["type"] == "content_block_start")
+                    .unwrap();
+                let mut block = start["content_block"].clone();
+                assert_eq!(start["index"], 0);
+                assert_eq!(block["signature"], "");
+                let pair = frames
+                    .windows(2)
+                    .find(|pair| pair[0]["delta"]["type"] == "signature_delta")
+                    .expect("signature delta before the thinking block stops");
+                assert_eq!(pair[0]["index"], start["index"]);
+                assert_eq!(pair[1]["type"], "content_block_stop");
+                assert_eq!(pair[1]["index"], start["index"]);
+                block["signature"] = pair[0]["delta"]["signature"].clone();
+                let mut displayed = block["thinking"].as_str().unwrap().to_owned();
+                for frame in &frames {
+                    if frame["index"] == start["index"]
+                        && frame["delta"]["type"] == "thinking_delta"
+                    {
+                        displayed.push_str(frame["delta"]["thinking"].as_str().unwrap());
+                    }
+                }
+                block["thinking"] = json!(displayed);
+                block
+            } else {
+                serde_json::from_slice::<Value>(&wire).unwrap()["content"][0].clone()
+            };
+            assert_eq!(thinking["type"], "thinking");
+            assert_ne!(thinking["signature"].as_str().unwrap(), "");
+
+            let next = translator
+                .decode_request(request(
+                    "/v1/messages",
+                    &json!({"model":"m","max_tokens":64,"messages":[
+                        {"role":"user","content":"hi"},
+                        {"role":"assistant","content":[thinking,{"type":"text","text":"answer"}]},
+                        {"role":"user","content":"continue"}
+                    ]}),
+                ))
+                .unwrap();
+            let to_responses = translator
+                .encode_request(&next, Protocol::Responses)
+                .unwrap();
+            let wire: Value = serde_json::from_slice(to_responses.wire.body()).unwrap();
+            assert_eq!(wire["input"][1], reasoning);
+
+            let to_anthropic = translator
+                .encode_request(&next, Protocol::Messages)
+                .unwrap();
+            let wire: Value = serde_json::from_slice(to_anthropic.wire.body()).unwrap();
+            assert_eq!(
+                wire["messages"][1]["content"],
+                json!([{"type":"text","text":"answer"}])
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn gemini_thinking_signature_round_trips_through_messages() {
+    let translator = Translator::default();
+    let thought = json!({"text":"check the input","thought":true,"thoughtSignature":"c2ln"});
+    let upstream = HttpResponse::new(body(
+        json!({"candidates":[{"content":{"role":"model","parts":[thought,{"text":"answer"}]},
+            "finishReason":"STOP"}]})
+        .to_string(),
+    ));
+    let response = translator
+        .decode_response(upstream, Protocol::GenerateContent)
+        .await
+        .unwrap();
+    let client = ClientContext::new(Protocol::Messages);
+    let response = translator.encode_response(response, &client).await.unwrap();
+    let response = super::collect_body(response.into_body()).await;
+    let response: Value = serde_json::from_slice(&response).unwrap();
+
+    let next = translator
+        .decode_request(request(
+            "/v1/messages",
+            &json!({"model":"m","max_tokens":64,"messages":[
+                {"role":"user","content":"hi"},
+                {"role":"assistant","content":response["content"]},
+                {"role":"user","content":"continue"}
+            ]}),
+        ))
+        .unwrap();
+    let replay = translator
+        .encode_request(&next, Protocol::GenerateContent)
+        .unwrap();
+    let replay: Value = serde_json::from_slice(replay.wire.body()).unwrap();
+    assert_eq!(replay["contents"][1]["parts"][0], thought);
+}
+
+#[tokio::test]
 async fn free_form_tool_input_keeps_its_type_and_spelling_across_reply_modes() {
     let translator = Translator::default();
     let input = "{}\nline two";
