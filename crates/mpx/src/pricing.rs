@@ -558,8 +558,8 @@ mod tests {
             (RateBucket::CacheWriteLifetime(3600), 2),
         ]);
         assert_eq!(
-            cache_write_rate(&rates, None),
-            Some((&RateBucket::CacheWriteLifetime(3600), &2))
+            cache_write_rate(&rates, None).map(|(&bucket, &rate)| (bucket.key(), rate)),
+            Some(("cache_write_3600s".into(), 2))
         );
     }
 

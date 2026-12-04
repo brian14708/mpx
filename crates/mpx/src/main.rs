@@ -181,7 +181,7 @@ fn state_dir() -> Result<PathBuf, BoxError> {
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| dirs::home_dir().map(|home| home.join(".local/state")))
+        .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")))
         .ok_or_else(|| invalid("could not find a local state directory"))?;
     Ok(state.join("mpx"))
 }

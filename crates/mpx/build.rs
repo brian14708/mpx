@@ -1,14 +1,20 @@
 //! Build and fingerprint the trace viewer assets.
 
-use std::{fs, path::Path};
+use std::{env, fs, path::Path};
 
 use sha2::{Digest, Sha256};
 
 fn main() {
     println!("cargo:rerun-if-changed=styles.css");
     println!("cargo:rerun-if-changed=src/trace");
-    let stylesheet = topcoat::tailwind::BuildConfig::new()
-        .input("styles.css")
+    println!("cargo:rerun-if-env-changed=MPX_TAILWINDCSS");
+    let tailwind = topcoat::tailwind::BuildConfig::new().input("styles.css");
+    let tailwind = if let Some(executable) = env::var_os("MPX_TAILWINDCSS") {
+        tailwind.executable(executable)
+    } else {
+        tailwind
+    };
+    let stylesheet = tailwind
         .render()
         .expect("build the trace viewer stylesheet");
     emit_asset_url("MPX_STYLESHEET_URL", "tailwind.css", &stylesheet);

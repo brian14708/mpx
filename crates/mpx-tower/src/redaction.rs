@@ -139,6 +139,10 @@ impl<S> Layer<S> for RedactionLayer {
 }
 
 /// Normalized model service produced by [`RedactionLayer`].
+///
+/// The inner service must be [`Clone`] so redaction can release its readiness
+/// reservation when a request is rejected. Wrap a service that cannot be cloned
+/// in `tower::buffer::Buffer`.
 #[derive(Debug, Clone)]
 pub struct Redaction<S> {
     inner: S,
@@ -147,7 +151,7 @@ pub struct Redaction<S> {
 
 impl<S> Service<http::Request<ModelRequest>> for Redaction<S>
 where
-    S: ModelService,
+    S: ModelService + Clone,
     S::Future: Send + 'static,
 {
     type Response = http::Response<ModelResponseBody>;
@@ -161,7 +165,11 @@ where
     fn call(&mut self, mut request: http::Request<ModelRequest>) -> Self::Future {
         let session = match mask_request(&self.layer, &mut request) {
             Ok(session) => session,
-            Err(error) => return Box::pin(std::future::ready(Err(error))),
+            Err(error) => {
+                // Dropping the ready handle releases any reservation made by poll_ready.
+                self.inner = self.inner.clone();
+                return Box::pin(std::future::ready(Err(error)));
+            }
         };
         let future = self.inner.call(request);
         let attach_replacement_map = self.layer.attach_replacement_map;

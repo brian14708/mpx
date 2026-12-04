@@ -1,12 +1,16 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, hash_map::Entry},
-    io::Read,
+    io,
 };
 
 use mpx_protocol::{ContentBlock, MediaSource, Message, ModelResponse, Role, Tool, Usage};
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt as _},
+    runtime::Handle,
+};
 
 use crate::{
     CallHeader, CallOutcome, CallRecord, CompactCall, Conversation, ConversationKey, Error,
@@ -485,37 +489,48 @@ fn consume_cached<T: Serialize>(
 /// Restore the compact manifest in an MPX-generated ATIF document.
 ///
 /// The destination must be authorized by the host. Individual request logs
-/// can be restored separately from MPX JSON Lines.
+/// can be restored separately from MPX JSON Lines. Requires a Tokio runtime
+/// for decoding and validating the manifest on a blocking worker.
 ///
 /// # Errors
-/// Returns an error for an invalid manifest, exceeded limits, or a failed restore.
+/// Returns an error for an invalid manifest, exceeded limits, a failed read or
+/// restore, or an unavailable worker.
 pub async fn restore_atif(
     backend: &dyn StoreBackend,
     destination: ConversationKey,
-    reader: impl Read,
+    reader: impl AsyncRead + Unpin,
     limits: ReadLimits,
 ) -> Result<()> {
     destination.validate()?;
+    let runtime = Handle::try_current().map_err(io::Error::other)?;
     let mut data = Vec::new();
     reader
         .take((limits.bytes as u64).saturating_add(1))
-        .read_to_end(&mut data)?;
+        .read_to_end(&mut data)
+        .await?;
     if data.len() > limits.bytes {
         return Err(Error::Limit("ATIF document"));
     }
-    let mut document: Value = serde_json::from_slice(&data)?;
-    if document["schema_version"] != ATIF_SCHEMA {
-        return Err(Error::Invalid("ATIF schema version"));
-    }
-    let manifest = document
-        .pointer_mut("/extra/mpx/manifest")
-        .ok_or(Error::Invalid("MPX ATIF manifest"))?;
-    if manifest["version"] != MANIFEST_VERSION {
-        return Err(Error::Invalid("MPX ATIF manifest version"));
-    }
-    let mut conversation: Conversation = serde_json::from_value(manifest["conversation"].take())?;
-    conversation.key = destination;
-    conversation.validate(limits)?;
+    let conversation = runtime
+        .spawn_blocking(move || {
+            let mut document: Value = serde_json::from_slice(&data)?;
+            if document["schema_version"] != ATIF_SCHEMA {
+                return Err(Error::Invalid("ATIF schema version"));
+            }
+            let manifest = document
+                .pointer_mut("/extra/mpx/manifest")
+                .ok_or(Error::Invalid("MPX ATIF manifest"))?;
+            if manifest["version"] != MANIFEST_VERSION {
+                return Err(Error::Invalid("MPX ATIF manifest version"));
+            }
+            let mut conversation: Conversation =
+                serde_json::from_value(manifest["conversation"].take())?;
+            conversation.key = destination;
+            conversation.validate(limits)?;
+            Ok(conversation)
+        })
+        .await
+        .map_err(io::Error::other)??;
     backend.restore(conversation, limits).await
 }
 

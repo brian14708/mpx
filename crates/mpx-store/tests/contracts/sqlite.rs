@@ -21,6 +21,7 @@ use parquet::{
     record::{Row, RowAccessor as _},
 };
 use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncWriteExt as _, BufReader, duplex};
 
 fn key(owner: &str) -> ConversationKey {
     ConversationKey {
@@ -177,10 +178,13 @@ async fn scored_transcripts_round_trip_through_store_and_jsonl() -> mpx_store::R
         write_bundle(&mut jsonl, bundle)?;
     }
     let imported = Sqlite::memory()?;
-    assert_eq!(
-        import_jsonl(&imported, "owner", &mut jsonl.as_slice()).await?,
-        2
-    );
+    let (mut writer, reader) = duplex(64);
+    let mut reader = BufReader::new(reader);
+    let ((), count) = tokio::try_join!(
+        async move { writer.write_all(&jsonl).await.map_err(Error::from) },
+        import_jsonl(&imported, "owner", &mut reader)
+    )?;
+    assert_eq!(count, 2);
     assert_eq!(
         imported
             .bundles("owner", RequestQuery::default(), limits)
@@ -508,13 +512,12 @@ async fn shared_paths_exact_queries_pruning_and_atif_restore() -> mpx_store::Res
         .await?;
     assert_eq!(bundles, vec![second.clone(), first.clone()]);
     let restored = key("restored");
-    restore_atif(
-        &db,
-        restored.clone(),
-        serde_json::to_vec(&atif)?.as_slice(),
-        ReadLimits::default(),
-    )
-    .await?;
+    let encoded = serde_json::to_vec(&atif)?;
+    let (mut writer, reader) = duplex(64);
+    tokio::try_join!(
+        async move { writer.write_all(&encoded).await.map_err(Error::from) },
+        restore_atif(&db, restored.clone(), reader, ReadLimits::default())
+    )?;
     assert_eq!(
         db.conversation(&restored, ReadLimits::default())
             .await?

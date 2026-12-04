@@ -793,6 +793,40 @@ async fn block_rule_returns_forbidden_before_dispatch() {
 }
 
 #[tokio::test]
+async fn rejected_redaction_releases_inner_capacity() {
+    use std::convert::Infallible;
+
+    use futures_util::FutureExt as _;
+    use mpx_protocol::{Message, ModelRequest, ModelResponseBody, Role};
+    use tower::{Layer, Service, limit::ConcurrencyLimit};
+
+    async fn unexpected_dispatch(
+        _: Request<ModelRequest>,
+    ) -> Result<Response<ModelResponseBody>, Infallible> {
+        panic!("blocked requests must never dispatch");
+    }
+
+    let rules = Rules::new([(Matcher::literal(SECRET), Replacement::block())]);
+    let mut service =
+        RedactionLayer::new(rules).layer(ConcurrencyLimit::new(service_fn(unexpected_dispatch), 1));
+    let mut sibling = service.clone();
+
+    let request = Request::new(
+        ModelRequest::builder()
+            .model("gpt-5")
+            .messages(vec![Message::text(Role::User, SECRET)])
+            .build(),
+    );
+    assert!(service.ready().await.unwrap().call(request).await.is_err());
+    sibling
+        .ready()
+        .now_or_never()
+        .expect("the rejected request released capacity")
+        .unwrap();
+    drop(service);
+}
+
+#[tokio::test]
 async fn a_collision_is_rejected_before_dispatch_by_default() {
     async fn unexpected_dispatch(
         _: Request<Body>,

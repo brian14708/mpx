@@ -441,10 +441,11 @@ async fn client_honors_provider_retry_delays_for_buffered_and_pre_content_errors
 
 #[tokio::test]
 async fn native_gemini_streams_continue_and_return_the_final_status() {
-    for (protocol, path, paused, resumed) in [
+    for (protocol, path, body, paused, resumed) in [
         (
             Protocol::GenerateContent,
             "/v1beta/models/gemini:streamGenerateContent?alt=sse",
+            br#"{"contents":[{"parts":[{"text":"go"}]}]}"#.as_slice(),
             r#"{"candidates":[{"content":{"parts":[{"text":"one"}]}}]}
 {"candidates":[{"finishReason":"CONTINUATION","continuationToken":"resume+/="}]}"#,
             r#"{"candidates":[{"content":{"parts":[{"text":" two"}]},"finishReason":"STOP"}]}"#,
@@ -452,6 +453,7 @@ async fn native_gemini_streams_continue_and_return_the_final_status() {
         (
             Protocol::Interactions,
             "/v1/interactions",
+            br#"{"model":"gemini","input":"go","stream":true,"previous_interaction_id":"int_parent","store":true}"#.as_slice(),
             r#"{"event_type":"interaction.created","interaction":{"id":"int_first","model":"gemini","status":"in_progress"}}
 {"event_type":"step.start","index":0,"step":{"type":"model_output","content":[{"type":"text","text":"one"}]}}
 {"event_type":"interaction.status_update","interaction_id":"int_first","status":"requires_continuation","continuation_token":"resume+/="}"#,
@@ -462,42 +464,15 @@ async fn native_gemini_streams_continue_and_return_the_final_status() {
         let attempts = Arc::new(AtomicUsize::new(0));
         let transport = service_fn({
             let attempts = Arc::clone(&attempts);
-            let interactions = protocol == Protocol::Interactions;
             move |request: HttpRequest<Body>| {
                 let attempt = attempts.fetch_add(1, Ordering::Relaxed);
                 async move {
                     assert_eq!(request.uri().path_and_query().unwrap().as_str(), path);
                     let bytes = request.into_body().collect().await.unwrap().to_bytes();
-                    let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                    let response = match attempt {
-                        0 => paused,
-                        1 => {
-                            if interactions {
-                                assert_eq!(request["continuation_token"], "resume+/=");
-                                assert_eq!(request["store"], true);
-                                assert_eq!(request["stream"], true);
-                                assert!(request.get("input").is_none());
-                                assert!(request.get("previous_interaction_id").is_none());
-                            } else {
-                                assert_eq!(request["continuationToken"], "resume+/=");
-                                assert_eq!(request["contents"][0]["parts"][0]["text"], "go");
-                            }
-                            resumed
-                        }
-                        _ => panic!("unexpected continuation attempt"),
-                    };
-                    let mut sse = String::new();
-                    for line in response.lines() {
-                        sse.push_str("id: upstream-cursor\ndata: ");
-                        sse.push_str(line);
-                        sse.push_str("\n\n");
-                    }
-                    Ok::<_, mpx_protocol::BoxError>(
-                        HttpResponse::builder()
-                            .header(header::CONTENT_TYPE, "text/event-stream")
-                            .body(Full::new(Bytes::from(sse)))
-                            .unwrap(),
-                    )
+                    let request = serde_json::from_slice(&bytes).unwrap();
+                    Ok::<_, Infallible>(gemini_continuation_reply(
+                        protocol, attempt, &request, paused, resumed,
+                    ))
                 }
             }
         });
@@ -510,18 +485,20 @@ async fn native_gemini_streams_continue_and_return_the_final_status() {
             .layer(transport);
         let ingress = IngressLayer::new(translator);
         #[cfg(feature = "store")]
-        let bundles = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captures = Arc::new(StdMutex::new(Vec::new()));
         #[cfg(feature = "store")]
         let ingress = ingress.with_store_capture(mpx_tower::StoreCapture::from_sink({
-            let bundles = Arc::clone(&bundles);
-            move |bundle| bundles.lock().unwrap().push(bundle)
+            let captures = Arc::clone(&captures);
+            move |bundle| {
+                let ordinals = bundle
+                    .attempts
+                    .iter()
+                    .map(|attempt| attempt.ordinal)
+                    .collect::<Vec<_>>();
+                captures.lock().unwrap().push(ordinals);
+            }
         }));
         let service = ingress.layer(client);
-        let body: &[u8] = if protocol == Protocol::Interactions {
-            br#"{"model":"gemini","input":"go","stream":true,"previous_interaction_id":"int_parent","store":true}"#
-        } else {
-            br#"{"contents":[{"parts":[{"text":"go"}]}]}"#
-        };
         let request = HttpRequest::post(path)
             .body(Full::new(Bytes::from_static(body)))
             .unwrap();
@@ -540,15 +517,7 @@ async fn native_gemini_streams_continue_and_return_the_final_status() {
         let wire = std::str::from_utf8(&bytes).unwrap();
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
         #[cfg(feature = "store")]
-        {
-            let bundles = bundles.lock().unwrap();
-            let [bundle] = bundles.as_slice() else {
-                panic!("expected one bundle for the continuation")
-            };
-            assert_eq!(bundle.attempts.len(), 2);
-            assert_eq!(bundle.attempts[0].ordinal, 0);
-            assert_eq!(bundle.attempts[1].ordinal, 1);
-        }
+        assert_eq!(*captures.lock().unwrap(), [vec![0, 1]]);
         assert!(wire.contains("\"text\":\"one\""));
         assert!(wire.contains("\"text\":\" two\""));
         assert!(!wire.contains("resume+/="));
@@ -562,6 +531,42 @@ async fn native_gemini_streams_continue_and_return_the_final_status() {
             assert!(wire.contains("\"finishReason\":\"STOP\""));
         }
     }
+}
+
+fn gemini_continuation_reply(
+    protocol: Protocol,
+    attempt: usize,
+    request: &serde_json::Value,
+    paused: &str,
+    resumed: &str,
+) -> HttpResponse<Full<Bytes>> {
+    let response = match attempt {
+        0 => paused,
+        1 if protocol == Protocol::Interactions => {
+            assert_eq!(request["continuation_token"], "resume+/=");
+            assert_eq!(request["store"], true);
+            assert_eq!(request["stream"], true);
+            assert!(request.get("input").is_none());
+            assert!(request.get("previous_interaction_id").is_none());
+            resumed
+        }
+        1 => {
+            assert_eq!(request["continuationToken"], "resume+/=");
+            assert_eq!(request["contents"][0]["parts"][0]["text"], "go");
+            resumed
+        }
+        _ => panic!("unexpected continuation attempt"),
+    };
+    let mut sse = String::new();
+    for line in response.lines() {
+        sse.push_str("id: upstream-cursor\ndata: ");
+        sse.push_str(line);
+        sse.push_str("\n\n");
+    }
+    HttpResponse::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Full::new(Bytes::from(sse)))
+        .unwrap()
 }
 
 #[tokio::test]
