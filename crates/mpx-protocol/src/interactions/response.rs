@@ -2,8 +2,8 @@ use http::StatusCode;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, ContentBlock, DiagnosticKind, ModelResponse, Result,
-    StopReason, Usage,
+    AdapterContext, ApiError, ApiErrorKind, ContentBlock, DiagnosticKind, Extra, ModelResponse,
+    Result, StopReason, Usage,
 };
 
 use super::{
@@ -65,7 +65,8 @@ pub(super) fn encode(
     request_model: &str,
     cx: &AdapterContext,
 ) -> Result<Value> {
-    let mut wire = fields(response.extra.as_ref(), cx, "response")?;
+    let mut wire =
+        Extra::response_header_for(response.extra.as_ref(), PROTOCOL, cx, "response")?.fields;
     wire.entry("object").or_insert_with(|| json!("interaction"));
     wire.insert("id".to_owned(), json!(response.id));
     let model = if response.model.is_empty() {
@@ -131,10 +132,7 @@ pub(super) fn status_from_stop(reason: &StopReason, cx: &AdapterContext) -> Resu
     let status = match reason {
         StopReason::EndTurn | StopReason::StopSequence => "completed",
         StopReason::ToolUse | StopReason::PauseTurn => "requires_action",
-        StopReason::Incomplete
-        | StopReason::MaxTokens
-        | StopReason::Refusal
-        | StopReason::ContentFilter => "incomplete",
+        StopReason::Incomplete | StopReason::MaxTokens | StopReason::Refusal(_) => "incomplete",
         StopReason::Other(status)
             if matches!(
                 status.as_str(),
@@ -196,11 +194,11 @@ pub(super) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<Value> 
         }
     }
     if usage.cache_creation_input() != 0 {
-        cx.diagnose(
+        cx.note(
             DiagnosticKind::Approximated,
             PROTOCOL,
-            "usage",
-            "cache-write tokens were counted in total_input_tokens",
+            "usage.cache_writes",
+            "Interactions includes cache-write tokens in total_input_tokens without a separate cache-write count",
         )?;
     }
     Ok(Value::Object(wire))

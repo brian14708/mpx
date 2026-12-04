@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Current SQLite and Parquet schema version in `YYYYMMDD` format.
-pub const SCHEMA_VERSION: i32 = 20_261_204;
+pub const SCHEMA_VERSION: i32 = 20_261_205;
 
 const MAX_INGEST_BUNDLES: usize = 1024;
 // A full-size gateway request can appear at both HTTP boundaries and in the
@@ -128,6 +128,10 @@ pub struct RequestSummary {
     pub usage: mpx_protocol::Usage,
     /// Estimated token cost and generation attempt coverage.
     pub cost: Option<CostSummary>,
+    /// Number of recorded translation diagnostics.
+    pub diagnostic_count: usize,
+    /// Whether this request has at least one translation warning.
+    pub has_translation_warnings: bool,
     /// Whether this request captured a transcript.
     pub has_call: bool,
 }
@@ -409,6 +413,9 @@ pub struct RequestLog {
     pub conversation: Option<ConversationKey>,
     /// Completion metadata.
     pub event: Event,
+    /// Diagnostics recorded during translation. Messages may include request-derived details.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<mpx_protocol::Diagnostic>,
     /// Reason the normalized conversation call could not be captured.
     pub transcript_omission: Option<String>,
     /// HTTP bodies observed at the client boundary.

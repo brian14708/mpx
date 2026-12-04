@@ -771,6 +771,7 @@ mod tests {
                 request_id: "request".into(),
                 conversation: None,
                 event: complete.event.clone(),
+                diagnostics: Vec::new(),
                 transcript_omission: None,
                 raw: None,
                 raw_omission: None,

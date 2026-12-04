@@ -165,6 +165,15 @@ fn duration(nanos: u64) -> String {
     format!("{}.{:03} ms", micros / 1_000, micros % 1_000)
 }
 
+fn compact_duration(nanos: u64) -> String {
+    let millis = nanos / 1_000_000;
+    if millis >= 1_000 {
+        format!("{}.{:03} s", millis / 1_000, millis % 1_000)
+    } else {
+        duration(nanos)
+    }
+}
+
 fn document(
     cx: &Cx,
     title: &'static str,
@@ -196,7 +205,7 @@ fn document(
                 }
             </head>
             <body>
-                <a href="#main-content" class="skip-link">"Skip to content"</a>
+                <a class="skip-link" href="#main-content">"Skip to content"</a>
                 <header class="masthead">
                     <nav class="shell masthead-inner" aria-label="Trace navigation">
                         <a href="/" class="brand"><span class="brand-mark">"MPX"</span> <span>"Traces"</span></a>

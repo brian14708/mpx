@@ -57,6 +57,7 @@ pub(crate) fn validate_request(
     }
     if request.messages.is_empty() {
         diagnostics.push(crate::Diagnostic {
+            severity: crate::DiagnosticSeverity::Warning,
             kind: DiagnosticKind::Approximated,
             protocol: target,
             path: "messages".to_owned(),
@@ -148,7 +149,7 @@ pub(crate) fn repair_history(
     target: Protocol,
     cx: &AdapterContext,
 ) -> Result<bool> {
-    let recorded = cx.diagnostics.len();
+    let recorded = cx.diagnostics.emissions();
     let merged = merge_split_assistant_messages(request);
 
     let mut call_names = HashMap::<ToolCallId, String>::new();
@@ -177,7 +178,7 @@ pub(crate) fn repair_history(
                 if let ContentBlock::ToolCall { id, name, .. } = block {
                     if seen.contains(id) && !in_message.contains(id) {
                         let renamed = unique_id(id, &seen);
-                        cx.diagnose(
+                        cx.note(
                             DiagnosticKind::Approximated,
                             target,
                             "messages.content.tool_call.id",
@@ -235,7 +236,7 @@ pub(crate) fn repair_history(
         }
     }
     request.messages = repaired;
-    Ok(merged || cx.diagnostics.len() > recorded)
+    Ok(merged || cx.diagnostics.emissions() > recorded)
 }
 
 /// The client calls of one assistant message and the messages after it.

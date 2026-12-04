@@ -273,6 +273,17 @@ async fn same_protocol_chat_repairs_reach_the_wire() {
 #[derive(Debug)]
 struct RepairingChat(Arc<dyn ProtocolAdapter>);
 
+impl RepairingChat {
+    fn warning() -> Diagnostic {
+        Diagnostic::builder()
+            .kind(DiagnosticKind::Synthesized)
+            .protocol(Protocol::ChatCompletions)
+            .path("model")
+            .message("decoding repaired the request")
+            .build()
+    }
+}
+
 impl ProtocolAdapter for RepairingChat {
     fn protocol(&self) -> Protocol {
         Protocol::ChatCompletions
@@ -287,14 +298,7 @@ impl ProtocolAdapter for RepairingChat {
     ) -> Result<ModelRequest> {
         let mut request = self.0.decode_request(endpoint, parts, body, cx)?;
         "repaired-model".clone_into(&mut request.model);
-        cx.diagnostics.push(
-            Diagnostic::builder()
-                .kind(DiagnosticKind::Synthesized)
-                .protocol(Protocol::ChatCompletions)
-                .path("model")
-                .message("decoding repaired the request")
-                .build(),
-        );
+        cx.diagnostics.push(Self::warning());
         Ok(request)
     }
 
@@ -343,25 +347,32 @@ impl ProtocolAdapter for RepairingChat {
 }
 
 #[tokio::test]
-async fn requests_changed_while_decoding_are_reencoded_not_replayed() {
+async fn repeat_decode_warnings_still_prevent_native_replay() {
     let chat = Translator::default()
         .adapter(Protocol::ChatCompletions)
         .expect("Chat is built in");
     let translator = Translator::builder()
         .adapters(vec![Arc::new(RepairingChat(chat))])
         .build();
-    let decoded = translator
-        .decode_request(request(
-            "/v1/chat/completions",
-            &json!({"model":"original","messages":[{"role":"user","content":"hi"}]}),
-        ))
-        .unwrap();
+    let mut input = request(
+        "/v1/chat/completions",
+        &json!({"model":"original","messages":[{"role":"user","content":"hi"}]}),
+    );
+    input
+        .context_mut()
+        .diagnostics()
+        .push(RepairingChat::warning());
+    let decoded = translator.decode_request(input).unwrap();
     let encoded = translator
         .encode_request(&decoded, Protocol::ChatCompletions)
         .unwrap();
     let body: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
     assert_eq!(body["model"], "repaired-model");
     assert_eq!(body["messages"][0]["content"], "hi");
+    assert_eq!(
+        encoded.reply.diagnostics().entries(),
+        [RepairingChat::warning()]
+    );
     // Untouched content blocks still decode as they came.
     assert!(matches!(
         decoded.body().messages[0].content[0],

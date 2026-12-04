@@ -31,7 +31,7 @@ fn pid_directed_interrupt_reaches_the_agent() -> Result<(), Box<dyn std::error::
     let ready = directory.path().join("ready");
     fs::write(
         &agent,
-        "#!/bin/sh\ntrap 'exit 42' INT\n: > \"$MPX_TEST_READY\"\nfor i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; done\n",
+        "#!/bin/sh\ntrap 'exit 42' INT\n: > \"$MPX_TEST_READY\"\nread -r line\n",
     )?;
     fs::set_permissions(agent, fs::Permissions::from_mode(0o700))?;
     let inherited_path = std::env::var_os("PATH").unwrap_or_default();
@@ -44,7 +44,7 @@ fn pid_directed_interrupt_reaches_the_agent() -> Result<(), Box<dyn std::error::
         .env("MPX_TEST_READY", &ready)
         .env("MPX_TEST_KEY", "test-key")
         .env("PATH", path)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .spawn()?;
     let result = (|| {
         let deadline = Instant::now() + Duration::from_secs(5);

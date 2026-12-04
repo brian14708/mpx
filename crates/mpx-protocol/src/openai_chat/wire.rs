@@ -256,7 +256,7 @@ impl From<&crate::StopReason> for FinishReason {
             | crate::StopReason::PauseTurn => Self::Stop,
             crate::StopReason::MaxTokens => Self::Length,
             crate::StopReason::ToolUse => Self::ToolCalls,
-            crate::StopReason::Refusal | crate::StopReason::ContentFilter => Self::ContentFilter,
+            crate::StopReason::Refusal(_) => Self::ContentFilter,
             crate::StopReason::Other(value) => {
                 let value = value.to_ascii_lowercase();
                 if value.contains("context") || value.contains("length") || value.contains("token")
@@ -278,8 +278,8 @@ impl From<&FinishReason> for crate::StopReason {
             FinishReason::Stop => Self::EndTurn,
             FinishReason::Length => Self::MaxTokens,
             FinishReason::ToolCalls => Self::ToolUse,
-            FinishReason::ContentFilter => Self::ContentFilter,
-            FinishReason::Refusal => Self::Refusal,
+            FinishReason::ContentFilter => Self::Refusal(crate::RefusalCause::ContentFilter),
+            FinishReason::Refusal => Self::Refusal(crate::RefusalCause::Unspecified),
             FinishReason::Pause => Self::PauseTurn,
             FinishReason::Unknown(value) => Self::Other(value.clone()),
         }

@@ -118,10 +118,10 @@ impl Target {
     ) -> Result<Self, BoxError> {
         let (provider, protocol, model) = model.map_or_else(
             || {
-                let provider = if native == Protocol::Messages {
-                    Provider::Anthropic
-                } else {
-                    Provider::OpenAi
+                let provider = match native {
+                    Protocol::Messages => Provider::Anthropic,
+                    Protocol::GenerateContent | Protocol::Interactions => Provider::Gemini,
+                    _ => Provider::OpenAi,
                 };
                 (provider, Protocol::Passthrough, None)
             },

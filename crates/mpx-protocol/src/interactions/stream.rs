@@ -282,7 +282,8 @@ impl Encoder {
     }
 
     fn interaction(&self, status: &str, cx: &AdapterContext) -> Result<Value> {
-        let mut fields = super::content::fields(self.metadata.as_ref(), cx, "interaction")?;
+        let mut fields =
+            Extra::response_header_for(self.metadata.as_ref(), PROTOCOL, cx, "interaction")?.fields;
         fields.insert("id".to_owned(), json!(self.id));
         fields.insert("status".to_owned(), json!(status));
         if !self.model.is_empty() && !fields.contains_key("agent") {

@@ -10,6 +10,7 @@ mod stream;
 mod wire;
 
 pub(crate) use adapter::{ResponsesAdapter, body_session_ids};
+pub(crate) use stream::strip_block_bookkeeping;
 
 pub(crate) const ANNOTATION_ADDED: &str = "response.output_text.annotation.added";
 

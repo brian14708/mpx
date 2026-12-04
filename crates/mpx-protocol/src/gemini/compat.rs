@@ -26,7 +26,7 @@ const IMAGE_TYPES: [&str; 5] = [
 ///
 /// Accepts `gemini-2.5-pro`, `models/gemini-3-flash`, and Vertex publisher
 /// paths. Aliases such as `gemini-flash-latest` name no generation.
-fn generation(model: &str) -> Option<u32> {
+pub(super) fn generation(model: &str) -> Option<u32> {
     let mut rest = model;
     while let Some(position) = rest.find("gemini-") {
         let preceded_ok = position == 0 || rest.as_bytes()[position - 1] == b'/';

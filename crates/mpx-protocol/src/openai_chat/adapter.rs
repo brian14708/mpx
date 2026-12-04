@@ -309,7 +309,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             content: message.content,
             logprobs,
             stop_reason: finish_reason.as_ref().map_or_else(
-                || decode_stop_reason(None, has_tool_calls),
+                || crate::response::normalize_tool_stop_reason(StopReason::EndTurn, has_tool_calls),
                 |reason| match StopReason::from(reason) {
                     StopReason::ToolUse if !has_tool_calls => StopReason::EndTurn,
                     reason => reason,
@@ -898,7 +898,7 @@ pub(super) fn split_response_extra(
     extra: Option<&Extra>,
     cx: &AdapterContext,
 ) -> Result<ResponseExtra> {
-    let mut extra = Extra::cloned_for(extra, Protocol::ChatCompletions, cx, "extra")?;
+    let mut extra = Extra::response_header_for(extra, Protocol::ChatCompletions, cx, "extra")?;
     let mut message = extra.take_sub_object(Extra::MESSAGE);
     let mut choice = extra.take_sub_object(CHOICE);
     let mut fields = extra.fields;
@@ -1197,7 +1197,7 @@ fn decode_tool_call(
         )?;
     }
     if call.id.as_deref().is_none_or(str::is_empty) {
-        cx.diagnose(
+        cx.note(
             DiagnosticKind::Synthesized,
             Protocol::ChatCompletions,
             format!("{path}.tool_calls[{position}].id"),
@@ -1433,7 +1433,7 @@ fn encode_message(
             .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
     {
         let mut split = Vec::new();
-        message.clone().split_tool_results(&mut split);
+        message.clone().split_tool_results(Role::User, &mut split);
         let mut encoded = Vec::new();
         for message in &split {
             if message.role == Role::Tool {
@@ -2039,6 +2039,7 @@ fn decode_tool(value: Value, cx: &AdapterContext, path: &str) -> Result<Tool> {
         }
         _ => {
             cx.diagnostics.push(crate::Diagnostic {
+                severity: crate::DiagnosticSeverity::Info,
                 kind: DiagnosticKind::Approximated,
                 protocol: Protocol::ChatCompletions,
                 path: path.to_owned(),
@@ -2316,6 +2317,7 @@ fn encode_reasoning_params(
     let fields = same_extra(reasoning.extra.as_ref(), cx, "reasoning.extra")?;
     if !fields.is_empty() || reasoning.summary.is_some() {
         cx.diagnostics.push(crate::Diagnostic {
+            severity: crate::DiagnosticSeverity::Warning,
             kind: DiagnosticKind::Dropped,
             protocol: Protocol::ChatCompletions,
             path: "reasoning".to_owned(),
@@ -2452,20 +2454,6 @@ pub(crate) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<UsageWi
         }),
         extra,
     })
-}
-
-pub(crate) fn decode_stop_reason(finish_reason: Option<&str>, has_tool_calls: bool) -> StopReason {
-    let reason = match finish_reason {
-        Some("stop") => StopReason::EndTurn,
-        Some("length") => StopReason::MaxTokens,
-        Some("tool_calls") => StopReason::ToolUse,
-        Some("content_filter") => StopReason::ContentFilter,
-        Some("refusal") => StopReason::Refusal,
-        Some("pause") => StopReason::PauseTurn,
-        Some(other) => StopReason::Other(other.to_owned()),
-        None => StopReason::EndTurn,
-    };
-    crate::response::normalize_tool_stop_reason(reason, has_tool_calls)
 }
 
 fn error_code(code: Option<Value>) -> Option<String> {

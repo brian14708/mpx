@@ -2,9 +2,19 @@
 
 ## Record and view traces
 
-MPX launches Codex or Claude Code through a local gateway and records API traffic
-to SQLite. With your agent installed, set `OPENAI_API_KEY` for Codex or
-`ANTHROPIC_API_KEY` for Claude Code, then run `mpx run codex` or `mpx run claude`.
+MPX launches Codex, Claude Code, or Google Antigravity CLI through a local gateway
+and records API traffic to SQLite. With your agent installed, set `OPENAI_API_KEY`
+for `mpx run codex`, `ANTHROPIC_API_KEY` for `mpx run claude`, or `GEMINI_API_KEY`
+for `mpx run agy`. MPX selects Antigravity's Gemini API provider for the launched
+session. Pass agent options after `--`, for example `mpx run agy -- --print "Hello"`.
+
+MPX can route Antigravity to another model using `--model`. For Gemini 3 clients
+that send `thinkingBudget`, MPX converts it to an approximate reasoning effort
+when translating:
+
+```sh
+mpx run agy --model gemini-content/gemini-4-argon
+```
 
 In another terminal, run `mpx trace serve` and open the printed URL. The default
 database is `~/.local/state/mpx/trace.sqlite3`, or
@@ -17,10 +27,19 @@ To listen on all IPv6 interfaces, pass `--host ::` and open
 
 The Requests page lists requests by start time. Reload it to see new requests.
 Its Model / Protocol column describes the final upstream attempt. The Sessions page
-groups requests by session ID. Request details show each HTTP exchange and link
-to the session and transcript when available. **Download HAR** exports one
-exchange with its headers, bodies, and MPX metadata. MPX redacts credential
-values and omits query strings and user information from captured URLs.
+groups requests by client session ID, including `labels.session_id` in Gemini
+requests. For native Gemini passthrough, MPX reads the label only when the raw
+exchange is retained with a complete upload. Each launch uses a proxy base URL
+of the form `http://127.0.0.1:<port>/<session>/`. When no client session ID is
+available, MPX groups requests by the ID in that URL. Request details show each
+HTTP exchange and link to the session and transcript when available.
+**Download HAR** exports one exchange with its headers, bodies, and MPX metadata.
+MPX redacts credential values and omits query strings and user information from
+captured URLs.
+The Requests page flags translation warnings that may affect behavior. Request
+details also show a collapsed **Translation notes** section for informational
+changes, such as loss of provider-specific usage breakdowns. Older diagnostics
+without a recorded severity are shown as warnings.
 Timestamps use the browser's local timezone.
 
 ## Export traces

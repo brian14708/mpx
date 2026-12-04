@@ -40,6 +40,24 @@ impl ResponseEcho {
         )))))
     }
 
+    /// Whether this response field is request echo or envelope metadata.
+    pub(crate) fn is_metadata_field(key: &str, value: &Value) -> bool {
+        ECHOED.contains(&key)
+            || match key {
+                "object" => value == "response",
+                "created_at" | "completed_at" => value.is_number() || value.is_null(),
+                "error" | "incomplete_details" => value.is_null(),
+                "background"
+                | "frequency_penalty"
+                | "presence_penalty"
+                | "max_tool_calls"
+                | "prompt_cache_key"
+                | "prompt_cache_retention"
+                | "top_logprobs" => true,
+                _ => false,
+            }
+    }
+
     pub(crate) fn fields(&self) -> Fields {
         match &self.0 {
             Source::Request(request) => LazyLock::force(request).clone(),

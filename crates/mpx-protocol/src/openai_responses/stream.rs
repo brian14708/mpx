@@ -18,6 +18,35 @@ use crate::{
 pub(super) const MESSAGE_PART: &str = "_mpx_message_part";
 pub(super) const MESSAGE_DONE: &str = "_mpx_message_done";
 
+/// Removes wire bookkeeping used only to replay a Responses stream.
+pub(crate) fn strip_block_bookkeeping(block: &mut ContentBlock) {
+    match block {
+        ContentBlock::Text {
+            extra: Some(extra), ..
+        }
+        | ContentBlock::Refusal {
+            extra: Some(extra), ..
+        } if extra.protocol == Protocol::Responses => {
+            extra.fields.retain(|key, value| {
+                key != MESSAGE_PART
+                    && !(matches!(key.as_str(), "annotations" | "logprobs")
+                        && value.as_array().is_some_and(Vec::is_empty))
+            });
+        }
+        ContentBlock::ToolCall {
+            extra: Some(extra), ..
+        } if extra.protocol == Protocol::Responses => {
+            // The actual call ID is modeled separately. Block events carry the normal lifecycle.
+            extra.fields.retain(|key, value| match key.as_str() {
+                "id" => !value.is_string(),
+                "status" => !matches!(value.as_str(), Some("in_progress" | "completed")),
+                _ => true,
+            });
+        }
+        _ => {}
+    }
+}
+
 /// Stateful Responses named-event decoder.
 #[derive(Debug, Default)]
 pub(crate) struct ResponsesStreamDecoder {

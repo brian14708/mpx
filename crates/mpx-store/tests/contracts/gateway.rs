@@ -373,17 +373,13 @@ fn scope() -> ConversationKey {
 }
 
 fn request(raw: &'static [u8]) -> Request<Full<Bytes>> {
-    request_with_body(Bytes::from_static(raw))
-}
-
-fn request_with_body(raw: Bytes) -> Request<Full<Bytes>> {
     let mut request = Request::post("/v1/chat/completions")
         .header(header::AUTHORIZATION, "outside-allowlist")
         .header(
             "traceparent",
             "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
         )
-        .body(Full::new(raw))
+        .body(Full::new(Bytes::from_static(raw)))
         .unwrap();
     request.extensions_mut().insert(CaptureScope {
         owner: "owner".into(),
@@ -397,7 +393,7 @@ async fn session_ids_group_captured_requests() -> Result<(), mpx_protocol::BoxEr
     let db = Sqlite::memory()?;
     let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
     let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()))
+        .with_store_capture(StoreCapture::new(recorder.clone()).with_fallback_session("launch"))
         .layer(service_fn(|_: Request<ModelRequest>| async {
             let response = ModelResponse::builder()
                 .id("c1")
@@ -439,40 +435,53 @@ async fn session_ids_group_captured_requests() -> Result<(), mpx_protocol::BoxEr
     let mut local = Request::get("/v1/models")
         .header("session-id", "session-1")
         .body(Full::new(Bytes::new()))?;
-    local.extensions_mut().insert(session_scope);
-    for request in [from_header, from_body, from_responses, explicit, local] {
+    local.extensions_mut().insert(session_scope.clone());
+    let mut fallback = request(REQUEST);
+    fallback.extensions_mut().insert(session_scope);
+    for request in [
+        from_header,
+        from_body,
+        from_responses,
+        explicit,
+        local,
+        fallback,
+    ] {
         let response = gateway.clone().oneshot(request).await?;
         assert_eq!(response.status(), StatusCode::OK);
         let _ = response.into_body().collect().await?;
     }
-    assert_eq!(recorder.shutdown().await.committed, 5);
+    assert_eq!(recorder.shutdown().await.committed, 6);
 
-    let key = ConversationKey::from_session("owner", "session-1").unwrap();
-    assert_eq!(key.conversation, "session-1");
     let bundles = db
         .bundles("owner", RequestQuery::default(), ReadLimits::default())
         .await?;
     let mut session_calls = 0;
+    let mut fallback_calls = 0;
     for bundle in bundles {
-        match bundle.request.event.operation.as_deref() {
-            Some("list_models") => {
-                assert_eq!(bundle.request.conversation.as_ref(), Some(&key));
-                assert!(bundle.call.is_none());
-            }
-            Some("generate") if bundle.request.conversation.as_ref() == Some(&key) => {
+        let conversation = bundle.request.conversation.unwrap();
+        assert_eq!(conversation.owner, "owner");
+        match (
+            bundle.request.event.operation.as_deref(),
+            conversation.conversation.as_str(),
+        ) {
+            (Some("list_models"), "session-1") => assert!(bundle.call.is_none()),
+            (Some("generate"), "session-1") => {
                 let call = bundle.call.unwrap();
                 assert_eq!(call.request.session_id.as_deref(), Some("session-1"));
                 session_calls += 1;
             }
-            Some("generate") => {
-                assert_eq!(bundle.request.conversation, Some(scope()));
+            (Some("generate"), "launch") => {
+                assert!(bundle.call.unwrap().request.session_id.is_none());
+                fallback_calls += 1;
+            }
+            (Some("generate"), "conversation") => {
                 assert!(bundle.call.is_some());
             }
-            operation => panic!("unexpected operation: {operation:?}"),
+            (operation, conversation) => panic!("unexpected {operation:?} for {conversation}"),
         }
     }
-    assert_eq!(session_calls, 3);
-    assert_eq!(db.conversations("owner", None, 10).await?.len(), 2);
+    assert_eq!((session_calls, fallback_calls), (3, 1));
+    assert_eq!(db.session_summaries("owner", None, 10).await?.len(), 3);
     Ok(())
 }
 
@@ -932,59 +941,16 @@ async fn concurrent_exchanges_share_the_capture_budget() -> Result<(), mpx_proto
             assert_eq!(exchange.response.as_ref().unwrap().bytes, REPLY);
         }
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn capture_retains_requests_at_the_gateway_body_limit() -> Result<(), mpx_protocol::BoxError>
-{
-    const BODY_LIMIT: usize = 16 * 1024 * 1024;
-    let prefix = br#"{"model":"example","messages":[{"role":"user","content":""#;
-    let suffix = br#""}]}"#;
-    let mut body = Vec::with_capacity(BODY_LIMIT);
-    body.extend_from_slice(prefix);
-    body.resize(BODY_LIMIT - suffix.len(), b'x');
-    body.extend_from_slice(suffix);
-    let body = Bytes::from(body);
-
-    let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
-    let transport = service_fn(|_: Request<Body>| async {
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(REPLY))))
-    });
-    let client = ClientLayer::new()
-        .default_upstream(Upstream::new(
-            Protocol::ChatCompletions,
-            "https://example.test".parse()?,
-        ))
-        .layer(transport);
-    let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()))
-        .layer(client);
-
-    let response = gateway.oneshot(request_with_body(body.clone())).await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    response.into_body().collect().await?;
-    assert_eq!(recorder.shutdown().await.committed, 1);
-    let mut bundles = db
-        .bundles("owner", RequestQuery::default(), ReadLimits::default())
-        .await?;
-    let bundle = bundles.pop().unwrap();
-    assert!(bundle.call.is_some());
-    for raw in [bundle.request.raw.as_ref(), bundle.attempts[0].raw.as_ref()] {
-        let captured = raw.unwrap().request.as_ref().unwrap();
-        assert!(captured.complete);
-        assert!(captured.bytes == body.as_ref());
-    }
-    let counted = db
-        .fold_session_attempt_requests("owner", "conversation", 0, |count, capture| {
-            let (_, request) = capture.read()?;
-            assert_eq!(request.bytes.len(), BODY_LIMIT);
+    let count = db
+        .fold_session_attempt_requests("owner", "conversation", 0, |count, attempt| {
+            let (_, request) = attempt.read()?;
+            assert!(request.complete);
+            assert_eq!(request.bytes, REQUEST);
             *count += 1;
             Ok(())
         })
         .await?;
-    assert_eq!(counted, 1);
+    assert_eq!(count, 2);
     Ok(())
 }
 

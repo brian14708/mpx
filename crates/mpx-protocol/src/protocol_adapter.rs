@@ -6,8 +6,9 @@ use http::{HeaderMap, HeaderName};
 use serde_json::{Map, Value};
 
 use crate::{
-    ApiError, Diagnostic, DiagnosticKind, Diagnostics, Endpoint, Error, LossPolicy,
-    ModelCapabilities, ModelRequest, ModelResponse, Protocol, Result, StreamDecoder, StreamEncoder,
+    ApiError, Diagnostic, DiagnosticKind, DiagnosticSeverity, Diagnostics, Endpoint, Error,
+    LossPolicy, ModelCapabilities, ModelRequest, ModelResponse, Protocol, Result, StreamDecoder,
+    StreamEncoder,
     http_headers::{forward_header, request_headers, strip_oauth_betas},
     openai_responses::ResponseEcho,
 };
@@ -294,20 +295,42 @@ impl AdapterContext {
         path: impl Into<String>,
         message: impl Into<String>,
     ) -> Result<()> {
-        let path = path.into();
-        let message = message.into();
-        self.diagnostics.push(Diagnostic {
+        self.diagnose_with_severity(DiagnosticSeverity::Warning, kind, protocol, path, message)
+    }
+
+    /// Records a translation detail at informational severity.
+    pub(crate) fn note(
+        &self,
+        kind: DiagnosticKind,
+        protocol: Protocol,
+        path: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Result<()> {
+        self.diagnose_with_severity(DiagnosticSeverity::Info, kind, protocol, path, message)
+    }
+
+    /// Records a translation change at the given severity. Strict loss policy
+    /// rejects both informational and warning diagnostics.
+    pub fn diagnose_with_severity(
+        &self,
+        severity: DiagnosticSeverity,
+        kind: DiagnosticKind,
+        protocol: Protocol,
+        path: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Result<()> {
+        let diagnostic = Diagnostic {
+            severity,
             kind,
             protocol,
-            path: path.clone(),
-            message: message.clone(),
+            path: path.into(),
+            message: message.into(),
+        };
+        let error = (self.options.loss_policy == LossPolicy::Reject).then(|| Error::LossPolicy {
+            message: format!("{}: {}", diagnostic.path, diagnostic.message),
         });
-        if self.options.loss_policy == LossPolicy::Reject {
-            return Err(Error::LossPolicy {
-                message: format!("{path}: {message}"),
-            });
-        }
-        Ok(())
+        self.diagnostics.push(diagnostic);
+        error.map_or(Ok(()), Err)
     }
 }
 

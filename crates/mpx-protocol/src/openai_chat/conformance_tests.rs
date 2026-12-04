@@ -10,8 +10,9 @@ use crate::adapter_test_support::{encode_stream, json_frames};
 use crate::test_support::request;
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock,
-    DiagnosticKind, Error, Extra, MediaSource, ModelResponse, Protocol, ProtocolAdapter, SseEvent,
-    StopReason, StreamDecoder, StreamEvent, ToolArguments, ToolCallId, Translator, Usage,
+    DiagnosticKind, Error, Extra, MediaSource, ModelResponse, Protocol, ProtocolAdapter,
+    RefusalCause, SseEvent, StopReason, StreamDecoder, StreamEvent, ToolArguments, ToolCallId,
+    Translator, Usage,
 };
 
 const CHAT: &str = "/v1/chat/completions";
@@ -434,7 +435,12 @@ fn finish_reasons_use_contract_values() {
         })["choices"][0]["finish_reason"]
             .clone()
     };
-    assert_eq!(encoded(StopReason::Refusal, vec![]), "content_filter");
+    for cause in [RefusalCause::ContentFilter, RefusalCause::Unspecified] {
+        assert_eq!(
+            encoded(StopReason::Refusal(cause), vec![]),
+            "content_filter"
+        );
+    }
     assert_eq!(encoded(StopReason::PauseTurn, vec![]), "stop");
     assert_eq!(
         encoded(StopReason::Other("weird".to_owned()), vec![]),

@@ -4,6 +4,17 @@ use std::collections::BTreeMap;
 
 use crate::{ApiError, ContentBlock, Extra, Message, Role, StreamEvent, Usage};
 
+/// The cause reported for a refusal stop.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalCause {
+    /// The provider reported that a content filter blocked input or stopped generation.
+    ContentFilter,
+    /// The provider reported a refusal without specifying a cause.
+    Unspecified,
+}
+
 /// Why model generation stopped.
 #[non_exhaustive]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,10 +31,8 @@ pub enum StopReason {
     PauseTurn,
     /// A configured stop sequence ended generation.
     StopSequence,
-    /// The model refused the request.
-    Refusal,
-    /// A provider safety filter stopped generation.
-    ContentFilter,
+    /// The provider reported a refusal or a content filter.
+    Refusal(RefusalCause),
     /// A Responses turn ended incomplete for another reason.
     Incomplete,
     /// A provider value not yet modeled explicitly.

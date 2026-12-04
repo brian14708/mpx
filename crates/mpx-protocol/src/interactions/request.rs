@@ -503,12 +503,20 @@ fn encode_choice(choice: &ToolChoice, cx: &AdapterContext) -> Result<Option<Valu
 }
 
 fn encode_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Value> {
-    if format.name.is_some() || format.strict.is_some() {
+    if format.strict.is_some() {
         cx.diagnose(
             DiagnosticKind::Dropped,
             PROTOCOL,
-            "response_format",
-            "format names and strict flags are unavailable",
+            "response_format.strict",
+            "Interactions does not support the strict output-format flag",
+        )?;
+    }
+    if format.name.is_some() {
+        cx.note(
+            DiagnosticKind::Dropped,
+            PROTOCOL,
+            "response_format.name",
+            "Interactions does not support output-format names",
         )?;
     }
     let mime = match format.kind {

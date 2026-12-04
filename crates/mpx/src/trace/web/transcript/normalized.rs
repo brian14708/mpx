@@ -1,5 +1,6 @@
 use mpx_protocol::{
-    AssistantPrefill, ModelRequest, OutputFormatKind, SamplingParams, StopReason, Tool, ToolChoice,
+    AssistantPrefill, ModelRequest, OutputFormatKind, RefusalCause, SamplingParams, StopReason,
+    Tool, ToolChoice,
 };
 use mpx_store::{CallOutcome, CallRecord, Outcome};
 use topcoat::{
@@ -305,8 +306,8 @@ fn stop_reason(reason: &StopReason) -> &str {
         StopReason::ToolUse => "Tool use",
         StopReason::PauseTurn => "Paused",
         StopReason::StopSequence => "Stop sequence",
-        StopReason::Refusal => "Refusal",
-        StopReason::ContentFilter => "Content filter",
+        StopReason::Refusal(RefusalCause::ContentFilter) => "Content filter",
+        StopReason::Refusal(_) => "Refusal",
         StopReason::Incomplete => "Incomplete",
         StopReason::Other(reason) => reason,
         _ => "Unknown",

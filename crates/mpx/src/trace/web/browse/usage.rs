@@ -7,7 +7,7 @@ use topcoat::{
 use super::super::{
     number,
     reuse::{AttemptHit, PrefixReuse},
-    token_percentage, url,
+    token_percentage,
 };
 
 pub(super) fn session_metrics(
@@ -80,7 +80,7 @@ pub(super) fn session_metrics(
 
 pub(super) fn attempt_hit_rate(
     cx: &Cx,
-    request_id: &str,
+    request_url: &str,
     attempt: AttemptHit,
     label_attempt: bool,
 ) -> impl View + use<> {
@@ -90,15 +90,12 @@ pub(super) fn attempt_hit_rate(
         cache_reads,
     } = attempt;
     let observed = number(token_percentage(cache_reads, Some(prompt)));
-    let href = format!(
-        "{}#attempt-{ordinal}",
-        url("/request", [("id", request_id)])
-    );
+    let href = format!("{request_url}#attempt-{ordinal}");
     let cx = cx.clone();
     view! {
         <span class="cell-secondary">
             if label_attempt {
-                <a class="secondary-link" href=(href)>"Attempt " (u64::from(ordinal) + 1)</a> " · "
+                <a class="trace-link" href=(href)>"Attempt " (u64::from(ordinal) + 1)</a> " · "
             }
             <span title="Observed cache hit rate">"Hit " <span class="data-value">(observed)</span></span>
         </span>

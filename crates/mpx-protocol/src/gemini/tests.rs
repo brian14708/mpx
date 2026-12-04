@@ -3,8 +3,8 @@ use serde_json::{Value, json};
 
 use crate::test_support::{body, collect_body, request, sse_data};
 use crate::{
-    ClientContext, ContentBlock, Endpoint, LossPolicy, ModelResponseBody, Protocol, StopReason,
-    StreamEvent, Tool, Translator, prelude::*,
+    ClientContext, ContentBlock, Endpoint, LossPolicy, ModelResponseBody, Protocol, RefusalCause,
+    StopReason, StreamEvent, Tool, Translator, prelude::*,
 };
 
 #[tokio::test]
@@ -132,6 +132,457 @@ fn gemini_rejects_retired_schema_and_thinking_fields() {
         ));
         assert!(matches!(result, Err(crate::Error::InvalidRequest { .. })));
     }
+}
+
+#[test]
+fn gemini_3_translates_legacy_thinking_budgets() {
+    let translator = Translator::default();
+    let path = "/v1beta/models/gemini-3-flash-preview:streamGenerateContent?alt=sse";
+    for (budget, level) in [
+        (0, "minimal"),
+        (1024, "low"),
+        (8192, "medium"),
+        (-1, "high"),
+    ] {
+        let client = json!({
+            "contents": [{"role":"user","parts":[{"text":"hi"}]}],
+            "generationConfig": {"thinkingConfig": {
+                "thinking_budget": budget,
+                "includeThoughts": true
+            }}
+        });
+        let prepared = translator
+            .translate_request(request(path, &client), Protocol::GenerateContent)
+            .unwrap();
+        let diagnostics = prepared.reply.diagnostics().entries();
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == crate::DiagnosticKind::Approximated
+                && diagnostic.path == "generationConfig.thinkingConfig.thinkingBudget"
+        }));
+        let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+        assert_eq!(
+            wire["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel":level,"includeThoughts":true})
+        );
+    }
+}
+
+#[test]
+fn gemini_3_rejects_invalid_or_conflicting_thinking_budgets() {
+    let translator = Translator::default();
+    let path = "/v1beta/models/gemini-3.1-pro-preview:generateContent";
+    for thinking in [
+        json!({"thinkingBudget": -2}),
+        json!({"thinkingBudget": 1024, "thinkingLevel": "low"}),
+    ] {
+        let client = json!({"generationConfig":{"thinkingConfig":thinking}});
+        assert!(matches!(
+            translator.decode_request(request(path, &client)),
+            Err(crate::Error::InvalidRequest { .. })
+        ));
+    }
+}
+
+#[test]
+fn gemini_rejects_explicit_null_thinking_budgets_before_native_replay() {
+    let translator = Translator::default();
+    for model in ["gemini-3.1-pro-preview", "gemini-4-argon"] {
+        let path = format!("/v1beta/models/{model}:generateContent");
+        for config in [
+            json!({"generationConfig":{"thinkingConfig":{"thinkingBudget":null}}}),
+            json!({"generation_config":{"thinking_config":{"thinking_budget":null}}}),
+            json!({"generationConfig":{"thinkingConfig":{
+                "thinkingBudget":null,"thinking_level":"low"
+            }}}),
+            json!({"generationConfig":{"thinkingConfig":{
+                "thinking_budget":null,"thinkingBudget":1024
+            }}}),
+            json!({"generationConfig":{"thinkingConfig":{
+                "thinkingBudget":null,"thinking_budget":1024
+            }}}),
+        ] {
+            let mut client = json!({"contents":[{"role":"user","parts":[{"text":"hello"}]}]});
+            client
+                .as_object_mut()
+                .unwrap()
+                .extend(config.as_object().unwrap().clone());
+            let Err(error) =
+                translator.translate_request(request(&path, &client), Protocol::GenerateContent)
+            else {
+                panic!("request unexpectedly accepted for {model}: {client}");
+            };
+            assert!(error.to_string().contains("thinkingBudget"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn gemini_mixed_model_result_turn_does_not_close_parallel_calls() {
+    let client = json!({"contents": [
+        {"role":"user","parts":[{"text":"look up two items"}]},
+        {"role":"model","parts":[
+            {"functionCall":{"name":"lookup","id":"a","args":{}}},
+            {"functionCall":{"name":"lookup","id":"b","args":{}}}
+        ]},
+        {"role":"model","parts":[
+            {"functionResponse":{"id":"a","response":{"output":"first"}}},
+            {"text":"I found both items."}
+        ]},
+        {"role":"user","parts":[
+            {"functionResponse":{"id":"b","response":{"output":"second"}}},
+            {"text":"Thanks!"}
+        ]}
+    ]});
+    let path = "/v1beta/models/gemini-4-neon:generateContent";
+    let prepared = Translator::default()
+        .translate_request(request(path, &client), Protocol::ChatCompletions)
+        .unwrap();
+    assert!(prepared.reply.diagnostics().entries().iter().any(|entry| {
+        entry.path == "contents"
+            && entry.kind == crate::DiagnosticKind::Approximated
+            && entry.severity == crate::DiagnosticSeverity::Warning
+    }));
+    let strict = Translator::builder()
+        .loss_policy(LossPolicy::Reject)
+        .build();
+    assert!(matches!(
+        strict.decode_request(request(path, &client)),
+        Err(crate::Error::LossPolicy { message }) if message.contains("moved ahead")
+    ));
+    let mut ordered = client;
+    let assistant = ordered["contents"][2]["parts"].as_array_mut().unwrap();
+    let text = assistant.pop().unwrap();
+    ordered["contents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"model","parts":[text]}));
+    strict.decode_request(request(path, &ordered)).unwrap();
+
+    let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+    let messages = wire["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 6, "{wire}");
+    assert_eq!(
+        messages[2],
+        json!({"role":"tool","name":"lookup","tool_call_id":"a","content":"first"})
+    );
+    assert_eq!(
+        messages[3],
+        json!({"role":"tool","name":"lookup","tool_call_id":"b","content":"second"})
+    );
+    assert_eq!(messages[4]["role"], "assistant");
+    assert_eq!(messages[4]["content"], "I found both items.");
+    assert_eq!(messages[5]["role"], "user");
+    assert_eq!(messages[5]["content"], "Thanks!");
+}
+
+#[test]
+fn gemini_named_model_results_pair_across_consecutive_idless_model_calls() {
+    let client = json!({"contents": [
+        {"role":"user","parts":[{"text":"look up two items"}]},
+        {"role":"model","parts":[{"functionCall":{"name":"weather","args":{}}}]},
+        {"role":"model","parts":[{"functionCall":{"name":"traffic","args":{}}}]},
+        {"role":"model","parts":[{"functionResponse":{"name":"traffic","response":{"output":"light"}}}]},
+        {"role":"model","parts":[{"functionResponse":{"name":"weather","response":{"output":"sunny"}}}]}
+    ]});
+    let prepared = Translator::default()
+        .translate_request(
+            request("/v1beta/models/gemini-4-neon:generateContent", &client),
+            Protocol::ChatCompletions,
+        )
+        .unwrap();
+    let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+    let messages = wire["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4, "{wire}");
+    let calls = &messages[1]["tool_calls"];
+    assert_eq!(calls[0]["function"]["name"], "weather");
+    assert_eq!(calls[1]["function"]["name"], "traffic");
+    assert_eq!(messages[2]["tool_call_id"], calls[1]["id"]);
+    assert_eq!(messages[2]["content"], "light");
+    assert_eq!(messages[3]["tool_call_id"], calls[0]["id"]);
+    assert_eq!(messages[3]["content"], "sunny");
+}
+
+#[test]
+fn gemini_model_role_tool_results_are_reencoded_for_native_translation() {
+    let client = json!({"contents": [
+        {"role":"user","parts":[{"text":"look up an item"}]},
+        {"role":"model","parts":[{"functionCall":{"name":"lookup","id":"a","args":{}}}]},
+        {"role":"model","parts":[{"functionResponse":{"name":"lookup","id":"a","response":{"output":"found"}}}]}
+    ]});
+    let prepared = Translator::default()
+        .translate_request(
+            request("/v1beta/models/gemini-4-neon:generateContent", &client),
+            Protocol::GenerateContent,
+        )
+        .unwrap();
+    let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+    assert_eq!(wire["contents"][2]["role"], "user");
+    assert_eq!(
+        wire["contents"][2]["parts"][0]["functionResponse"]["response"],
+        json!({"output":"found"})
+    );
+}
+
+#[test]
+fn gemini_model_role_tool_results_keep_responses_history_append_only() {
+    let model_call = |id: &str| json!({"role":"model","parts":[{"functionCall":{"name":"lookup","id":id,"args":{}}}]});
+    let model_result = |id: &str| {
+        json!({"role":"model","parts":[{"functionResponse":{"name":"lookup","id":id,
+            "response":{"output":"found"}}}]})
+    };
+    let mut history = vec![
+        json!({"role":"user","parts":[{"text":"look up two items"}]}),
+        model_call("a"),
+        model_call("b"),
+        model_result("b"),
+        model_result("a"),
+    ];
+    let translator = Translator::default();
+    let translate = |contents: &[Value]| {
+        let prepared = translator
+            .translate_request(
+                request(
+                    "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+                    &json!({"contents":contents}),
+                ),
+                Protocol::Responses,
+            )
+            .unwrap();
+        assert!(prepared.reply.diagnostics().is_empty());
+        let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+        wire["input"].as_array().unwrap().clone()
+    };
+    let first = translate(&history);
+    assert_eq!(first.len(), 5);
+    assert_eq!(first[3]["type"], "function_call_output");
+    assert_eq!(first[3]["call_id"], "b");
+    assert_eq!(first[4]["type"], "function_call_output");
+    assert_eq!(first[4]["call_id"], "a");
+    history.extend([model_call("c"), model_result("c")]);
+    let second = translate(&history);
+    assert_eq!(&second[..first.len()], first.as_slice());
+    assert_eq!(second.len(), 7);
+}
+
+#[test]
+fn gemini_stream_reports_omitted_responses_seals_as_notes() {
+    use crate::{
+        AdapterContext, BlockDelta, DiagnosticKind, DiagnosticSeverity, Extra, ReasoningSeal,
+        StreamEncoder,
+    };
+
+    let mut encoder = super::stream::GeminiStreamEncoder::default();
+    let cx = AdapterContext::default();
+    encoder
+        .encode(
+            StreamEvent::BlockStart {
+                index: 0,
+                block: ContentBlock::Reasoning {
+                    text: String::new(),
+                    summary: Vec::new(),
+                    seal: Some(ReasoningSeal::new(Protocol::Responses, "foreign-start")),
+                    redacted: false,
+                    extra: Extra::from_unknown(
+                        Protocol::Responses,
+                        serde_json::Map::from_iter([("id".into(), json!("rs_1"))]),
+                    ),
+                },
+            },
+            &cx,
+        )
+        .unwrap();
+    let mut emit = |delta| {
+        encoder
+            .encode(StreamEvent::BlockDelta { index: 0, delta }, &cx)
+            .unwrap()
+    };
+    for text in ["first", "second"] {
+        let frames = emit(BlockDelta::ReasoningSummary(text.to_owned()));
+        let frame: Value = serde_json::from_str(&frames[0].data).unwrap();
+        assert_eq!(
+            frame["candidates"][0]["content"]["parts"][0],
+            json!({"text":text,"thought":true})
+        );
+    }
+    let late = ReasoningSeal::new(Protocol::Responses, "foreign-late");
+    assert_eq!(emit(BlockDelta::Seal(late.clone())), []);
+    assert_eq!(emit(BlockDelta::Seal(late)), []);
+    let native = ReasoningSeal::new(Protocol::GenerateContent, "bmF0aXZl");
+    let frames = emit(BlockDelta::Seal(native.clone()));
+    let frame: Value = serde_json::from_str(&frames[0].data).unwrap();
+    assert_eq!(
+        frame["candidates"][0]["content"]["parts"][0],
+        json!({"thoughtSignature":"bmF0aXZl"})
+    );
+    assert_eq!(emit(BlockDelta::Seal(native)), []);
+    let notes = cx.diagnostics.entries();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(cx.diagnostics.emissions(), 3);
+    assert_eq!(notes[0].path, "stream.content.seal");
+    assert!(notes.iter().all(|note| {
+        note.kind == DiagnosticKind::Dropped && note.severity == DiagnosticSeverity::Info
+    }));
+}
+
+#[test]
+fn gemini_stream_skips_reasoning_with_only_a_responses_seal() {
+    use crate::{AdapterContext, ReasoningSeal, StreamEncoder};
+
+    let mut encoder = super::stream::GeminiStreamEncoder::default();
+    let cx = AdapterContext::default();
+    let block = ContentBlock::Reasoning {
+        text: String::new(),
+        summary: Vec::new(),
+        seal: Some(ReasoningSeal::new(Protocol::Responses, "encrypted")),
+        redacted: false,
+        extra: None,
+    };
+    assert_eq!(
+        encoder
+            .encode(StreamEvent::BlockStart { index: 0, block }, &cx)
+            .unwrap(),
+        [] as [crate::SseEvent; 0]
+    );
+    assert_eq!(
+        encoder
+            .encode(StreamEvent::BlockStop { index: 0 }, &cx)
+            .unwrap(),
+        [] as [crate::SseEvent; 0]
+    );
+    assert_eq!(cx.diagnostics.entries()[0].path, "stream.content.seal");
+    let frames = encoder.finish(&cx).unwrap();
+    assert_eq!(frames.len(), 1);
+    let frame: Value = serde_json::from_str(&frames[0].data).unwrap();
+    assert!(frame["candidates"][0].get("content").is_none());
+}
+
+#[test]
+fn gemini_seal_loss_in_requests_warns_and_strict_responses_reject() {
+    use super::conversion::{Target, encode_seal};
+    use crate::{AdapterContext, DiagnosticSeverity, ReasoningSeal, adapter::AdapterOptions};
+
+    let seal = ReasoningSeal::new(Protocol::Responses, "encrypted");
+    let cx = AdapterContext::default();
+    assert_eq!(
+        encode_seal(Some(&seal), Target::Request, &cx, "contents[0]").unwrap(),
+        None
+    );
+    assert_eq!(
+        cx.diagnostics.entries()[0].severity,
+        DiagnosticSeverity::Warning
+    );
+
+    let strict = AdapterContext::new(
+        std::sync::Arc::new(AdapterOptions {
+            loss_policy: LossPolicy::Reject,
+            ..AdapterOptions::default()
+        }),
+        crate::Diagnostics::new(),
+    );
+    assert!(matches!(
+        encode_seal(Some(&seal), Target::Response, &strict, "stream.content"),
+        Err(crate::Error::LossPolicy { .. })
+    ));
+    assert_eq!(
+        strict.diagnostics.entries()[0].severity,
+        DiagnosticSeverity::Info
+    );
+}
+
+#[test]
+fn gemini_reports_response_metadata_and_cache_write_details_as_info() {
+    use super::conversion::{Target, encode_part, encode_usage};
+    use crate::{
+        AdapterContext, CacheWrite, DiagnosticSeverity, Extra, Usage, adapter::AdapterOptions,
+    };
+
+    let extra = Extra::from_unknown(
+        Protocol::Responses,
+        serde_json::Map::from_iter([("logprobs".into(), json!([]))]),
+    );
+    let block = ContentBlock::Text {
+        text: "hello".into(),
+        extra,
+    };
+    let usage = Usage::builder()
+        .input_tokens(100)
+        .cache_writes(vec![CacheWrite::new(10, None)])
+        .build();
+    let cx = AdapterContext::default();
+    let part = encode_part(&block, "stream.content", Target::Response, &cx)
+        .unwrap()
+        .unwrap();
+    assert_eq!(part.text.as_deref(), Some("hello"));
+    assert!(part.extra.is_empty());
+    let metadata = encode_usage(&usage, &cx).unwrap();
+    assert_eq!(metadata.prompt_token_count, Some(110));
+    let notes = cx.diagnostics.entries();
+    assert_eq!(notes.len(), 2);
+    assert!(
+        notes
+            .iter()
+            .all(|note| note.severity == DiagnosticSeverity::Info)
+    );
+
+    encode_part(&block, "contents[0]", Target::Request, &cx).unwrap();
+    assert_eq!(
+        cx.diagnostics.entries()[2].severity,
+        DiagnosticSeverity::Warning
+    );
+
+    let strict = AdapterContext::new(
+        std::sync::Arc::new(AdapterOptions {
+            loss_policy: LossPolicy::Reject,
+            ..AdapterOptions::default()
+        }),
+        crate::Diagnostics::new(),
+    );
+    assert!(matches!(
+        encode_usage(&usage, &strict),
+        Err(crate::Error::LossPolicy { .. })
+    ));
+    assert_eq!(
+        strict.diagnostics.entries()[0].severity,
+        DiagnosticSeverity::Info
+    );
+}
+
+#[tokio::test]
+async fn buffered_gemini_warns_when_responses_citations_are_dropped() {
+    let translator = Translator::default();
+    let response = json!({"id":"resp_1", "model":"m", "status":"completed", "output":[
+        {"type":"message", "role":"assistant", "content":[
+            {"type":"output_text", "text":"hi", "annotations":[{
+                "type":"url_citation", "url":"https://example.test", "start_index":0, "end_index":2
+            }], "logprobs":[]}
+        ]}
+    ]});
+    let decoded = translator
+        .decode_response(
+            http::Response::new(body(response.to_string())),
+            Protocol::Responses,
+        )
+        .await
+        .unwrap();
+    let diagnostics = decoded
+        .extensions()
+        .get::<crate::Diagnostics>()
+        .unwrap()
+        .clone();
+    let output = translator
+        .encode_response(decoded, &ClientContext::new(Protocol::GenerateContent))
+        .await
+        .unwrap();
+    let wire: Value = serde_json::from_slice(&collect_body(output.into_body()).await).unwrap();
+    assert_eq!(
+        wire["candidates"][0]["content"]["parts"],
+        json!([{"text":"hi"}])
+    );
+    assert!(diagnostics.entries().iter().any(|entry| {
+        entry.path == "candidates[0].content.parts[0].extra.annotations"
+            && entry.kind == crate::DiagnosticKind::Dropped
+            && entry.severity == crate::DiagnosticSeverity::Warning
+    }));
 }
 
 #[tokio::test]
@@ -900,12 +1351,13 @@ async fn gemini_errors_use_rpc_statuses_and_detect_context_overflow() {
 
 #[tokio::test]
 async fn gemini_finish_reasons_map_both_ways() {
+    const FILTERED: StopReason = StopReason::Refusal(RefusalCause::ContentFilter);
     for (gemini, expected) in [
-        ("SAFETY", StopReason::ContentFilter),
-        ("RECITATION", StopReason::ContentFilter),
-        ("BLOCKLIST", StopReason::ContentFilter),
-        ("PROHIBITED_CONTENT", StopReason::ContentFilter),
-        ("SPII", StopReason::ContentFilter),
+        ("SAFETY", FILTERED),
+        ("RECITATION", FILTERED),
+        ("BLOCKLIST", FILTERED),
+        ("PROHIBITED_CONTENT", FILTERED),
+        ("SPII", FILTERED),
         ("MAX_TOKENS", StopReason::MaxTokens),
         ("MALFORMED_FUNCTION_CALL", StopReason::Incomplete),
         ("MISSING_THOUGHT_SIGNATURE", StopReason::Incomplete),
@@ -920,7 +1372,7 @@ async fn gemini_finish_reasons_map_both_ways() {
         (StopReason::EndTurn, "STOP"),
         (StopReason::ToolUse, "STOP"),
         (StopReason::MaxTokens, "MAX_TOKENS"),
-        (StopReason::ContentFilter, "SAFETY"),
+        (FILTERED, "SAFETY"),
         (StopReason::Other("OTHER".to_owned()), "OTHER"),
         (StopReason::Other("cancelled".to_owned()), "STOP"),
     ] {

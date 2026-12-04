@@ -18,9 +18,9 @@ use http::{
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt as _;
 use mpx_protocol::{
-    ApiError, ApiErrorKind, BlockDelta, Body, ContentBlock, Endpoint, ModelRequest, ModelResponse,
-    ModelResponseBody, NativeUsageObserver, Operation, Protocol, RequestUsageHints,
-    ResponseAccumulator, StopReason, StreamEvent, Translator, Usage,
+    ApiError, ApiErrorKind, BlockDelta, Body, ContentBlock, Diagnostics, Endpoint, ModelRequest,
+    ModelResponse, ModelResponseBody, NativeUsageObserver, Operation, Protocol, RequestContext,
+    RequestUsageHints, ResponseAccumulator, StopReason, StreamEvent, Translator, Usage,
 };
 use mpx_store::{
     AttemptLog, Bundle, CallOutcome, CallRecord, ConversationKey, Event, HttpHeader, HttpMetadata,
@@ -40,6 +40,18 @@ pub struct CaptureScope {
     pub conversation: Option<ConversationKey>,
 }
 
+/// Original inbound path, set by trusted routing middleware before it changes the URI.
+#[derive(Debug, Clone)]
+pub struct CapturePath(String);
+
+impl CapturePath {
+    /// Keep only the path, never the query or authority.
+    #[must_use]
+    pub fn from_uri(uri: &Uri) -> Self {
+        Self(uri.path().to_owned())
+    }
+}
+
 /// Trusted provider label attached by the host's routing middleware.
 #[derive(Debug, Clone)]
 pub struct CaptureProvider(pub String);
@@ -56,6 +68,7 @@ pub struct StoreCapture {
     project: Option<Arc<Project>>,
     source: Option<LogSource>,
     gateway_scheme: Option<Scheme>,
+    fallback_session: Option<Arc<str>>,
 }
 
 impl fmt::Debug for StoreCapture {
@@ -89,6 +102,7 @@ impl StoreCapture {
             project: None,
             source: None,
             gateway_scheme: None,
+            fallback_session: None,
         }
     }
 
@@ -128,6 +142,13 @@ impl StoreCapture {
         self
     }
 
+    /// Group requests without a capture conversation or a client session ID.
+    #[must_use]
+    pub fn with_fallback_session(mut self, session_id: impl Into<Arc<str>>) -> Self {
+        self.fallback_session = Some(session_id.into());
+        self
+    }
+
     /// Record the final upstream headers after transport middleware has modified them.
     /// Call immediately before sending the request. Credential values are redacted.
     pub fn record_upstream_headers<B>(request: &mut Request<B>) {
@@ -136,7 +157,7 @@ impl StoreCapture {
         }
     }
 
-    pub(crate) fn begin(&self, parts: &Parts) -> Option<RequestGuard> {
+    pub(crate) fn begin(&self, parts: &mut Parts) -> Option<RequestGuard> {
         let scope = parts.extensions.get::<CaptureScope>()?.clone();
         if key_part(&scope.owner).is_err()
             || scope
@@ -154,7 +175,9 @@ impl StoreCapture {
                 .ok()
                 .and_then(parse_traceparent)
         });
-        let mut http = request_head(&parts.method, &parts.uri, &parts.headers);
+        let capture_path = parts.extensions.remove::<CapturePath>();
+        let path = capture_path.as_ref().map(|path| path.0.as_str());
+        let mut http = request_head(&parts.method, &parts.uri, &parts.headers, path);
         if parts.uri.scheme().is_none() {
             http.scheme = self
                 .gateway_scheme
@@ -162,17 +185,25 @@ impl StoreCapture {
                 .map(|scheme| scheme.as_str().into());
         }
         http.version = http_version(parts.version);
+        // Share the log before decoding so rejected requests can retain their warnings.
+        let diagnostics = parts
+            .extensions
+            .get_or_insert_default::<RequestContext>()
+            .diagnostics()
+            .clone();
         let log = RequestLog {
             owner: scope.owner,
             request_id: uuid::Uuid::new_v4().to_string(),
             conversation: scope.conversation,
             event: new_event(trace, self.source.clone(), http),
+            diagnostics: Vec::new(),
             transcript_omission: None,
             raw: None,
             raw_omission: None,
         };
         Some(RequestGuard {
             started: Instant::now(),
+            diagnostics,
             state: RequestState {
                 pending: Arc::new(Mutex::new(Pending {
                     log,
@@ -357,7 +388,7 @@ impl RequestState {
             RequestUsageHints::default()
         };
         let wire_model = model.filter(|value| valid_label(value));
-        let http = request_head(wire.method(), wire.uri(), wire.headers());
+        let http = request_head(wire.method(), wire.uri(), wire.headers(), None);
         let (index, raw) = self.edit(|pending| {
             let index = pending.attempts.len();
             let ordinal = u32::try_from(index).expect("attempts bounded by client");
@@ -408,6 +439,7 @@ impl RequestState {
 #[derive(Debug)]
 pub(crate) struct RequestGuard {
     started: Instant,
+    diagnostics: Diagnostics,
     state: RequestState,
     raw: RawCapture,
     capture: StoreCapture,
@@ -437,6 +469,7 @@ impl RequestGuard {
             pending.log.event.model = label(&request.model);
             pending.log.event.streaming = request.stream;
             pending.use_session(request.session_id.as_deref());
+            pending.use_session(self.capture.fallback_session.as_deref());
             if !matches!(endpoint.operation(), Operation::Generate) {
                 return;
             }
@@ -562,6 +595,7 @@ impl RequestGuard {
             return;
         }
         let (mut request, attempts, recording, mut reservations) = self.state.edit(|pending| {
+            pending.use_session(self.capture.fallback_session.as_deref());
             let event = &mut pending.log.event;
             if event.outcome != Outcome::Error {
                 event.outcome = if completed && !pending.awaiting_stream {
@@ -578,6 +612,7 @@ impl RequestGuard {
                 std::mem::take(&mut pending.attempt_reservations),
             )
         });
+        request.diagnostics = self.diagnostics.entries();
         if request.event.protocol.as_deref() == Some(Protocol::Passthrough.as_str())
             && let Some(attempt) = attempts.last()
             && attempt.event.operation.as_deref() == Some(Operation::Generate.as_str())
@@ -1118,8 +1153,13 @@ fn new_event(trace: Option<TraceContext>, source: Option<LogSource>, http: HttpM
     }
 }
 
-fn request_head(method: &Method, uri: &Uri, headers: &HeaderMap) -> HttpMetadata {
-    let path = uri.path();
+fn request_head(
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    path: Option<&str>,
+) -> HttpMetadata {
+    let path = path.unwrap_or_else(|| uri.path());
     // Query parameters may carry credentials. Keep the path and any available
     // scheme and authority, without serializing the original request URI.
     let (url, host) = if let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) {
@@ -1344,6 +1384,7 @@ mod tests {
             &Method::POST,
             &"/v1/messages?key=fixture-only".parse().unwrap(),
             &headers,
+            None,
         );
         assert_eq!(http.method.as_deref(), Some("POST"));
         assert_eq!(http.url.as_deref(), Some("/v1/messages"));
@@ -1355,6 +1396,7 @@ mod tests {
                 .parse()
                 .unwrap(),
             &HeaderMap::new(),
+            None,
         );
         assert_eq!(
             upstream.url.as_deref(),

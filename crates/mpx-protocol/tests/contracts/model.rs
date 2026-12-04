@@ -1,10 +1,42 @@
 use mpx_protocol::{
-    BlockDelta, CacheWrite, ContentBlock, ResponseAccumulator, StopReason, StreamEvent, Usage,
+    BlockDelta, CacheWrite, ContentBlock, ModelResponse, ModelResponseBody, Protocol, RefusalCause,
+    ResponseAccumulator, StopReason, StreamEvent, Translator, Usage,
 };
-use mpx_protocol::{ModelResponseBody, Protocol, Translator};
 use serde_json::{Value, json};
 
 use super::body;
+
+#[test]
+fn refusal_stops_serialize_with_their_cause() {
+    for (label, cause) in [
+        ("content_filter", RefusalCause::ContentFilter),
+        ("unspecified", RefusalCause::Unspecified),
+    ] {
+        let reason = StopReason::Refusal(cause);
+        let response = ModelResponse::builder()
+            .id("response")
+            .model("m")
+            .stop_reason(reason.clone())
+            .build();
+        let encoded = serde_json::to_value(&response).unwrap();
+        let stop = json!({"refusal": label});
+        assert_eq!(encoded["stop_reason"], stop);
+        assert_eq!(
+            serde_json::from_value::<ModelResponse>(encoded).unwrap(),
+            response
+        );
+
+        let encoded = json!({"type": "message_stop", "stop_reason": stop});
+        let event = StreamEvent::MessageStop {
+            stop_reason: reason,
+        };
+        assert_eq!(
+            serde_json::from_value::<StreamEvent>(encoded.clone()).unwrap(),
+            event
+        );
+        assert_eq!(serde_json::to_value(event).unwrap(), encoded);
+    }
+}
 
 #[test]
 fn usage_updates_replace_reported_counts() {
@@ -217,7 +249,7 @@ async fn unreported_cache_counts_stay_unknown_across_protocols() {
     assert_eq!(miss.usage.cached_input_tokens, Some(0));
     assert_eq!(miss.usage.cache_writes, [CacheWrite::new(0, None)]);
 
-    let encode = |response: mpx_protocol::ModelResponse, protocol: Protocol| {
+    let encode = |response: ModelResponse, protocol: Protocol| {
         let translator = translator.clone();
         async move {
             let encoded = translator

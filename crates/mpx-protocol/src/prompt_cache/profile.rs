@@ -64,8 +64,15 @@ impl PromptCacheProfile {
         self.contract(protocol, model).mark_default().is_some()
     }
 
-    pub(crate) fn uses_late_instructions(self, protocol: Protocol, model: &str) -> bool {
-        self.contract(protocol, model).late_instructions()
+    pub(crate) fn prefers_responses_input_instructions(self, model: &str) -> bool {
+        match self {
+            // Use the model's input layout on relays without assuming that
+            // they accept any explicit cache controls.
+            Self::Unknown => gpt_version(model) >= Some((6, 2)),
+            _ => self
+                .contract(Protocol::Responses, model)
+                .late_instructions(),
+        }
     }
 
     pub(super) fn contract(self, protocol: Protocol, model: &str) -> Contract {

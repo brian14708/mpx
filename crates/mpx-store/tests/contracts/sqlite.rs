@@ -79,6 +79,7 @@ fn bundle(scope: &ConversationKey, id: &str, sequence: u64, messages: Vec<Messag
             request_id: id.to_owned(),
             conversation: Some(scope.clone()),
             event: event.clone(),
+            diagnostics: Vec::new(),
             transcript_omission: None,
             raw: None,
             raw_omission: None,
@@ -1148,6 +1149,13 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
     });
     let estimate = archive_price_estimate();
     selected.attempts[0].estimate = Some(estimate.clone());
+    let diagnostic = mpx_protocol::Diagnostic::builder()
+        .kind(mpx_protocol::DiagnosticKind::Dropped)
+        .protocol(mpx_protocol::Protocol::Responses)
+        .path("response.logprobs")
+        .message("the client adapter cannot emit token scores")
+        .build();
+    selected.request.diagnostics.push(diagnostic.clone());
     selected.request.raw = Some(RawExchange {
         request: Some(RawBody {
             bytes: vec![0, 255],
@@ -1165,6 +1173,12 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
         .await?;
     let request = archive_row(archive.path(), "requests.parquet")?;
     assert_eq!(request.get_ulong(column(&request, "attempt_count"))?, 1);
+    assert_eq!(
+        serde_json::from_str::<Vec<mpx_protocol::Diagnostic>>(
+            request.get_string(column(&request, "diagnostics"))?,
+        )?,
+        [diagnostic],
+    );
     assert_eq!(
         request.get_string(column(&request, "final_upstream_model"))?,
         "upstream"

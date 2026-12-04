@@ -180,10 +180,12 @@ where
         let inner = self.inner.clone();
         let (parts, body) = request.into_parts();
         #[cfg(feature = "store")]
+        let mut parts = parts;
+        #[cfg(feature = "store")]
         let capture = layer
             .capture
             .as_ref()
-            .and_then(|capture| capture.begin(&parts));
+            .and_then(|capture| capture.begin(&mut parts));
         Box::pin(async move {
             let response = serve_http(
                 &layer,

@@ -7,7 +7,7 @@ use topcoat::{
     view::{BoxView, ViewExt, view},
 };
 
-use super::{content, message_anchor};
+use super::content;
 
 type Position = (usize, usize);
 
@@ -17,8 +17,7 @@ struct CallLocation {
     ambiguous: bool,
 }
 
-pub(super) struct ToolResult<'a> {
-    position: Position,
+struct ToolResult<'a> {
     body: &'a [ContentBlock],
     is_error: bool,
 }
@@ -28,18 +27,11 @@ pub(super) struct Pairs<'a> {
     paired_results: HashSet<Position>,
     results_for_call: HashMap<Position, Vec<ToolResult<'a>>>,
     moved_messages: HashSet<usize>,
-    message_count: usize,
 }
 
 impl<'a> Pairs<'a> {
-    pub(super) fn new(
-        message_count: usize,
-        messages: impl IntoIterator<Item = (usize, &'a [ContentBlock])>,
-    ) -> Self {
-        let mut pairs = Self {
-            message_count,
-            ..Self::default()
-        };
+    pub(super) fn new(messages: impl IntoIterator<Item = (usize, &'a [ContentBlock])>) -> Self {
+        let mut pairs = Self::default();
         let mut recent = HashMap::<_, CallLocation>::new();
         for (message, blocks) in messages {
             let mut paired = 0;
@@ -75,7 +67,6 @@ impl<'a> Pairs<'a> {
                                 .entry(call.position)
                                 .or_default()
                                 .push(ToolResult {
-                                    position,
                                     body: content,
                                     is_error: *is_error,
                                 });
@@ -98,10 +89,6 @@ impl<'a> Pairs<'a> {
     pub(super) fn message_moved(&self, offset: usize) -> bool {
         self.moved_messages.contains(&offset)
     }
-}
-
-pub(super) fn anchor((message, block): Position) -> String {
-    format!("tool-{message}-{block}")
 }
 
 const fn result_label(is_error: bool) -> &'static str {
@@ -144,29 +131,14 @@ pub(super) fn call_view(
     let results = position
         .and_then(|position| pairs.results_for_call.get(&position))
         .map_or(&[][..], Vec::as_slice);
-    let mut rendered = Vec::with_capacity(results.len());
-    for result in results {
-        let (offset, index) = result.position;
-        let moved = pairs.message_moved(offset);
-        let source = position
-            .filter(|(message, _)| !moved && *message != offset)
-            .map(|_| format!("#{}", message_anchor(offset)));
-        let alias = (moved && index == 0).then(|| (offset, pairs.message_count - offset + 1));
-        rendered.push(result_view(
-            cx,
-            None,
-            result.body,
-            result.is_error,
-            source,
-            alias,
-        )?);
-    }
+    let rendered = results
+        .iter()
+        .map(|result| result_view(cx, None, result.body, result.is_error))
+        .collect::<Result<Vec<_>>>()?;
     let is_error = results.iter().any(|result| result.is_error);
-    let target = position.map(anchor);
     let cx = cx.clone();
     Ok(view! {
-        <div class="tool-block" if let Some(target) = target { id=(target) tabindex="-1" }
-            if is_error { data-error="true" }>
+        <div class="tool-block" if is_error { data-error="true" }>
             <details class="tool-arguments">
                 <summary aria-label=(format!("Arguments for {name}"))>
                     <code class="tool-name">(name)</code>
@@ -188,8 +160,6 @@ pub(super) fn result_view(
     standalone: Option<(Option<&str>, &str)>,
     body: &[ContentBlock],
     is_error: bool,
-    source: Option<String>,
-    alias: Option<(usize, usize)>,
 ) -> Result<BoxView<'static>> {
     let blocks = body
         .iter()
@@ -199,16 +169,12 @@ pub(super) fn result_view(
     let cx = cx.clone();
     Ok(view! {
         <div class=(if standalone.is_some() { "tool-block tool-result" } else { "tool-result" })
-            if let Some((offset, _)) = alias { id=(message_anchor(offset)) tabindex="-1" }
             if is_error { data-error="true" }>
-            <div class="tool-heading" if let Some((_, number)) = alias { id=(format!("message-{number}")) }>
+            <div class="tool-heading">
                 <span class="tool-label">(result_label(is_error))</span>
                 if let Some((name, id)) = standalone {
                     if let Some(name) = name { <code>(name)</code> }
                     <span class="tool-id">"Call ID " <code>(id)</code></span>
-                }
-                if let Some(source) = source {
-                    <a class="tool-source" href=(source)>"Result message ↓"</a>
                 }
             </div>
             <div class="tool-result-body">

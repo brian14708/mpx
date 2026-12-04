@@ -1,4 +1,6 @@
-use std::os::unix::{fs::PermissionsExt as _, net::UnixStream, process::ExitStatusExt as _};
+use std::os::unix::{
+    ffi::OsStrExt as _, fs::PermissionsExt as _, net::UnixStream, process::ExitStatusExt as _,
+};
 use std::{
     env,
     ffi::OsString,
@@ -42,6 +44,7 @@ const CLAUDE_ENV: [(&str, &str); 5] = [
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub(crate) enum Agent {
+    Agy,
     Claude,
     Codex,
 }
@@ -49,6 +52,7 @@ pub(crate) enum Agent {
 impl Agent {
     const fn executable(self) -> &'static str {
         match self {
+            Self::Agy => "agy",
             Self::Claude => "claude",
             Self::Codex => "codex",
         }
@@ -56,6 +60,7 @@ impl Agent {
 
     const fn protocol(self) -> Protocol {
         match self {
+            Self::Agy => Protocol::GenerateContent,
             Self::Claude => Protocol::Messages,
             Self::Codex => Protocol::Responses,
         }
@@ -72,13 +77,20 @@ impl Agent {
     ) -> Result<(Command, Option<tempfile::NamedTempFile>), BoxError> {
         let mut command = Command::new(executable);
         command.env_remove(key_env).kill_on_drop(true);
+        if matches!(self, Self::Agy | Self::Claude) {
+            let no_proxy = bypass_proxy();
+            command.env("NO_PROXY", &no_proxy).env("no_proxy", no_proxy);
+        }
         let settings = match self {
-            Self::Claude => {
-                let no_proxy = bypass_proxy();
+            Self::Agy => {
                 command
-                    .envs(claude_gateway_env(url, token, translated))
-                    .env("NO_PROXY", &no_proxy)
-                    .env("no_proxy", &no_proxy);
+                    .env("GOOGLE_GEMINI_BASE_URL", url)
+                    .env("GEMINI_API_KEY", token)
+                    .env_remove("GOOGLE_API_KEY");
+                Some(configure_agy(&mut args)?)
+            }
+            Self::Claude => {
+                command.envs(claude_gateway_env(url, token, translated));
                 for (key, _) in CLAUDE_ENV {
                     command.env_remove(key);
                 }
@@ -105,6 +117,70 @@ fn claude_gateway_env<'a>(
         .chain(translated.then_some(("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "1")))
 }
 
+fn take_settings(
+    agent: Agent,
+    args: &mut Vec<OsString>,
+) -> Result<serde_json::Map<String, serde_json::Value>, BoxError> {
+    let name = match agent {
+        Agent::Agy => "Antigravity",
+        Agent::Claude => "Claude",
+        Agent::Codex => unreachable!("Codex does not use a settings file"),
+    };
+    let mut flags = args.iter().take_while(|arg| *arg != "--").enumerate();
+    let mut supplied = None;
+    while let Some((index, arg)) = flags.next() {
+        let mut fields = arg.as_bytes().splitn(2, |byte| *byte == b'=');
+        let flag = fields.next().unwrap_or_default();
+        if flag != b"--settings" && !(matches!(agent, Agent::Agy) && flag == b"-settings") {
+            continue;
+        }
+        let (value, end) = if let Some(value) = fields.next() {
+            (std::ffi::OsStr::from_bytes(value), index + 1)
+        } else {
+            let (next, value) = flags.next().ok_or_else(|| {
+                invalid(format!("{name} --settings requires a path or JSON object"))
+            })?;
+            (value.as_os_str(), next + 1)
+        };
+        if supplied.replace((value, index..end)).is_some() {
+            return Err(invalid(format!(
+                "use one {name} --settings value per launch"
+            )));
+        }
+    }
+    let Some((value, range)) = supplied else {
+        return Ok(serde_json::Map::new());
+    };
+    let contents = if let Some(json) = value
+        .to_str()
+        .filter(|value| value.trim_start().starts_with('{'))
+    {
+        json.as_bytes().to_vec()
+    } else {
+        fs::read(value)
+            .map_err(|error| invalid(format!("could not read {name} --settings: {error}")))?
+    };
+    let settings = serde_json::from_slice(&contents)
+        .map_err(|error| invalid(format!("invalid {name} --settings JSON: {error}")))?;
+    args.drain(range);
+    Ok(settings)
+}
+
+fn configure_agy(args: &mut Vec<OsString>) -> Result<tempfile::NamedTempFile, BoxError> {
+    let mut settings = take_settings(Agent::Agy, args)?;
+    if settings
+        .get("modelProvider")
+        .is_some_and(|provider| provider != "gemini")
+    {
+        return Err(invalid(
+            "Antigravity --settings modelProvider conflicts with gateway routing",
+        ));
+    }
+    settings.insert("modelProvider".into(), "gemini".into());
+    // Antigravity's root flags must precede any subcommand.
+    insert_settings(args, 0, "mpx-agy-", &settings)
+}
+
 // Claude's settings can replace process env values. Apply the same gateway
 // values at command-line settings precedence while retaining user flags.
 fn configure_claude(
@@ -113,49 +189,7 @@ fn configure_claude(
     token: &str,
     translated: bool,
 ) -> Result<tempfile::NamedTempFile, BoxError> {
-    let boundary = args
-        .iter()
-        .position(|arg| arg == "--")
-        .unwrap_or(args.len());
-    let mut supplied = None;
-    let mut index = 0;
-    while index < boundary {
-        let arg = &args[index];
-        let spec = if arg == "--settings" {
-            let value = args
-                .get(index + 1)
-                .filter(|value| *value != "--")
-                .ok_or_else(|| invalid("Claude --settings requires a path or JSON object"))?;
-            Some((value.clone(), 2))
-        } else {
-            arg.to_str()
-                .and_then(|arg| arg.strip_prefix("--settings="))
-                .map(|value| (OsString::from(value), 1))
-        };
-        if let Some((value, count)) = spec {
-            if supplied.replace((value, index, count)).is_some() {
-                return Err(invalid("use one Claude --settings value per launch"));
-            }
-            index += count;
-        } else {
-            index += 1;
-        }
-    }
-    let mut settings = serde_json::Map::new();
-    if let Some((value, position, count)) = supplied {
-        let contents = if let Some(json) = value
-            .to_str()
-            .filter(|value| value.trim_start().starts_with('{'))
-        {
-            json.as_bytes().to_vec()
-        } else {
-            fs::read(value)
-                .map_err(|error| invalid(format!("could not read Claude --settings: {error}")))?
-        };
-        settings = serde_json::from_slice(&contents)
-            .map_err(|error| invalid(format!("invalid Claude --settings JSON: {error}")))?;
-        args.drain(position..position + count);
-    }
+    let mut settings = take_settings(Agent::Claude, args)?;
     let values = settings
         .entry("env")
         .or_insert_with(|| serde_json::json!({}))
@@ -169,15 +203,24 @@ fn configure_claude(
         }
         values.insert(name.into(), value.into());
     }
-    let mut file = tempfile::Builder::new()
-        .prefix("mpx-claude-")
-        .suffix(".json")
-        .tempfile()?;
-    serde_json::to_writer(file.as_file_mut(), &settings)?;
     let position = args
         .iter()
         .position(|arg| arg == "--")
         .unwrap_or(args.len());
+    insert_settings(args, position, "mpx-claude-", &settings)
+}
+
+fn insert_settings(
+    args: &mut Vec<OsString>,
+    position: usize,
+    prefix: &str,
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> Result<tempfile::NamedTempFile, BoxError> {
+    let mut file = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(".json")
+        .tempfile()?;
+    serde_json::to_writer(file.as_file_mut(), settings)?;
     args.splice(
         position..position,
         ["--settings".into(), file.path().into()],
@@ -201,7 +244,8 @@ pub(crate) async fn run(run: Run) -> Result<ExitCode, BoxError> {
     let protocol = run.agent.protocol();
     let target = Target::resolve(protocol, run.model, run.upstream, run.key_env)?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let url = format!("http://{}", listener.local_addr()?);
+    let session = Uuid::new_v4().to_string();
+    let url = format!("http://{}/{session}", listener.local_addr()?);
     let token = Uuid::new_v4().to_string();
     let (mut command, _settings) = run.agent.command(
         executable,
@@ -216,7 +260,7 @@ pub(crate) async fn run(run: Run) -> Result<ExitCode, BoxError> {
     let (path, database) = trace::create(run.trace_db)?;
     let recorder = Recorder::new(std::sync::Arc::new(database), RecorderConfig::default())?;
     let (pricing_updates, prices) = watch::channel(pricing::Pricing::default());
-    let gateway = gateway::build(target, protocol, &token, recorder.clone(), prices)?;
+    let gateway = gateway::build(target, protocol, &token, session, recorder.clone(), prices)?;
     let (stop, stopped) = oneshot::channel();
     let mut server = tokio::spawn(gateway::serve(listener, gateway, stopped));
     tracing::info!(path = %path.display(), "recording trace");
@@ -457,4 +501,40 @@ fn next_positional(args: &[OsString], mut index: usize) -> Option<usize> {
         index += if VALUE_OPTIONS.contains(&arg) { 2 } else { 1 };
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_settings_precede_the_subcommand() {
+        let mut args = [
+            "agent",
+            r#"-settings={"theme":"dark"}"#,
+            "--",
+            "--settings",
+            "prompt",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        let file = configure_agy(&mut args).unwrap();
+        assert_eq!(args[0], "--settings");
+        assert_eq!(args[1], file.path());
+        assert_eq!(args[2..], ["agent", "--", "--settings", "prompt"]);
+        let settings: serde_json::Value =
+            serde_json::from_reader(fs::File::open(file.path()).unwrap()).unwrap();
+        assert_eq!(
+            settings,
+            serde_json::json!({"modelProvider": "gemini", "theme": "dark"})
+        );
+    }
+
+    #[test]
+    fn antigravity_rejects_conflicting_provider_settings() {
+        let mut args = ["--settings", r#"{"modelProvider":"other"}"#]
+            .map(OsString::from)
+            .to_vec();
+        assert!(configure_agy(&mut args).is_err());
+    }
 }

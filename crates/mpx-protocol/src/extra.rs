@@ -159,16 +159,51 @@ impl Extra {
         match extra {
             Some(extra) if extra.protocol == target => Ok(extra.clone()),
             Some(extra) if !extra.is_empty() => {
+                let source = extra.protocol;
+                let fields = extra.fields.keys().map(|key| format!("{key:?}"));
+                let nested = extra.nested.iter().flat_map(|(object, fields)| {
+                    fields.keys().map(move |key| format!("{object:?}[{key:?}]"))
+                });
+                let names = fields.chain(nested).collect::<Vec<_>>().join(", ");
                 cx.diagnose(
                     DiagnosticKind::Dropped,
                     target,
                     path,
-                    format!("extension fields belong to {}", extra.protocol),
+                    format!(
+                        "Omitted extension fields ({names}) from {source} while encoding {target}"
+                    ),
                 )?;
                 Ok(Self::new(target))
             }
             _ => Ok(Self::new(target)),
         }
+    }
+
+    /// Copies response header extensions and diagnoses any cross-protocol omission.
+    pub(crate) fn response_header_for(
+        extra: Option<&Self>,
+        target: Protocol,
+        cx: &AdapterContext,
+        path: &str,
+    ) -> Result<Self> {
+        if extra.is_some_and(|extra| {
+            extra.protocol == Protocol::Responses
+                && target != extra.protocol
+                && !extra.fields.is_empty()
+                && extra.nested.values().all(Map::is_empty)
+                && extra.fields.iter().all(|(key, value)| {
+                    crate::openai_responses::ResponseEcho::is_metadata_field(key, value)
+                })
+        }) {
+            cx.note(
+                DiagnosticKind::Dropped,
+                target,
+                path,
+                "Responses request echo and envelope metadata were omitted",
+            )?;
+            return Ok(Self::new(target));
+        }
+        Self::cloned_for(extra, target, cx, path)
     }
 
     /// Returns the top-level fields `extra` may emit into `target`'s wire
@@ -230,5 +265,29 @@ impl ReasoningSeal {
             value: value.into(),
             item_id: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_nested_extensions_list_field_names_and_skip_markers() {
+        let mut extra = Extra::new(Protocol::ChatCompletions);
+        extra.insert_sub_object(
+            "choice",
+            std::iter::once(("vendor".to_owned(), Value::String("value".to_owned()))).collect(),
+        );
+        extra.insert_sub_object("marker", Map::new());
+        let cx = AdapterContext::default();
+        let encoded = Extra::cloned_for(Some(&extra), Protocol::Messages, &cx, "extra").unwrap();
+        assert!(encoded.is_empty());
+        let entries = cx.diagnostics.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].message,
+            r#"Omitted extension fields ("choice"["vendor"]) from chat_completions while encoding messages"#
+        );
     }
 }

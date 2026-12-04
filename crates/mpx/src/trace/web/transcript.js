@@ -37,9 +37,6 @@
     const desktop = window.matchMedia("(min-width: 64rem)");
     function updateSwitcher() {
         switcher.open = desktop.matches;
-        for (const link of switcher.querySelectorAll(".transcript-switcher-link")) {
-            link.hash = desktop.matches ? "" : "conversation-messages";
-        }
     }
     desktop.addEventListener("change", updateSwitcher);
     updateSwitcher();

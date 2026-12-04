@@ -150,6 +150,7 @@ fn replay_messages_tool(
     let next = translator
         .decode_request(messages_tool_request(content, id))
         .unwrap();
+    assert!(next.context().unwrap().diagnostics().is_empty());
     let replay = translator.encode_request(&next, protocol).unwrap();
     serde_json::from_slice(replay.wire.body()).unwrap()
 }

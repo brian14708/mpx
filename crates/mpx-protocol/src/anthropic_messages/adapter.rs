@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
@@ -152,7 +152,7 @@ impl ProtocolAdapter for MessagesAdapter {
                 content: decode_content(message.content, cx)?,
                 extra: wire::extra_fields(message.extra),
             }
-            .split_tool_results(&mut messages);
+            .split_tool_results(Role::User, &mut messages);
         }
         let mut tools = Vec::new();
         for tool in wire.tools.unwrap_or_default() {
@@ -312,8 +312,15 @@ impl ProtocolAdapter for MessagesAdapter {
         let mut content = Vec::new();
         let mut expects_thinking = false;
         for block in &response.content {
-            let mut blocks = encode_blocks(block, Target::Response, cx)?;
-            expects_thinking |= has_responses_reasoning(block);
+            let mut block = Cow::Borrowed(block);
+            if block
+                .extra()
+                .is_some_and(|extra| extra.protocol == Protocol::Responses)
+            {
+                crate::openai_responses::strip_block_bookkeeping(block.to_mut());
+            }
+            let mut blocks = encode_blocks(&block, Target::Response, cx)?;
+            expects_thinking |= has_responses_reasoning(&block);
             if block.tool_executor() == Some(crate::ToolExecutor::Client)
                 && let Some(wire) = blocks.first_mut()
                 && std::mem::take(&mut expects_thinking)
@@ -1872,6 +1879,17 @@ fn decode_reasoning(value: Option<Value>) -> Result<(Option<ReasoningParams>, bo
     ))
 }
 
+/// Whether Responses already represents this Messages thinking field through
+/// the normalized reasoning controls.
+pub(crate) fn is_translated_thinking_field(key: &str, value: &Value) -> bool {
+    match key {
+        "type" => matches!(value.as_str(), Some("adaptive" | "disabled")),
+        // The normalized effort already includes the message-level override.
+        TURN_EFFORT => value == true,
+        _ => false,
+    }
+}
+
 /// The `thinking.display` value for a reasoning visibility intent.
 ///
 /// Anthropic's own values pass unchanged; other visible modes ask for
@@ -2110,7 +2128,8 @@ fn request_extra(extra: Option<&Extra>, cx: &AdapterContext) -> Result<Map<Strin
 }
 
 fn response_extra(extra: Option<&Extra>, cx: &AdapterContext) -> Result<Map<String, Value>> {
-    extra_map(extra, cx, "response.extra")
+    Extra::response_header_for(extra, Protocol::Messages, cx, "response.extra")
+        .map(|extra| extra.fields)
 }
 
 fn extra_map(extra: Option<&Extra>, cx: &AdapterContext, path: &str) -> Result<Map<String, Value>> {

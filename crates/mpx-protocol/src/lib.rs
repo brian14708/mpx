@@ -132,7 +132,7 @@ pub mod prelude {
 
 pub use accumulator::ResponseAccumulator;
 pub use capability::{ModelCapabilities, ReasoningLevels, RouteCapabilities, Support};
-pub use diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, LossPolicy};
+pub use diagnostic::{Diagnostic, DiagnosticKind, DiagnosticSeverity, Diagnostics, LossPolicy};
 pub use error::{ApiError, ApiErrorKind, BoxError, Error, Result};
 pub use extra::{Extra, ReasoningSeal};
 pub use logprobs::{Logprobs, TokenAlternative, TokenLogprob};
@@ -148,7 +148,9 @@ pub use protocol_adapter::ClientContext;
 pub use reasoning::{invalid_signature_position, strip_reasoning_from};
 pub use request::{AssistantPrefill, Continuation, ModelRequest, PromptCacheRetention, ResponseId};
 pub use request_context::{RequestContext, RequestExt, ResponseExt};
-pub use response::{ModelResponse, ModelResponseBody, SafetyRating, StopReason, TokenCount};
+pub use response::{
+    ModelResponse, ModelResponseBody, RefusalCause, SafetyRating, StopReason, TokenCount,
+};
 pub use retention::{ResponseRetention, ResponseScope, ResponsesStore};
 pub use route::{Endpoint, NativeRoute, Route};
 pub use stream::{BlockDelta, EventStream, StreamEvent, TextAnnotation};

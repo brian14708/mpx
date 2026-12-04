@@ -828,12 +828,20 @@ pub(crate) fn encode(
             if cache.automatic == Some(AutomaticCache::Off) {
                 return Err(opt_out_error(protocol));
             }
-            if cache.automatic.is_some() || !cache.breakpoints.is_empty() {
+            if cache.automatic.is_some() {
                 dropped(
                     cx,
                     protocol,
-                    "prompt_cache",
-                    "route cannot represent prompt cache intent",
+                    "prompt_cache.automatic",
+                    "route cannot represent the requested automatic cache policy",
+                )?;
+            }
+            if !cache.breakpoints.is_empty() {
+                cx.note(
+                    DiagnosticKind::Dropped,
+                    protocol,
+                    "prompt_cache.breakpoints",
+                    "route has no configured support for explicit cache breakpoints",
                 )?;
             }
         }
@@ -986,6 +994,13 @@ fn encode_value(
         if let (Some(site), Some(_)) = (candidate, ttl) {
             scheduled.insert(site);
             planned.push((site, mark.lifetime));
+        } else if !restrictions.marks && contract.mark_default().is_none() {
+            cx.note(
+                DiagnosticKind::Dropped,
+                protocol,
+                format!("prompt_cache.breakpoints[{index}]"),
+                "omitted the explicit cache breakpoint because this route has no configured support for it. Automatic caching can still apply.",
+            )?;
         } else {
             dropped(
                 cx,

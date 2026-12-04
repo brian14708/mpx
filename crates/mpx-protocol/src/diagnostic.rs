@@ -1,6 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bon::Builder;
+use hashlink::LinkedHashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::Protocol;
@@ -18,7 +19,7 @@ pub enum LossPolicy {
 
 /// The kind of change made while translating between protocols.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticKind {
     /// Data could not be represented and was omitted.
@@ -31,10 +32,32 @@ pub enum DiagnosticKind {
     Fallback,
 }
 
-/// One observable translation warning.
+/// How prominently a translation diagnostic should be presented.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    /// A wire-format change or the loss of ancillary detail.
+    Info,
+    /// A translation change that may affect behavior or correctness.
+    #[default]
+    Warning,
+}
+
+impl DiagnosticSeverity {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes the field by reference.
+    const fn is_warning(&self) -> bool {
+        matches!(self, Self::Warning)
+    }
+}
+
+/// One observable translation diagnostic.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Builder, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Builder, Serialize, Deserialize)]
 pub struct Diagnostic {
+    /// Presentation severity, independent of the loss policy.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "DiagnosticSeverity::is_warning")]
+    pub severity: DiagnosticSeverity,
     /// Kind of translation change.
     pub kind: DiagnosticKind,
     /// Source or target protocol associated with the change.
@@ -47,13 +70,19 @@ pub struct Diagnostic {
     pub message: String,
 }
 
-/// A cheap, shared append-only diagnostics handle.
+/// A cheap, shared handle that keeps each distinct diagnostic once.
 ///
 /// A handle is placed in request and response extensions. Stream segments and
-/// continuation layers clone it so all warnings remain in one invocation log.
+/// continuation layers clone it so diagnostics remain in one invocation log.
 #[derive(Debug, Clone, Default)]
 pub struct Diagnostics {
-    entries: Arc<Mutex<Vec<Diagnostic>>>,
+    log: Arc<Mutex<DiagnosticLog>>,
+}
+
+#[derive(Debug, Default)]
+struct DiagnosticLog {
+    entries: LinkedHashSet<Diagnostic>,
+    emissions: usize,
 }
 
 impl Diagnostics {
@@ -63,39 +92,68 @@ impl Diagnostics {
         Self::default()
     }
 
-    /// Appends a diagnostic to the shared log.
+    /// Records a diagnostic if it has not already appeared in this log.
     pub fn push(&self, diagnostic: Diagnostic) {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.push(diagnostic);
+        let mut log = self.lock();
+        log.emissions += 1;
+        // Replacing an existing entry preserves its original position.
+        let _ = log.entries.replace(diagnostic);
     }
 
-    /// Returns an owned snapshot of all diagnostics recorded so far.
+    /// Returns each distinct diagnostic in first-seen order.
     #[must_use]
     pub fn entries(&self) -> Vec<Diagnostic> {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.lock().entries.iter().cloned().collect()
     }
 
     /// Returns whether no diagnostics have been recorded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
+        self.lock().entries.is_empty()
     }
 
-    /// Returns the number of recorded diagnostics.
+    /// Returns the number of distinct diagnostics.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        self.lock().entries.len()
+    }
+
+    /// Counts repeated diagnostics so an earlier repair cannot hide a new one.
+    pub(crate) fn emissions(&self) -> usize {
+        self.lock().emissions
+    }
+
+    fn lock(&self) -> MutexGuard<'_, DiagnosticLog> {
+        self.log.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_log_keeps_distinct_warnings_in_first_seen_order() {
+        let log = Diagnostics::new();
+        let first = Diagnostic::builder()
+            .kind(DiagnosticKind::Dropped)
+            .protocol(Protocol::GenerateContent)
+            .path("stream.content.extra")
+            .message("response metadata was omitted")
+            .build();
+        let second = Diagnostic {
+            path: "stream.extra".to_owned(),
+            ..first.clone()
+        };
+        let third = Diagnostic {
+            message: "message metadata was omitted".to_owned(),
+            ..first.clone()
+        };
+        for warning in [&first, &second, &first, &third, &second] {
+            log.clone().push(warning.clone());
+        }
+        assert_eq!(log.len(), 3);
+        assert_eq!(log.emissions(), 5);
+        assert_eq!(log.entries(), [first, second, third]);
     }
 }

@@ -462,7 +462,7 @@ impl Translator {
         } else {
             Some(self.protocol_adapter(endpoint.protocol())?)
         };
-        let recorded = diagnostics.len();
+        let recorded = diagnostics.emissions();
         let ((mut decoded, replay), cache_source) = match adapter {
             Some(adapter) if endpoint.is_count_tokens() => (
                 (
@@ -496,7 +496,7 @@ impl Translator {
                 CacheSource::default(),
             ),
         };
-        let replayable = replay == ReplayPolicy::Unchanged && diagnostics.len() == recorded;
+        let replayable = replay == ReplayPolicy::Unchanged && diagnostics.emissions() == recorded;
         if let Some(model) = endpoint.model_from_path() {
             model.clone_into(&mut decoded.model);
         }
@@ -740,7 +740,7 @@ impl Translator {
                         .to_owned(),
                 });
             }
-            let recorded = diagnostics.len();
+            let recorded = diagnostics.emissions();
             if prepared
                 .logprobs
                 .is_some_and(|scores| scores.enabled.unwrap_or_else(|| scores.top.is_some()))
@@ -782,7 +782,7 @@ impl Translator {
                 && history_may_change(&prepared)
                 && repair_history(prepared.to_mut(), protocol, &cx)?;
             // Repairs must reach the wire, so a repaired request is not replayed.
-            let replayable = !repaired && diagnostics.len() == recorded;
+            let replayable = !repaired && diagnostics.emissions() == recorded;
             validate_request(&prepared, protocol, source_protocol, &diagnostics)?;
             if let Some(manifest) = capabilities {
                 manifest.validate(&prepared, protocol)?;
@@ -1668,6 +1668,7 @@ fn estimate_token_count(
     diagnostics: &Diagnostics,
 ) -> TokenCount {
     diagnostics.push(Diagnostic {
+        severity: crate::DiagnosticSeverity::Warning,
         kind: DiagnosticKind::Approximated,
         protocol: endpoint.protocol(),
         path: "count_tokens".to_owned(),
@@ -1745,6 +1746,7 @@ fn normalize_inline_media(request: &mut ModelRequest, target: Protocol, diagnost
     });
     if changed {
         diagnostics.push(Diagnostic {
+            severity: crate::DiagnosticSeverity::Info,
             kind: DiagnosticKind::Approximated,
             protocol: target,
             path: "messages.content.source".to_owned(),

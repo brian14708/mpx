@@ -15,7 +15,7 @@ use topcoat::{
 };
 
 use super::detail::detail_heading;
-use super::{TRANSCRIPT_SCRIPT, Viewer, document, identifier, query, url};
+use super::{TRANSCRIPT_SCRIPT, Viewer, compact_duration, document, identifier, query, url};
 use crate::OWNER;
 
 mod content;
@@ -110,7 +110,7 @@ pub(super) async fn conversation_page(cx: &Cx) -> Result<impl View> {
     if let Some(call) = &call {
         identifier(call)?;
     }
-    let (snapshot, timings) = tokio::try_join!(
+    let (snapshot, timings, headers) = tokio::try_join!(
         store.conversation(&key, TRANSCRIPT_LIMITS),
         store.request_summaries(
             OWNER,
@@ -120,6 +120,7 @@ pub(super) async fn conversation_page(cx: &Cx) -> Result<impl View> {
                 ..RequestQuery::default()
             },
         ),
+        subagents::codex_request_headers(store, &key),
     )?;
     let requested = call
         .as_deref()
@@ -136,6 +137,7 @@ pub(super) async fn conversation_page(cx: &Cx) -> Result<impl View> {
         &key,
         snapshot.calls.values().map(|call| &call.header),
         &snapshot.nodes,
+        &headers,
         requested,
     )
     .ok_or_else(not_found)?;
@@ -153,10 +155,7 @@ pub(super) async fn conversation_page(cx: &Cx) -> Result<impl View> {
         &timings,
         TranscriptPage::Conversation(transcripts),
     )?;
-    let session = format!(
-        "{}#conversations",
-        url("/session", [("id", key.conversation.as_str())])
-    );
+    let session = url("/session", [("id", key.conversation.as_str())]);
     Ok(document(
         cx,
         "Conversation",
@@ -205,7 +204,6 @@ fn transcript_view(
             .map(|response| response.model.as_str())
             .filter(|model| !model.is_empty());
         let pairs = tools::Pairs::new(
-            messages.len(),
             messages
                 .iter()
                 .enumerate()
@@ -241,7 +239,7 @@ fn transcript_view(
             normalized = Some(normalized::details(
                 cx,
                 record,
-                timing.duration.map(format_time),
+                timing.duration.map(compact_duration),
             )?);
         }
         Some(message_list(
@@ -315,22 +313,15 @@ fn message_list(
     let message_count = messages.len();
     let cx = cx.clone();
     view! {
-        <section id="conversation-messages" class="panel transcript-panel" tabindex="-1">
+        <section id="conversation-messages" class="panel scroll-mt-17 lg:scroll-mt-5" tabindex="-1">
             <header class="transcript-header" if !has_reply { id="conversation-outcome" }>
-                <div class="min-w-0">
-                    <h2 class="section-title">"Messages"</h2>
-                    <p class="section-meta wrap-anywhere">
-                        (message_count) (if message_count == 1 { " message" } else { " messages" })
-                        if let Some(model) = model {
-                            " · " (model)
-                        }
-                    </p>
-                </div>
-                if has_reply {
-                    <a href=(format!("#{}", message_anchor(0))) class="transcript-jump">
-                        "Latest response" <span aria-hidden="true">"↓"</span>
-                    </a>
-                }
+                <h2 class="section-title">"Messages"</h2>
+                <p class="section-meta wrap-anywhere">
+                    (message_count) (if message_count == 1 { " message" } else { " messages" })
+                    if let Some(model) = model {
+                        " · " (model)
+                    }
+                </p>
             </header>
             <div class="transcript-body">
                 if let Some(external) = external {
@@ -407,24 +398,7 @@ fn branch_timing(
 }
 
 fn elapsed_time(nanos: u64) -> String {
-    format!("+{}", format_time(nanos))
-}
-
-fn format_time(nanos: u64) -> String {
-    let millis = nanos / 1_000_000;
-    if millis >= 1_000 {
-        format!("{}.{:03} s", millis / 1_000, millis % 1_000)
-    } else {
-        super::duration(nanos)
-    }
-}
-
-// Count from the submitted end so links to folded tool results stay stable.
-fn message_anchor(offset: usize) -> String {
-    match offset {
-        0 => "conversation-reply".to_owned(),
-        _ => format!("input-{offset}"),
-    }
+    format!("+{}", compact_duration(nanos))
 }
 
 pub(super) fn conversation_url(key: &ConversationKey, call: Option<&str>) -> String {
@@ -432,4 +406,86 @@ pub(super) fn conversation_url(key: &ConversationKey, call: Option<&str>) -> Str
         "/conversation",
         std::iter::once(("id", key.conversation.as_str())).chain(call.map(|call| ("call", call))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use mpx_protocol::{ContentBlock, Message, ModelRequest, ModelResponse};
+    use mpx_store::{Bundle, CallRecord, Sqlite};
+    use topcoat::router::{Body, Router, to_bytes};
+
+    use super::*;
+    use crate::trace::web::{browse::tests::captured_prompt, reuse::PromptCache};
+
+    #[tokio::test]
+    async fn conversation_reply_keeps_its_anchor_without_a_header_link() {
+        let store = Sqlite::memory().unwrap();
+        let with_call = |id: &str, sequence, outcome| {
+            let Bundle {
+                request, attempts, ..
+            } = captured_prompt(id, sequence, "hello", 100, None);
+            Bundle {
+                request,
+                attempts,
+                call: Some(
+                    CallRecord::builder()
+                        .id(id)
+                        .sequence(sequence)
+                        .request(
+                            ModelRequest::builder()
+                                .model("test")
+                                .messages(vec![Message::text(Role::User, "hello")])
+                                .build(),
+                        )
+                        .outcome(outcome)
+                        .build(),
+                ),
+            }
+        };
+        store
+            .ingest(vec![
+                with_call(
+                    "complete",
+                    1,
+                    CallOutcome::complete(
+                        ModelResponse::builder()
+                            .id("reply")
+                            .model("test")
+                            .content(vec![ContentBlock::text("hello back")])
+                            .build(),
+                    ),
+                ),
+                with_call(
+                    "interrupted",
+                    2,
+                    CallOutcome::Interrupted {
+                        partial: None,
+                        error: None,
+                    },
+                ),
+            ])
+            .await
+            .unwrap();
+        let router = Router::builder()
+            .with(Viewer {
+                store,
+                prompt_cache: PromptCache::default(),
+            })
+            .page(conversation_page)
+            .build();
+        for (call, has_reply) in [("complete", true), ("interrupted", false)] {
+            let reply = router
+                .handle(
+                    http::Request::get(format!("/conversation?id=session&call={call}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(reply.status(), http::StatusCode::OK);
+            let body = to_bytes(reply.into_body(), usize::MAX).await.unwrap();
+            let html = str::from_utf8(&body).unwrap();
+            assert!(!html.contains("href=\"#conversation-reply\""));
+            assert_eq!(html.contains(r#"id="conversation-reply""#), has_reply);
+        }
+    }
 }

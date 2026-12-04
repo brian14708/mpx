@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::{
     AdapterContext, ApiError, ClientContext, Endpoint, Error, ModelRequest, ModelResponse,
     Protocol, ProtocolAdapter, Result, StreamDecoder, StreamEncoder,
+    protocol_adapter::ReplayPolicy,
 };
 
 const PATH_SEGMENT: &AsciiSet = &CONTROLS
@@ -56,6 +57,16 @@ impl ProtocolAdapter for GenerateContentAdapter {
         body: &[u8],
         cx: &AdapterContext,
     ) -> Result<ModelRequest> {
+        conversion::decode_request(endpoint, body, cx).map(|(request, _)| request)
+    }
+
+    fn decode_request_with_replay(
+        &self,
+        endpoint: &Endpoint,
+        _parts: &http::request::Parts,
+        body: &[u8],
+        cx: &AdapterContext,
+    ) -> Result<(ModelRequest, ReplayPolicy)> {
         conversion::decode_request(endpoint, body, cx)
     }
 

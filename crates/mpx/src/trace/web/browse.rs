@@ -9,8 +9,8 @@ use topcoat::{
 
 use self::pagination::{Boundary, Direction, PAGE_SIZE, PageQuery, Pagination, Position, page_url};
 use super::{
-    Viewer, document, duration, identifier, number, query, recorded_time, reuse, token_percentage,
-    url,
+    Viewer, compact_duration, document, duration, identifier, number, query, recorded_time, reuse,
+    token_percentage, url,
 };
 use crate::OWNER;
 
@@ -168,7 +168,7 @@ pub(super) async fn sessions_page(cx: &Cx) -> Result<impl View> {
         &mut sessions,
         boundary.as_ref(),
         |session| (session.started_at, &session.id),
-        |cursor| format!("{}#sessions-list", page_url("/sessions", [], cursor)),
+        |cursor| page_url("/sessions", [], cursor),
     );
     Ok(document(
         cx,
@@ -178,30 +178,36 @@ pub(super) async fn sessions_page(cx: &Cx) -> Result<impl View> {
             <header class="page-heading">
                 <h1 class="page-title">"Sessions"</h1>
             </header>
-            <div id="sessions-list" class="space-y-3 scroll-mt-4" tabindex="-1">
+            <div class="space-y-3">
                 (pagination.controls(cx, "Session pages", "session", false).boxed())
-                <div class="panel table-scroll" tabindex="0" role="region" aria-label="Sessions">
-                    <table class="request-table session-table">
-                    <thead><tr>
-                        <th scope="col">"Session"</th>
-                        <th scope="col" class="text-right">"Requests"</th>
-                        <th scope="col">"Last request started"</th>
-                    </tr></thead>
-                    <tbody>
-                        if sessions.is_empty() {
-                            <tr><td colspan="3"><p class="table-empty">"No sessions captured."</p></td></tr>
-                        }
-                        for session in sessions {
-                            <tr>
-                                <td>
-                                    <a class="trace-link table-id" title=(&session.id)
-                                        href=(url("/session", [("id", session.id.as_str())]))>(&session.id)</a>
-                                </td>
-                                <td class="data-value text-right">(session.requests)</td>
-                                <td>(recorded_time(cx, session.started_at, true).boxed())</td>
-                            </tr>
-                        }
-                    </tbody>
+                <div class="panel overflow-hidden">
+                    <table class="request-table session-table" role="table" aria-label="Sessions">
+                        <thead role="rowgroup"><tr role="row">
+                            <th role="columnheader" scope="col">"Session"</th>
+                            <th role="columnheader" scope="col" class="text-right">"Requests"</th>
+                            <th role="columnheader" scope="col">"Last request started"</th>
+                        </tr></thead>
+                        <tbody role="rowgroup">
+                            if sessions.is_empty() {
+                                <tr role="row"><td role="cell" colspan="3"><p class="table-empty">"No sessions captured."</p></td></tr>
+                            }
+                            for session in sessions {
+                                <tr role="row">
+                                    <td role="cell">
+                                        <a class="trace-link table-id" title=(&session.id)
+                                            href=(url("/session", [("id", session.id.as_str())]))>(&session.id)</a>
+                                    </td>
+                                    <td role="cell" class="md:text-right">
+                                        <span class="table-cell-label" aria-hidden="true">"Requests"</span>
+                                        <span class="data-value">(session.requests)</span>
+                                    </td>
+                                    <td role="cell">
+                                        <span class="table-cell-label" aria-hidden="true">"Last request started"</span>
+                                        (recorded_time(cx, session.started_at, true).boxed())
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
                     </table>
                 </div>
                 (pagination.controls(cx, "Session pages at end of results", "session", true).boxed())
@@ -288,10 +294,8 @@ fn listing(
                 if !request_page {
                     <a href="/sessions" class="back-link">"← Sessions"</a>
                 }
-                <h1 class="page-title">(title)</h1>
-                if request_page {
-                    <p class="page-description">"Browse gateway requests by start time."</p>
-                } else if let Some(id) = &filters.id {
+                <h1 id="listing-title" class="page-title">(title)</h1>
+                if !request_page && let Some(id) = &filters.id {
                     <p class="page-identifier">(id)</p>
                 }
             </div>
@@ -363,29 +367,28 @@ fn request_results(
     let heading_id = if is_session {
         "session-requests"
     } else {
-        "request-list-title"
+        "listing-title"
     };
     let count = rows.len();
     let cx = cx.clone();
     view! {
-        <section id="request-list" class="space-y-3 scroll-mt-4" tabindex="-1"
-            aria-labelledby=(heading_id)>
-            <header class="section-heading">
-                <h2 id=(heading_id) class="section-title scroll-mt-4" tabindex="-1">
-                    (if is_session { "Requests" } else { "Request history" })
-                </h2>
+        <section id="request-list" class="space-y-3 scroll-mt-4" tabindex="-1" aria-labelledby=(heading_id)>
+            <div class="section-heading empty:hidden">
+                if is_session {
+                    <h2 id=(heading_id) class="section-title">"Requests"</h2>
+                }
                 (pagination.controls(cx, "Request pages", "request", false).boxed())
-            </header>
-            <div class="panel table-scroll" tabindex="0" role="region" aria-label="Request table">
-                <table class="request-table request-data">
-                    <thead>
-                        <tr>
-                            <th scope="col">"Request"</th>
-                            <th scope="col">"Started"</th>
-                            <th scope="col">"Model"</th>
-                            <th scope="col" class="text-right">"Duration"</th>
-                            <th scope="col">"Tokens"</th>
-                            <th scope="col" class="text-right">"Estimated cost"</th>
+            </div>
+            <div class="panel overflow-hidden">
+                <table class="request-table request-data" role="table" aria-label="Requests">
+                    <thead role="rowgroup">
+                        <tr role="row">
+                            <th role="columnheader" scope="col">"Request"</th>
+                            <th role="columnheader" scope="col">"Started"</th>
+                            <th role="columnheader" scope="col">"Model"</th>
+                            <th role="columnheader" scope="col" class="text-right">"Duration"</th>
+                            <th role="columnheader" scope="col">"Tokens"</th>
+                            <th role="columnheader" scope="col" class="text-right">"Estimated cost"</th>
                         </tr>
                     </thead>
                     (request_rows(cx, rows, false, clear, reuse).boxed())
@@ -416,9 +419,9 @@ fn request_rows(
         })
         .collect::<Vec<_>>();
     view! {
-        <tbody id="request-rows">
+        <tbody role="rowgroup">
             if rows.is_empty() {
-                <tr><td colspan="6">
+                <tr role="row"><td role="cell" colspan="6">
                     <p class="table-empty">
                         "No matching requests."
                         if let Some(clear) = clear { <a class="trace-link" href=(clear)>"Clear filters"</a> }
@@ -429,35 +432,46 @@ fn request_rows(
                 let prompt = row.usage.reported_prompt_tokens();
                 let output = row.usage.output_tokens.map(u128::from);
                 let exact_duration = duration(row.duration_ns);
-                let elapsed = if row.duration_ns >= 1_000_000_000 {
-                    let milliseconds = row.duration_ns / 1_000_000;
-                    format!("{}.{:03} s", milliseconds / 1_000, milliseconds % 1_000)
-                } else {
-                    exact_duration.clone()
-                };
+                let elapsed = compact_duration(row.duration_ns);
                 let cost = row.cost.as_ref();
-                let status = row.status.map_or_else(
-                    || row.outcome.as_str().to_owned(),
-                    |http| format!("{} · HTTP {http}", row.outcome.as_str()),
-                );
-                <tr id=(request_anchor(&row.request_id))>
-                    <td>
-                        <a class="trace-link table-id" title=(&row.request_id)
-                            href=(url("/request", [("id", row.request_id.as_str())]))>(&row.request_id)</a>
+                let outcome = row.outcome.as_str();
+                let request_url = url("/request", [("id", row.request_id.as_str())]);
+                <tr role="row">
+                    <td role="cell">
+                        <div class="flex min-w-0 items-baseline gap-1.5">
+                            if row.has_translation_warnings {
+                                <a class="shrink-0 text-warning hover:underline"
+                                    aria-label="Translation warnings" title="Translation warnings"
+                                    href=(format!("{request_url}#translation-warnings-title"))>"⚠\u{fe0e}"</a>
+                            }
+                            <a class="trace-link table-id min-w-0" title=(&row.request_id)
+                                href=(&request_url)>(&row.request_id)</a>
+                        </div>
                     </td>
-                    <td>(recorded_time(cx, if by_completion { row.observed_at } else { row.started_at }, true).boxed())</td>
-                    <td class="cell-stack">
+                    <td role="cell">
+                        <span class="table-cell-label" aria-hidden="true">(if by_completion { "Observed" } else { "Started" })</span>
+                        (recorded_time(cx, if by_completion { row.observed_at } else { row.started_at }, true).boxed())
+                    </td>
+                    <td role="cell" class="cell-stack">
+                        <span class="table-cell-label" aria-hidden="true">"Model"</span>
                         <span class="cell-model">(row.upstream_model.as_deref().unwrap_or("—"))</span>
                         <span class="cell-secondary wrap-anywhere">(row.upstream_protocol.as_deref().unwrap_or("—"))</span>
                     </td>
-                    <td class="data-value whitespace-nowrap text-right">
-                        <span class="inline-flex items-center gap-1.5">
-                            <span class="status-dot" data-outcome=(row.outcome.as_str())
-                                title=(&status) role="img" aria-label=(&status)></span>
-                            <span title=(exact_duration)>(elapsed)</span>
+                    <td role="cell" class="md:text-right">
+                        <span class="table-cell-label" aria-hidden="true">"Duration"</span>
+                        <span class="data-value wrap-anywhere" title=(exact_duration)>(elapsed)</span>
+                        <span class="request-outcome">
+                            <span class="status-dot" data-outcome=(outcome) aria-hidden="true"></span>
+                            <span class="capitalize">
+                                (outcome)
+                                if let Some(status) = row.status {
+                                    " · " <span class="sr-only">"HTTP "</span>(status)
+                                }
+                            </span>
                         </span>
                     </td>
-                    <td class="cell-stack">
+                    <td role="cell" class="cell-stack">
+                        <span class="table-cell-label" aria-hidden="true">"Tokens"</span>
                         <span class="cell-secondary">
                             <span class="inline-block" title=(format!("Input tokens · {}", number(prompt)))>
                                 "In " <span class="data-value">(usage::compact_tokens(prompt))</span>
@@ -474,11 +488,12 @@ fn request_rows(
                         } else {
                             let label_attempt = estimates.len() > 1 || estimates[0].ordinal > 0;
                             for (estimate, label_attempt) in estimates.into_iter().map(move |estimate| (estimate, label_attempt)) {
-                                (usage::attempt_hit_rate(cx, &row.request_id, estimate, label_attempt).boxed())
+                                (usage::attempt_hit_rate(cx, &request_url, estimate, label_attempt).boxed())
                             }
                         }
                     </td>
-                    <td class="cell-stack text-right">
+                    <td role="cell" class="cell-stack md:text-right">
+                        <span class="table-cell-label" aria-hidden="true">"Est. cost"</span>
                         if let Some(amount) = cost.and_then(|cost| cost.units) {
                             <span class="data-value wrap-anywhere">(super::usd(amount))</span>
                             if cost.is_some_and(super::has_incomplete_attempts) {
@@ -494,17 +509,12 @@ fn request_rows(
     }
 }
 
-fn request_anchor(id: &str) -> String {
-    let encoded: String = form_urlencoded::byte_serialize(id.as_bytes()).collect();
-    format!("request-row-{encoded}")
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use mpx_protocol::{Protocol, Usage};
+    use mpx_protocol::{Diagnostic, DiagnosticKind, DiagnosticSeverity, Protocol, Usage};
     use mpx_store::{
         AttemptLog, Bundle, ConversationKey, Event, HttpMetadata, RawBody, RawExchange, RequestLog,
         Sqlite, StoreBackend,
@@ -542,6 +552,103 @@ mod tests {
             filters.list_url("/requests", None),
             "/requests?id=legacy%2B%2F&session=other&protocol=responses&model=org%2Fmodel%2Btrial&outcome=error",
         );
+    }
+
+    #[tokio::test]
+    async fn requests_page_links_warnings_to_request_details() {
+        let store = Sqlite::memory().unwrap();
+        let diagnostic = Diagnostic::builder()
+            .kind(DiagnosticKind::Dropped)
+            .protocol(Protocol::Messages)
+            .path("content.tool_use.id")
+            .message("a translation warning")
+            .build();
+        let mut one = captured_prompt("one", 1, "abc", 10, None);
+        one.request.diagnostics.push(diagnostic.clone());
+        let mut multiple = captured_prompt("multiple", 2, "abc", 10, None);
+        let mut other_location = diagnostic.clone();
+        other_location.path = "content.tool_result.id".to_owned();
+        let mut note = diagnostic.clone();
+        note.severity = DiagnosticSeverity::Info;
+        multiple.request.diagnostics = vec![diagnostic, other_location, note.clone()];
+        let mut info_only = captured_prompt("info-only", 4, "abc", 10, None);
+        info_only.request.diagnostics.push(note);
+        store
+            .ingest(vec![
+                one,
+                multiple,
+                captured_prompt("clean", 3, "abc", 10, None),
+                info_only,
+            ])
+            .await
+            .unwrap();
+        let router = Router::builder()
+            .with(Viewer {
+                store,
+                prompt_cache: reuse::PromptCache::default(),
+            })
+            .page(requests_page)
+            .build();
+        let response = router
+            .handle(http::Request::get("/requests").body(Body::empty()).unwrap())
+            .await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let html = str::from_utf8(&bytes).unwrap();
+        for id in ["one", "multiple"] {
+            let warning_target = format!(r#"href="/request?id={id}#translation-warnings-title""#);
+            let warning = html
+                .split("<a ")
+                .find(|anchor| anchor.contains(&warning_target))
+                .unwrap();
+            let (attributes, content) = warning.split_once('>').unwrap();
+            assert!(attributes.contains(r#"aria-label="Translation warnings""#));
+            assert_eq!(content, "⚠\u{fe0e}</a>");
+            let details_target = format!(r#"href="/request?id={id}""#);
+            assert!(html.find(&warning_target).unwrap() < html.find(&details_target).unwrap());
+        }
+        for id in ["clean", "info-only"] {
+            assert!(html.contains(&format!(r#"href="/request?id={id}""#)));
+            assert!(!html.contains(&format!("{id}#translation-warnings-title")));
+        }
+    }
+
+    #[tokio::test]
+    async fn session_pagination_and_retry_links_land_on_their_targets() {
+        let store = Sqlite::memory().unwrap();
+        let mut bundles: Vec<_> = (1..=PAGE_SIZE + 1)
+            .map(|n| captured_prompt(&format!("req-{n}"), n as u64, "abc", 100, Some(50)))
+            .collect();
+        let latest = bundles.last_mut().unwrap();
+        let mut retry = latest.attempts[0].clone();
+        retry.ordinal = 1;
+        latest.attempts.push(retry);
+        let latest_id = latest.request.request_id.clone();
+        store.ingest(bundles).await.unwrap();
+        let router = Router::builder()
+            .with(Viewer {
+                store,
+                prompt_cache: reuse::PromptCache::default(),
+            })
+            .page(session_page)
+            .page(super::super::detail::request_page)
+            .build();
+        let get = |path: &str| http::Request::get(path).body(Body::empty()).unwrap();
+        let session = router.handle(get("/session?id=session")).await;
+        assert_eq!(session.status(), http::StatusCode::OK);
+        let body = to_bytes(session.into_body(), usize::MAX).await.unwrap();
+        let html = str::from_utf8(&body).unwrap();
+        assert!(html.contains(r#"id="request-list""#));
+        assert!(html.contains(r#"#request-list" rel="next">Older"#));
+        assert!(html.contains(&format!(
+            r#"href="/request?id={latest_id}#attempt-1">Attempt 2</a>"#
+        )));
+        let detail = router
+            .handle(get(&format!("/request?id={latest_id}")))
+            .await;
+        assert_eq!(detail.status(), http::StatusCode::OK);
+        let body = to_bytes(detail.into_body(), usize::MAX).await.unwrap();
+        assert!(str::from_utf8(&body).unwrap().contains(r#"id="attempt-1""#));
     }
 
     #[tokio::test]
@@ -588,7 +695,8 @@ mod tests {
         assert_eq!(response.status(), http::StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let html = str::from_utf8(&body).unwrap();
-        assert!(!html.contains("request-row-first"));
+        assert!(html.contains("href=\"/request?id=second\""));
+        assert!(!html.contains("href=\"/request?id=first\""));
         assert!(html.contains(concat!(
             ">Observed cache hit rate</dt><dd class=\"metric-value\">35.3%</dd>",
             "<dd class=\"section-meta\">Estimated prefix reuse <strong class=\"data-value\">41.2%</strong></dd>",
@@ -656,7 +764,7 @@ mod tests {
         assert_eq!(reuse.reusable, 105);
     }
 
-    fn captured_prompt(
+    pub(in super::super) fn captured_prompt(
         id: &str,
         started_at: u64,
         messages: &str,
@@ -709,6 +817,7 @@ mod tests {
                 request_id: id.into(),
                 conversation: ConversationKey::from_session(OWNER, "session"),
                 event: event.clone(),
+                diagnostics: Vec::new(),
                 transcript_omission: None,
                 raw: Some(raw.clone()),
                 raw_omission: None,

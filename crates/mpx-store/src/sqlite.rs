@@ -25,9 +25,9 @@ use self::graph::{
 use self::raw::StoredExchange;
 use crate::{
     AttemptLog, Bundle, CallRecord, Conversation, ConversationEntry, ConversationKey, CostSummary,
-    Error, Event, MAX_INGEST_BUNDLES, MAX_INGEST_BYTES, RawBody, RawExchange, ReadLimits,
-    RequestLog, RequestQuery, RequestSummary, Result, SCHEMA_VERSION, SessionSummary, StorageStats,
-    StoreBackend, UsageSummary,
+    Error, Event, HttpHeader, MAX_INGEST_BUNDLES, MAX_INGEST_BYTES, RawBody, RawExchange,
+    ReadLimits, RequestLog, RequestQuery, RequestSummary, Result, SCHEMA_VERSION, SessionSummary,
+    StorageStats, StoreBackend, UsageSummary,
     graph::{MessageInterner, digest_counted},
     key_part,
 };
@@ -43,7 +43,12 @@ const SUMMARY_COLUMNS: &str =
      reasoning_tokens, has_call,
      (SELECT conversation FROM conversations WHERE conversations.scope = requests.scope),
      (SELECT json_array(payload ->> '$.event.model', payload ->> '$.event.protocol')
-      FROM attempts WHERE request_key = requests.key ORDER BY ordinal DESC LIMIT 1), cost_summary";
+      FROM attempts WHERE request_key = requests.key ORDER BY ordinal DESC LIMIT 1),
+     cost_summary, diagnostic_count,
+     CASE WHEN diagnostic_count = 0 THEN 0 ELSE EXISTS (
+         SELECT 1 FROM json_each(requests.payload, '$.diagnostics') AS diagnostic
+         WHERE diagnostic.value ->> '$.severity' IS NOT 'info'
+     ) END";
 
 const SESSION_MODEL: &str = "(SELECT coalesce(
     (SELECT json_extract(a.payload, '$.event.model')
@@ -491,6 +496,40 @@ impl Sqlite {
         let key = key.clone();
         run(&self.readers, move |db| {
             graph::read_messages(db, key, limits)
+        })
+        .await
+    }
+
+    /// Read the named gateway request headers for captured calls in a conversation.
+    /// Header names are matched case insensitively and repeated values retain their order.
+    ///
+    /// # Errors
+    /// Returns an error if the key is invalid or the query fails.
+    pub async fn conversation_request_headers(
+        &self,
+        key: &ConversationKey,
+        names: &[&str],
+    ) -> Result<BTreeMap<String, Vec<HttpHeader>>> {
+        key.validate()?;
+        let scope = digest_key(key)?;
+        let names = serde_json::to_string(names)?;
+        run(&self.readers, move |db| {
+            let mut statement = db.prepare_cached(
+                "SELECT r.id, h.value ->> '$.name', h.value ->> '$.value'
+                 FROM requests r, json_each(r.payload, '$.event.http.request_headers') h
+                 WHERE r.scope = ?1 AND r.has_call = 1
+                   AND h.value ->> '$.name' COLLATE NOCASE IN (SELECT value FROM json_each(?2))
+                 ORDER BY r.id, h.key",
+            )?;
+            let mut rows = statement.query(params![scope, names])?;
+            let mut headers = BTreeMap::<_, Vec<_>>::new();
+            while let Some(row) = rows.next()? {
+                headers.entry(row.get(0)?).or_default().push(HttpHeader {
+                    name: row.get(1)?,
+                    value: row.get(2)?,
+                });
+            }
+            Ok(headers)
         })
         .await
     }
@@ -1203,6 +1242,8 @@ fn read_summary(row: &Row<'_>) -> Result<RequestSummary> {
             .maybe_reasoning_tokens(token_count(row, 14)?)
             .build(),
         cost: read_cost(row, 18)?,
+        diagnostic_count: read_size(row, 19)?,
+        has_translation_warnings: row.get(20)?,
         has_call: row.get(15)?,
     })
 }
@@ -1350,11 +1391,11 @@ fn write_request(
     db.prepare_cached(
         "INSERT INTO requests (
             key, owner, id, scope, started, observed, duration_ns, protocol, operation, model,
-            status, outcome, trace, service_tier, has_call, input_tokens, output_tokens,
+            status, outcome, trace, service_tier, has_call, diagnostic_count, input_tokens, output_tokens,
             cache_read_tokens, cache_write_tokens, reasoning_tokens, cache_writes,
             cost_summary, ttft_ns, tpot_ns, bundle_digest, payload, bytes
          ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, jsonb(?), ?, ?, ?, ?, jsonb(?), ?
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, jsonb(?), ?, ?, ?, ?, jsonb(?), ?
          )",
     )?
     .execute(params![
@@ -1373,6 +1414,7 @@ fn write_request(
         event.trace.map(|trace| trace.trace_id.to_vec()),
         event.service_tier,
         bundle.call.is_some(),
+        sql_size(request.diagnostics.len()),
         usage.input_tokens.map(u64::cast_signed),
         usage.output_tokens.map(u64::cast_signed),
         usage.cached_input_tokens.map(u64::cast_signed),

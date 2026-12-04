@@ -33,7 +33,7 @@ pub(super) fn section(cx: &Cx, Conversation { href, subagents }: Conversation) -
         "Main transcript"
     };
     view! {
-        <section id="conversations" class="panel scroll-mt-4" aria-labelledby="conversations-title" tabindex="-1">
+        <section class="panel" aria-labelledby="conversations-title">
             <div class="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3 sm:px-5">
                 <h2 id="conversations-title" class="section-title">"Conversation"</h2>
                 <a class="button button-primary inline-flex items-center gap-2" href=(href)>

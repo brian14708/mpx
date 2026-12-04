@@ -4,8 +4,8 @@ mod conformance {
     use crate::{
         AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Extra,
         Message, ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, Protocol,
-        ProtocolAdapter, ReasoningParams, ReasoningSeal, Role, SearchResult, SseEvent, StopReason,
-        StreamEvent, Tool, ToolCallId, ToolChoice, Usage,
+        ProtocolAdapter, ReasoningParams, ReasoningSeal, RefusalCause, Role, SearchResult,
+        SseEvent, StopReason, StreamEvent, Tool, ToolCallId, ToolChoice, Usage,
         anthropic_messages::{MessagesAdapter, adapter::decode_block, wire},
         prelude::*,
         tool::requested_effort,
@@ -338,9 +338,12 @@ mod conformance {
             decode("model_context_window_exceeded"),
             StopReason::MaxTokens
         );
-        assert_eq!(decode("refusal"), StopReason::Refusal);
         assert_eq!(
-            wire::StopReason::from(&StopReason::ContentFilter).as_str(),
+            decode("refusal"),
+            StopReason::Refusal(RefusalCause::Unspecified)
+        );
+        assert_eq!(
+            wire::StopReason::from(&StopReason::Refusal(RefusalCause::ContentFilter)).as_str(),
             "refusal"
         );
         assert_eq!(

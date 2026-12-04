@@ -1,3 +1,5 @@
+use hashlink::{LinkedHashMap, LinkedHashSet, linked_hash_map::Entry};
+use mpx_protocol::{Diagnostic, DiagnosticKind, DiagnosticSeverity, Protocol};
 use mpx_store::{AttemptLog, Event, RequestLog};
 use serde::Deserialize;
 use topcoat::{
@@ -53,6 +55,7 @@ pub(super) async fn request_page(cx: &Cx) -> Result<impl View> {
                 }
             </header>
             (request_summary(cx, &request.event).boxed())
+            (translation_diagnostics(cx, request.diagnostics).boxed())
             <section class="panel inspection-panel" aria-labelledby="gateway-title">
                 <header class="section-heading">
                     <h2 id="gateway-title" class="section-title">"Gateway"</h2>
@@ -63,7 +66,9 @@ pub(super) async fn request_page(cx: &Cx) -> Result<impl View> {
                 if let Some(reason) = request.raw_omission {
                     <p class="notice">"Gateway bodies omitted (" (reason) ")."</p>
                 }
-                if let Some(reason) = request.transcript_omission {
+                if request.transcript_omission.as_deref() == Some("conversation_missing") {
+                    <p class="notice">"This request has no session ID, so it has no session transcript."</p>
+                } else if let Some(reason) = request.transcript_omission {
                     <p class="notice">"Transcript omitted (" (reason) ")."</p>
                 }
             </section>
@@ -76,7 +81,7 @@ pub(super) async fn request_page(cx: &Cx) -> Result<impl View> {
                     <p class="notice">"No upstream attempts were captured."</p>
                 }
                 for attempt in attempts {
-                    <article id=(format!("attempt-{}", attempt.ordinal)) class="panel inspection-panel">
+                    <article id=(format!("attempt-{}", attempt.ordinal)) class="panel inspection-panel scroll-mt-4" tabindex="-1">
                         <header class="section-heading">
                             <h3 class="font-semibold">"Attempt " (u64::from(attempt.ordinal) + 1)</h3>
                             <div class="heading-actions">
@@ -97,6 +102,60 @@ pub(super) async fn request_page(cx: &Cx) -> Result<impl View> {
             </section>
         },
     ))
+}
+
+type DiagnosticGroups = LinkedHashMap<(DiagnosticKind, Protocol, String), LinkedHashSet<String>>;
+
+fn translation_diagnostics(cx: &Cx, diagnostics: Vec<Diagnostic>) -> impl View + use<> {
+    let mut warnings = DiagnosticGroups::new();
+    let mut notes = DiagnosticGroups::new();
+    for diagnostic in diagnostics {
+        let groups = if diagnostic.severity == DiagnosticSeverity::Warning {
+            &mut warnings
+        } else {
+            &mut notes
+        };
+        let key = (diagnostic.kind, diagnostic.protocol, diagnostic.message);
+        // `or_insert_with` moves existing keys to the back of a LinkedHashMap.
+        let paths = match groups.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(LinkedHashSet::new()),
+        };
+        let _ = paths.replace(diagnostic.path);
+    }
+    let cx = cx.clone();
+    view! {
+        if !warnings.is_empty() {
+            <section class="space-y-3" aria-labelledby="translation-warnings-title">
+                <h2 id="translation-warnings-title" class="section-title">"Translation warnings"</h2>
+                (diagnostic_list(cx, warnings, "notice warning-notice").boxed())
+            </section>
+        }
+        if !notes.is_empty() {
+            <details class="disclosure">
+                <summary>"Translation notes"</summary>
+                <div class="disclosure-body">
+                    (diagnostic_list(cx, notes, "notice").boxed())
+                </div>
+            </details>
+        }
+    }
+}
+
+fn diagnostic_list(cx: &Cx, groups: DiagnosticGroups, class: &'static str) -> impl View + use<> {
+    let cx = cx.clone();
+    view! {
+        <ul class="space-y-2" role="list">
+            for ((_, protocol, message), paths) in groups {
+                <li class=(class)>
+                    <p>(message)</p>
+                    <p class="mt-1 text-xs">
+                        (protocol.as_str()) " · " <code>(paths.into_iter().collect::<Vec<_>>().join(", "))</code>
+                    </p>
+                </li>
+            }
+        </ul>
+    }
 }
 
 fn request_summary(cx: &Cx, event: &Event) -> impl View + use<> {
@@ -363,5 +422,177 @@ pub(super) fn detail_heading(
                 <p class="page-identifier">(id)</p>
             </div>
         </header>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{convert::Infallible, sync::Arc};
+
+    use bytes::Bytes;
+    use http::{Request, Response, StatusCode, header};
+    use http_body_util::{BodyExt as _, Full};
+    use mpx_protocol::{Body, Translator};
+    use mpx_store::{Bundle, Recorder, RecorderConfig, RequestQuery, Sqlite, StoreBackend};
+    use mpx_tower::{CaptureScope, ClientLayer, IngressLayer, StoreCapture, Upstream};
+    use topcoat::router::{Body as ViewBody, Router, to_bytes};
+    use tower::{Layer, ServiceExt as _, service_fn};
+
+    use super::*;
+    use crate::trace::web::reuse::PromptCache;
+
+    #[tokio::test]
+    async fn request_page_displays_ingress_and_stream_translation_warnings() {
+        const REPLAY: &str = r#"{
+            "model":"m","max_tokens":32,"stream":true,
+            "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+            "messages":[{"role":"user","content":"hello"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"mpxrt_call_1","name":"lookup","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"mpxrt_call_1","content":"found"}]}]
+        }"#;
+        const UPSTREAM: &str = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[",
+            "{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"},",
+            "{\"index\":1,\"delta\":{\"content\":\"other\"},\"finish_reason\":\"stop\"}]}",
+            "\n\ndata: [DONE]\n\n",
+        );
+        let store = Sqlite::memory().unwrap();
+        let recorder = Recorder::new(Arc::new(store.clone()), RecorderConfig::default()).unwrap();
+        let transport = service_fn(|_: Request<Body>| async {
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Full::new(Bytes::from_static(UPSTREAM.as_bytes())))
+                    .unwrap(),
+            )
+        });
+        let upstream = ClientLayer::new()
+            .default_upstream(Upstream::new(
+                Protocol::ChatCompletions,
+                "https://example.test".parse().unwrap(),
+            ))
+            .layer(transport);
+        let gateway = IngressLayer::new(Translator::default())
+            .with_store_capture(StoreCapture::new(recorder.clone()).with_limits(1, 1))
+            .layer(upstream);
+        let mut request = Request::post("/v1/messages")
+            .body(Full::new(Bytes::from_static(REPLAY.as_bytes())))
+            .unwrap();
+        request.extensions_mut().insert(CaptureScope {
+            owner: OWNER.into(),
+            conversation: None,
+        });
+        let response = gateway.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body().collect().await.unwrap();
+        assert_eq!(recorder.shutdown().await.committed, 1);
+
+        let warned_id = add_warning_fixtures(&store).await;
+        let router = Router::builder()
+            .with(Viewer {
+                store,
+                prompt_cache: PromptCache::default(),
+            })
+            .page(request_page)
+            .build();
+        for (id, has_warnings) in [
+            (warned_id.as_str(), true),
+            ("repeated", true),
+            ("legacy", false),
+        ] {
+            let response = router
+                .handle(
+                    Request::get(format!("/request?id={id}"))
+                        .body(ViewBody::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let html = str::from_utf8(&bytes).unwrap();
+            assert!(html.contains("This request has no session ID"));
+            assert_eq!(html.contains("Translation warnings"), has_warnings);
+            assert_eq!(
+                html.matches("without its sealed thinking block").count(),
+                usize::from(has_warnings) + usize::from(id == "repeated")
+            );
+            if id == "repeated" {
+                assert_separate_translation_notes(html);
+            }
+            assert_eq!(html.contains("content.tool_use.id"), has_warnings);
+            assert_eq!(html.contains("messages[1].tool_use.id"), id == "repeated");
+            assert_eq!(
+                html.contains("the model response can represent only one choice"),
+                has_warnings
+            );
+            assert_eq!(html.contains("choices[1]"), has_warnings);
+            if has_warnings {
+                assert!(
+                    html.find("without its sealed thinking block")
+                        < html.find("the model response can represent only one choice")
+                );
+            }
+        }
+    }
+
+    fn assert_separate_translation_notes(html: &str) {
+        let (before_notes, notes) = html
+            .split_once(r#"<details class="disclosure"><summary>Translation notes</summary>"#)
+            .unwrap();
+        let (notes, _) = notes.split_once("</details>").unwrap();
+        assert!(before_notes.contains(
+            r#"<section class="space-y-3" aria-labelledby="translation-warnings-title">"#
+        ));
+        assert!(before_notes.contains(r#"id="translation-warnings-title""#));
+        assert!(before_notes.contains("without its sealed thinking block"));
+        assert!(!before_notes.contains("info-only.path"));
+        assert!(notes.contains("without its sealed thinking block"));
+        assert!(notes.contains("info-only.path"));
+        assert!(!notes.contains("content.tool_use.id"));
+        assert!(!notes.contains("warning-notice"));
+    }
+
+    async fn add_warning_fixtures(store: &Sqlite) -> String {
+        let mut request = store
+            .requests(OWNER, RequestQuery::default())
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let warned_id = request.request_id.clone();
+        let mut repeated = request.clone();
+        repeated.request_id = "repeated".into();
+        let warning = repeated
+            .diagnostics
+            .iter()
+            .find(|warning| {
+                warning
+                    .message
+                    .contains("without its sealed thinking block")
+            })
+            .unwrap()
+            .clone();
+        let mut other_location = warning.clone();
+        "messages[1].tool_use.id".clone_into(&mut other_location.path);
+        let mut note = warning.clone();
+        note.severity = DiagnosticSeverity::Info;
+        "info-only.path".clone_into(&mut note.path);
+        repeated.diagnostics.extend([warning, other_location, note]);
+        request.request_id = "legacy".into();
+        request.diagnostics.clear();
+        store
+            .ingest(
+                [request, repeated]
+                    .into_iter()
+                    .map(|request| Bundle {
+                        request,
+                        attempts: vec![],
+                        call: None,
+                    })
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        warned_id
     }
 }

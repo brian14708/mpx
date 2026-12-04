@@ -598,9 +598,12 @@ impl MessagesStreamEncoder {
 }
 
 impl StreamEncoder for MessagesStreamEncoder {
-    fn encode(&mut self, event: StreamEvent, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn encode(&mut self, mut event: StreamEvent, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
         if self.stopped {
             return Ok(Vec::new());
+        }
+        if let StreamEvent::BlockStart { block, .. } = &mut event {
+            crate::openai_responses::strip_block_bookkeeping(block);
         }
         let needs_start = match &event {
             StreamEvent::MessageStart { .. }

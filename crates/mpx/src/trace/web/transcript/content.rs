@@ -5,7 +5,7 @@ use topcoat::{
     view::{BoxView, ViewExt, view},
 };
 
-use super::{message_anchor, tools};
+use super::tools;
 
 pub(super) const fn role_name(role: Role) -> &'static str {
     match role {
@@ -20,24 +20,26 @@ pub(super) const fn role_name(role: Role) -> &'static str {
 
 pub(super) fn message_view(
     cx: &Cx,
-    position: (usize, usize),
+    (index, offset): (usize, usize),
     role: Role,
     elapsed: Option<String>,
     content: BoxView<'static>,
 ) -> BoxView<'static> {
-    let (original_index, offset) = position;
     let is_context = matches!(role, Role::System | Role::Developer);
     let role = role_name(role);
-    let id = message_anchor(offset);
-    let header_id = if offset == 0 {
-        "conversation-outcome".to_owned()
+    let (id, header_id) = if offset == 0 {
+        (
+            "conversation-reply".to_owned(),
+            "conversation-outcome".to_owned(),
+        )
     } else {
-        format!("message-{}", original_index + 1)
+        (format!("input-{offset}"), format!("message-{}", index + 1))
     };
     let cx = cx.clone();
     view! {
-        <article id=(id) class="message" data-role=(role) tabindex="-1" if is_context { data-context="true" }>
-            <header class="message-header" id=(header_id)>
+        <article id=(id) class="message scroll-mt-17 lg:scroll-mt-5" data-role=(role) tabindex="-1"
+            if is_context { data-context="true" }>
+            <header id=(header_id) class="message-header scroll-mt-17 lg:scroll-mt-5">
                 <h3>(role)</h3>
                 if let Some(elapsed) = elapsed {
                     <span class="message-time" title="Elapsed since the first timed request in this branch">(elapsed)</span>
@@ -160,8 +162,6 @@ pub(super) fn block_view(cx: &Cx, block: &ContentBlock) -> Result<BoxView<'stati
             Some((name.as_deref(), call_id.as_str())),
             content,
             *is_error,
-            None,
-            None,
         ),
         ContentBlock::Json { value, .. } => {
             let json = serde_json::to_string_pretty(value)?;

@@ -657,18 +657,18 @@ impl Message {
         }
     }
 
-    pub(crate) fn split_tool_results(self, output: &mut Vec<Self>) {
-        if self.role != Role::User {
+    pub(crate) fn split_tool_results(self, source: Role, output: &mut Vec<Self>) {
+        if self.role != source {
             output.push(self);
             return;
         }
-        let mut role = Role::User;
+        let mut role = source;
         let mut content = Vec::new();
         for block in self.content {
             let next_role = if matches!(block, ContentBlock::ToolResult { .. }) {
                 Role::Tool
             } else {
-                Role::User
+                source
             };
             if next_role != role && !content.is_empty() {
                 output.push(Self {

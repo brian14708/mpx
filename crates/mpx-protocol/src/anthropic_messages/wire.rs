@@ -131,7 +131,7 @@ impl From<&crate::StopReason> for StopReason {
             crate::StopReason::ToolUse => Self::ToolUse,
             crate::StopReason::PauseTurn => Self::PauseTurn,
             crate::StopReason::StopSequence => Self::StopSequence,
-            crate::StopReason::Refusal | crate::StopReason::ContentFilter => Self::Refusal,
+            crate::StopReason::Refusal(_) => Self::Refusal,
             // Anthropic clients reject stop reasons outside the documented set.
             crate::StopReason::EndTurn
             | crate::StopReason::Incomplete
@@ -149,7 +149,7 @@ impl From<&StopReason> for crate::StopReason {
             StopReason::ToolUse => Self::ToolUse,
             StopReason::PauseTurn => Self::PauseTurn,
             StopReason::StopSequence => Self::StopSequence,
-            StopReason::Refusal => Self::Refusal,
+            StopReason::Refusal => Self::Refusal(crate::RefusalCause::Unspecified),
             StopReason::EndTurn => Self::EndTurn,
             StopReason::Unknown(value) => Self::Other(value.clone()),
         }

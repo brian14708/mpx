@@ -93,6 +93,7 @@ fn bundle(key: &ConversationKey, id: &str, sequence: u64, messages: Vec<Message>
                 attributes: std::collections::BTreeMap::new(),
                 source: None,
             },
+            diagnostics: Vec::new(),
             transcript_omission: None,
             raw: None,
             raw_omission: None,

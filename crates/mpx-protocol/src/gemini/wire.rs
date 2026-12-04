@@ -203,7 +203,7 @@ impl From<&crate::StopReason> for FinishReason {
             | crate::StopReason::StopSequence
             | crate::StopReason::ToolUse => Self::Stop,
             crate::StopReason::MaxTokens => Self::MaxTokens,
-            crate::StopReason::ContentFilter | crate::StopReason::Refusal => Self::Safety,
+            crate::StopReason::Refusal(_) => Self::Safety,
             crate::StopReason::PauseTurn | crate::StopReason::Incomplete => {
                 Self::Unknown("OTHER".to_owned())
             }
@@ -223,7 +223,9 @@ impl From<&FinishReason> for crate::StopReason {
             FinishReason::Stop => Self::EndTurn,
             FinishReason::MaxTokens => Self::MaxTokens,
             FinishReason::Unknown(value) if value == "FINISH_REASON_UNSPECIFIED" => Self::EndTurn,
-            FinishReason::Unknown(value) if value == "IMAGE_OTHER" => Self::ContentFilter,
+            FinishReason::Unknown(value) if value == "IMAGE_OTHER" => {
+                Self::Refusal(crate::RefusalCause::ContentFilter)
+            }
             FinishReason::Unknown(value)
                 if matches!(
                     value.as_str(),
@@ -240,7 +242,7 @@ impl From<&FinishReason> for crate::StopReason {
             | FinishReason::Spii
             | FinishReason::ImageSafety
             | FinishReason::ImageProhibitedContent
-            | FinishReason::ImageRecitation => Self::ContentFilter,
+            | FinishReason::ImageRecitation => Self::Refusal(crate::RefusalCause::ContentFilter),
             FinishReason::MalformedFunctionCall
             | FinishReason::NoImage
             | FinishReason::UnexpectedToolCall => Self::Incomplete,
@@ -511,12 +513,22 @@ pub(super) struct GenerationConfig {
     pub(super) extra: Map<String, Value>,
 }
 
+// Serde normally treats both an absent Option field and a present null as None.
+fn present_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ThinkingConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "thinking_level")]
     pub(super) thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "thinking_budget", deserialize_with = "present_value")]
+    pub(super) thinking_budget: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "include_thoughts")]
     pub(super) include_thoughts: Option<bool>,

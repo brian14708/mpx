@@ -290,6 +290,7 @@ mod tests {
                         attributes: BTreeMap::new(),
                         source: None,
                     },
+                    diagnostics: Vec::new(),
                     transcript_omission: None,
                     raw: None,
                     raw_omission: None,

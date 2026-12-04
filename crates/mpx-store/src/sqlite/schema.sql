@@ -13,6 +13,7 @@ CREATE TABLE requests (
     observed INTEGER NOT NULL, duration_ns INTEGER NOT NULL,
     protocol TEXT, operation TEXT, model TEXT, status INTEGER, outcome TEXT NOT NULL,
     trace BLOB, service_tier TEXT, has_call INTEGER NOT NULL CHECK (has_call IN (0, 1)),
+    diagnostic_count INTEGER NOT NULL CHECK (diagnostic_count >= 0),
     input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
     cache_write_tokens INTEGER, reasoning_tokens INTEGER, cache_writes BLOB NOT NULL,
     cost_summary TEXT, ttft_ns INTEGER, tpot_ns INTEGER,

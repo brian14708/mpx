@@ -2,18 +2,18 @@ use serde_json::{Map, Value};
 
 use crate::json::nonempty;
 use crate::{
-    AdapterContext, BlockDelta, ContentBlock, DiagnosticKind, Error, Protocol, Result, SseEvent,
-    StopReason, StreamDecoder, StreamEncoder, StreamEvent, ToolArguments, Usage,
+    AdapterContext, BlockDelta, ContentBlock, DiagnosticKind, Error, Extra, Protocol, Result,
+    SseEvent, StopReason, StreamDecoder, StreamEncoder, StreamEvent, ToolArguments, Usage,
 };
 
 use super::{
     CONTINUATION_TOKEN_FIELD,
     conversion::{
-        GROUNDING_METADATA, Origin, PROMPT_FEEDBACK, decode_blocks, decode_error_from_value,
-        decode_safety, decode_usage, encode_error_value, encode_part, encode_safety, encode_usage,
-        grounding_block, grounding_metadata, normalized_stop_reason, prompt_feedback,
-        response_chunk, response_extras, response_fields, take_candidate_extra,
-        take_continuation_token,
+        GROUNDING_METADATA, Origin, PROMPT_FEEDBACK, Target, decode_blocks,
+        decode_error_from_value, decode_safety, decode_usage, encode_error_value, encode_part,
+        encode_safety, encode_seal, encode_usage, grounding_block, grounding_metadata,
+        normalized_stop_reason, prompt_feedback, response_chunk, response_extras, response_fields,
+        take_candidate_extra, take_continuation_token,
     },
     wire::{GenerateContentResponse, Part},
 };
@@ -291,7 +291,7 @@ impl GeminiStreamDecoder {
         &mut self,
         kind: StreamingKind,
         text: String,
-        extra: Option<crate::Extra>,
+        extra: Option<Extra>,
         seal: Option<crate::ReasoningSeal>,
         events: &mut Vec<StreamEvent>,
     ) {
@@ -357,7 +357,7 @@ fn close_open(open: &mut Option<OpenKind>, events: &mut Vec<StreamEvent>) {
 pub(super) struct GeminiStreamEncoder {
     id: String,
     model: String,
-    extra: Option<crate::Extra>,
+    extra: Option<Extra>,
     continuation_token: Option<Value>,
     candidate_fields: Map<String, Value>,
     feedback_fields: Map<String, Value>,
@@ -409,6 +409,7 @@ impl StreamEncoder for GeminiStreamEncoder {
                     self.searches.push(block);
                     return Ok(frames);
                 }
+                crate::openai_responses::strip_block_bookkeeping(&mut block);
                 if let ContentBlock::ToolCall { arguments, .. } = &mut block
                     && arguments.as_str() == "{}"
                 {
@@ -548,25 +549,27 @@ impl GeminiStreamEncoder {
                 Err(mismatched_delta(index, "tool arguments"))
             }
             BlockDelta::Seal(seal) => {
-                let should_emit = {
-                    let open = self
-                        .open
-                        .as_mut()
-                        .ok_or_else(|| mismatched_delta(index, "seal"))?;
-                    let emitted = open.emitted;
-                    let reasoning = matches!(open.block, ContentBlock::Reasoning { .. });
-                    match &mut open.block {
-                        ContentBlock::Reasoning { seal: target, .. }
-                        | ContentBlock::ToolCall { seal: target, .. } => {
-                            *target = Some(seal.clone());
-                            Ok(emitted && reasoning)
-                        }
-                        _ => Err(mismatched_delta(index, "seal")),
-                    }
-                }?;
-                if should_emit {
+                let open = self
+                    .open
+                    .as_mut()
+                    .ok_or_else(|| mismatched_delta(index, "seal"))?;
+                let should_emit =
+                    open.emitted && matches!(open.block, ContentBlock::Reasoning { .. });
+                let (ContentBlock::Reasoning { seal: target, .. }
+                | ContentBlock::ToolCall { seal: target, .. }) = &mut open.block
+                else {
+                    return Err(mismatched_delta(index, "seal"));
+                };
+                if target.as_ref() == Some(seal) {
+                    return Ok(Vec::new());
+                }
+                *target = Some(seal.clone());
+                if should_emit
+                    && let Some(signature) =
+                        encode_seal(Some(seal), Target::Response, cx, "stream.content")?
+                {
                     let part = Part {
-                        thought_signature: Some(seal.value.clone()),
+                        thought_signature: Some(signature),
                         ..Part::default()
                     };
                     self.part_frame(part, cx).map(|frame| vec![frame])
@@ -653,9 +656,9 @@ impl GeminiStreamEncoder {
                         } else {
                             Vec::new()
                         },
-                        seal: seal.clone(),
+                        seal: if first_emission { seal.clone() } else { None },
                         redacted: *redacted,
-                        extra: extra.clone(),
+                        extra: if first_emission { extra.clone() } else { None },
                     }
                 }
                 ContentBlock::Refusal {
@@ -673,9 +676,11 @@ impl GeminiStreamEncoder {
             }
         };
         let part =
-            encode_part(&block, "stream.content", cx)?.ok_or_else(|| Error::InvalidRequest {
-                protocol: PROTOCOL,
-                message: "text stream delta was unexpectedly omitted".to_owned(),
+            encode_part(&block, "stream.content", Target::Response, cx)?.ok_or_else(|| {
+                Error::InvalidRequest {
+                    protocol: PROTOCOL,
+                    message: "text stream delta was unexpectedly omitted".to_owned(),
+                }
             })?;
         self.part_frame(part, cx).map(|frame| vec![frame])
     }
@@ -687,10 +692,21 @@ impl GeminiStreamEncoder {
         if open.emitted {
             return Ok(Vec::new());
         }
-        match encode_part(&open.block, "stream.content", cx)? {
-            Some(part) => Ok(vec![self.part_frame(part, cx)?]),
-            None => Ok(Vec::new()),
+        let Some(part) = encode_part(&open.block, "stream.content", Target::Response, cx)? else {
+            return Ok(Vec::new());
+        };
+        // A Responses item can contain only encrypted reasoning, with no thought text to send.
+        if part.text.as_deref() == Some("")
+            && part.extra.is_empty()
+            && matches!(
+                &open.block,
+                ContentBlock::Reasoning { seal: Some(seal), .. }
+                    if seal.protocol == Protocol::Responses
+            )
+        {
+            return Ok(Vec::new());
         }
+        Ok(vec![self.part_frame(part, cx)?])
     }
 
     fn part_frame(&mut self, part: Part, cx: &AdapterContext) -> Result<SseEvent> {
@@ -742,8 +758,8 @@ impl GeminiStreamEncoder {
     }
 
     fn take_response_extra(&mut self, cx: &AdapterContext) -> Result<Map<String, Value>> {
-        crate::Extra::fields_for(self.extra.take().as_ref(), PROTOCOL, cx, "stream.extra")
-            .map(response_fields)
+        Extra::response_header_for(self.extra.take().as_ref(), PROTOCOL, cx, "stream.extra")
+            .map(|extra| response_fields(extra.fields))
     }
 }
 

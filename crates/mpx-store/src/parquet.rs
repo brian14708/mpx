@@ -33,12 +33,13 @@ const REQUEST_KEY: [Field; 3] = [
     required("request_id", Text),
 ];
 
-const REQUEST_FIELDS: [Field; 5] = [
+const REQUEST_FIELDS: [Field; 6] = [
     required("attempt_count", Unsigned),
     optional("final_upstream_provider", Text),
     optional("final_upstream_model", Text),
     optional("final_upstream_protocol", Text),
     optional("transcript_omission", Text),
+    optional("diagnostics", Json),
 ];
 
 const ATTEMPT_FIELDS: [Field; 2] = [
@@ -187,6 +188,9 @@ impl ArchiveWriter {
                     Cell::optional_text(upstream.and_then(|event| event.model.as_deref())),
                     Cell::optional_text(upstream.and_then(|event| event.protocol.as_deref())),
                     Cell::optional_text(request.transcript_omission.as_deref()),
+                    Cell::optional_json(
+                        (!request.diagnostics.is_empty()).then_some(&request.diagnostics),
+                    )?,
                 ])
                 .chain(event_cells(
                     &request.event,

@@ -45,6 +45,9 @@ fn responses_reasoning_repair_rebinds_valid_marks_but_not_stale_ones() {
             .unwrap();
         let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
         assert_eq!(wire["reasoning"]["effort"], "low");
+        assert!(encoded.reply.diagnostics().entries().iter().any(|entry| {
+            entry.path == "reasoning.effort" && entry.severity == crate::DiagnosticSeverity::Warning
+        }));
         let parts = &wire["input"][0]["content"];
         assert_eq!(parts[0]["prompt_cache_breakpoint"]["mode"], "explicit");
         assert!(parts[1].get("prompt_cache_breakpoint").is_none());
@@ -60,6 +63,58 @@ fn responses_reasoning_repair_rebinds_valid_marks_but_not_stale_ones() {
             .to_string()
             .contains("stale")
     );
+}
+
+#[tokio::test]
+async fn foreign_response_headers_report_echo_as_info_and_unknown_fields_as_warnings() {
+    use crate::{DiagnosticSeverity, Diagnostics};
+
+    let translator = Translator::default();
+    for (extra, expected) in [
+        (
+            json!({"created_at": 1, "instructions": "be brief", "error": null}),
+            DiagnosticSeverity::Info,
+        ),
+        (
+            json!({"instructions": "be brief", "content_filters": [{"blocked": true}]}),
+            DiagnosticSeverity::Warning,
+        ),
+    ] {
+        let mut response = json!({"id":"resp_1", "object":"response", "model":"m", "status":"completed", "output":[
+            {"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"hi"}]}
+        ]});
+        response
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let model = translator
+            .decode_response(
+                http::Response::new(body(response.to_string())),
+                Protocol::Responses,
+            )
+            .await
+            .unwrap();
+        let diagnostics = model.extensions().get::<Diagnostics>().unwrap().clone();
+        let reply = translator
+            .encode_response(model, &ClientContext::new(Protocol::Messages))
+            .await
+            .unwrap();
+        let wire: Value = collect_json(reply.into_body()).await;
+        assert_eq!(wire["content"][0]["text"], "hi");
+        assert!(wire.get("instructions").is_none());
+        let entries = diagnostics.entries();
+        let diagnostic = entries
+            .iter()
+            .find(|entry| entry.path == "response.extra")
+            .unwrap();
+        assert_eq!(diagnostic.severity, expected);
+        if expected == DiagnosticSeverity::Warning {
+            assert_eq!(
+                diagnostic.message,
+                r#"Omitted extension fields ("content_filters", "instructions", "object") from responses while encoding messages"#
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -370,9 +425,11 @@ mod conformance {
     use crate::openai_responses::stream::{ResponsesStreamDecoder, ResponsesStreamEncoder};
     use crate::test_support::request;
     use crate::{
-        AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Endpoint,
-        Extra, Message, ModelResponse, Protocol, ProtocolAdapter, ReasoningSeal, Role, SseEvent,
-        StopReason, StreamDecoder, StreamEvent, ToolArguments, ToolCallId, Translator, Usage,
+        AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock,
+        DiagnosticSeverity, Endpoint, Error, Extra, LossPolicy, Message, ModelResponse,
+        PromptCacheProfile, Protocol, ProtocolAdapter, ReasoningSeal, Role, SseEvent, StopReason,
+        StreamDecoder, StreamEvent, ToolArguments, ToolCallId, Translator, UpstreamScope, Usage,
+        prelude::*,
     };
 
     fn translate(path: &str, body: &Value, target: Protocol) -> Value {
@@ -1178,12 +1235,9 @@ mod conformance {
         }
 
         let translator = Translator::default();
-        for (model, upstream) in [
-            ("gpt-5.5", "https://api.openai.com"),
-            ("gpt-6.2-sol", "https://relay.example"),
-        ] {
+        for upstream in ["https://api.openai.com", "https://relay.example"] {
             let decoded = translator.decode_request(request("/v1/messages", &json!({
-                "model": model, "max_tokens": 64,
+                "model": "gpt-5.5", "max_tokens": 64,
                 "system": [{"type":"text","text":"Policy","cache_control":{"type":"ephemeral"}}],
                 "messages": [{"role":"user","content":"Transcript"}]
             }))).unwrap();
@@ -1193,7 +1247,7 @@ mod conformance {
             let encoded = translator
                 .encode_request_for_upstream(
                     &decoded,
-                    &crate::UpstreamScope {
+                    &UpstreamScope {
                         protocol: Protocol::Responses,
                         base_uri: upstream.parse().unwrap(),
                         account_id: None,
@@ -1210,7 +1264,15 @@ mod conformance {
                     .diagnostics()
                     .entries()
                     .iter()
-                    .any(|diagnostic| diagnostic.path == "prompt_cache.breakpoints[0]")
+                    .any(
+                        |diagnostic| diagnostic.path == "prompt_cache.breakpoints[0]"
+                            && diagnostic.severity == DiagnosticSeverity::Info
+                            && diagnostic.message
+                                == concat!(
+                                    "omitted the explicit cache breakpoint because this route has no configured support for it. ",
+                                    "Automatic caching can still apply.",
+                                )
+                    )
             );
         }
 
@@ -1222,6 +1284,118 @@ mod conformance {
         );
         assert_eq!(native["instructions"], "Per-request instructions");
         assert_eq!(native["input"], "Transcript");
+    }
+
+    #[test]
+    fn responses_relay_keeps_the_instruction_prefix_cacheable_and_preserves_turn_order() {
+        let translator = Translator::default();
+        let upstream = UpstreamScope {
+            protocol: Protocol::Responses,
+            base_uri: "https://relay.example".parse().unwrap(),
+            account_id: None,
+        };
+        let policy = "Stable policy. ".repeat(9000);
+        let encode = |steer, profile| {
+            let mut decoded = translator.decode_request(request("/v1/messages", &json!({
+                "model": "gpt-6.2-sol", "max_tokens": 64,
+                "system": [{"type":"text","text":policy,"cache_control":{"type":"ephemeral"}}],
+                "messages": [
+                    {"role":"user", "content":"Initial request"},
+                    {"role":"system", "content":"Workspace instructions"},
+                    {"role":"developer", "content":"Formatting instructions"},
+                    {"role":"user", "content":steer},
+                ],
+            }))).unwrap();
+            if let Some(profile) = profile {
+                decoded.context_mut().set_prompt_cache_profile(profile);
+            }
+            let encoded = translator
+                .encode_request_for_upstream(&decoded, &upstream)
+                .unwrap();
+            (
+                serde_json::from_slice::<Value>(encoded.wire.body()).unwrap(),
+                encoded.reply.diagnostics().entries(),
+            )
+        };
+        let (first, diagnostics) = encode("First task", None);
+        let (second, _) = encode("Updated task", None);
+        assert!(first.get("instructions").is_none());
+        assert!(first.get("prompt_cache_options").is_none());
+        let input = first["input"].as_array().unwrap();
+        assert_eq!(input.len(), 5);
+        assert_eq!(input[..4], second["input"].as_array().unwrap()[..4]);
+        for (item, (role, text)) in input.iter().zip([
+            ("developer", policy.as_str()),
+            ("user", "Initial request"),
+            ("developer", "Workspace instructions"),
+            ("developer", "Formatting instructions"),
+            ("user", "First task"),
+        ]) {
+            assert_eq!(
+                item,
+                &json!({"type":"message", "role":role,
+                "content":[{"type":"input_text", "text":text}]})
+            );
+        }
+        assert_eq!(diagnostics.len(), 2);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.path == "input[1].role"
+                    && diagnostic.severity == DiagnosticSeverity::Info)
+        );
+        assert!(diagnostics.iter().any(|diagnostic| diagnostic.path
+            == "prompt_cache.breakpoints[0]"
+            && diagnostic.severity == DiagnosticSeverity::Info));
+
+        let (early, _) = encode(
+            "First task",
+            Some(PromptCacheProfile::OpenAiDeployment {
+                late_instructions: false,
+                chat_message_breakpoints: false,
+            }),
+        );
+        assert_eq!(early["instructions"], policy);
+        assert_eq!(early["input"][0]["role"], "user");
+    }
+
+    #[test]
+    fn messages_thinking_modes_already_translated_to_responses_are_not_losses() {
+        let translator = Translator::builder()
+            .loss_policy(LossPolicy::Reject)
+            .build();
+        for (thinking, output_config, expected) in [
+            (
+                json!({"type":"adaptive", "display":"summarized"}),
+                json!({"effort":"medium"}),
+                json!({"effort":"medium", "summary":"auto"}),
+            ),
+            (
+                json!({"type":"disabled"}),
+                json!(null),
+                json!({"effort":"none"}),
+            ),
+        ] {
+            let decoded = translator.decode_request(request("/v1/messages", &json!({
+                "model":"m", "max_tokens":64, "thinking":thinking, "output_config":output_config,
+                "messages":[{"role":"user", "content":"hi"}],
+            }))).unwrap();
+            let encoded = translator
+                .encode_request(&decoded, Protocol::Responses)
+                .unwrap();
+            let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+            assert_eq!(wire["reasoning"], expected);
+            assert!(encoded.reply.diagnostics().is_empty());
+        }
+
+        let decoded = translator.decode_request(request("/v1/messages", &json!({
+            "model":"m", "max_tokens":64, "thinking":{"type":"adaptive", "vendor_control":true},
+            "messages":[{"role":"user", "content":"hi"}],
+        }))).unwrap();
+        assert!(matches!(
+            translator.encode_request(&decoded, Protocol::Responses),
+            Err(Error::LossPolicy { message }) if message.starts_with("reasoning:")
+        ));
     }
 
     #[tokio::test]

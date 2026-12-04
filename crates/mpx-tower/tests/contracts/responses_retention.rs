@@ -9,7 +9,7 @@ use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use mpx_protocol::{
     ApiError, ApiErrorKind, Body, ContentBlock, EventStream, ModelRequest, ModelResponse,
-    ModelResponseBody, PromptCacheProfile, Protocol, ResponseScope, ResponsesSocket,
+    ModelResponseBody, PromptCacheProfile, Protocol, RefusalCause, ResponseScope, ResponsesSocket,
     ResponsesStore, StopReason, StreamEvent, Translator, prelude::*,
 };
 use mpx_tower::{ClientLayer, IngressLayer, Upstream};
@@ -408,6 +408,87 @@ async fn stream_retention_rejects_at_terminal_without_buffering_live_deltas() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn non_replayable_stream_stops_reach_clients_without_being_stored() {
+    for (reason, content, status, incomplete_reason) in [
+        (
+            StopReason::Refusal(RefusalCause::ContentFilter),
+            ContentBlock::text("partial output"),
+            "incomplete",
+            Some("content_filter"),
+        ),
+        (
+            StopReason::Refusal(RefusalCause::Unspecified),
+            ContentBlock::Refusal {
+                text: "I declined the request".to_owned(),
+                extra: None,
+            },
+            "completed",
+            None,
+        ),
+        (
+            StopReason::Incomplete,
+            ContentBlock::text("partial output"),
+            "incomplete",
+            None,
+        ),
+    ] {
+        let reply = ModelResponse::builder()
+            .id("provider-response")
+            .model("m")
+            .stop_reason(reason)
+            .content(vec![content])
+            .build();
+        let ingress = IngressLayer::new(Translator::default())
+            .with_responses_store(ResponsesStore::new(8, 64 * 1024))
+            .layer(service_fn(move |_: Request<ModelRequest>| {
+                let events = reply.to_stream_events();
+                async move {
+                    let stream = EventStream::from_stream(futures_util::stream::iter(
+                        events.into_iter().map(Ok),
+                    ));
+                    Ok::<_, Infallible>(Response::new(ModelResponseBody::Stream(stream)))
+                }
+            }));
+
+        for stream in [true, false] {
+            let request = scoped(
+                "alice",
+                post_json(
+                    "/v1/responses",
+                    &json!({"model":"m","input":"first","stream":stream}),
+                ),
+            );
+            let response = ingress.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let response = if stream {
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let frames = sse_json(&bytes).await;
+                let terminal = frames.last().unwrap();
+                assert_eq!(terminal["type"], format!("response.{status}"));
+                assert_eq!(terminal["response"]["id"], frames[0]["response"]["id"]);
+                terminal["response"].clone()
+            } else {
+                collect_json(response.into_body()).await
+            };
+            assert_eq!(response["status"], status);
+            assert_eq!(
+                response["incomplete_details"]["reason"].as_str(),
+                incomplete_reason
+            );
+            assert!(response["error"].is_null());
+            let id = response["id"].as_str().unwrap();
+            let uri = format!("/v1/responses/{id}");
+            let result = ingress
+                .clone()
+                .oneshot(resource_request(Method::GET, &uri, "alice"))
+                .await
+                .unwrap();
+            assert_eq!(result.status(), StatusCode::NOT_FOUND);
+        }
+    }
 }
 
 #[tokio::test]

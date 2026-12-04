@@ -5,10 +5,11 @@ use serde_json::{Map, Value, json};
 
 use crate::json::{merge_missing, nonempty};
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, ContentBlock, DiagnosticKind, Endpoint, Error, Extra,
-    MediaSource, Message, ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, Protocol,
-    ReasoningParams, ReasoningSeal, Result, Role, SafetyRating, SamplingParams, SearchResult,
-    StopReason, Tool, ToolArguments, ToolCallId, ToolChoice, Usage, request::take_session_id,
+    AdapterContext, ApiError, ApiErrorKind, ContentBlock, DiagnosticKind, DiagnosticSeverity,
+    Endpoint, Error, Extra, MediaSource, Message, ModelRequest, ModelResponse, OutputFormat,
+    OutputFormatKind, Protocol, ReasoningParams, ReasoningSeal, RefusalCause, Result, Role,
+    SafetyRating, SamplingParams, SearchResult, StopReason, Tool, ToolArguments, ToolCallId,
+    ToolChoice, Usage, protocol_adapter::ReplayPolicy, request::take_session_id,
 };
 
 use super::compat;
@@ -71,7 +72,7 @@ pub(super) fn decode_request(
     endpoint: &Endpoint,
     body: &[u8],
     cx: &AdapterContext,
-) -> Result<ModelRequest> {
+) -> Result<(ModelRequest, ReplayPolicy)> {
     let wire: GenerateContentRequest = crate::json::from_slice(PROTOCOL, body)?;
     let mut messages = Vec::with_capacity(wire.contents.len());
     for (message_index, content) in wire.contents.into_iter().enumerate() {
@@ -82,6 +83,7 @@ pub(super) fn decode_request(
             cx,
         )?);
     }
+    let (messages, replay) = normalize_tool_history(messages, cx)?;
     let mut instructions = match wire.system_instruction {
         Some(content) => decode_blocks(
             content.parts,
@@ -92,7 +94,6 @@ pub(super) fn decode_request(
         None => Vec::new(),
     };
     let mut tools = decode_tools(wire.tools)?;
-    link_tool_results(&mut messages)?;
     let tool_choice = match wire.tool_config {
         Some(config) => Some(decode_tool_config(config, &mut tools)?),
         None => None,
@@ -100,9 +101,14 @@ pub(super) fn decode_request(
     if let Some(config) = &wire.generation_config {
         validate_candidate_count(config)?;
     }
+    let model = endpoint
+        .model_from_path()
+        .map(str::to_owned)
+        .or(wire.model)
+        .unwrap_or_default();
     let (sampling, reasoning, output_format) = wire
         .generation_config
-        .map(decode_generation_config)
+        .map(|config| decode_generation_config(config, &model, cx))
         .transpose()?
         .unwrap_or_default();
     if output_format
@@ -113,11 +119,6 @@ pub(super) fn decode_request(
         // must mention JSON, so the requirement is stated in words as well.
         instructions.push(ContentBlock::text(JSON_INSTRUCTION));
     }
-    let model = endpoint
-        .model_from_path()
-        .map(str::to_owned)
-        .or(wire.model)
-        .unwrap_or_default();
     let mut extra = wire.extra;
     let session_id = extra
         .get_mut("labels")
@@ -126,7 +127,7 @@ pub(super) fn decode_request(
     if session_id.is_some() && extra["labels"].as_object().is_some_and(Map::is_empty) {
         extra.remove("labels");
     }
-    Ok(ModelRequest {
+    let request = ModelRequest {
         model,
         session_id,
         instructions,
@@ -144,10 +145,49 @@ pub(super) fn decode_request(
         continuation: None,
         extra: make_extra(extra),
         ..ModelRequest::default()
-    })
+    };
+    Ok((request, replay))
 }
 
-fn link_tool_results(messages: &mut [Message]) -> Result<()> {
+fn normalize_tool_history(
+    messages: Vec<Message>,
+    cx: &AdapterContext,
+) -> Result<(Vec<Message>, ReplayPolicy)> {
+    let mut split = Vec::with_capacity(messages.len());
+    let mut soft_boundaries = HashSet::new();
+    let mut replay = ReplayPolicy::Unchanged;
+    for message in messages {
+        if message.role == Role::Assistant && message.content.iter().any(is_tool_result) {
+            // Some Gemini clients put function responses in model turns. Text in
+            // such a turn does not start another exchange unless it includes a call.
+            replay = ReplayPolicy::Reencode;
+            let start = split.len();
+            message.split_tool_results(Role::Assistant, &mut split);
+            for (offset, fragment) in split[start..].iter().enumerate() {
+                if fragment.role == Role::Assistant && !fragment.content.iter().any(is_tool_call) {
+                    soft_boundaries.insert(start + offset);
+                }
+            }
+        } else {
+            split.push(message);
+        }
+    }
+    link_tool_results(&mut split, &soft_boundaries)?;
+    Ok((
+        defer_interrupted_model_text(split, &soft_boundaries, cx)?,
+        replay,
+    ))
+}
+
+const fn is_tool_result(block: &ContentBlock) -> bool {
+    matches!(block, ContentBlock::ToolResult { .. })
+}
+
+const fn is_tool_call(block: &ContentBlock) -> bool {
+    matches!(block, ContentBlock::ToolCall { .. })
+}
+
+fn link_tool_results(messages: &mut [Message], soft_boundaries: &HashSet<usize>) -> Result<()> {
     let mut names = HashMap::new();
     let mut explicit_results = HashSet::new();
     // Reserve calls with explicit results before matching the remaining results by name.
@@ -163,10 +203,13 @@ fn link_tool_results(messages: &mut [Message]) -> Result<()> {
         }
     }
     let mut pending = HashMap::<String, VecDeque<ToolCallId>>::new();
-    for message in messages {
-        if message.role == Role::Assistant {
+    let mut consecutive_model = false;
+    for (index, message) in messages.iter_mut().enumerate() {
+        let model = message.role == Role::Assistant && !soft_boundaries.contains(&index);
+        if model && !consecutive_model {
             pending.clear();
         }
+        consecutive_model = model;
         for block in &mut message.content {
             match block {
                 ContentBlock::ToolCall { id, name, .. } if !explicit_results.contains(id) => {
@@ -200,6 +243,83 @@ fn link_tool_results(messages: &mut [Message]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Keeps a split-off model fragment from closing an exchange that still has
+/// results on the way. Leave its position alone if no matching result follows.
+fn defer_interrupted_model_text(
+    messages: Vec<Message>,
+    soft_boundaries: &HashSet<usize>,
+    cx: &AdapterContext,
+) -> Result<Vec<Message>> {
+    if soft_boundaries.is_empty() {
+        return Ok(messages);
+    }
+    let mut output = Vec::with_capacity(messages.len());
+    let mut held = Vec::new();
+    let mut pending = HashSet::new();
+    let mut consecutive_model = false;
+    for (index, mut message) in messages.into_iter().enumerate() {
+        let soft = soft_boundaries.contains(&index);
+        let model = message.role == Role::Assistant && !soft;
+        if model {
+            output.append(&mut held);
+            if !consecutive_model {
+                pending.clear();
+            }
+        }
+        consecutive_model = model;
+        if soft && !pending.is_empty() {
+            held.push(message);
+            continue;
+        }
+
+        if held.is_empty() {
+            for block in &message.content {
+                match block {
+                    ContentBlock::ToolCall { id, .. } if model => {
+                        pending.insert(id.clone());
+                    }
+                    ContentBlock::ToolResult { call_id, .. } => {
+                        pending.remove(call_id);
+                    }
+                    _ => {}
+                }
+            }
+            output.push(message);
+        } else {
+            let (results, remainder): (Vec<_>, Vec<_>) = message.content.into_iter().partition(
+                |block| matches!(block, ContentBlock::ToolResult { call_id, .. } if pending.remove(call_id)),
+            );
+            message.content = remainder;
+            if !results.is_empty() {
+                cx.diagnose(
+                    DiagnosticKind::Approximated,
+                    PROTOCOL,
+                    "contents",
+                    "tool results were moved ahead of intervening assistant content",
+                )?;
+                let extra = if message.content.is_empty() {
+                    message.extra.take()
+                } else {
+                    None
+                };
+                output.push(Message {
+                    role: message.role,
+                    content: results,
+                    extra,
+                });
+            }
+            if !message.content.is_empty() || message.extra.is_some() {
+                held.push(message);
+            }
+            if pending.is_empty() {
+                output.append(&mut held);
+            }
+        }
+    }
+    output.append(&mut held);
+    Ok(output)
 }
 
 pub(super) fn encode_request(
@@ -515,7 +635,7 @@ pub(super) fn normalized_stop_reason(
 ) -> StopReason {
     let reason = match finish_reason {
         Some(reason) => StopReason::from(reason),
-        None if blocked => StopReason::ContentFilter,
+        None if blocked => StopReason::Refusal(RefusalCause::ContentFilter),
         None => StopReason::EndTurn,
     };
     crate::response::normalize_tool_stop_reason(reason, !blocked && has_tool_call)
@@ -526,7 +646,7 @@ pub(super) fn encode_response(
     cx: &AdapterContext,
 ) -> Result<GenerateContentResponse> {
     let stop_reason: Option<FinishReason> = Some((&response.stop_reason).into());
-    let mut extra = Extra::cloned_for(response.extra.as_ref(), PROTOCOL, cx, "extra")?;
+    let mut extra = Extra::response_header_for(response.extra.as_ref(), PROTOCOL, cx, "extra")?;
     let mut candidate_extra = take_candidate_extra(&mut extra);
     let feedback_extra = extra.take_sub_object(PROMPT_FEEDBACK);
     let mut extra = extra.fields;
@@ -949,7 +1069,7 @@ pub(super) fn decode_part(
                     crate::tool::unique_tool_call_id,
                     crate::tool::synthesized_tool_call_id,
                 );
-                cx.diagnose(
+                cx.note(
                     DiagnosticKind::Synthesized,
                     PROTOCOL,
                     format!("{path}.functionCall.id"),
@@ -1129,7 +1249,7 @@ fn decode_function_result(
 }
 
 #[derive(Clone, Copy)]
-enum Target {
+pub(super) enum Target {
     Request,
     Response,
 }
@@ -1142,7 +1262,7 @@ fn encode_blocks(
 ) -> Result<Vec<Part>> {
     let mut parts = Vec::with_capacity(blocks.len());
     for (index, block) in blocks.iter().enumerate() {
-        if let Some(part) = encode_part(block, &format!("{path}[{index}]"), cx)? {
+        if let Some(part) = encode_part(block, &format!("{path}[{index}]"), target, cx)? {
             // Gemini relays can treat empty text as an unset data field. Keep
             // signed parts so Gemini's thought signatures survive replay.
             if matches!(target, Target::Request)
@@ -1161,16 +1281,17 @@ fn encode_blocks(
 pub(super) fn encode_part(
     block: &ContentBlock,
     path: &str,
+    target: Target,
     cx: &AdapterContext,
 ) -> Result<Option<Part>> {
     let mut part = Part::default();
     match block {
         ContentBlock::Json { value, extra } => {
             part.text = Some(value.to_string());
-            part.extra = take_extra(extra.as_ref(), cx, &format!("{path}.extra"))?;
+            part.extra = take_part_extra(extra.as_ref(), target, cx, &format!("{path}.extra"))?;
         }
         ContentBlock::Text { text, extra } => {
-            let mut fields = take_extra(extra.as_ref(), cx, &format!("{path}.extra"))?;
+            let mut fields = take_part_extra(extra.as_ref(), target, cx, &format!("{path}.extra"))?;
             part.thought_signature = match fields.remove(THOUGHT_SIGNATURE) {
                 Some(Value::String(signature)) => Some(signature),
                 _ => None,
@@ -1218,8 +1339,8 @@ pub(super) fn encode_part(
             }
             part.text = Some(value);
             part.thought = Some(true);
-            part.thought_signature = encode_seal(seal.as_ref(), cx, path)?;
-            part.extra = take_extra(extra.as_ref(), cx, &format!("{path}.extra"))?;
+            part.thought_signature = encode_seal(seal.as_ref(), target, cx, path)?;
+            part.extra = take_part_extra(extra.as_ref(), target, cx, &format!("{path}.extra"))?;
         }
         ContentBlock::Image { source, extra, .. }
         | ContentBlock::File { source, extra, .. }
@@ -1284,7 +1405,7 @@ pub(super) fn encode_part(
                         protocol: PROTOCOL,
                         message: format!("{path}.arguments is not valid JSON: {error}"),
                     })?;
-            part.thought_signature = encode_seal(seal.as_ref(), cx, path)?;
+            part.thought_signature = encode_seal(seal.as_ref(), target, cx, path)?;
             let mut extra =
                 Extra::cloned_for(extra.as_ref(), PROTOCOL, cx, &format!("{path}.extra"))?;
             part.function_call = Some(FunctionCall {
@@ -1435,7 +1556,12 @@ fn encode_function_result(
             if structured.is_some() && matches!(block, ContentBlock::Json { extra: None, .. }) {
                 continue;
             }
-            if let Some(part) = encode_part(block, &format!("{path}.content[{index}]"), cx)? {
+            if let Some(part) = encode_part(
+                block,
+                &format!("{path}.content[{index}]"),
+                Target::Request,
+                cx,
+            )? {
                 if part.inline_data.is_some() || part.file_data.is_some() {
                     media.push(part);
                 } else if let Some(value) = part.text {
@@ -1694,6 +1820,8 @@ fn validate_candidate_count(config: &GenerationConfig) -> Result<()> {
 
 fn decode_generation_config(
     config: GenerationConfig,
+    model: &str,
+    cx: &AdapterContext,
 ) -> Result<(
     SamplingParams,
     Option<ReasoningParams>,
@@ -1701,7 +1829,7 @@ fn decode_generation_config(
 )> {
     let reasoning = config
         .thinking_config
-        .map(decode_thinking_config)
+        .map(|thinking| decode_thinking_config(thinking, model, cx))
         .transpose()?;
     if config.extra.contains_key("responseSchema") || config.extra.contains_key("response_schema") {
         return Err(Error::InvalidRequest {
@@ -1771,19 +1899,53 @@ fn decode_generation_config(
     Ok((sampling, reasoning, output_format))
 }
 
-fn decode_thinking_config(thinking: ThinkingConfig) -> Result<ReasoningParams> {
-    if thinking.extra.contains_key("thinkingBudget")
-        || thinking.extra.contains_key("thinking_budget")
-    {
-        return Err(Error::InvalidRequest {
-            protocol: PROTOCOL,
-            message: "Gemini reasoning uses thinkingLevel".to_owned(),
-        });
-    }
-    let effort = thinking.thinking_level.map(|level| {
-        crate::tool::normalize_effort(&level)
-            .map_or_else(|| level.to_ascii_lowercase(), str::to_owned)
-    });
+fn decode_thinking_config(
+    thinking: ThinkingConfig,
+    model: &str,
+    cx: &AdapterContext,
+) -> Result<ReasoningParams> {
+    let effort = if let Some(budget) = thinking.thinking_budget {
+        if compat::generation(&model.to_ascii_lowercase()) != Some(3) {
+            return Err(Error::InvalidRequest {
+                protocol: PROTOCOL,
+                message: "Gemini reasoning uses thinkingLevel instead of thinkingBudget".to_owned(),
+            });
+        }
+        let budget = budget
+            .as_i64()
+            .and_then(|budget| i32::try_from(budget).ok())
+            .ok_or_else(|| Error::InvalidRequest {
+                protocol: PROTOCOL,
+                message: "thinkingBudget must be an integer".to_owned(),
+            })?;
+        if thinking.thinking_level.is_some() || budget < -1 {
+            return Err(Error::InvalidRequest {
+                protocol: PROTOCOL,
+                message:
+                    "thinkingBudget must be -1 or nonnegative and cannot accompany thinkingLevel"
+                        .to_owned(),
+            });
+        }
+        // Use Google's Gemini 3 migration examples to approximate the old token budgets.
+        let level = match budget {
+            0 => "minimal",
+            1..=1024 => "low",
+            1025..=8192 => "medium",
+            _ => "high",
+        };
+        cx.diagnose(
+            DiagnosticKind::Approximated,
+            PROTOCOL,
+            "generationConfig.thinkingConfig.thinkingBudget",
+            format!("thinking budget {budget} was converted to {level} reasoning effort"),
+        )?;
+        Some(level.to_owned())
+    } else {
+        thinking.thinking_level.map(|level| {
+            crate::tool::normalize_effort(&level)
+                .map_or_else(|| level.to_ascii_lowercase(), str::to_owned)
+        })
+    };
     Ok(ReasoningParams {
         effort,
         summary: thinking.include_thoughts.map(|include| {
@@ -1860,8 +2022,14 @@ fn encode_thinking_config(
     cx: &AdapterContext,
 ) -> Result<ThinkingConfig> {
     let mut extra = take_extra(reasoning.extra.as_ref(), cx, "reasoning.extra")?;
-    extra.remove("thinkingLevel");
-    extra.remove("thinking_level");
+    for field in [
+        "thinkingLevel",
+        "thinking_level",
+        "thinkingBudget",
+        "thinking_budget",
+    ] {
+        extra.remove(field);
+    }
     let effort = reasoning
         .effort
         .as_deref()
@@ -1888,6 +2056,7 @@ fn encode_thinking_config(
                 .gemini_level(effort)
                 .to_owned()
         }),
+        thinking_budget: None,
         include_thoughts,
         extra,
     })
@@ -1922,14 +2091,15 @@ pub(super) fn decode_usage(usage: Option<UsageMetadata>) -> Usage {
 
 pub(super) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<UsageMetadata> {
     if usage.cache_creation_input() != 0 {
-        cx.diagnose(
+        cx.diagnose_with_severity(
+            DiagnosticSeverity::Info,
             DiagnosticKind::Approximated,
             PROTOCOL,
             "usage.cache_writes",
-            "cache-creation tokens were counted in promptTokenCount",
+            "Gemini includes cache-write tokens in promptTokenCount without a separate cache-write count",
         )?;
     }
-    let mut extra = take_extra(usage.extra.as_ref(), cx, "usage.extra")?;
+    let mut extra = take_response_metadata(usage.extra.as_ref(), cx, "usage.extra")?;
     extra.remove("totalTokenCount");
     Ok(UsageMetadata {
         prompt_token_count: usage.wire_prompt_tokens(),
@@ -2083,6 +2253,62 @@ pub(super) fn take_extra(
     Extra::fields_for(extra, PROTOCOL, cx, path)
 }
 
+fn take_part_extra(
+    extra: Option<&Extra>,
+    target: Target,
+    cx: &AdapterContext,
+    path: &str,
+) -> Result<Map<String, Value>> {
+    match target {
+        Target::Request => take_extra(extra, cx, path),
+        Target::Response => take_response_metadata(extra, cx, path),
+    }
+}
+
+pub(super) fn take_response_metadata(
+    extra: Option<&Extra>,
+    cx: &AdapterContext,
+    path: &str,
+) -> Result<Map<String, Value>> {
+    if let Some(extra) = extra.filter(|extra| extra.protocol == Protocol::Responses) {
+        if extra.is_empty() {
+            return Ok(Map::new());
+        }
+        if extra
+            .fields
+            .get("annotations")
+            .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+        {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                PROTOCOL,
+                format!("{path}.annotations"),
+                "text annotations cannot be represented by Gemini",
+            )?;
+            return Ok(Map::new());
+        }
+        let only_bookkeeping = extra.nested.values().all(Map::is_empty)
+            && extra.fields.iter().all(|(key, value)| match key.as_str() {
+                "annotations" | "logprobs" => value.as_array().is_some_and(Vec::is_empty),
+                "id" => value.is_string(), // Responses item ID; not part of the answer.
+                "total_tokens" if path == "usage.extra" => value.is_u64(),
+                _ => false,
+            });
+        if !only_bookkeeping {
+            return take_extra(Some(extra), cx, path);
+        }
+        cx.diagnose_with_severity(
+            DiagnosticSeverity::Info,
+            DiagnosticKind::Dropped,
+            PROTOCOL,
+            path,
+            "Responses-specific metadata was omitted from the Gemini response",
+        )?;
+        return Ok(Map::new());
+    }
+    take_extra(extra, cx, path)
+}
+
 /// Wraps an object's unmodeled fields with those of its sub-objects.
 fn extras_with<const N: usize>(
     fields: Map<String, Value>,
@@ -2105,8 +2331,9 @@ pub(super) fn prompt_feedback(extra: Map<String, Value>) -> Option<PromptFeedbac
     })
 }
 
-fn encode_seal(
+pub(super) fn encode_seal(
     seal: Option<&ReasoningSeal>,
+    target: Target,
     cx: &AdapterContext,
     path: &str,
 ) -> Result<Option<String>> {
@@ -2115,12 +2342,23 @@ fn encode_seal(
         Some(seal) if matches!(seal.protocol, PROTOCOL | Protocol::Interactions) => {
             Ok(Some(seal.value.clone()))
         }
-        Some(_) => {
-            cx.diagnose(
+        Some(seal) => {
+            let (severity, message) = match (target, seal.protocol) {
+                (Target::Response, Protocol::Responses) => (
+                    DiagnosticSeverity::Info,
+                    "Responses encrypted reasoning was omitted from the Gemini response",
+                ),
+                _ => (
+                    DiagnosticSeverity::Warning,
+                    "a reasoning seal from another protocol was omitted",
+                ),
+            };
+            cx.diagnose_with_severity(
+                severity,
                 DiagnosticKind::Dropped,
                 PROTOCOL,
                 format!("{path}.seal"),
-                "a reasoning seal from another protocol was omitted",
+                message,
             )?;
             Ok(None)
         }

@@ -54,7 +54,7 @@ mod service_error;
 mod upstream;
 
 #[cfg(feature = "store")]
-pub use capture::{CaptureProvider, CaptureScope, StoreCapture};
+pub use capture::{CapturePath, CaptureProvider, CaptureScope, StoreCapture};
 pub use client::{Client, ClientConfig, ClientLayer};
 pub use ingress::{Ingress, IngressLayer};
 pub use redaction::{Redaction, RedactionLayer};

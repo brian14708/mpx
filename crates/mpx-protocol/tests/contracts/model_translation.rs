@@ -2,8 +2,8 @@ use mpx_protocol::RequestExt as _;
 
 use ::http::Response as HttpResponse;
 use mpx_protocol::{
-    AssistantPrefill, ClientContext, Endpoint, Error, Protocol, RouteCapabilities, Support,
-    Translator,
+    AssistantPrefill, ClientContext, DiagnosticSeverity, Endpoint, Error, Protocol,
+    RouteCapabilities, Support, Translator,
 };
 use serde_json::{Value, json};
 
@@ -476,4 +476,7 @@ fn url_safe_inline_base64_is_normalized() {
     let body: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
     let source = &body["messages"][0]["content"][0]["source"];
     assert_eq!(source["data"], "ab+/cd==", "{body}");
+    assert!(encoded.reply.diagnostics().entries().iter().any(|entry| {
+        entry.path == "messages.content.source" && entry.severity == DiagnosticSeverity::Info
+    }));
 }

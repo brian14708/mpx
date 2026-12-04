@@ -330,8 +330,9 @@ impl ResponsesStore {
 impl ResponseRetention {
     /// Stores eligible complete replies and commits streamed replies at their terminal event.
     ///
-    /// Admission failures are returned as API errors. A live stream uses a
-    /// provisional ID and reports a failed terminal event if retention fails.
+    /// A live stream uses a provisional ID. Stops that are ineligible for
+    /// replay pass through without committing a turn. Admission failures for
+    /// eligible replies are returned as API errors.
     #[must_use]
     pub fn retain(
         self,
@@ -420,10 +421,7 @@ impl ResponseRetention {
                             self.store.put(self.scope, self.history, reply)
                         })
                     } else {
-                        Err(ApiError::new(
-                            ApiErrorKind::BadResponse,
-                            "cannot retain response: upstream did not finish with a replayable stop reason",
-                        ))
+                        Ok(())
                     };
                     yield Ok(result.map_or_else(|error| StreamEvent::Error { error }, |()| event));
                     return;

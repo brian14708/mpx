@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fmt::Write as _,
     time::{Duration, Instant},
 };
@@ -10,11 +11,11 @@ use serde_json::{Map, Value, json};
 use crate::json::{insert_option, take_array, take_object};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, CacheWrite, ClientContext, ContentBlock, Continuation,
-    Diagnostic, DiagnosticKind, Endpoint, Error, Extra, MediaSource, Message, ModelRequest,
-    ModelResponse, OutputFormat, OutputFormatKind, PromptBoundary, Protocol, ProtocolAdapter,
-    ReasoningParams, ReasoningSeal, RequestExt, ResponseId, Result, Role, SamplingParams,
-    SearchResult, StopReason, StreamDecoder, StreamEncoder, Tool, ToolArguments, ToolCallId,
-    ToolChoice, UpstreamScope, Usage,
+    Diagnostic, DiagnosticKind, DiagnosticSeverity, Endpoint, Error, Extra, MediaSource, Message,
+    ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, PromptBoundary, Protocol,
+    ProtocolAdapter, ReasoningParams, ReasoningSeal, RefusalCause, RequestExt, ResponseId, Result,
+    Role, SamplingParams, SearchResult, StopReason, StreamDecoder, StreamEncoder, Tool,
+    ToolArguments, ToolCallId, ToolChoice, UpstreamScope, Usage,
     openai_responses::{
         ResponseEcho,
         stream::{ResponsesStreamDecoder, ResponsesStreamEncoder},
@@ -427,17 +428,23 @@ fn encode_responses_request(
     object.insert("model".to_owned(), Value::String(req.model.clone()));
     req.put_openai_shared(&mut object);
     object.insert("stream".to_owned(), Value::Bool(req.stream));
-    let translated =
-        client.is_some_and(|client| client.endpoint().protocol() != Protocol::Responses);
+    let source = client.map(|client| client.endpoint().protocol());
+    let translated = source.is_some_and(|protocol| protocol != Protocol::Responses);
+    let instructions_in_input = source != Some(Protocol::Responses)
+        && req.continuation.is_none()
+        && cx
+            .cache_profile
+            .unwrap_or(crate::PromptCacheProfile::OpenAi)
+            .prefers_responses_input_instructions(&req.model);
     let (instructions, messages) = if translated {
-        fold_system_turns(req, cx)?
+        translate_instruction_turns(req, instructions_in_input, cx)?
     } else {
         (
-            std::borrow::Cow::Borrowed(req.instructions.as_slice()),
-            std::borrow::Cow::Borrowed(req.messages.as_slice()),
+            Cow::Borrowed(req.instructions.as_slice()),
+            Cow::Borrowed(req.messages.as_slice()),
         )
     };
-    let mut input = encode_instructions(req, client, &instructions, &mut object, cx)?;
+    let mut input = encode_instructions(&instructions, instructions_in_input, &mut object, cx)?;
     input.extend(encode_input(&messages, cx)?);
     object.insert("input".to_owned(), Value::Array(input));
     if !req.tools.is_empty() {
@@ -494,7 +501,7 @@ fn encode_responses_request(
         text.insert("format".to_owned(), encode_output_format(format));
         object.insert("text".to_owned(), Value::Object(text));
     }
-    if client.is_some_and(|client| client.endpoint().protocol() != Protocol::Responses) {
+    if translated {
         translated_defaults(req, &mut object);
     }
     crate::translator::json_request("/v1/responses", req.stream, Value::Object(object))
@@ -1629,7 +1636,12 @@ fn encode_reasoning(
 ) -> Result<Value> {
     let mut map = match reasoning.extra.as_ref() {
         Some(extra) if extra.protocol == Protocol::Responses => extra.fields.clone(),
-        Some(extra) if !extra.fields.is_empty() => {
+        Some(extra)
+            if extra.fields.iter().any(|(key, value)| {
+                extra.protocol != Protocol::Messages
+                    || !crate::anthropic_messages::is_translated_thinking_field(key, value)
+            }) =>
+        {
             cx.diagnose(
                 DiagnosticKind::Dropped,
                 Protocol::Responses,
@@ -2057,7 +2069,7 @@ pub(crate) fn stop_reason(incomplete: bool, details: Option<&Value>) -> StopReas
         .and_then(Value::as_str)
     {
         Some("max_output_tokens") => StopReason::MaxTokens,
-        Some("content_filter") => StopReason::ContentFilter,
+        Some("content_filter") => StopReason::Refusal(RefusalCause::ContentFilter),
         _ => StopReason::Incomplete,
     }
 }
@@ -2065,14 +2077,16 @@ pub(crate) fn stop_reason(incomplete: bool, details: Option<&Value>) -> StopReas
 pub(crate) const fn is_incomplete(reason: &StopReason) -> bool {
     matches!(
         reason,
-        StopReason::Incomplete | StopReason::MaxTokens | StopReason::ContentFilter
+        StopReason::Incomplete
+            | StopReason::MaxTokens
+            | StopReason::Refusal(RefusalCause::ContentFilter)
     )
 }
 
 pub(crate) fn apply_incomplete_details(reason: &StopReason, object: &mut Map<String, Value>) {
     let reason = match reason {
         StopReason::MaxTokens => "max_output_tokens",
-        StopReason::ContentFilter => "content_filter",
+        StopReason::Refusal(RefusalCause::ContentFilter) => "content_filter",
         _ => return,
     };
     object.insert("incomplete_details".to_owned(), json!({"reason":reason}));
@@ -2229,19 +2243,15 @@ const fn is_instruction_text(block: &ContentBlock) -> bool {
     )
 }
 
-type FoldedTurns<'a> = (
-    std::borrow::Cow<'a, [ContentBlock]>,
-    std::borrow::Cow<'a, [Message]>,
-);
+type InstructionTurns<'a> = (Cow<'a, [ContentBlock]>, Cow<'a, [Message]>);
 
-/// Folds a translated request's system and developer messages into instructions.
-///
-/// The `ChatGPT` backend takes user, assistant, and developer input items only,
-/// and another protocol's system message is its harness's prompt, not a
-/// Responses instruction item. Leading ones join the request's instructions. Later ones
-/// keep their place as a user message holding a system reminder.
-fn fold_system_turns<'a>(req: &'a ModelRequest, cx: &AdapterContext) -> Result<FoldedTurns<'a>> {
-    use std::borrow::Cow;
+/// Keeps instructions in history on routes that use developer input items.
+/// Other routes fold leading instructions and translate later ones as reminders.
+fn translate_instruction_turns<'a>(
+    req: &'a ModelRequest,
+    instructions_in_input: bool,
+    cx: &AdapterContext,
+) -> Result<InstructionTurns<'a>> {
     if !req
         .messages
         .iter()
@@ -2252,24 +2262,48 @@ fn fold_system_turns<'a>(req: &'a ModelRequest, cx: &AdapterContext) -> Result<F
             Cow::Borrowed(req.messages.as_slice()),
         ));
     }
-    let mut instructions = req.instructions.clone();
+    let mut instructions = Cow::Borrowed(req.instructions.as_slice());
     let mut messages = Vec::with_capacity(req.messages.len());
     let (prefix, _) = Message::split_instruction_prefix(&req.messages);
     for (index, message) in req.messages.iter().enumerate() {
-        if !message.role.is_instruction() {
+        if !message.role.is_instruction()
+            || instructions_in_input && message.role == Role::Developer
+        {
             messages.push(message.clone());
             continue;
         }
         let leading = index < prefix.len();
         let path = format!("input[{index}].role");
-        if leading && message.content.iter().all(is_instruction_text) {
-            cx.diagnose(
+        if instructions_in_input {
+            cx.note(
                 DiagnosticKind::Approximated,
                 Protocol::Responses,
                 path,
-                "a leading system message joined the instructions",
+                "a system message was sent as a developer instruction at the same position",
             )?;
-            instructions.extend(message.content.iter().cloned());
+            messages.push(Message {
+                role: Role::Developer,
+                ..message.clone()
+            });
+        } else if leading && message.content.iter().all(is_instruction_text) {
+            let severity = if message.content.iter().all(|block| {
+                matches!(block, ContentBlock::Text { extra, .. } if extra.as_ref().is_none_or(Extra::is_empty))
+            }) && message.extra.as_ref().is_none_or(Extra::is_empty)
+            {
+                DiagnosticSeverity::Info
+            } else {
+                DiagnosticSeverity::Warning
+            };
+            cx.diagnose_with_severity(
+                severity,
+                DiagnosticKind::Approximated,
+                Protocol::Responses,
+                path,
+                "a leading instruction message joined the instructions",
+            )?;
+            instructions
+                .to_mut()
+                .extend(message.content.iter().cloned());
         } else if leading {
             messages.push(Message {
                 role: Role::Developer,
@@ -2299,7 +2333,7 @@ fn fold_system_turns<'a>(req: &'a ModelRequest, cx: &AdapterContext) -> Result<F
             });
         }
     }
-    Ok((Cow::Owned(instructions), Cow::Owned(messages)))
+    Ok((instructions, Cow::Owned(messages)))
 }
 
 fn blocks_text(blocks: &[ContentBlock]) -> String {
@@ -2319,9 +2353,8 @@ fn blocks_text(blocks: &[ContentBlock]) -> String {
 }
 
 fn encode_instructions(
-    req: &ModelRequest,
-    client: Option<&ClientContext>,
     instructions: &[ContentBlock],
+    instructions_in_input: bool,
     body: &mut Map<String, Value>,
     cx: &AdapterContext,
 ) -> Result<Vec<Value>> {
@@ -2329,7 +2362,7 @@ fn encode_instructions(
         return Ok(Vec::new());
     }
     if !instructions.iter().all(is_instruction_text) {
-        cx.diagnose(
+        cx.note(
             DiagnosticKind::Approximated,
             Protocol::Responses,
             "instructions",
@@ -2345,14 +2378,7 @@ fn encode_instructions(
             ItemTarget::Request,
         );
     }
-    let source = client.map(|client| client.endpoint().protocol());
-    let profile = cx
-        .cache_profile
-        .unwrap_or(crate::PromptCacheProfile::OpenAi);
-    if !profile.uses_late_instructions(Protocol::Responses, &req.model)
-        || source == Some(Protocol::Responses)
-        || req.continuation.is_some()
-    {
+    if !instructions_in_input {
         body.insert(
             "instructions".to_owned(),
             Value::String(blocks_text(instructions)),

@@ -6,8 +6,8 @@ use http::{Response, StatusCode, header};
 use http_body::Frame;
 use http_body_util::{Full, StreamBody};
 use mpx_protocol::{
-    ApiErrorKind, ClientContext, Endpoint, LossPolicy, ModelResponseBody, Protocol, StreamEvent,
-    Translator, prelude::*,
+    ApiErrorKind, ClientContext, Diagnostics, Endpoint, LossPolicy, ModelResponseBody, Protocol,
+    StreamEvent, Translator, prelude::*,
 };
 use serde_json::{Value, json};
 
@@ -436,6 +436,131 @@ async fn synthesized_streams_never_emit_internal_extra_keys() {
             assert_eq!(first["choices"][0]["delta"]["vendor_msg"], 1);
         }
     }
+}
+
+#[tokio::test]
+async fn gemini_and_messages_streams_omit_responses_part_bookkeeping_without_diagnostics() {
+    let translator = Translator::default();
+    let responses = STREAMS[1].replace(r#""annotations":[]"#, r#""annotations":[],"logprobs":[]"#);
+    let responses = Bytes::from(responses);
+    for protocol in [Protocol::GenerateContent, Protocol::Messages] {
+        let upstream = wire_stream(vec![Ok(responses.clone())]);
+        let decoded = translator
+            .decode_response(upstream, Protocol::Responses)
+            .await
+            .unwrap();
+        let diagnostics = decoded.extensions().get::<Diagnostics>().unwrap().clone();
+        let output = translator
+            .encode_response(decoded, &client(protocol, true))
+            .await
+            .unwrap();
+        let bytes = collect_body(output.into_body()).await;
+        assert_successful_stream(protocol, &sse_data(&bytes).await);
+        let entries = diagnostics.entries();
+        assert!(
+            entries.iter().all(|entry| !matches!(
+                entry.path.as_str(),
+                "stream.content.extra" | "content.text"
+            )),
+            "{protocol}: {entries:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gemini_and_messages_streams_omit_responses_tool_call_bookkeeping_without_diagnostics() {
+    let translator = Translator::builder()
+        .loss_policy(LossPolicy::Reject)
+        .build();
+    let call = |status, arguments| {
+        json!({
+            "type":"function_call","id":"fc_1","call_id":"call_1","name":"test",
+            "status":status,"arguments":arguments
+        })
+    };
+    let responses = sse_frames(&[
+        json!({"type":"response.created","response":{"id":"resp_1","model":"m","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":call("in_progress", "")}),
+        json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"x\":42}"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":call("completed", "{\"x\":42}")}),
+        json!({"type":"response.completed","response":{"id":"resp_1","model":"m","status":"completed"}}),
+    ]);
+    let output = transcode_sse(
+        &translator,
+        Protocol::Responses,
+        Protocol::GenerateContent,
+        responses.clone(),
+        true,
+    )
+    .await;
+    let frames = sse_json(&output).await;
+    assert_eq!(
+        frames[0]["candidates"][0]["content"]["parts"][0]["functionCall"],
+        json!({"id":"call_1","name":"test","args":{"x":42}})
+    );
+
+    let output = transcode_sse(
+        &translator,
+        Protocol::Responses,
+        Protocol::Messages,
+        responses,
+        true,
+    )
+    .await;
+    let frames = sse_json(&output).await;
+    assert_eq!(
+        frames[1]["content_block"],
+        json!({"type":"tool_use","id":"call_1","name":"test","input":{}})
+    );
+    assert_eq!(frames[2]["delta"]["partial_json"], "{\"x\":42}");
+}
+
+#[tokio::test]
+async fn buffered_messages_omit_responses_bookkeeping_and_diagnose_content_loss() {
+    let translator = Translator::builder()
+        .loss_policy(LossPolicy::Reject)
+        .build();
+    let mut response = json!({"id":"resp_1", "model":"m", "status":"completed", "output":[
+        {"type":"message", "role":"assistant", "content":[
+            {"type":"output_text", "text":"hi", "annotations":[], "logprobs":[]}
+        ]},
+        {"type":"function_call", "id":"fc_1", "call_id":"call_1", "name":"test",
+         "arguments":"{\"x\":42}", "status":"completed"}
+    ]});
+    let decoded = translator
+        .decode_response(
+            Response::new(body(response.to_string())),
+            Protocol::Responses,
+        )
+        .await
+        .unwrap();
+    let output = translator
+        .encode_response(decoded, &client(Protocol::Messages, false))
+        .await
+        .unwrap();
+    let value: Value = serde_json::from_slice(&collect_body(output.into_body()).await).unwrap();
+    assert_eq!(
+        value["content"],
+        json!([
+            {"type":"text", "text":"hi"},
+            {"type":"tool_use", "id":"call_1", "name":"test", "input":{"x":42}}
+        ])
+    );
+
+    response["output"][0]["content"][0]["annotations"] = json!([{
+        "type":"url_citation", "url":"https://example.test", "start_index":0, "end_index":2
+    }]);
+    let decoded = translator
+        .decode_response(
+            Response::new(body(response.to_string())),
+            Protocol::Responses,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        translator.encode_response(decoded, &client(Protocol::Messages, false)).await,
+        Err(mpx_protocol::Error::LossPolicy { message }) if message.starts_with("content.text:")
+    ));
 }
 
 #[tokio::test]
