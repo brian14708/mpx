@@ -5,7 +5,7 @@ use bytes::Bytes;
 use http::StatusCode;
 use serde_json::{Map, Value, json};
 
-use crate::json::{insert_option, nonempty, take_object};
+use crate::json::{insert_option, take_object};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, ClientContext, ContentBlock, DiagnosticKind, Endpoint,
     Error, Extra, MediaSource, Message, ModelRequest, ModelResponse, OutputFormat,
@@ -19,24 +19,15 @@ use crate::{
     },
     request::session_id_field,
     response::normalize_tool_stop_reason,
-    tool::{
-        budget_of_effort, effort_of_budget, normalize_effort, summary_visible,
-        synthesized_tool_call_id, unique_tool_call_id,
-    },
+    tool::{normalize_effort, summary_visible, synthesized_tool_call_id, unique_tool_call_id},
     translator::json_response,
 };
-
-/// Request marker: the client sent `max_tokens`; see [`Extra::mark`].
-const MAX_TOKENS: &str = "marker:max_tokens";
 
 /// Reasoning extension marking an effort read from an in-message `output_config`.
 ///
 /// The effort stays in that message, so the encoder does not repeat it at the
 /// top level.
 const TURN_EFFORT: &str = "__mpx_turn_effort";
-
-/// Minimum thinking budget Anthropic accepts.
-const MIN_THINKING_BUDGET: u32 = 1024;
 
 /// Whether a block is encoded for an upstream request or a client response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,12 +63,6 @@ pub(crate) fn body_session_ids(request: &ModelRequest) -> Vec<String> {
         .collect()
 }
 
-/// Output budget used while encoding a prompt for token counting.
-///
-/// `count_tokens` takes no `max_tokens`; a large budget keeps the thinking
-/// budget the client's own rather than capped to fit an output limit.
-const COUNT_TOKENS_MAX_OUTPUT: u32 = 32_000;
-
 /// Rewrites an encoded Messages request as a `count_tokens` request.
 pub(crate) fn count_tokens_request(
     generation: http::Request<Bytes>,
@@ -95,17 +80,6 @@ pub(crate) fn count_tokens_request(
     ] {
         body.remove(field);
     }
-    // count_tokens accepts thinking only with a valid budget, which a replayed
-    // client body may lack.
-    if let Some(Value::Object(thinking)) = body.get_mut("thinking")
-        && thinking.get("type").and_then(Value::as_str) == Some("enabled")
-        && thinking
-            .get("budget_tokens")
-            .and_then(Value::as_u64)
-            .is_none_or(|budget| budget < u64::from(MIN_THINKING_BUDGET))
-    {
-        thinking.insert("budget_tokens".to_owned(), Value::from(MIN_THINKING_BUDGET));
-    }
     Ok(http::Request::from_parts(
         parts,
         Bytes::from(Value::Object(body).to_string()),
@@ -121,12 +95,7 @@ fn claude_session_id(user_id: &Value) -> Option<String> {
         let fields = serde_json::from_str(user_id).ok()?;
         return session_id_field(&fields);
     }
-    // Older Claude Code clients append the session ID to the user identifier.
-    let (user, session_id) = user_id.strip_prefix("user_")?.rsplit_once("_session_")?;
-    if user.is_empty() {
-        return None;
-    }
-    nonempty(session_id.trim())
+    None
 }
 
 impl ProtocolAdapter for MessagesAdapter {
@@ -134,8 +103,21 @@ impl ProtocolAdapter for MessagesAdapter {
         Protocol::Messages
     }
 
-    fn can_replay_request(&self, request: &ModelRequest) -> bool {
-        Extra::has_marker(request.extra.as_ref(), Protocol::Messages, MAX_TOKENS)
+    fn decode_request_with_replay(
+        &self,
+        endpoint: &Endpoint,
+        parts: &http::request::Parts,
+        body: &[u8],
+        cx: &AdapterContext,
+    ) -> Result<(ModelRequest, crate::adapter::ReplayPolicy)> {
+        use crate::adapter::ReplayPolicy;
+        let request = self.decode_request(endpoint, parts, body, cx)?;
+        let replay = if request.sampling.max_output_tokens.is_some() {
+            ReplayPolicy::Unchanged
+        } else {
+            ReplayPolicy::Reencode
+        };
+        Ok((request, replay))
     }
 
     fn decode_request(
@@ -173,7 +155,7 @@ impl ProtocolAdapter for MessagesAdapter {
             Some(value) => decode_tool_choice(value),
             None => (None, None),
         };
-        let (mut reasoning, thinking_off) = decode_reasoning(wire.thinking);
+        let (mut reasoning, thinking_off) = decode_reasoning(wire.thinking)?;
         let (output_format, effort, mut output_config) = decode_output_config(wire.output_config);
         match &mut reasoning {
             Some(reasoning) if thinking_off => {
@@ -209,10 +191,7 @@ impl ProtocolAdapter for MessagesAdapter {
             .or_else(|| metadata.get("user_id").and_then(claude_session_id));
         let assistant_prefill = crate::AssistantPrefill::infer(&messages)
             .filter(|prefill| *prefill == crate::AssistantPrefill::Answer);
-        let mut extra = wire::extra_fields(extra);
-        if wire.max_tokens.is_some() {
-            Extra::mark(&mut extra, Protocol::Messages, MAX_TOKENS);
-        }
+        let extra = wire::extra_fields(extra);
         Ok(ModelRequest {
             model: wire.model,
             session_id,
@@ -385,44 +364,26 @@ fn encode_messages_request(
     }
     let mut object = request_extra(req.extra.as_ref(), cx)?;
     object.insert("model".to_owned(), Value::String(req.model.clone()));
-    let max_output_tokens = if cx.counts_tokens() && !cx.replay_baseline {
-        // The thinking budget is capped at `max_tokens` minus 1024 (and dropped
-        // when capped below 1024); leave room so the counted budget is the client's own.
-        let budget = req
-            .reasoning
-            .as_ref()
-            .and_then(|reasoning| reasoning.budget_tokens)
-            .unwrap_or_default();
-        Some(budget.saturating_add(4096).max(COUNT_TOKENS_MAX_OUTPUT))
-    } else {
-        // Replay compares against the original limit so count-specific
-        // thinking and effort adjustments still reach the wire.
-        req.sampling.max_output_tokens
-    };
-    let explicit_max_tokens = max_output_tokens.is_some();
-    let max_tokens = if let Some(value) = max_output_tokens {
+    let profile = cx.model_capabilities(Protocol::Messages, &req.model);
+    let max_tokens = if let Some(value) = req.sampling.max_output_tokens {
         value
     } else {
-        cx.diagnose(
-            DiagnosticKind::Synthesized,
-            Protocol::Messages,
-            "max_tokens",
-            "required max_tokens was missing; the configured default was used",
-        )?;
+        if !cx.counts_tokens() {
+            cx.diagnose(
+                DiagnosticKind::Synthesized,
+                Protocol::Messages,
+                "max_tokens",
+                "required max_tokens was missing; the configured default was used",
+            )?;
+        }
         cx.options
             .default_max_tokens
-            .unwrap_or_else(|| policy::default_max_tokens(&req.model))
+            .unwrap_or(profile.default_max_output_tokens)
     };
-    let plan = encode_reasoning(
-        req.reasoning.as_ref(),
-        &req.model,
-        max_tokens,
-        explicit_max_tokens,
-        cx,
-    )?;
-    object.insert("max_tokens".to_owned(), json!(plan.max_tokens));
+    let plan = encode_reasoning(req.reasoning.as_ref(), profile.reasoning_levels, cx)?;
+    object.insert("max_tokens".to_owned(), json!(max_tokens));
     object.insert("stream".to_owned(), Value::Bool(req.stream));
-    encode_sampling(&mut object, req, plan.enabled, cx)?;
+    encode_sampling(&mut object, req, plan.enabled, profile.sampling, cx)?;
     if !req.sampling.stop_sequences.is_empty() {
         object.insert(
             "stop_sequences".to_owned(),
@@ -574,12 +535,13 @@ fn encode_sampling(
     object: &mut Map<String, Value>,
     req: &ModelRequest,
     thinking: bool,
+    supports_sampling: bool,
     cx: &AdapterContext,
 ) -> Result<()> {
     let sampling = &req.sampling;
     let requested =
         sampling.temperature.is_some() || sampling.top_p.is_some() || sampling.top_k.is_some();
-    if thinking || policy::sampling_refused(&req.model) {
+    if thinking || !supports_sampling {
         if requested {
             cx.diagnose(
                 DiagnosticKind::Dropped,
@@ -1772,29 +1734,33 @@ fn encode_tool_choice(
 }
 
 /// Decodes `thinking`, returning the reasoning and whether it turns thinking off.
-fn decode_reasoning(value: Option<Value>) -> (Option<ReasoningParams>, bool) {
+fn decode_reasoning(value: Option<Value>) -> Result<(Option<ReasoningParams>, bool)> {
     let Some(Value::Object(mut map)) = value else {
-        return (None, false);
+        return Ok((None, false));
     };
     let off = matches!(
         map.get("type").and_then(Value::as_str),
         Some("disabled" | "between_tools")
     );
-    let budget = map
-        .remove("budget_tokens")
-        .and_then(|value| value.as_u64())
-        .and_then(|value| u32::try_from(value).ok());
+    if map.contains_key("budget_tokens")
+        || map.get("type").and_then(Value::as_str) == Some("enabled")
+    {
+        return Err(Error::InvalidRequest {
+            protocol: Protocol::Messages,
+            message: "Messages reasoning uses adaptive thinking and output_config.effort"
+                .to_owned(),
+        });
+    }
     // `display` is the portable visibility intent, kept as written.
     let summary = wire::take_string(&mut map, "display");
-    (
+    Ok((
         Some(ReasoningParams {
             effort: None,
-            budget_tokens: budget,
             summary,
             extra: wire::extra_fields(map),
         }),
         off,
-    )
+    ))
 }
 
 /// The `thinking.display` value for a reasoning visibility intent.
@@ -1812,25 +1778,21 @@ fn thinking_display(summary: &str) -> &str {
     }
 }
 
-/// The `thinking`, effort, and `max_tokens` an Anthropic request is sent with.
+/// The thinking mode and effort sent in a Messages request.
 struct ThinkingPlan {
     thinking: Option<Value>,
     effort: Option<String>,
-    max_tokens: u32,
     enabled: bool,
 }
 
 fn encode_reasoning(
     reasoning: Option<&ReasoningParams>,
-    model: &str,
-    max_tokens: u32,
-    explicit_max_tokens: bool,
+    levels: crate::ReasoningLevels,
     cx: &AdapterContext,
 ) -> Result<ThinkingPlan> {
     let mut plan = ThinkingPlan {
         thinking: None,
         effort: None,
-        max_tokens,
         enabled: false,
     };
     let Some(reasoning) = reasoning else {
@@ -1865,9 +1827,7 @@ fn encode_reasoning(
         )?;
     }
     let off = effort == Some("none")
-        || (effort.is_none() && reasoning.budget_tokens == Some(0))
         || (effort.is_none()
-            && reasoning.budget_tokens.is_none()
             && matches!(native_type.as_deref(), Some("disabled" | "between_tools")));
     if off {
         // between_tools (Sonnet 5.5's thinking off) takes no other field.
@@ -1879,90 +1839,24 @@ fn encode_reasoning(
         plan.thinking = Some(json!({"type": kind}));
         return Ok(plan);
     }
-    let effort = effort.map(|effort| if effort == "minimal" { "low" } else { effort });
-    let adaptive_only = policy::adaptive_only(model);
-    let native_adaptive =
-        native_type.as_deref() == Some("adaptive") && reasoning.budget_tokens.is_none();
-    if adaptive_only || native_adaptive {
-        map.remove("budget_tokens");
-        map.insert("type".to_owned(), Value::String("adaptive".to_owned()));
-        if let Some(summary) = reasoning.summary.as_deref() {
-            map.insert(
-                "display".to_owned(),
-                Value::String(thinking_display(summary).to_owned()),
-            );
-        } else if adaptive_only && !native_adaptive {
-            // Claude 4.7 and later omit thinking text unless asked.
-            map.entry("display".to_owned())
-                .or_insert_with(|| Value::String("summarized".to_owned()));
-        }
-        let effort = effort.or_else(|| reasoning.budget_tokens.map(effort_of_budget));
-        plan.effort = effort
-            .filter(|_| !turn_effort)
-            .map(|effort| {
-                if effort == "xhigh" && policy::no_xhigh(model) {
-                    "max"
-                } else {
-                    effort
-                }
-            })
-            .map(str::to_owned);
-        plan.thinking = Some(Value::Object(map));
-        plan.enabled = true;
-        return Ok(plan);
+    map.remove("budget_tokens");
+    map.insert("type".to_owned(), Value::String("adaptive".to_owned()));
+    if let Some(summary) = reasoning.summary.as_deref() {
+        map.insert(
+            "display".to_owned(),
+            Value::String(thinking_display(summary).to_owned()),
+        );
+    } else if native_type.as_deref() != Some("adaptive") {
+        map.insert("display".to_owned(), Value::String("summarized".to_owned()));
     }
-    let mut budget = reasoning
-        .budget_tokens
-        .or_else(|| effort.and_then(budget_of_effort))
-        .unwrap_or(10_000);
-    if budget < MIN_THINKING_BUDGET {
-        cx.diagnose(
-            DiagnosticKind::Approximated,
-            Protocol::Messages,
-            "thinking.budget_tokens",
-            format!(
-                "thinking budget {budget} was raised to the {MIN_THINKING_BUDGET}-token minimum"
-            ),
-        )?;
-        budget = MIN_THINKING_BUDGET;
-    }
-    if explicit_max_tokens {
-        // The client's cap bounds what the model writes: the budget fits
-        // under it, leaving room for the answer.
-        let cap = max_tokens.saturating_sub(1024);
-        if budget > cap {
-            if cap < MIN_THINKING_BUDGET {
-                cx.diagnose(
-                    DiagnosticKind::Dropped,
-                    Protocol::Messages,
-                    "thinking",
-                    format!(
-                        "max_tokens {max_tokens} leaves no room for the \
-                         {MIN_THINKING_BUDGET}-token minimum thinking budget; thinking was omitted"
-                    ),
-                )?;
-                return Ok(plan);
-            }
-            cx.diagnose(
-                DiagnosticKind::Approximated,
-                Protocol::Messages,
-                "thinking.budget_tokens",
-                format!("thinking budget {budget} was capped at {cap}"),
-            )?;
-            budget = cap;
-        }
-    } else if max_tokens < budget.saturating_add(4096) {
-        plan.max_tokens = budget.saturating_add(4096);
-    }
-    map.insert("type".to_owned(), Value::String("enabled".to_owned()));
-    map.insert("budget_tokens".to_owned(), json!(budget));
-    // Only Anthropic's own display values: older models refuse the field.
-    if let Some(display @ ("summarized" | "omitted")) = reasoning.summary.as_deref() {
-        map.insert("display".to_owned(), Value::String(display.to_owned()));
-    }
-    if policy::effort_in_output_config(model) && !turn_effort {
-        plan.effort = effort.map(str::to_owned);
-    }
+    plan.effort = effort
+        .filter(|_| !turn_effort)
+        .map(|effort| match effort {
+            "minimal" => "low",
+            "xhigh" if levels == crate::ReasoningLevels::ClaudeMax => "max",
+            effort => effort,
+        })
+        .map(str::to_owned);
     plan.thinking = Some(Value::Object(map));
     plan.enabled = true;
     Ok(plan)

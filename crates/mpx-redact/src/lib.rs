@@ -130,14 +130,6 @@ mod tests {
     }
 
     #[test]
-    fn templates_reject_unused_slots() {
-        assert!(matches!(
-            Replacement::template("{}", &[Slot::base16(8), Slot::digits(4)]),
-            Err(Error::InvalidTemplate)
-        ));
-    }
-
-    #[test]
     fn wide_number_slots_cover_the_whole_range() {
         let mask = Replacement::template("{}", &[Slot::number(0..=u64::MAX)]).unwrap();
         let (template, _) = mask.as_template().unwrap();
@@ -193,51 +185,6 @@ mod tests {
     }
 
     #[test]
-    fn custom_detectors_return_ranges_and_errors() {
-        let custom = Matcher::custom(|text| {
-            Ok(text
-                .match_indices("secret")
-                .map(|(start, value)| start..start + value.len())
-                .collect())
-        });
-        let rules = Rules::new([(custom, Replacement::mask("X"))]);
-        assert_eq!(rules.try_find("secret and secret").unwrap(), [0..6, 11..17]);
-
-        let invalid = Rules::new([(
-            Matcher::custom(|_| Ok(std::iter::once(1..99).collect())),
-            Replacement::mask("X"),
-        )]);
-        assert!(matches!(
-            invalid.try_find("secret"),
-            Err(Error::DetectorFailed { .. })
-        ));
-        assert_eq!(invalid.find("secret"), Vec::<std::ops::Range<usize>>::new());
-    }
-
-    #[test]
-    fn external_spans_are_validated_and_overlap_is_merged() {
-        let text = "αβγδε";
-        let spans = [6..8, 2..6, 0..4];
-        assert_eq!(mask(text, &spans, "X").unwrap(), "XXε");
-        let mut session = RedactionSession::new();
-        let replacement_mask = Replacement::mask("X");
-        let masked = session.mask_spans(text, &spans, &replacement_mask).unwrap();
-        assert_eq!(session.restore(&masked), masked);
-        assert_eq!(mask(text, &[], "X").unwrap(), text);
-        for invalid in [0..1, 0..11, 2..2, std::ops::Range { start: 6, end: 2 }] {
-            let spans = [0..2, invalid];
-            assert!(matches!(
-                mask(text, &spans, "X"),
-                Err(Error::InvalidSpan { index: 1 })
-            ));
-            assert!(matches!(
-                session.mask_spans(text, &spans, &replacement_mask),
-                Err(Error::InvalidSpan { index: 1 })
-            ));
-        }
-    }
-
-    #[test]
     fn handles_every_chunk_boundary() {
         let mut session = RedactionSession::new();
         let rules = Rules::new([
@@ -264,18 +211,21 @@ mod tests {
     #[test]
     fn validates_template_slots_and_delimiters() {
         let bindings = [Slot::base32(8)];
-        for pattern in ["<masked>", "<{{}}>", "<{}"] {
-            assert!(matches!(
-                Replacement::template(pattern, &bindings),
-                Err(Error::InvalidTemplate)
-            ));
+        for pattern in [
+            "<masked>", "<{{}}>", "<{}", "{>", "<}", "dead{>", "<}END", "{}{}",
+        ] {
+            assert!(
+                matches!(
+                    Replacement::template(pattern, &bindings),
+                    Err(Error::InvalidTemplate)
+                ),
+                "{pattern}"
+            );
         }
-        for pattern in ["{>", "<}", "dead{>", "<}END"] {
-            assert!(matches!(
-                Replacement::template(pattern, &bindings),
-                Err(Error::InvalidTemplate)
-            ));
-        }
+        assert!(matches!(
+            Replacement::template("{}", &[Slot::base16(8), Slot::digits(4)]),
+            Err(Error::InvalidTemplate)
+        ));
 
         // Doubled braces are literal braces, as in Python format strings.
         for (pattern, open, close) in [

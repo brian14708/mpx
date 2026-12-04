@@ -2,7 +2,8 @@ use mpx_protocol::RequestExt as _;
 
 use ::http::Response as HttpResponse;
 use mpx_protocol::{
-    AssistantPrefill, ClientContext, Endpoint, Protocol, RouteCapabilities, Support, Translator,
+    AssistantPrefill, ClientContext, Endpoint, Error, Protocol, RouteCapabilities, Support,
+    Translator,
 };
 use serde_json::{Value, json};
 
@@ -91,76 +92,85 @@ fn chat_custom_tool_results_follow_the_type_of_the_preceding_call() {
 }
 
 #[test]
-fn prefill_is_explicit_and_validated_for_the_selected_route() {
+fn chat_rejects_legacy_prefill_flags() {
     let translator = Translator::default();
-    let input = json!({"model":"m","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"I am","partial":true}]});
+    for field in ["prefix", "partial"] {
+        for value in [json!(true), json!(false), Value::Null] {
+            let input = json!({"model":"m","messages":[
+                {"role":"user","content":"hello"},
+                {"role":"assistant","content":"I am",(field):value}
+            ]});
+            assert!(
+                matches!(translator.decode_request(request("/v1/chat/completions", &input)),
+                Err(Error::InvalidRequest { message, .. }) if message.contains(field))
+            );
+        }
+    }
+    let ordinary = json!({"model":"m","messages":[
+        {"role":"user","content":"hello"}, {"role":"assistant","content":"I am"}
+    ]});
+    let decoded = translator
+        .decode_request(request("/v1/chat/completions", &ordinary))
+        .unwrap();
+    assert_eq!(decoded.body().assistant_prefill, None);
+}
+
+#[test]
+fn messages_answer_prefill_is_native_and_validated_for_the_selected_route() {
+    let translator = Translator::default();
+    let input = json!({"model":"m","max_tokens":100,"messages":[
+        {"role":"user","content":"hello"}, {"role":"assistant","content":"I am"}
+    ]});
     let mut decoded = translator
-        .decode_request(request("/v1/chat/completions", &input))
+        .decode_request(request("/v1/messages", &input))
         .unwrap();
     assert_eq!(
         decoded.body().assistant_prefill,
         Some(AssistantPrefill::Answer)
     );
     decoded.context_mut().disable_replay();
+    decoded.context_mut().set_route_capabilities(Some(
+        RouteCapabilities::builder()
+            .assistant_prefill(Support::Native)
+            .build(),
+    ));
     let wire = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
+        .encode_request(&decoded, Protocol::Messages)
         .unwrap()
         .wire;
     let wire: Value = serde_json::from_slice(wire.body()).unwrap();
-    assert_eq!(wire["messages"][1]["partial"], true);
-    assert!(
-        translator
-            .encode_request(&decoded, Protocol::Responses)
-            .is_err()
+    assert_eq!(
+        wire["messages"],
+        json!([
+            {"role":"user","content":[{"type":"text","text":"hello"}]},
+            {"role":"assistant","content":[{"type":"text","text":"I am"}]}
+        ])
     );
+
+    for protocol in [Protocol::ChatCompletions, Protocol::Responses] {
+        assert!(matches!(
+            translator.encode_request(&decoded, protocol),
+            Err(Error::InvalidRequest { .. })
+        ));
+    }
     decoded
         .context_mut()
         .set_route_capabilities(Some(RouteCapabilities::default()));
     assert!(
         translator
-            .encode_request(&decoded, Protocol::ChatCompletions)
-            .is_err()
-    );
-
-    let input = json!({"model":"m","messages":[{"role":"user","content":"hello"},{"role":"assistant","reasoning_content":"consider","prefix":true}]});
-    let mut decoded = translator
-        .decode_request(request("/v1/chat/completions", &input))
-        .unwrap();
-    assert_eq!(
-        decoded.body().assistant_prefill,
-        Some(AssistantPrefill::Reasoning)
-    );
-    assert!(
-        translator
             .encode_request(&decoded, Protocol::Messages)
             .is_err()
     );
+
     decoded.context_mut().set_route_capabilities(Some(
         RouteCapabilities::builder()
             .assistant_prefill(Support::Native)
-            .reasoning(Support::Native)
             .build(),
     ));
-    assert!(
-        translator
-            .encode_request(&decoded, Protocol::ChatCompletions)
-            .is_err()
-    );
-    decoded.context_mut().set_route_capabilities(Some(
-        RouteCapabilities::builder()
-            .reasoning_prefill(Support::Native)
-            .reasoning(Support::Native)
-            .build(),
-    ));
-    assert!(
-        translator
-            .encode_request(&decoded, Protocol::ChatCompletions)
-            .is_ok()
-    );
     decoded.body_mut().messages.swap(0, 1);
     assert!(
         translator
-            .encode_request(&decoded, Protocol::ChatCompletions)
+            .encode_request(&decoded, Protocol::Messages)
             .is_err()
     );
 }

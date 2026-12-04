@@ -4,13 +4,13 @@ mod adapter;
 mod stream;
 mod wire;
 
-pub(crate) use adapter::{INCLUDE_USAGE, detect, insert_response_sub_objects};
+pub(crate) use adapter::{INCLUDE_USAGE, detect};
 
 /// A synchronous, sans-IO adapter for `OpenAI` Chat Completions.
 ///
-/// The adapter accepts both the conventional `/v1/chat/completions` endpoint and
-/// Azure deployment URLs ending in `/chat/completions`. It supports complete
-/// JSON requests and responses as well as incremental SSE translation.
+/// The adapter supports complete JSON requests and responses as well as
+/// incremental SSE translation. Classic Azure deployment paths are not
+/// recognized as Chat Completions routes by default.
 #[derive(Debug, Clone)]
 pub(crate) struct ChatCompletionsAdapter;
 

@@ -718,7 +718,7 @@ mod tests {
                 estimate: None,
                 event,
                 sent_tier: None,
-                cache_write_hint: Default::default(),
+                cache_write_hint: mpx_protocol::CacheWriteHint::default(),
                 usage_incomplete: false,
                 raw: Some(raw),
                 raw_omission: None,

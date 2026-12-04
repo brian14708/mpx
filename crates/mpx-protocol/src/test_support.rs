@@ -1,4 +1,4 @@
-use std::convert::Infallible;
+use std::{convert::Infallible, fmt::Write as _};
 
 use crate::Body;
 use ::http::header;
@@ -32,4 +32,25 @@ pub(crate) async fn sse_data(bytes: &[u8]) -> Vec<String> {
         .try_collect()
         .await
         .expect("response is valid SSE")
+}
+
+pub(crate) async fn collect_json(body: Body) -> Value {
+    serde_json::from_slice(&collect_body(body).await).expect("test body is valid JSON")
+}
+
+pub(crate) fn sse_frames(frames: &[Value]) -> String {
+    let mut output = String::new();
+    for frame in frames {
+        writeln!(output, "data: {frame}\n").expect("String writes succeed");
+    }
+    output
+}
+
+pub(crate) async fn sse_json(bytes: &[u8]) -> Vec<Value> {
+    sse_data(bytes)
+        .await
+        .into_iter()
+        .filter(|data| !data.is_empty() && data != "[DONE]")
+        .map(|data| serde_json::from_str(&data).expect("SSE data is valid JSON"))
+        .collect()
 }

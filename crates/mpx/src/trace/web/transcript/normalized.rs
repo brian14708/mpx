@@ -215,7 +215,7 @@ fn request_fields(
 fn generation_fields(
     sampling: &SamplingParams,
     reasoning: Option<&mpx_protocol::ReasoningParams>,
-) -> [(&'static str, Option<String>); 11] {
+) -> [(&'static str, Option<String>); 10] {
     [
         (
             "Max output tokens",
@@ -250,12 +250,6 @@ fn generation_fields(
         (
             "Reasoning effort",
             reasoning.and_then(|reasoning| reasoning.effort.clone()),
-        ),
-        (
-            "Reasoning token budget",
-            reasoning
-                .and_then(|reasoning| reasoning.budget_tokens)
-                .map(|count| count.to_string()),
         ),
         (
             "Reasoning summary",

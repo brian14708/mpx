@@ -6,8 +6,8 @@ use http::{HeaderMap, HeaderName};
 use serde_json::{Map, Value};
 
 use crate::{
-    ApiError, Diagnostic, DiagnosticKind, Diagnostics, Endpoint, Error, LossPolicy, ModelRequest,
-    ModelResponse, Protocol, Result, StreamDecoder, StreamEncoder,
+    ApiError, Diagnostic, DiagnosticKind, Diagnostics, Endpoint, Error, LossPolicy,
+    ModelCapabilities, ModelRequest, ModelResponse, Protocol, Result, StreamDecoder, StreamEncoder,
     http_headers::{forward_header, request_headers, strip_oauth_betas},
     openai_responses::ResponseEcho,
 };
@@ -228,8 +228,7 @@ pub struct AdapterContext {
     /// Invocation-local shared diagnostics.
     pub diagnostics: Diagnostics,
     count_tokens: bool,
-    /// Whether the encoder is reconstructing the original request for replay.
-    pub(crate) replay_baseline: bool,
+    model_capabilities: Option<ModelCapabilities>,
 }
 
 impl Default for AdapterContext {
@@ -246,7 +245,7 @@ impl AdapterContext {
             options,
             diagnostics,
             count_tokens: false,
-            replay_baseline: false,
+            model_capabilities: None,
         }
     }
 
@@ -264,15 +263,19 @@ impl AdapterContext {
         self.count_tokens
     }
 
-    pub(crate) fn for_replay(&self) -> Self {
-        let mut options = (*self.options).clone();
-        options.loss_policy = LossPolicy::Warn;
-        Self {
-            options: Arc::new(options),
-            diagnostics: Diagnostics::new(),
-            count_tokens: self.count_tokens,
-            replay_baseline: true,
-        }
+    /// Supplies the resolved destination profile for outbound encoding.
+    #[must_use]
+    pub const fn with_model_capabilities(mut self, profile: ModelCapabilities) -> Self {
+        self.model_capabilities = Some(profile);
+        self
+    }
+
+    /// Returns the destination profile, with built-in defaults for standalone adapters.
+    #[must_use]
+    pub fn model_capabilities(&self, protocol: Protocol, model: &str) -> ModelCapabilities {
+        self.model_capabilities
+            .filter(|profile| profile.protocol() == protocol)
+            .unwrap_or_else(|| ModelCapabilities::for_model(protocol, model))
     }
 
     /// Records a loss, returning an error when [`LossPolicy::Reject`] is active.
@@ -298,6 +301,16 @@ impl AdapterContext {
         }
         Ok(())
     }
+}
+
+/// How an unchanged native generation request may be encoded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReplayPolicy {
+    /// Allow byte-for-byte replay when it matches the destination wire contract.
+    #[default]
+    Unchanged,
+    /// Always encode the normalized request.
+    Reencode,
 }
 
 /// A synchronous, sans-IO adapter between one wire protocol and the model types.
@@ -400,14 +413,6 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
         self.protocol().continuation_uses_final_id()
     }
 
-    /// Whether the original client request can be replayed as sent.
-    ///
-    /// Return `false` when the adapter must rewrite native JSON even for an
-    /// unedited request.
-    fn can_replay_request(&self, _request: &ModelRequest) -> bool {
-        true
-    }
-
     /// Builds the upstream request around a client's original, unedited body.
     ///
     /// The translator calls this instead of [`ProtocolAdapter::encode_request`]
@@ -430,6 +435,22 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
         body: &[u8],
         cx: &AdapterContext,
     ) -> Result<ModelRequest>;
+
+    /// Decodes a generation request and declares whether its body can be replayed.
+    ///
+    /// Adapters can decide while reading their native wire fields. The default
+    /// allows byte-for-byte replay of unchanged requests to the same protocol.
+    /// Edited requests and token-count operations always use the encoder.
+    fn decode_request_with_replay(
+        &self,
+        endpoint: &Endpoint,
+        parts: &http::request::Parts,
+        body: &[u8],
+        cx: &AdapterContext,
+    ) -> Result<(ModelRequest, ReplayPolicy)> {
+        self.decode_request(endpoint, parts, body, cx)
+            .map(|request| (request, ReplayPolicy::Unchanged))
+    }
 
     /// Encodes a JSON upstream request with the original client context, when available.
     ///
@@ -459,20 +480,11 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
         }
     }
 
-    /// Whether the client's token-count body can be replayed as the generation
-    /// body passed to [`ProtocolAdapter::encode_count_tokens_request`].
-    ///
-    /// Return `false` when the count body has another shape. The default
-    /// follows the built-in family, then [`ProtocolAdapter::can_replay_request`].
-    fn can_replay_count_tokens_request(&self, request: &ModelRequest) -> bool {
-        self.protocol().replays_count_tokens_request() && self.can_replay_request(request)
-    }
-
     /// Rewrites an encoded generation request as a native token-count request.
     ///
     /// Called only when [`Capabilities::count_tokens`] is set. `generation` is the
-    /// output of [`ProtocolAdapter::encode_request`] for `request`, or the
-    /// client's replayed body. The default applies the built-in family's
+    /// output of [`ProtocolAdapter::encode_request`] for `request`.
+    /// The default applies the built-in family's
     /// endpoint, wrapping, and field rules.
     fn encode_count_tokens_request(
         &self,

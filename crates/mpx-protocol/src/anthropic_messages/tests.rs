@@ -2,10 +2,10 @@ mod conformance {
     use serde_json::{Value, json};
 
     use crate::{
-        AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock,
-        DiagnosticKind, Extra, Message, ModelRequest, ModelResponse, OutputFormat,
-        OutputFormatKind, Protocol, ProtocolAdapter, ReasoningParams, ReasoningSeal, Role,
-        SearchResult, SseEvent, StopReason, StreamEvent, Tool, ToolCallId, ToolChoice, Usage,
+        AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Extra,
+        Message, ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, Protocol,
+        ProtocolAdapter, ReasoningParams, ReasoningSeal, Role, SearchResult, SseEvent, StopReason,
+        StreamEvent, Tool, ToolCallId, ToolChoice, Usage,
         anthropic_messages::{MessagesAdapter, adapter::decode_block, wire},
         prelude::*,
         tool::requested_effort,
@@ -98,26 +98,7 @@ mod conformance {
     }
 
     #[test]
-    fn thinking_budget_below_the_minimum_omits_thinking() {
-        let cx = AdapterContext::default();
-        let mut req = request("claude-sonnet-4-5", vec![user("hi")]);
-        req.reasoning = Some(reasoning("high"));
-        req.sampling.max_output_tokens = Some(1500);
-        let body = encode_with(&req, None, &cx);
-        assert!(body.get("thinking").is_none());
-        assert!(cx.diagnostics.entries().iter().any(|diagnostic| {
-            diagnostic.kind == DiagnosticKind::Dropped && diagnostic.path == "thinking"
-        }));
-
-        req.sampling.max_output_tokens = Some(4000);
-        assert_eq!(
-            encode(&req)["thinking"],
-            json!({"type":"enabled","budget_tokens":2976})
-        );
-    }
-
-    #[test]
-    fn effort_selects_adaptive_or_budget_thinking_by_model() {
+    fn adaptive_thinking_uses_supported_effort_levels() {
         let mut req = request("claude-opus-4-7", vec![user("hi")]);
         req.reasoning = Some(reasoning("high"));
         let body = encode(&req);
@@ -139,34 +120,16 @@ mod conformance {
         assert_eq!(body["thinking"], json!({"type":"disabled"}));
         assert!(body.get("output_config").is_none());
 
-        req.model = "claude-sonnet-4-5".to_owned();
-        req.reasoning = Some(reasoning("low"));
-        let body = encode(&req);
-        assert_eq!(
-            body["thinking"],
-            json!({"type":"enabled","budget_tokens":4096})
-        );
-        assert!(body.get("output_config").is_none());
-
         req.reasoning = Some(reasoning("turbo"));
         let body = encode(&req);
         assert!(body.get("output_config").is_none());
-        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["thinking"]["type"], "adaptive");
     }
 
     #[test]
-    fn decoded_thinking_budget_maps_to_an_effort() {
+    fn decoded_disabled_thinking_sets_effort_to_none() {
         let req = decode(&json!({
-            "model":"claude-sonnet-4-5","max_tokens":4000,
-            "thinking":{"type":"enabled","budget_tokens":2048},
-            "messages":[{"role":"user","content":"hi"}]
-        }));
-        let reasoning = req.reasoning.unwrap();
-        assert_eq!(reasoning.budget_tokens, Some(2048));
-        assert_eq!(requested_effort(&reasoning), Some("low"));
-
-        let req = decode(&json!({
-            "model":"claude-sonnet-4-5","max_tokens":4000,
+            "model":"claude-opus-4-7","max_tokens":4000,
             "thinking":{"type":"disabled"},
             "messages":[{"role":"user","content":"hi"}]
         }));

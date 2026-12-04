@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use serde_json::{Value, json};
 
 use crate::test_support::{body, collect_body, request};
@@ -32,34 +33,46 @@ fn chat_empty_tool_ids_are_stable_and_pair_results() {
     assert_eq!(call_id, "call_0_0");
 }
 
-#[tokio::test]
-async fn chat_retains_legacy_or_modern_token_limit_field() {
+#[test]
+fn chat_rejects_max_tokens_even_when_null_escaped_or_paired_with_the_current_field() {
     let translator = Translator::default();
-    for (legacy, modern) in [
-        (None, Some(1000)),
-        (Some(800), None),
-        (Some(800), Some(1000)),
+    for fields in [
+        r#""max_tokens":800"#,
+        r#""max_tokens":null"#,
+        r#""max_\u0074okens":null"#,
+        r#""max_tokens":800,"max_completion_tokens":1000"#,
     ] {
-        let mut input = json!({
-            "model":"o3",
-            "messages":[{"role":"user","content":"Hello"}]
-        });
-        if let Some(limit) = legacy {
-            input["max_tokens"] = json!(limit);
-        }
-        if let Some(limit) = modern {
-            input["max_completion_tokens"] = json!(limit);
-        }
-        let decoded = translator
-            .decode_request(request("/v1/chat/completions", &input))
-            .expect("Chat request decodes");
-        assert_eq!(decoded.body().sampling.max_output_tokens, modern.or(legacy));
-        let encoded = translator
-            .encode_request(&decoded, Protocol::ChatCompletions)
-            .expect("Chat request encodes");
-        let wire: Value =
-            serde_json::from_slice(&encoded.wire.into_body()).expect("encoded request is JSON");
-        assert_eq!(wire, input);
+        let body = Bytes::from(format!(
+            r#"{{"model":"o3","messages":[{{"role":"user","content":"Hello"}}],{fields}}}"#
+        ));
+        let raw = http::Request::post("/v1/chat/completions")
+            .body(body)
+            .unwrap();
+        let result = translator.decode_request(raw);
+        assert!(
+            matches!(result, Err(crate::Error::InvalidRequest { message, .. })
+            if message.contains("max_completion_tokens")),
+            "{fields}"
+        );
+    }
+}
+
+#[test]
+fn old_azure_deployment_route_is_not_chat() {
+    let translator = Translator::default();
+    for (uri, protocol) in [
+        ("/v1/chat/completions", Protocol::ChatCompletions),
+        (
+            "/openai/deployments/my-model/chat/completions?api-version=2024-10-21",
+            Protocol::Passthrough,
+        ),
+    ] {
+        let (parts, ()) = http::Request::post(uri).body(()).unwrap().into_parts();
+        assert_eq!(
+            translator.detect(&parts).unwrap().protocol(),
+            protocol,
+            "{uri}"
+        );
     }
 }
 
@@ -83,48 +96,34 @@ async fn chat_response_extras_keep_their_wire_objects_after_serialization() {
     };
 
     let serialized = serde_json::to_value(decoded).unwrap();
-    // Current shape, then the `chat_response` and internal-key shapes of
-    // earlier releases.
-    for shape in 0..3 {
-        let mut serialized = serialized.clone();
-        let legacy = shape == 2;
-        if shape > 0 {
-            let extra = serialized["extra"].as_object_mut().unwrap();
-            let nested = extra.remove("nested").unwrap();
-            if legacy {
-                let fields = extra.get_mut("fields").unwrap().as_object_mut().unwrap();
-                fields.insert(
-                    "__mpx_chat_message_extra".to_owned(),
-                    nested["message"].clone(),
-                );
-                fields.insert(
-                    "__mpx_chat_choice_extra".to_owned(),
-                    nested["choice"].clone(),
-                );
-            } else {
-                extra.insert("chat_response".to_owned(), nested);
-            }
-        }
-        let response: ModelResponse = serde_json::from_value(serialized.clone()).unwrap();
-        let encoded = translator
-            .encode_response(
-                http::Response::new(ModelResponseBody::Complete(response)),
-                &ClientContext::new(Protocol::ChatCompletions),
-            )
-            .await
-            .unwrap();
-        let output: Value =
-            serde_json::from_slice(&collect_body(encoded.into_body()).await).unwrap();
-        assert_eq!(output["choices"][0]["vendor"], "choice");
-        assert_eq!(output["choices"][0]["message"]["vendor"], "message");
-        assert_eq!(
-            output["__mpx_chat_choice_extra"],
-            if legacy {
-                Value::Null
-            } else {
-                wire["__mpx_chat_choice_extra"].clone()
-            }
-        );
+    let response: ModelResponse = serde_json::from_value(serialized).unwrap();
+    let encoded = translator
+        .encode_response(
+            http::Response::new(ModelResponseBody::Complete(response)),
+            &ClientContext::new(Protocol::ChatCompletions),
+        )
+        .await
+        .unwrap();
+    let output: Value = serde_json::from_slice(&collect_body(encoded.into_body()).await).unwrap();
+    assert_eq!(output["choices"][0]["vendor"], "choice");
+    assert_eq!(output["choices"][0]["message"]["vendor"], "message");
+    assert_eq!(
+        output["__mpx_chat_choice_extra"],
+        wire["__mpx_chat_choice_extra"]
+    );
+}
+
+#[test]
+fn chat_rejects_retired_tool_fields() {
+    let translator = Translator::default();
+    for input in [
+        json!({"model":"m","messages":[],"functions":[]}),
+        json!({"model":"m","messages":[],"function_call":"auto"}),
+        json!({"model":"m","messages":[{"role":"assistant","function_call":{"name":"lookup"}}]}),
+        json!({"model":"m","messages":[{"role":"function","name":"lookup","content":"hi"}]}),
+    ] {
+        let decoded = translator.decode_request(request("/v1/chat/completions", &input));
+        assert!(matches!(decoded, Err(crate::Error::InvalidRequest { .. })));
     }
 }
 
@@ -155,6 +154,32 @@ async fn flattened_request_extras_cannot_shadow_modeled_fields() {
         assert!(output.get(unset).is_none());
         assert_eq!(output["vendor_flag"], true);
     }
+}
+
+#[test]
+fn reencoding_chat_filters_retired_nested_extras_but_keeps_siblings() {
+    let fields = json!({
+        "max_tokens": 10,
+        "reasoning": {"effort":"low"},
+        "chat_template_kwargs": {"thinking":true,"enable_thinking":false,"vendor":"keep"},
+        "extra_body": {"google":{"thinking_config":{"thinking_budget":0}},"vendor":"keep"}
+    });
+    let request = crate::ModelRequest::builder()
+        .model("m")
+        .messages(vec![crate::Message::text(crate::Role::User, "hi")])
+        .extra(Extra::with_fields(
+            Protocol::ChatCompletions,
+            fields.as_object().unwrap().clone(),
+        ))
+        .build();
+    let encoded = Translator::default()
+        .encode_request(&http::Request::new(request), Protocol::ChatCompletions)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    assert!(wire.get("max_tokens").is_none());
+    assert!(wire.get("reasoning").is_none());
+    assert_eq!(wire["chat_template_kwargs"], json!({"vendor":"keep"}));
+    assert_eq!(wire["extra_body"], json!({"vendor":"keep"}));
 }
 
 #[tokio::test]

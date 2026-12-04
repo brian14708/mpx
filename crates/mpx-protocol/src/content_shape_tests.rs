@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::test_support::request;
-use crate::{Diagnostic, Error, Protocol, Translator};
+use crate::{Diagnostic, DiagnosticKind, Error, LossPolicy, Protocol, Translator};
 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
 const PDF: &str = "JVBERi0xLjQK";
@@ -215,35 +215,60 @@ fn unreadable_file_types_become_notes() {
 }
 
 #[test]
-fn chat_video_reaches_gemini_and_is_noted_elsewhere() {
-    let body = chat_user(json!([
-        {"type":"text","text":"what happens?"},
-        {"type":"video_url","video_url":{"url":"https://x.test/clip.mp4"}},
-        {"type":"video_url","video_url":{"url":"data:video/webm;base64,GkXfow=="}}
-    ]));
-    let wire = translate("/v1/chat/completions", &body, Protocol::GenerateContent);
-    let parts = &wire["contents"][0]["parts"];
-    assert_eq!(
-        parts[1]["fileData"],
-        json!({"mimeType":"video/mp4","fileUri":"https://x.test/clip.mp4"})
+fn chat_rejects_legacy_relay_video_parts() {
+    let translator = Translator::default();
+    for url in ["https://x.test/clip.mp4", "data:video/webm;base64,GkXfow=="] {
+        let body = chat_user(json!([
+            {"type":"text","text":"what happens?"},
+            {"type":"video_url","video_url":{"url":url}}
+        ]));
+        let result = translator.decode_request(request("/v1/chat/completions", &body));
+        assert!(matches!(result, Err(Error::InvalidRequest { .. })), "{url}");
+    }
+}
+
+#[test]
+fn gemini_video_stays_native_and_falls_back_to_text_in_chat() {
+    let path = "/v1beta/models/gemini-2.5-pro:generateContent";
+    let video = json!([
+        {"fileData":{"mimeType":"video/mp4","fileUri":"https://x.test/clip.mp4"}},
+        {"inlineData":{"mimeType":"video/webm","data":"GkXfow=="}}
+    ]);
+    let body = json!({"contents":[{"role":"user","parts":video}]});
+    let translator = Translator::default();
+    let mut decoded = translator.decode_request(request(path, &body)).unwrap();
+    decoded.body_mut().sampling.temperature = Some(0.5);
+    let native = translator
+        .encode_request(&decoded, Protocol::GenerateContent)
+        .unwrap();
+    let native: Value = serde_json::from_slice(native.wire.body()).unwrap();
+    assert_eq!(native["contents"][0]["parts"], video);
+
+    let (wire, diagnostics) = try_translate(path, &body, Protocol::ChatCompletions).unwrap();
+    let text = wire["messages"][0]["content"]
+        .as_str()
+        .expect("text fallback");
+    assert!(
+        text.contains("video/mp4") && text.contains("video/webm"),
+        "{wire}"
     );
-    assert_eq!(
-        parts[2]["inlineData"],
-        json!({"mimeType":"video/webm","data":"GkXfow=="})
-    );
-    let (wire, diagnostics) =
-        try_translate("/v1/chat/completions", &body, Protocol::Messages).expect("translates");
-    assert_eq!(wire["messages"][0]["content"][1]["type"], "text");
-    assert_ne!(diagnostics.len(), 0);
-    let wire = translate(
-        "/v1beta/models/gemini-2.5-pro:generateContent",
-        &json!({"contents":[{"role":"user","parts":[{"fileData":{"mimeType":"video/mp4","fileUri":"https://x.test/clip.mp4"}}]}]}),
-        Protocol::ChatCompletions,
-    );
-    assert_eq!(
-        wire["messages"][0]["content"][0],
-        json!({"type":"video_url","video_url":{"url":"https://x.test/clip.mp4"}})
-    );
+    for media_type in ["video/mp4", "video/webm"] {
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.kind == DiagnosticKind::Fallback
+                    && diagnostic.message.contains(media_type))
+        );
+    }
+
+    let strict = Translator::builder()
+        .loss_policy(LossPolicy::Reject)
+        .build();
+    let decoded = strict.decode_request(request(path, &body)).unwrap();
+    assert!(matches!(
+        strict.encode_request(&decoded, Protocol::ChatCompletions),
+        Err(Error::LossPolicy { .. })
+    ));
 }
 
 #[test]
@@ -339,7 +364,6 @@ fn shared_openai_fields_cross_between_chat_and_responses() {
         "prompt_cache_key":"thread-7",
         "prompt_cache_retention":"24h",
         "safety_identifier":"user-hash",
-        "user":"legacy-user",
         "service_tier":"flex"
     });
     let mut chat = chat_user(json!("hi"));
@@ -377,7 +401,6 @@ fn shared_openai_fields_cross_between_chat_and_responses() {
 #[test]
 fn anthropic_default_max_tokens_follow_the_model() {
     for (model, expected) in [
-        ("claude-opus-4-1", 32_000),
         ("claude-sonnet-4-5-20250929", 64_000),
         ("anthropic.claude-haiku-4-5-v1", 64_000),
         ("claude-opus-4-6", 64_000),

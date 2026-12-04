@@ -19,12 +19,12 @@ use crate::{AdapterContext, DiagnosticKind, Protocol, Result, json};
 /// [`Extra::protocol`]. Cross-protocol encoders report their removal instead.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
-#[serde(from = "ExtraRepr")]
 pub struct Extra {
     /// Protocol whose wire object owns these fields.
     pub protocol: Protocol,
     /// Original fields outside the model types.
     #[builder(default)]
+    #[serde(default)]
     pub fields: Map<String, Value>,
     /// Original unmodeled fields of wire sub-objects, keyed by wire name.
     #[builder(default)]
@@ -33,17 +33,6 @@ pub struct Extra {
 }
 
 impl Extra {
-    pub(crate) fn take_legacy_response_id(&mut self) -> Option<String> {
-        if self.protocol == Protocol::Interactions
-            && let Some(Value::String(id)) = self.fields.remove("id")
-            && !id.is_empty()
-        {
-            Some(id)
-        } else {
-            None
-        }
-    }
-
     /// Sub-object holding a response's message-level fields.
     ///
     /// [`crate::ModelResponse::to_message`] keeps only this sub-object; the other
@@ -216,47 +205,6 @@ impl Extra {
     }
 }
 
-/// Serialized form of [`Extra`], accepting earlier shapes.
-#[derive(Deserialize)]
-struct ExtraRepr {
-    protocol: Protocol,
-    #[serde(default)]
-    fields: Map<String, Value>,
-    #[serde(default)]
-    nested: BTreeMap<String, Map<String, Value>>,
-    /// Chat response sub-objects, before [`Extra::nested`].
-    #[serde(default)]
-    chat_response: Option<LegacyChatResponse>,
-    /// Gemini legacy-schema marker, before [`Extra::nested`].
-    #[serde(default)]
-    gemini_legacy_schema: bool,
-}
-
-#[derive(Deserialize)]
-struct LegacyChatResponse {
-    #[serde(default)]
-    message: Map<String, Value>,
-    #[serde(default)]
-    choice: Map<String, Value>,
-}
-
-impl From<ExtraRepr> for Extra {
-    fn from(repr: ExtraRepr) -> Self {
-        let mut extra = Self {
-            protocol: repr.protocol,
-            fields: repr.fields,
-            nested: repr.nested,
-        };
-        if let Some(chat) = repr.chat_response {
-            crate::openai_chat::insert_response_sub_objects(&mut extra, chat.message, chat.choice);
-        }
-        if repr.gemini_legacy_schema {
-            crate::gemini::mark_legacy_schema(&mut extra);
-        }
-        extra
-    }
-}
-
 /// A reasoning signature or encrypted reasoning payload.
 ///
 /// The value is opaque. Its origin protocol controls whether it can be emitted
@@ -278,26 +226,5 @@ impl ReasoningSeal {
             protocol,
             value: value.into(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::Extra;
-
-    #[test]
-    fn earlier_gemini_schema_marker_deserializes_as_a_sub_object() {
-        let extra: Extra = serde_json::from_value(json!({
-            "protocol":"generate_content","fields":{},"gemini_legacy_schema":true
-        }))
-        .unwrap();
-        let mut expected = Extra::new(crate::Protocol::GenerateContent);
-        crate::gemini::mark_legacy_schema(&mut expected);
-        assert_eq!(extra, expected);
-        assert!(extra.is_empty());
-        let value = serde_json::to_value(&extra).unwrap();
-        assert_eq!(serde_json::from_value::<Extra>(value).unwrap(), extra);
     }
 }

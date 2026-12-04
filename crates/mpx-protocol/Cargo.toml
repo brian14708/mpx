@@ -29,6 +29,7 @@ thiserror = { workspace = true }
 criterion = { workspace = true, features = ["async_tokio"] }
 # Test helpers read encoded streams with an independent SSE parser.
 eventsource-stream.workspace = true
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [[bench]]

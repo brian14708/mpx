@@ -1,7 +1,9 @@
 use http::header;
 use serde_json::{Value, json};
 
-use crate::test_support::{body, collect_body, request, sse_data};
+use crate::test_support::{
+    body, collect_body, collect_json, request, sse_data, sse_frames, sse_json,
+};
 use crate::{
     BlockDelta, ClientContext, ContentBlock, Endpoint, Error, EventStream, Extra, LossPolicy,
     Message, ModelResponse, ModelResponseBody, Protocol, ResponsesSocket, Role, StreamEvent,
@@ -106,12 +108,14 @@ fn responses_reports_unsupported_sampling_controls_in_warn_and_reject_modes() {
 }
 
 #[tokio::test]
-async fn response_echo_and_same_protocol_extra_fields_survive() {
+async fn response_echo_preserves_request_configuration_and_response_extensions() {
     let translator = Translator::default();
     let decoded = translator
         .decode_request(request(
             "/v1/responses",
-            &json!({"model":"gpt-5","instructions":"be concise","input":"hello","metadata":{"tenant":"a"}}),
+            &json!({"model":"gpt-5","instructions":"be concise","input":"hello",
+                "metadata":{"tenant":"a"},"stream":false,"include":["reasoning.encrypted_content"],
+                "prompt_cache_key":"k","generate":true,"temperature":0.5,"store":false}),
         ))
         .expect("request decodes");
     let client = decoded.context().unwrap().client_context().unwrap().clone();
@@ -130,11 +134,16 @@ async fn response_echo_and_same_protocol_extra_fields_survive() {
         .encode_response(response(), &client)
         .await
         .expect("response encodes");
-    let value: Value =
-        serde_json::from_slice(&collect_body(encoded.into_body()).await).expect("response is JSON");
+    let value = collect_json(encoded.into_body()).await;
+    for absent in ["input", "stream", "include", "prompt_cache_key", "generate"] {
+        assert!(value.get(absent).is_none(), "{absent} was echoed");
+    }
     assert_eq!(value["instructions"], "be concise");
     assert_eq!(value["metadata"]["tenant"], "a");
+    assert_eq!(value["temperature"], 0.5);
+    assert_eq!(value["store"], false);
     assert_eq!(value["custom"], true);
+    assert!(value["created_at"].as_u64().unwrap() > 1_600_000_000);
 
     let echo = serde_json::from_value(json!({
         "instructions": "use a list",
@@ -146,7 +155,7 @@ async fn response_echo_and_same_protocol_extra_fields_survive() {
         .encode_response(response(), &client)
         .await
         .unwrap();
-    let value: Value = serde_json::from_slice(&collect_body(encoded.into_body()).await).unwrap();
+    let value = collect_json(encoded.into_body()).await;
     assert_eq!(value["instructions"], "use a list");
     assert!(value.get("input").is_none());
     assert!(value["metadata"].is_null());
@@ -224,22 +233,15 @@ async fn responses_preserves_annotations_in_live_and_synthesized_streams() {
             {"type":"output_text","text":"hi","annotations":[citation]}
         ]}]
     });
-    let live = [
+    let live = sse_frames(&[
         json!({"type":"response.created","response":{"id":"r","model":"m"}}),
         json!({"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
         json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"hi"}),
         json!({"type":"response.output_text.annotation.added","output_index":0,"content_index":0,"annotation_index":0,"annotation":citation}),
         json!({"type":"response.content_part.done","output_index":0,"content_index":0}),
         json!({"type":"response.completed","response":{"id":"r","model":"m"}}),
-    ]
-    .map(|event| format!("data: {event}\n\n"))
-    .concat();
-    for (upstream_stream, client_stream, legacy_delta) in [
-        (true, false, false),
-        (true, true, false),
-        (false, true, false),
-        (true, true, true),
-    ] {
+    ]);
+    for (upstream_stream, client_stream) in [(true, false), (true, true), (false, true)] {
         let upstream = http::Response::builder()
             .header(
                 header::CONTENT_TYPE,
@@ -263,8 +265,8 @@ async fn responses_preserves_annotations_in_live_and_synthesized_streams() {
             let ModelResponseBody::Stream(events) = decoded.body_mut() else {
                 panic!("expected event stream");
             };
-            let mut frames = std::mem::take(events).into_events().await.unwrap();
-            let Some(StreamEvent::BlockDelta { delta, .. }) = frames.iter_mut().find(|event| {
+            let frames = std::mem::take(events).into_events().await.unwrap();
+            assert!(frames.iter().any(|event| {
                 matches!(
                     event,
                     StreamEvent::BlockDelta {
@@ -272,15 +274,7 @@ async fn responses_preserves_annotations_in_live_and_synthesized_streams() {
                         ..
                     }
                 )
-            }) else {
-                panic!("expected typed annotation delta");
-            };
-            if legacy_delta {
-                *delta = BlockDelta::Native {
-                    protocol: Protocol::Responses,
-                    json: json!({"type":"response.output_text.annotation.added","annotation_index":0,"annotation":citation}),
-                };
-            }
+            }));
             *events = EventStream::from_events(frames);
         }
         let client =
@@ -290,8 +284,7 @@ async fn responses_preserves_annotations_in_live_and_synthesized_streams() {
         let output = if client_stream {
             let mut annotation = None;
             let mut output = Value::Null;
-            for data in sse_data(&bytes).await {
-                let event: Value = serde_json::from_str(&data).unwrap();
+            for event in sse_json(&bytes).await {
                 match event["type"].as_str() {
                     Some("response.output_text.annotation.added") => {
                         assert!(annotation.replace(event["annotation"].clone()).is_none());
@@ -323,12 +316,11 @@ mod conformance {
     use crate::adapter_test_support::json_frames;
     use crate::openai_responses::Namespaces;
     use crate::openai_responses::stream::{ResponsesStreamDecoder, ResponsesStreamEncoder};
-    use crate::test_support::{collect_body, request};
+    use crate::test_support::request;
     use crate::{
         AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Endpoint,
-        Extra, Message, ModelResponse, ModelResponseBody, Protocol, ProtocolAdapter, ReasoningSeal,
-        Role, SseEvent, StopReason, StreamDecoder, StreamEvent, ToolArguments, ToolCallId,
-        Translator, Usage, prelude::*,
+        Extra, Message, ModelResponse, Protocol, ProtocolAdapter, ReasoningSeal, Role, SseEvent,
+        StopReason, StreamDecoder, StreamEvent, ToolArguments, ToolCallId, Translator, Usage,
     };
 
     fn translate(path: &str, body: &Value, target: Protocol) -> Value {
@@ -550,42 +542,6 @@ mod conformance {
         assert_eq!(done["item"]["type"], "custom_tool_call");
         assert_eq!(done["item"]["input"], expected);
         assert!(done["item"].get("_mpx_custom_input").is_none());
-    }
-
-    #[tokio::test]
-    async fn response_echoes_only_request_configuration() {
-        let translator = Translator::default();
-        let decoded = translator
-            .decode_request(request(
-                "/v1/responses",
-                &json!({"model":"m","instructions":"be brief","input":"secret","stream":false,
-                    "include":["reasoning.encrypted_content"],"prompt_cache_key":"k","generate":true,
-                    "temperature":0.5,"store":false}),
-            ))
-            .unwrap();
-        let client = decoded.context().unwrap().client_context().unwrap().clone();
-        let response = ModelResponse {
-            id: "r".to_owned(),
-            model: "m".to_owned(),
-            content: vec![ContentBlock::text("ok")],
-            ..ModelResponse::default()
-        };
-        let encoded = translator
-            .encode_response(
-                http::Response::new(ModelResponseBody::Complete(response)),
-                &client,
-            )
-            .await
-            .unwrap();
-        let value: Value =
-            serde_json::from_slice(&collect_body(encoded.into_body()).await).unwrap();
-        for absent in ["input", "stream", "include", "prompt_cache_key", "generate"] {
-            assert!(value.get(absent).is_none(), "{absent} is echoed");
-        }
-        assert_eq!(value["instructions"], "be brief");
-        assert_eq!(value["temperature"], 0.5);
-        assert_eq!(value["store"], false);
-        assert!(value["created_at"].as_u64().unwrap() > 1_600_000_000);
     }
 
     #[tokio::test]
@@ -1377,7 +1333,7 @@ mod conformance {
     }
 
     #[test]
-    fn translated_reasoning_effort_is_normalized_or_derived_from_a_budget() {
+    fn translated_reasoning_effort_is_normalized() {
         let (reasoning, _) = encode_reasoning_for(
             crate::ReasoningParams::builder().effort("max").build(),
             Protocol::ChatCompletions,
@@ -1398,18 +1354,6 @@ mod conformance {
                 .iter()
                 .any(|diagnostic| diagnostic.path == "reasoning.effort")
         );
-        let (reasoning, diagnostics) = encode_reasoning_for(
-            crate::ReasoningParams::builder()
-                .budget_tokens(20_000)
-                .build(),
-            Protocol::Messages,
-        );
-        assert_eq!(reasoning["effort"], "high");
-        let budget = diagnostics
-            .iter()
-            .find(|diagnostic| diagnostic.path == "reasoning.budget_tokens")
-            .expect("budget diagnosed");
-        assert!(budget.message.contains("derived"), "{}", budget.message);
         // A Responses client's own value is forwarded as written.
         let (reasoning, _) = encode_reasoning_for(
             crate::ReasoningParams::builder().effort("max").build(),

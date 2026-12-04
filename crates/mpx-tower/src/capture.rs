@@ -332,6 +332,7 @@ impl RequestState {
         submitted: &ModelRequest,
         provider: Option<&CaptureProvider>,
         wire: &Request<Bytes>,
+        streaming_upload: bool,
     ) -> AttemptGuard {
         let native = if protocol == Protocol::Passthrough && wire.method() == Method::POST {
             match (
@@ -354,7 +355,7 @@ impl RequestState {
             model,
             service_tier,
             cache_write,
-        } = if wire.method() == Method::POST {
+        } = if wire.method() == Method::POST && !streaming_upload {
             wire_protocol.request_usage_hints(wire.body())
         } else {
             RequestUsageHints::default()
@@ -391,7 +392,9 @@ impl RequestState {
             });
             (index, RawCapture::new(&pending.raw_limits))
         });
-        raw.record(Direction::Request, wire.body(), true);
+        if !streaming_upload {
+            raw.share_request(wire.body().clone());
+        }
         AttemptGuard {
             attempt: CapturedAttempt {
                 state: self.clone(),
@@ -400,6 +403,7 @@ impl RequestState {
             started: Instant::now(),
             raw,
             native,
+            streaming_upload,
         }
     }
 }
@@ -880,6 +884,7 @@ pub(crate) struct AttemptGuard {
     started: Instant,
     raw: RawCapture,
     native: Option<Protocol>,
+    streaming_upload: bool,
 }
 
 impl AttemptGuard {
@@ -889,6 +894,10 @@ impl AttemptGuard {
 
     pub(crate) fn attach(&self, request: &mut Request<Bytes>) {
         request.extensions_mut().insert(self.attempt.clone());
+    }
+
+    pub(crate) fn observe_request(&self, body: Body) -> Body {
+        RawObserver::new(body, Some(&self.raw), Direction::Request).boxed()
     }
 
     pub(crate) fn observe_response<B: HttpBody<Data = Bytes>>(
@@ -1068,6 +1077,20 @@ impl Drop for AttemptGuard {
                 &mut attempt.raw_omission,
                 &mut pending.attempt_reservations,
             );
+            if self.streaming_upload
+                && let Some(protocol) = self.native
+                && let Some(body) = attempt.raw.as_ref().and_then(|raw| raw.request.as_ref())
+                && body.complete
+            {
+                let RequestUsageHints {
+                    model,
+                    service_tier,
+                    cache_write,
+                } = protocol.request_usage_hints(&body.bytes);
+                attempt.event.model = model.filter(|value| valid_label(value));
+                attempt.sent_tier = service_tier.filter(|value| valid_label(value));
+                attempt.cache_write_hint = cache_write;
+            }
         });
     }
 }

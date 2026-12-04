@@ -8,7 +8,7 @@ publish.workspace = true
 [features]
 default = ["sqlite"]
 sqlite = ["dep:rusqlite", "dep:futures-channel", "dep:zstd"]
-parquet = ["dep:parquet"]
+parquet = ["dep:parquet", "serde_json/raw_value"]
 conformance = []
 
 [dependencies]

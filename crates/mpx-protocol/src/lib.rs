@@ -13,7 +13,14 @@
 //! [`prelude`] to access that context in middleware.
 //! To customize wire behavior for a [`Protocol`], register a replacement
 //! [`adapter::ProtocolAdapter`].
-//! Edited replies are encoded from their model values and retained provider fields.
+//! After routing, attach a [`ModelCapabilities`] request extension for destinations
+//! that use different wire capabilities from the model-name defaults. Built-in
+//! Chat Completions uses `max_completion_tokens` for the output token limit.
+//!
+//! Unchanged native generation requests may replay their original bytes.
+//! Edited and token-count requests use the adapter encoder and preserve the
+//! provider fields represented in [`Extra`]. Edited replies are encoded from
+//! their model values and retained provider fields.
 //!
 //! ```
 //! use bytes::Bytes;
@@ -104,7 +111,7 @@ mod test_support;
 /// Traits and context for registering protocol adapters through [`crate::TranslatorBuilder::adapters`].
 pub mod adapter {
     pub use crate::protocol_adapter::{
-        AdapterContext, AdapterOptions, Capabilities, ProtocolAdapter,
+        AdapterContext, AdapterOptions, Capabilities, ProtocolAdapter, ReplayPolicy,
     };
     pub use crate::sse::{SseEvent, StreamDecoder, StreamEncoder};
 }
@@ -119,7 +126,7 @@ pub mod prelude {
 }
 
 pub use accumulator::ResponseAccumulator;
-pub use capability::{RouteCapabilities, Support};
+pub use capability::{ModelCapabilities, ReasoningLevels, RouteCapabilities, Support};
 pub use diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, LossPolicy};
 pub use error::{ApiError, ApiErrorKind, BoxError, Error, Result};
 pub use extra::{Extra, ReasoningSeal};
@@ -130,6 +137,7 @@ pub use message::{
 };
 pub use openai_responses::ResponsesSocket;
 pub use operation::{ModelCatalog, Operation};
+pub use passthrough::forward_body;
 pub use protocol::{InvalidProtocolName, Protocol};
 pub use protocol_adapter::ClientContext;
 pub use reasoning::{invalid_signature_position, strip_reasoning_from};

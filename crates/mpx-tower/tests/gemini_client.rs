@@ -32,7 +32,7 @@ async fn generate_content_continuation_reuses_the_prompt_and_latest_token() {
                 let request: Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(
                     request["contents"],
-                    serde_json::json!([{"parts":[{"text":"go"}]}])
+                    serde_json::json!([{"role":"user","parts":[{"text":"go"}]}])
                 );
                 assert_eq!(request["generationConfig"]["temperature"], 0.5);
                 let (text, finish, token) = match attempt {
@@ -79,7 +79,7 @@ async fn generate_content_continuation_reuses_the_prompt_and_latest_token() {
     let request = translator
         .decode_request(
             HttpRequest::post("/v1beta/models/gemini:generateContent")
-                .body(Bytes::from_static(br#"{"contents":[{"parts":[{"text":"go"}]}],"generationConfig":{"maxOutputTokens":100,"temperature":0.5}}"#))
+                .body(Bytes::from_static(br#"{"contents":[{"role":"user","parts":[{"text":"go"}]}],"generationConfig":{"maxOutputTokens":100,"temperature":0.5}}"#))
                 .unwrap(),
         )
         .unwrap();

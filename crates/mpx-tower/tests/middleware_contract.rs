@@ -87,11 +87,10 @@ async fn masks_and_restores_provider_extension_values() {
 
 #[tokio::test]
 async fn masks_promoted_request_fields_and_restores_service_tier() {
-    const FIELDS: [&str; 5] = [
+    const FIELDS: [&str; 4] = [
         "prompt_cache_key",
         "prompt_cache_retention",
         "safety_identifier",
-        "user",
         "service_tier",
     ];
     for stream in [false, true] {
@@ -636,7 +635,7 @@ async fn restores_across_protocols_and_preserves_original_marker_text() {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(
                 json!({
-                    "model": "m", "stream": client_streams, "max_tokens": 100,
+                    "model": "m", "stream": client_streams, "max_completion_tokens": 100,
                     "messages": [{"role":"user", "content":SECRET}, {"role":"assistant", "content":literal}],
                 })
                 .to_string(),

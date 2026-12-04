@@ -26,12 +26,14 @@ Timestamps use the browser's local timezone.
 ## Export traces
 
 ```sh
-mpx trace export all -o trace-parquet
-mpx trace export first-session,second-session --format atif > sessions.jsonl
+mpx trace export all > sessions.jsonl
+mpx trace export all --format parquet -o trace-parquet
+mpx trace export first-session,second-session > selected-sessions.jsonl
 ```
 
-Either selection accepts `--format atif` for JSONL or `--format parquet` for a
-[directory of Parquet tables](../mpx-store/README.md#parquet-archive).
+Use `all` or a comma-separated list of session IDs with either format. ATIF is
+the default and writes JSONL to stdout. Use `--format parquet` to write a
+[directory of tables](../mpx-store/README.md#parquet-archive).
 
 ## Build the trace viewer
 

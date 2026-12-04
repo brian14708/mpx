@@ -373,7 +373,7 @@ fn strict_translation_rejects_an_orphan_tool_result() {
         .decode_request(request(
             "/v1/chat/completions",
             &json!({
-                "model":"m","max_tokens":100,"messages":[{"role":"user","content":"hi"},
+                "model":"m","max_completion_tokens":100,"messages":[{"role":"user","content":"hi"},
                 {"role":"tool","tool_call_id":"missing","content":"orphan"}]
             }),
         ))

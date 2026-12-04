@@ -9,7 +9,6 @@ pub(crate) enum WireRole {
     User,
     Assistant,
     Tool,
-    Function,
     Unknown(String),
 }
 
@@ -21,7 +20,6 @@ impl WireRole {
             Self::User => "user",
             Self::Assistant => "assistant",
             Self::Tool => "tool",
-            Self::Function => "function",
             Self::Unknown(value) => value,
         }
     }
@@ -59,7 +57,6 @@ impl From<String> for WireRole {
             "user" => Self::User,
             "assistant" => Self::Assistant,
             "tool" => Self::Tool,
-            "function" => Self::Function,
             _ => Self::Unknown(value),
         }
     }
@@ -75,8 +72,6 @@ pub(crate) enum ContentPartKind {
     InputAudio,
     File,
     Refusal,
-    Reasoning,
-    ReasoningContent,
     Unknown(String),
 }
 
@@ -90,8 +85,6 @@ impl ContentPartKind {
             Self::InputAudio => "input_audio",
             Self::File => "file",
             Self::Refusal => "refusal",
-            Self::Reasoning => "reasoning",
-            Self::ReasoningContent => "reasoning_content",
             Self::Unknown(value) => value,
         }
     }
@@ -131,8 +124,6 @@ impl From<String> for ContentPartKind {
             "input_audio" => Self::InputAudio,
             "file" => Self::File,
             "refusal" => Self::Refusal,
-            "reasoning" => Self::Reasoning,
-            "reasoning_content" => Self::ReasoningContent,
             _ => Self::Unknown(value),
         }
     }
@@ -194,7 +185,6 @@ pub(crate) enum FinishReason {
     Stop,
     Length,
     ToolCalls,
-    FunctionCall,
     ContentFilter,
     Refusal,
     Pause,
@@ -207,7 +197,6 @@ impl FinishReason {
             Self::Stop => "stop",
             Self::Length => "length",
             Self::ToolCalls => "tool_calls",
-            Self::FunctionCall => "function_call",
             Self::ContentFilter => "content_filter",
             Self::Refusal => "refusal",
             Self::Pause => "pause",
@@ -246,7 +235,6 @@ impl From<String> for FinishReason {
             "stop" => Self::Stop,
             "length" => Self::Length,
             "tool_calls" => Self::ToolCalls,
-            "function_call" => Self::FunctionCall,
             "content_filter" => Self::ContentFilter,
             "refusal" => Self::Refusal,
             "pause" => Self::Pause,
@@ -289,7 +277,7 @@ impl From<&FinishReason> for crate::StopReason {
         match reason {
             FinishReason::Stop => Self::EndTurn,
             FinishReason::Length => Self::MaxTokens,
-            FinishReason::ToolCalls | FinishReason::FunctionCall => Self::ToolUse,
+            FinishReason::ToolCalls => Self::ToolUse,
             FinishReason::ContentFilter => Self::ContentFilter,
             FinishReason::Refusal => Self::Refusal,
             FinishReason::Pause => Self::PauseTurn,
@@ -308,8 +296,6 @@ pub(crate) struct RequestWire {
     pub(crate) stream: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stream_options: Option<StreamOptionsWire>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_completion_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -336,8 +322,6 @@ pub(crate) struct RequestWire {
     pub(crate) response_format: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) reasoning: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) metadata: Option<Map<String, Value>>,
     #[serde(flatten)]
@@ -375,10 +359,6 @@ pub(crate) struct MessageWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) reasoning: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) reasoning_details: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) audio: Option<AudioOutputWire>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -405,10 +385,6 @@ pub(crate) struct ContentPartWire {
     pub(crate) file: Option<FileWire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) refusal: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) reasoning_content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) reasoning: Option<Value>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }
@@ -575,17 +551,12 @@ fn choice_index<'de, D: serde::Deserializer<'de>>(
 pub(crate) struct DeltaWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) role: Option<WireRole>,
-    /// A string, or typed parts from vendors such as Mistral.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) content: Option<Value>,
+    pub(crate) content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) refusal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning_content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) reasoning: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) reasoning_details: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) tool_calls: Vec<DeltaToolCallWire>,
     #[serde(flatten)]
@@ -594,9 +565,7 @@ pub(crate) struct DeltaWire {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct DeltaToolCallWire {
-    /// Absent on Gemini's OpenAI-compatible stream.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) index: Option<u32>,
+    pub(crate) index: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) id: Option<String>,
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]

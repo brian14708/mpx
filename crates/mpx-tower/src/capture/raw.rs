@@ -22,6 +22,7 @@ pub(super) struct RawCapture(Arc<Mutex<Result<Recording, &'static str>>>);
 #[derive(Debug)]
 struct Recording {
     exchange: RawExchange,
+    request: Option<Bytes>,
     allocation: Reservation,
 }
 
@@ -77,8 +78,20 @@ impl RawCapture {
     pub(super) fn new(limits: &CaptureLimits) -> Self {
         Self(Arc::new(Mutex::new(Ok(Recording {
             exchange: RawExchange::default(),
+            request: None,
             allocation: limits.reservation(),
         }))))
+    }
+
+    pub(super) fn share_request(&self, bytes: Bytes) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(recording) = &mut *state else {
+            return;
+        };
+        match recording.allocation.grow(bytes.len()) {
+            Ok(()) => recording.request = Some(bytes),
+            Err(reason) => *state = Err(reason),
+        }
     }
 
     pub(super) fn record(&self, direction: Direction, data: &[u8], complete: bool) {
@@ -118,8 +131,15 @@ impl RawCapture {
 
     pub(super) fn take(&self) -> Result<(RawExchange, Reservation), &'static str> {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        std::mem::replace(&mut *state, Err("finished"))
-            .map(|recording| (recording.exchange, recording.allocation))
+        std::mem::replace(&mut *state, Err("finished")).map(|mut recording| {
+            if let Some(bytes) = recording.request {
+                recording.exchange.request = Some(RawBody {
+                    bytes: bytes.into(),
+                    complete: true,
+                });
+            }
+            (recording.exchange, recording.allocation)
+        })
     }
 }
 

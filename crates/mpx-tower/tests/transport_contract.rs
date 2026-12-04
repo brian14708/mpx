@@ -612,100 +612,50 @@ async fn upstream_service_preserves_the_transport_error_source() {
 }
 
 #[tokio::test]
-async fn ingress_classifies_transport_failures_as_upstream_errors() {
-    let transport = service_fn(|_: HttpRequest<Body>| async {
-        Err::<HttpResponse<Full<Bytes>>, _>(std::io::Error::from(
-            std::io::ErrorKind::ConnectionReset,
-        ))
-    });
-    let client =
-        UpstreamService::new(transport, Translator::default()).default_upstream(Upstream::new(
-            Protocol::Messages,
-            Uri::from_static("https://upstream.example"),
-        ));
-    let service = IngressLayer::new(Translator::default()).layer(client);
-    let request = HttpRequest::post("/v1/chat/completions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from_static(
-            br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
-        )))
-        .expect("raw request is valid");
-    let response = service.oneshot(request).await.expect("error is encoded");
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-    let value: serde_json::Value = serde_json::from_slice(
-        &response
-            .into_body()
-            .collect()
-            .await
-            .expect("body is valid")
-            .to_bytes(),
-    )
-    .expect("error is JSON");
-    assert_eq!(value["error"]["type"], "server_error");
-}
+async fn ingress_maps_transport_and_decode_failures_to_chat_errors() {
+    use std::io;
 
-#[tokio::test]
-async fn ingress_classifies_timeout_transport_failures_as_gateway_timeout() {
-    let transport = service_fn(|_: HttpRequest<Body>| async {
-        Err::<HttpResponse<Full<Bytes>>, _>(std::io::Error::from(std::io::ErrorKind::TimedOut))
-    });
-    let client =
-        UpstreamService::new(transport, Translator::default()).default_upstream(Upstream::new(
-            Protocol::Messages,
-            Uri::from_static("https://upstream.example"),
-        ));
-    let service = IngressLayer::new(Translator::default()).layer(client);
-    let request = HttpRequest::post("/v1/chat/completions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from_static(
-            br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
-        )))
-        .expect("raw request is valid");
-    let response = service.oneshot(request).await.expect("error is encoded");
-    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-    let value: serde_json::Value = serde_json::from_slice(
-        &response
-            .into_body()
-            .collect()
-            .await
-            .expect("body is valid")
-            .to_bytes(),
-    )
-    .expect("error is JSON");
-    assert_eq!(value["error"]["type"], "server_error");
-}
-
-#[tokio::test]
-async fn ingress_classifies_invalid_upstream_responses_as_bad_gateway() {
-    let transport = service_fn(|_: HttpRequest<Body>| async {
-        Ok::<_, mpx_protocol::BoxError>(HttpResponse::new(Full::new(Bytes::from_static(
-            b"not json",
-        ))))
-    });
-    let client =
-        UpstreamService::new(transport, Translator::default()).default_upstream(Upstream::new(
-            Protocol::Messages,
-            Uri::from_static("https://upstream.example"),
-        ));
-    let service = IngressLayer::new(Translator::default()).layer(client);
-    let request = HttpRequest::post("/v1/chat/completions")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from_static(
-            br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
-        )))
-        .expect("raw request is valid");
-    let response = service.oneshot(request).await.expect("error is encoded");
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-    let value: serde_json::Value = serde_json::from_slice(
-        &response
-            .into_body()
-            .collect()
-            .await
-            .expect("body is valid")
-            .to_bytes(),
-    )
-    .expect("error is JSON");
-    assert_eq!(value["error"]["type"], "server_error");
+    for (name, result, expected_status) in [
+        (
+            "connection reset",
+            Err(io::ErrorKind::ConnectionReset),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            "timeout",
+            Err(io::ErrorKind::TimedOut),
+            StatusCode::GATEWAY_TIMEOUT,
+        ),
+        (
+            "invalid upstream JSON",
+            Ok(b"not json"),
+            StatusCode::BAD_GATEWAY,
+        ),
+    ] {
+        let transport = service_fn(move |_: HttpRequest<Body>| async move {
+            result
+                .map(|body| HttpResponse::new(Full::new(Bytes::from_static(body))))
+                .map_err(io::Error::from)
+        });
+        let translator = Translator::default();
+        let client =
+            UpstreamService::new(transport, translator.clone()).default_upstream(Upstream::new(
+                Protocol::Messages,
+                Uri::from_static("https://upstream.example"),
+            ));
+        let service = IngressLayer::new(translator).layer(client);
+        let request = HttpRequest::post("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(
+                br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
+            )))
+            .expect("raw request is valid");
+        let response = service.oneshot(request).await.expect("error is encoded");
+        assert_eq!(response.status(), expected_status, "{name}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("error is JSON");
+        assert_eq!(value["error"]["type"], "server_error", "{name}");
+    }
 }
 
 #[tokio::test]
@@ -764,21 +714,19 @@ async fn ingress_translates_raw_client_http_through_model_service() {
 }
 
 #[tokio::test]
-async fn ingress_enforces_body_limit_with_protocol_error_shape() {
+async fn ingress_rejects_invalid_json_with_protocol_error_shape() {
     let inner = service_fn(|_: HttpRequest<ModelRequest>| async move {
         Ok::<_, mpx_protocol::BoxError>(HttpResponse::new(ModelResponseBody::Error(
             mpx_protocol::ApiError::new(mpx_protocol::ApiErrorKind::Internal, "unused"),
         )))
     });
-    let service = IngressLayer::new(Translator::default())
-        .max_body_bytes(4)
-        .layer(inner);
+    let service = IngressLayer::new(Translator::default()).layer(inner);
     let request = HttpRequest::post("/v1/chat/completions")
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from_static(b"too large")))
+        .body(Full::new(Bytes::from_static(b"invalid json")))
         .expect("raw request is valid");
-    let response = service.oneshot(request).await.expect("limit is handled");
-    assert_eq!(response.status(), 413);
+    let response = service.oneshot(request).await.expect("error is handled");
+    assert_eq!(response.status(), 400);
     let value: serde_json::Value = serde_json::from_slice(
         &response
             .into_body()

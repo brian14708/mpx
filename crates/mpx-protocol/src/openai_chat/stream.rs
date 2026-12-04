@@ -11,10 +11,9 @@ use crate::{
 
 use super::{
     adapter::{
-        decode_reasoning_block, decode_usage, delta_for_native, encode_usage, error_envelope,
-        hidden_tool_call, make_extra, put_custom_call, put_thought_signature,
-        reasoning_details_text, same_extra, split_response_extra, stream_error, take_custom_call,
-        take_thought_signature,
+        decode_usage, delta_for_native, encode_usage, error_envelope, has_thought_signature,
+        hidden_tool_call, make_extra, put_custom_call, same_extra, split_response_extra,
+        stream_error, strip_thought_signature, take_custom_call,
     },
     wire::{
         ChunkWire, DeltaToolCallWire, DeltaWire, FinishReason, FunctionCallWire, StreamChoiceWire,
@@ -31,7 +30,6 @@ pub(crate) struct ChatStreamDecoder {
     ordinary: Option<OrdinaryBlock>,
     calls: Vec<StreamCall>,
     live: Option<usize>,
-    last_wire_index: Option<u32>,
     saw_tool_calls: bool,
     saw_output: bool,
     early_usage: bool,
@@ -67,7 +65,6 @@ struct StreamCall {
     arguments: String,
     custom: bool,
     extra: Map<String, Value>,
-    seal: Option<ReasoningSeal>,
     state: CallState,
 }
 
@@ -80,68 +77,74 @@ enum CallState {
 
 /// Keys that never carry content: they must not open a native block, which
 /// would also close and fragment the open text block.
-const NO_CONTENT_KEYS: &[&str] = &[
-    "logprobs",
-    "reasoning_details",
-    "extra_content",
-    "obfuscation",
-];
+const NO_CONTENT_KEYS: &[&str] = &["logprobs", "extra_content", "obfuscation"];
 
-/// Removes null values, keys without content, and empty legacy calls.
+/// Drops fields that add no content to a streaming delta.
 fn meaningful_extra(mut fields: Map<String, Value>) -> Map<String, Value> {
-    fields.retain(|key, value| {
-        if value.is_null() || NO_CONTENT_KEYS.contains(&key.as_str()) {
-            return false;
-        }
-        if key == "function_call" {
-            let empty = |field: &str| {
-                value
-                    .get(field)
-                    .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
-            };
-            return !(empty("name") && empty("arguments"));
-        }
-        true
-    });
+    fields.retain(|key, value| !value.is_null() && !NO_CONTENT_KEYS.contains(&key.as_str()));
     fields
 }
 
-/// Splits delta content into text and thinking.
-///
-/// Mistral sends typed parts: `[{"type":"thinking","thinking":[{"type":"text",
-/// "text":"..."}]}, {"type":"text","text":"ok"}]`.
-fn content_text(content: Value) -> (String, String) {
-    match content {
-        Value::String(text) => (text, String::new()),
-        Value::Array(parts) => {
-            let mut text = String::new();
-            let mut thinking = String::new();
-            for part in parts {
-                match part.get("type").and_then(Value::as_str) {
-                    Some("text") => {
-                        text.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default());
-                    }
-                    Some("thinking") => match part.get("thinking") {
-                        Some(Value::String(value)) => thinking.push_str(value),
-                        Some(Value::Array(inner)) => {
-                            for value in inner {
-                                thinking.push_str(
-                                    value
-                                        .get("text")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default(),
-                                );
-                            }
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
-            }
-            (text, thinking)
-        }
-        _ => (String::new(), String::new()),
+const RETIRED_FIELDS: &[&str] = &["reasoning", "reasoning_details", "function_call"];
+
+fn retired_field(fields: &Map<String, Value>) -> Option<&'static str> {
+    RETIRED_FIELDS
+        .iter()
+        .copied()
+        .find(|field| fields.contains_key(*field))
+        .or_else(|| {
+            has_thought_signature(fields).then_some("extra_content.google.thought_signature")
+        })
+}
+
+/// Rejects retired fields before flattened extras can be preserved or replayed.
+fn validate_stream_fields(fields: &Map<String, Value>, path: &str) -> Result<()> {
+    if let Some(field) = retired_field(fields) {
+        return Err(Error::Protocol {
+            protocol: Protocol::ChatCompletions,
+            message: format!("{path}.{field} is not supported in Chat Completions streams"),
+        });
     }
+    Ok(())
+}
+
+fn scrub_stream_fields(
+    fields: &mut Map<String, Value>,
+    path: &str,
+    cx: &AdapterContext,
+) -> Result<()> {
+    if let Some(field) = retired_field(fields) {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            Protocol::ChatCompletions,
+            path,
+            format!("retired Chat stream field {field} was omitted"),
+        )?;
+        for field in RETIRED_FIELDS {
+            fields.remove(*field);
+        }
+        strip_thought_signature(fields);
+    }
+    Ok(())
+}
+
+fn validate_delta(delta: &DeltaWire, path: &str) -> Result<()> {
+    validate_stream_fields(&delta.extra, path)?;
+    if matches!(
+        delta.extra.get("type").and_then(Value::as_str),
+        Some("thinking" | "reasoning" | "reasoning_content" | "video_url")
+    ) {
+        return Err(Error::Protocol {
+            protocol: Protocol::ChatCompletions,
+            message: format!("{path} contains a retired Chat content part"),
+        });
+    }
+    for (position, call) in delta.tool_calls.iter().enumerate() {
+        let path = format!("{path}.tool_calls[{position}]");
+        validate_stream_fields(&call.extra, &path)?;
+        validate_stream_fields(&call.function.extra, &format!("{path}.function"))?;
+    }
+    Ok(())
 }
 
 fn json_complete(arguments: &str) -> bool {
@@ -293,68 +296,6 @@ impl ChatStreamDecoder {
         });
     }
 
-    fn reasoning_value(&mut self, value: Value, events: &mut Vec<StreamEvent>) {
-        let ContentBlock::Reasoning {
-            text,
-            summary,
-            redacted,
-            extra,
-            ..
-        } = decode_reasoning_block(value)
-        else {
-            return;
-        };
-        if text.is_empty() && summary.is_empty() && !redacted && extra.is_none() {
-            return;
-        }
-        if self
-            .ordinary
-            .as_ref()
-            .is_some_and(|block| block.kind != OrdinaryKind::Reasoning)
-        {
-            self.close_ordinary(events);
-        }
-        let index = if let Some(block) = &self.ordinary {
-            block.index
-        } else {
-            let index = self.next_index();
-            events.push(StreamEvent::BlockStart {
-                index,
-                block: ContentBlock::Reasoning {
-                    text: String::new(),
-                    summary: Vec::new(),
-                    seal: None,
-                    redacted: false,
-                    extra,
-                },
-            });
-            self.ordinary = Some(OrdinaryBlock {
-                index,
-                kind: OrdinaryKind::Reasoning,
-            });
-            index
-        };
-        self.saw_output |= !text.is_empty() || !summary.is_empty() || redacted;
-        if !text.is_empty() {
-            events.push(StreamEvent::BlockDelta {
-                index,
-                delta: BlockDelta::Reasoning(text),
-            });
-        }
-        if !summary.is_empty() {
-            events.push(StreamEvent::BlockDelta {
-                index,
-                delta: BlockDelta::ReasoningSummary(summary.join("\n")),
-            });
-        }
-        if redacted {
-            events.push(StreamEvent::BlockDelta {
-                index,
-                delta: BlockDelta::Redacted,
-            });
-        }
-    }
-
     /// Opens a held call as the live block, with its arguments so far.
     fn start_call(&mut self, position: usize, events: &mut Vec<StreamEvent>) {
         let index = self.next_index();
@@ -371,7 +312,7 @@ impl ChatStreamDecoder {
                 } else {
                     ToolArguments::new("")
                 },
-                seal: call.seal.clone(),
+                seal: None,
                 extra: make_extra(call.extra.clone()),
             },
         });
@@ -407,37 +348,12 @@ impl ChatStreamDecoder {
         self.start_call(position, events);
     }
 
-    fn wire_index(&self, call: &DeltaToolCallWire, wire_id: Option<&String>) -> u32 {
-        if let Some(index) = call.index {
-            return index;
-        }
-        // Gemini's OpenAI-compatible stream omits `index`.
-        if let Some(id) = wire_id {
-            if let Some(known) = self
-                .calls
-                .iter()
-                .find(|known| known.wire_id.as_ref() == Some(id))
-            {
-                return known.wire_index;
-            }
-            return self
-                .calls
-                .iter()
-                .map(|known| known.wire_index.saturating_add(1))
-                .max()
-                .unwrap_or(0);
-        }
-        self.last_wire_index.unwrap_or(0)
-    }
-
     fn tool_call(&mut self, call: DeltaToolCallWire, events: &mut Vec<StreamEvent>) {
         self.close_ordinary(events);
         let wire_id = call.id.clone().filter(|id| !id.is_empty());
-        let wire_index = self.wire_index(&call, wire_id.as_ref());
-        self.last_wire_index = Some(wire_index);
+        let wire_index = call.index;
         let mut extra = call.extra;
         extra.extend(call.function.extra);
-        let seal = take_thought_signature(&mut extra);
         let custom = call.kind == Some(ToolCallKind::Custom) || extra.contains_key("custom");
         let (name, arguments) = if custom {
             take_custom_call(&mut extra)
@@ -462,9 +378,6 @@ impl ChatStreamDecoder {
                     && let Some(name) = name
                 {
                     known.name = name;
-                }
-                if known.seal.is_none() {
-                    known.seal = seal;
                 }
             }
             if known.wire_id.is_none() {
@@ -493,7 +406,6 @@ impl ChatStreamDecoder {
                 arguments,
                 custom,
                 extra,
-                seal,
                 state: CallState::Held,
             });
             self.calls.len() - 1
@@ -520,32 +432,14 @@ impl ChatStreamDecoder {
         scores: Option<&Value>,
         events: &mut Vec<StreamEvent>,
     ) {
-        let (text, thinking) = delta.content.map_or_default(content_text);
-        let reasoning_content = delta.reasoning_content.filter(|text| !text.is_empty());
-        // Some relays send the same thought under both names.
-        let reasoning = delta.reasoning.filter(|value| match value {
-            Value::String(text) => !text.is_empty() && reasoning_content.as_ref() != Some(text),
-            value => !value.is_null(),
-        });
-        let details = if reasoning_content.is_none() && reasoning.is_none() {
-            delta
-                .reasoning_details
-                .as_ref()
-                .map_or_default(reasoning_details_text)
-        } else {
-            String::new()
-        };
-        if let Some(text) = reasoning_content {
-            self.ordinary_block(OrdinaryKind::Reasoning, text, events);
-        }
-        if let Some(reasoning) = reasoning {
-            self.reasoning_value(reasoning, events);
-        }
-        self.ordinary_block(OrdinaryKind::Reasoning, details, events);
-        self.ordinary_block(OrdinaryKind::Reasoning, thinking, events);
+        self.ordinary_block(
+            OrdinaryKind::Reasoning,
+            delta.reasoning_content.unwrap_or_default(),
+            events,
+        );
         self.ordinary_block_with_scores(
             OrdinaryKind::Text,
-            text,
+            delta.content.unwrap_or_default(),
             crate::logprobs::scores(scores.and_then(|value| value.get("content"))),
             events,
         );
@@ -585,6 +479,12 @@ impl StreamDecoder for ChatStreamDecoder {
         if let Some(error) = stream_error(&chunk) {
             self.stopped = true;
             return Ok(vec![StreamEvent::Error { error }]);
+        }
+        validate_stream_fields(&chunk.extra, "chunk")?;
+        for (position, choice) in chunk.choices.iter().enumerate() {
+            let path = format!("choices[{position}]");
+            validate_stream_fields(&choice.extra, &path)?;
+            validate_delta(&choice.delta, &format!("{path}.delta"))?;
         }
         let mut events = Vec::new();
         self.ensure_started(&mut chunk, &mut events);
@@ -730,23 +630,22 @@ impl ChatStreamEncoder {
             self.id = id;
         }
         self.model = model;
-        let extra = split_response_extra(extra, cx)?;
+        let mut extra = split_response_extra(extra, cx)?;
+        let mut message = extra.message.take().unwrap_or_default();
+        scrub_stream_fields(&mut message, "stream.delta", cx)?;
+        scrub_stream_fields(&mut extra.choice, "stream.choice", cx)?;
+        scrub_stream_fields(&mut extra.fields, "stream.chunk", cx)?;
+        // Buffered response message extras become the first delta and must
+        // satisfy the stream contract, even if supplied by the model layer.
+        message.remove("role");
+        let mut delta = Self::native_delta(&Value::Object(message), cx)?.unwrap_or_default();
+        delta.role = Some(WireRole::Assistant);
         self.created = extra
             .created
             .filter(|created| *created != 0)
             .unwrap_or_else(crate::translator::unix_now);
-        self.chunk_with(
-            DeltaWire {
-                role: Some(WireRole::Assistant),
-                extra: extra.message.unwrap_or_default(),
-                ..DeltaWire::default()
-            },
-            None,
-            None,
-            extra.fields,
-            extra.choice,
-        )
-        .map(|frame| vec![frame])
+        self.chunk_with(delta, None, None, extra.fields, extra.choice)
+            .map(|frame| vec![frame])
     }
 
     fn ensure_started(&mut self, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
@@ -799,7 +698,7 @@ impl ChatStreamEncoder {
     fn text_chunk(&self, text: String) -> Result<SseEvent> {
         self.chunk(
             DeltaWire {
-                content: Some(Value::String(text)),
+                content: Some(text),
                 ..DeltaWire::default()
             },
             None,
@@ -852,7 +751,15 @@ impl ChatStreamEncoder {
             id.as_str().to_owned()
         };
         let mut extra = same_extra(extra, cx, "tool_call.extra")?;
-        put_thought_signature(&mut extra, seal);
+        scrub_stream_fields(&mut extra, "tool_call.extra", cx)?;
+        if seal.is_some() {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::ChatCompletions,
+                "stream.tool_call.seal",
+                "tool-call reasoning seal was omitted",
+            )?;
+        }
         let (kind, function) = if custom {
             put_custom_call(&mut extra, Some(name), Some(arguments.as_str()));
             (ToolCallKind::Custom, FunctionCallWire::default())
@@ -869,7 +776,7 @@ impl ChatStreamEncoder {
         self.chunk(
             DeltaWire {
                 tool_calls: vec![DeltaToolCallWire {
-                    index: Some(client_index),
+                    index: client_index,
                     id: Some(id),
                     kind: Some(kind),
                     function,
@@ -915,9 +822,27 @@ impl ChatStreamEncoder {
             ContentBlock::Text { text, .. } if !text.is_empty() => {
                 vec![self.text_chunk(text.clone())?]
             }
-            ContentBlock::Reasoning { text, summary, .. }
-                if !text.is_empty() || !summary.is_empty() =>
-            {
+            ContentBlock::Reasoning {
+                text,
+                summary,
+                seal,
+                redacted,
+                extra,
+            } => {
+                if seal.is_some()
+                    || *redacted
+                    || extra.as_ref().is_some_and(|extra| !extra.is_empty())
+                {
+                    cx.diagnose(
+                        DiagnosticKind::Dropped,
+                        Protocol::ChatCompletions,
+                        "stream.block.reasoning",
+                        "reasoning seals, redaction state, and extensions were omitted",
+                    )?;
+                }
+                if *redacted || (text.is_empty() && summary.is_empty()) {
+                    return Ok(Vec::new());
+                }
                 let text = if summary.is_empty() {
                     text.clone()
                 } else {
@@ -972,7 +897,6 @@ impl ChatStreamEncoder {
                 Vec::new()
             }
             ContentBlock::Text { .. }
-            | ContentBlock::Reasoning { .. }
             | ContentBlock::Refusal { .. }
             | ContentBlock::Native {
                 protocol: Protocol::ChatCompletions,
@@ -980,6 +904,22 @@ impl ChatStreamEncoder {
             } => Vec::new(),
             other => self.unsupported(other.kind(), cx)?,
         })
+    }
+
+    fn native_delta(json: &Value, cx: &AdapterContext) -> Result<Option<DeltaWire>> {
+        if json.is_object()
+            && let Ok(delta) = <DeltaWire as serde::Deserialize>::deserialize(json)
+            && validate_delta(&delta, "stream.delta").is_ok()
+        {
+            return Ok(Some(delta));
+        }
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            Protocol::ChatCompletions,
+            "stream.delta",
+            "native delta is not a supported Chat Completions delta object",
+        )?;
+        Ok(None)
     }
 
     fn block_delta(
@@ -1000,7 +940,7 @@ impl ChatStreamEncoder {
                     wire.refusal = Some(text.clone());
                     "refusal"
                 } else {
-                    wire.content = Some(Value::String(text.clone()));
+                    wire.content = Some(text.clone());
                     "content"
                 };
                 let extra =
@@ -1014,7 +954,7 @@ impl ChatStreamEncoder {
                 )?]);
             }
             BlockDelta::Text(text) => DeltaWire {
-                content: Some(Value::String(text.clone())),
+                content: Some(text.clone()),
                 ..DeltaWire::default()
             },
             BlockDelta::Reasoning(text) | BlockDelta::ReasoningSummary(text) => DeltaWire {
@@ -1043,7 +983,7 @@ impl ChatStreamEncoder {
                     self.tools.get(&index).copied().unwrap_or_default()
                 };
                 let mut call = DeltaToolCallWire {
-                    index: Some(client_index),
+                    index: client_index,
                     ..DeltaToolCallWire::default()
                 };
                 if custom {
@@ -1057,17 +997,10 @@ impl ChatStreamEncoder {
                 }
             }
             BlockDelta::Native { protocol, json } if *protocol == Protocol::ChatCompletions => {
-                if let Ok(delta) = <DeltaWire as serde::Deserialize>::deserialize(json) {
-                    delta
-                } else {
-                    cx.diagnose(
-                        DiagnosticKind::Dropped,
-                        Protocol::ChatCompletions,
-                        "stream.delta",
-                        "native delta is not a Chat Completions delta object",
-                    )?;
+                let Some(delta) = Self::native_delta(json, cx)? else {
                     return Ok(frames);
-                }
+                };
+                delta
             }
             BlockDelta::Seal(_) if self.hidden.contains(&index) => return Ok(frames),
             BlockDelta::Native { .. }

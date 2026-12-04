@@ -445,8 +445,6 @@ pub(super) struct FunctionDeclaration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) parameters: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "parameters_json_schema")]
     pub(super) parameters_json_schema: Option<Value>,
     #[serde(default, flatten)]
@@ -504,9 +502,6 @@ pub(super) struct GenerationConfig {
     #[serde(alias = "response_mime_type")]
     pub(super) response_mime_type: Option<ResponseMimeType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(alias = "response_schema")]
-    pub(super) response_schema: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "response_json_schema")]
     pub(super) response_json_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -519,9 +514,6 @@ pub(super) struct GenerationConfig {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ThinkingConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(alias = "thinking_budget")]
-    pub(super) thinking_budget: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "thinking_level")]
     pub(super) thinking_level: Option<String>,

@@ -53,10 +53,7 @@ impl ResponseAccumulator {
             StreamEvent::UsageUpdate { usage } => self.response.usage.apply_update(&usage),
             StreamEvent::ResponseId { id } => self.response.id = id,
             StreamEvent::ServiceTier { service_tier } => self.response.service_tier = service_tier,
-            StreamEvent::ResponseMetadata { mut extra } => {
-                if let Some(id) = extra.take_legacy_response_id() {
-                    self.response.id = id;
-                }
+            StreamEvent::ResponseMetadata { extra } => {
                 if let Some(current) = self.response.extra.as_mut()
                     && current.protocol == extra.protocol
                 {

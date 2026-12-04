@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fs,
     io::{self, IsTerminal as _, Seek as _, Write},
     os::unix::fs::OpenOptionsExt as _,
@@ -8,7 +8,7 @@ use std::{
 
 use mpx_protocol::BoxError;
 use mpx_store::{Cursor, ReadLimits, RequestQuery, Sqlite, StoreBackend};
-use serde_json::{Value, json};
+use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{ExportFormat, OWNER, TraceAction, create_private_dir, invalid};
@@ -56,9 +56,8 @@ pub(crate) async fn inspect(action: TraceAction) -> Result<(), BoxError> {
             format,
             output,
         } => {
-            let all = scope == "all";
             let mut sessions = Vec::new();
-            if !all {
+            if scope != "all" {
                 let mut seen = HashSet::new();
                 for id in scope.split(',').map(str::trim) {
                     if id.eq_ignore_ascii_case("all") || id == "*" {
@@ -70,16 +69,12 @@ pub(crate) async fn inspect(action: TraceAction) -> Result<(), BoxError> {
                     }
                 }
             }
+            if matches!(format, ExportFormat::Atif) && output.is_some() {
+                return Err(invalid("--output requires --format parquet"));
+            }
             let store = open(path)?;
-            match format.unwrap_or(if all {
-                ExportFormat::Parquet
-            } else {
-                ExportFormat::Atif
-            }) {
+            match format {
                 ExportFormat::Atif => {
-                    if output.is_some() {
-                        return Err(invalid("ATIF exports write to stdout"));
-                    }
                     export_atif(&store, &mut writer, &sessions).await?;
                 }
                 ExportFormat::Parquet => {
@@ -136,7 +131,7 @@ async fn export_atif(
     sessions: &[&str],
 ) -> Result<(), BoxError> {
     // Do not emit partial JSONL if projection of a later session fails.
-    let mut staged = io::BufWriter::new(tempfile::tempfile()?);
+    let mut staged = io::BufWriter::with_capacity(256 * 1024, tempfile::tempfile()?);
     let limits = ReadLimits {
         rows: usize::MAX,
         bytes: usize::MAX,
@@ -158,25 +153,35 @@ async fn export_atif(
         .copied()
         .chain(selected.iter().map(String::as_str))
     {
-        let mut trajectories =
-            if let Some(key) = store.session_conversation(OWNER, session_id).await? {
-                store
-                    .conversation(&key, limits)
-                    .await?
-                    .atif_trajectories(limits)?
-            } else {
-                Vec::new()
-            };
-        if trajectories.is_empty() && !sessions.is_empty() {
-            return Err(invalid(format!(
-                "no captured conversation transcript for session {session_id}"
-            )));
-        }
-        add_atif_timestamps(store, session_id, &mut trajectories).await?;
-        for trajectory in trajectories {
+        let key = store.session_conversation(OWNER, session_id).await?;
+        let conversation = match key {
+            Some(key) => Some(store.conversation(&key, limits).await?),
+            None => None,
+        };
+        let Some(conversation) = conversation.filter(|snapshot| !snapshot.calls.is_empty()) else {
+            if !sessions.is_empty() {
+                return Err(invalid(format!(
+                    "no captured conversation transcript for session {session_id}"
+                )));
+            }
+            continue;
+        };
+        let timestamps = atif_timestamps(store, &conversation).await?;
+        conversation.visit_atif_trajectories(limits, |mut trajectory| {
+            for step in trajectory["steps"].as_array_mut().into_iter().flatten() {
+                if let Some(timestamp) = step
+                    .pointer("/extra/mpx/call_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| timestamps.get(id))
+                    .and_then(Option::as_ref)
+                {
+                    step["timestamp"] = timestamp.clone();
+                }
+            }
             serde_json::to_writer(&mut staged, &trajectory)?;
             writeln!(staged)?;
-        }
+            Ok(())
+        })?;
     }
     let mut staged = staged
         .into_inner()
@@ -190,35 +195,27 @@ fn format_timestamp(nanos: u64) -> Result<String, time::Error> {
     Ok(OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos))?.format(&Rfc3339)?)
 }
 
-async fn add_atif_timestamps(
+async fn atif_timestamps<'a>(
     store: &Sqlite,
-    session_id: &str,
-    trajectories: &mut [Value],
-) -> Result<(), BoxError> {
-    let mut by_call = HashMap::<String, Vec<&mut Value>>::new();
-    for trajectory in trajectories {
-        for step in trajectory["steps"].as_array_mut().into_iter().flatten() {
-            if let Some(id) = step.pointer("/extra/mpx/call_id").and_then(Value::as_str) {
-                by_call.entry(id.to_owned()).or_default().push(step);
-            }
-        }
-    }
+    conversation: &'a mpx_store::Conversation,
+) -> Result<HashMap<&'a str, Option<Value>>, BoxError> {
+    let mut timestamps = HashMap::new();
     let mut query = RequestQuery {
-        session_id: Some(session_id.to_owned()),
+        session_id: Some(conversation.key.conversation.clone()),
         limit: 1_000,
         ..RequestQuery::default()
     };
-    while !by_call.is_empty() {
+    while timestamps.len() < conversation.calls.len() {
         let page = store.request_summaries(OWNER, query.clone()).await?;
         let Some(last) = page.last() else { break };
         for row in &page {
-            if let Some(steps) = by_call.remove(&row.request_id)
-                && row.observed_at != 0
+            if let Some((id, _)) = conversation.calls.get_key_value(&row.request_id)
+                && let Entry::Vacant(entry) = timestamps.entry(id.as_str())
             {
-                let timestamp = json!(format_timestamp(row.observed_at)?);
-                for step in steps {
-                    step["timestamp"] = timestamp.clone();
-                }
+                let timestamp = (row.observed_at != 0)
+                    .then(|| format_timestamp(row.observed_at).map(Value::String))
+                    .transpose()?;
+                entry.insert(timestamp);
             }
         }
         query.cursor = Some(Cursor {
@@ -226,7 +223,7 @@ async fn add_atif_timestamps(
             request_id: last.request_id.clone(),
         });
     }
-    Ok(())
+    Ok(timestamps)
 }
 
 async fn list_sessions(

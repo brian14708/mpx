@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use mpx_protocol::{ContentBlock, Message, Role};
@@ -53,6 +56,10 @@ impl StoredMessage {
     /// # Errors
     /// Returns an error for an invalid text role.
     pub fn message(&self) -> Result<Message> {
+        self.message_view().map(Cow::into_owned)
+    }
+
+    pub(crate) fn message_view(&self) -> Result<Cow<'_, Message>> {
         match self {
             Self::Text { source, message } => {
                 let role = match source.as_str() {
@@ -61,9 +68,9 @@ impl StoredMessage {
                     "system" => Role::System,
                     _ => return Err(Error::Invalid("unknown ATIF message source")),
                 };
-                Ok(Message::text(role, message))
+                Ok(Cow::Owned(Message::text(role, message)))
             }
-            Self::Extended { mpx } => Ok(mpx.clone()),
+            Self::Extended { mpx } => Ok(Cow::Borrowed(mpx)),
         }
     }
 }
@@ -236,12 +243,22 @@ impl Conversation {
     }
 
     pub(crate) fn path(&self, header: &CallHeader) -> Result<Vec<&MessageNode>> {
+        self.path_suffix(header, 0)
+    }
+
+    pub(crate) fn path_suffix(
+        &self,
+        header: &CallHeader,
+        prefix: usize,
+    ) -> Result<Vec<&MessageNode>> {
+        let length = header
+            .length
+            .checked_sub(prefix)
+            .ok_or(Error::Invalid("message path prefix length"))?;
         let mut path = Vec::new();
         let mut next = header.tip.as_deref();
-        while let Some(id) = next {
-            if path.len() >= header.length {
-                return Err(Error::Invalid("message path length or cycle"));
-            }
+        while path.len() < length {
+            let id = next.ok_or(Error::Invalid("message path length"))?;
             let node = self
                 .nodes
                 .get(id)
@@ -249,8 +266,8 @@ impl Conversation {
             path.push(node);
             next = node.parent.as_deref();
         }
-        if path.len() != header.length {
-            return Err(Error::Invalid("message path length"));
+        if next.is_some() != (prefix != 0) {
+            return Err(Error::Invalid("message path length or cycle"));
         }
         path.reverse();
         Ok(path)

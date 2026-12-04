@@ -15,6 +15,7 @@ use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use mpx_protocol::{BoxError, Protocol};
 use serde::Deserialize;
 use serde_json::Number;
+use tokio::sync::watch;
 
 use super::{
     ModeTariff, ModelRates, OPENAI_DEFAULT_WRITE_SECONDS, OPENAI_EXTENDED_WRITE_SECONDS, Pricing,
@@ -139,24 +140,27 @@ enum WritePricing {
     Generic,
 }
 
-pub(super) async fn load() -> Result<Pricing, BoxError> {
+pub(crate) async fn load(updates: watch::Sender<Pricing>) -> Result<(), BoxError> {
     let path = cache_path()?;
     let cached = {
         let path = path.clone();
         tokio::task::spawn_blocking(move || read(&path)).await?
     };
-    match cached {
-        Ok((pricing, true)) => Ok(pricing),
-        Ok((pricing, false)) => Ok(download(&path, Duration::from_secs(5))
-            .await
-            .unwrap_or(pricing)),
-        Err(_) => download(&path, DOWNLOAD_TIMEOUT).await.map_err(|error| {
+    if let Ok((pricing, fresh)) = cached {
+        updates.send_replace(pricing);
+        if !fresh && let Ok(pricing) = download(&path, Duration::from_secs(5)).await {
+            updates.send_replace(pricing);
+        }
+    } else {
+        let pricing = download(&path, DOWNLOAD_TIMEOUT).await.map_err(|error| {
             invalid(format!(
                 "could not populate pricing cache at {}: {error}",
                 path.display()
             ))
-        }),
+        })?;
+        updates.send_replace(pricing);
     }
+    Ok(())
 }
 
 pub(crate) async fn refresh() -> Result<(), BoxError> {

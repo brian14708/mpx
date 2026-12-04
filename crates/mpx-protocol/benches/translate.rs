@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use http_body_util::{BodyExt, Full};
-use mpx_protocol::{PreparedRequest, Protocol, Translator};
+use mpx_protocol::{PreparedRequest, Protocol, RequestExt as _, Translator};
 use serde_json::json;
 
 const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -44,6 +44,7 @@ fn chat_request(stream: bool, history: usize, image_bytes: usize) -> Bytes {
     Bytes::from(
         json!({
             "model": "model",
+            "max_completion_tokens": 1024,
             "stream": stream,
             "messages": messages,
             "tools": [{
@@ -87,6 +88,29 @@ fn request_cases(criterion: &mut Criterion) {
                     translator.encode_request(&request, target).unwrap()
                 });
             });
+        }
+    }
+    group.finish();
+}
+
+fn request_stages(criterion: &mut Criterion) {
+    let translator = Translator::default();
+    let mut group = criterion.benchmark_group("translate/request_stage");
+    for (name, body) in [
+        ("short", chat_request(false, 0, 0)),
+        ("long_history", chat_request(false, 200, 0)),
+        ("image_4mib", chat_request(false, 2, 4 << 20)),
+    ] {
+        group.throughput(Throughput::Bytes(body.len() as u64));
+        group.bench_function(format!("{name}/decode_chat"), |bencher| {
+            bencher.iter(|| decoded(&translator, &body));
+        });
+        let request = decoded(&translator, &body);
+        for target in [Protocol::ChatCompletions, Protocol::Messages] {
+            group.bench_function(format!("{name}/encode_{target}"), |bencher| {
+                bencher.iter(|| translator.encode_request(&request, target).unwrap());
+            });
+            assert!(request.context().unwrap().diagnostics().is_empty());
         }
     }
     group.finish();
@@ -205,5 +229,5 @@ fn reply_cases(criterion: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, request_cases, reply_cases);
+criterion_group!(benches, request_cases, request_stages, reply_cases);
 criterion_main!(benches);

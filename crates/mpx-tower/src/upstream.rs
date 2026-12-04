@@ -2,7 +2,7 @@ use std::{
     fmt,
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     task::{Context, Poll},
 };
 
@@ -22,8 +22,35 @@ pub(crate) type ResponseFuture =
     Pin<Box<dyn Future<Output = Result<http::Response<ModelResponseBody>, ServiceError>> + Send>>;
 
 enum Dispatch {
-    Upstream(http::Request<Bytes>, ReplyTranslator, Protocol),
+    Upstream(
+        http::Request<Bytes>,
+        ReplyTranslator,
+        Protocol,
+        Option<Body>,
+    ),
     Local(http::Response<ModelResponseBody>),
+}
+
+#[derive(Clone)]
+pub(crate) struct NativeUpload(Arc<Mutex<Option<Body>>>);
+
+impl NativeUpload {
+    pub(crate) fn new(body: Body) -> Self {
+        Self(Arc::new(Mutex::new(Some(body))))
+    }
+
+    fn take(&self) -> Result<Body, ServiceError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| {
+                Error::Internal {
+                    message: "native upload has already been dispatched".into(),
+                }
+                .into()
+            })
+    }
 }
 
 /// A selected upstream protocol and base URI.
@@ -206,7 +233,12 @@ impl<C> UpstreamService<C> {
         let PreparedRequest { mut wire, reply } =
             self.translator.encode_request(request, upstream.protocol)?;
         upstream.apply(wire.uri_mut())?;
-        Ok(Dispatch::Upstream(wire, reply, upstream.protocol))
+        let upload = request
+            .extensions()
+            .get::<NativeUpload>()
+            .map(NativeUpload::take)
+            .transpose()?;
+        Ok(Dispatch::Upstream(wire, reply, upstream.protocol, upload))
     }
 }
 
@@ -240,7 +272,7 @@ where
     pub(crate) fn dispatch(&mut self, request: &http::Request<ModelRequest>) -> ResponseFuture {
         // Prepare before the round trip so the model request need not outlive dispatch.
         let response = match self.prepare(request) {
-            Ok(Dispatch::Upstream(wire, reply, protocol)) => {
+            Ok(Dispatch::Upstream(wire, reply, protocol, upload)) => {
                 #[cfg(not(feature = "store"))]
                 let _ = protocol;
                 #[cfg(feature = "store")]
@@ -255,6 +287,7 @@ where
                                 request.body(),
                                 request.extensions().get::<crate::CaptureProvider>(),
                                 &wire,
+                                upload.is_some(),
                             )
                         });
                     if let Some(observation) = &observation {
@@ -262,9 +295,19 @@ where
                     }
                     (wire, observation)
                 };
-                let response = self.transport.call(
-                    wire.map(|bytes| Full::new(bytes).map_err(|never| match never {}).boxed()),
-                );
+                let wire = wire.map(|bytes| {
+                    upload.map_or_else(
+                        || Full::new(bytes).map_err(|never| match never {}).boxed(),
+                        |body| {
+                            #[cfg(feature = "store")]
+                            if let Some(observation) = &observation {
+                                return observation.observe_request(body);
+                            }
+                            body
+                        },
+                    )
+                });
+                let response = self.transport.call(wire);
                 #[cfg(feature = "store")]
                 let translator = self.translator.clone();
                 return Box::pin(async move {

@@ -37,6 +37,8 @@ async fn interactions_continuation_uses_native_id_and_preserves_tool_results() {
     let actual: Value = serde_json::from_slice(&bytes).expect("body is JSON");
     let mut expected = native;
     expected["stream"] = json!(true);
+    expected["input"] = json!([{"type":"function_result","call_id":"fc_1",
+        "result":[{"type":"text","text":"52°F"}]}]);
     assert_eq!(actual, expected);
 }
 
@@ -200,7 +202,7 @@ async fn interactions_thinking_controls_send_only_allowed_values() {
         "/v1/messages",
         &json!({"model":"gemini-3-pro-preview","max_tokens":64000,
             "messages":[{"role":"user","content":"hi"}],
-            "thinking":{"type":"enabled","budget_tokens":2000}}),
+            "thinking":{"type":"adaptive"},"output_config":{"effort":"low"}}),
     );
     assert_eq!(wire["generation_config"]["thinking_level"], "low");
     assert!(wire["generation_config"].get("thinking_budget").is_none());
@@ -237,7 +239,7 @@ async fn interactions_accept_gemini_signatures_and_hosted_search() {
 }
 
 #[tokio::test]
-async fn interactions_decode_pre_release_outputs_and_event_names() {
+async fn interactions_decode_pre_release_buffered_outputs() {
     let response = decode_interaction(
         &json!({"id":"int_1","status":"completed",
             "outputs":[{"type":"text","text":"hello"}]})
@@ -246,19 +248,71 @@ async fn interactions_decode_pre_release_outputs_and_event_names() {
     )
     .await;
     assert_eq!(response.content, vec![ContentBlock::text("hello")]);
+}
 
+#[test]
+fn interactions_ignore_pre_release_event_names() {
+    use crate::{AdapterContext, StreamDecoder};
+
+    let cx = AdapterContext::default();
+    for (name, payload) in [
+        (
+            "interaction.start",
+            json!({"interaction":{"id":"int_1","status":"in_progress"}}),
+        ),
+        (
+            "content.start",
+            json!({"index":0,"content":{"type":"text","text":"hello"}}),
+        ),
+        (
+            "content.delta",
+            json!({"index":0,"delta":{"type":"text","text":"hello"}}),
+        ),
+        (
+            "content.stop",
+            json!({"index":0,"usage":{"total_input_tokens":1}}),
+        ),
+        (
+            "interaction.complete",
+            json!({"interaction":{"id":"int_1","status":"completed"}}),
+        ),
+    ] {
+        for use_event_type in [false, true] {
+            let mut payload = payload.clone();
+            let event = if use_event_type {
+                payload["event_type"] = json!(name);
+                crate::sse::named("message", payload.to_string())
+            } else {
+                crate::sse::named(name, payload.to_string())
+            };
+            let mut decoder = super::stream::Decoder::default();
+            let events = decoder
+                .decode(event, &cx)
+                .unwrap_or_else(|error| panic!("{name} should be ignored: {error}"));
+            assert!(events.is_empty(), "{name} emitted {events:?}");
+            assert!(matches!(
+                decoder.finish(&cx),
+                Err(crate::Error::Interrupted { .. })
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn interactions_buffer_stable_text_events() {
     let stream = concat!(
-        r#"data: {"event_type":"interaction.start","interaction":{"id":"int_1","status":"in_progress"}}"#,
+        r#"data: {"event_type":"interaction.created","interaction":{"id":"int_1","status":"in_progress"}}"#,
         "\n\n",
-        r#"data: {"event_type":"content.start","index":0,"content":{"type":"text"}}"#,
+        r#"data: {"event_type":"step.start","index":0,"step":{"type":"model_output"}}"#,
         "\n\n",
-        r#"data: {"event_type":"content.delta","index":0,"delta":{"type":"text","text":"hel"}}"#,
+        r#"data: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"hel"}}"#,
         "\n\n",
-        r#"data: {"event_type":"content.delta","index":0,"delta":{"type":"text","text":"lo"}}"#,
+        "event: step.delta\n",
+        r#"data: {"index":0,"delta":{"type":"text","text":"lo"}}"#,
         "\n\n",
-        r#"data: {"event_type":"content.stop","index":0}"#,
+        r#"data: {"event_type":"step.stop","index":0}"#,
         "\n\n",
-        r#"data: {"event_type":"interaction.complete","interaction":{"id":"int_1","status":"completed"}}"#,
+        r#"data: {"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed"}}"#,
         "\n\n",
     );
     let response = decode_interaction(stream, true).await;

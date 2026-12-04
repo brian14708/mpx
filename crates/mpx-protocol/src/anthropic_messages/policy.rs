@@ -63,72 +63,28 @@ fn short_number(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
     Some((value, start + digits))
 }
 
-/// Whether a Claude model thinks only adaptively (4.6 and later).
-///
-/// These models reject `thinking.type: "enabled"` with a budget; how hard they
-/// think goes in `output_config.effort`.
-pub(super) fn adaptive_only(model: &str) -> bool {
-    claude_line(model).is_some_and(|(_, major, minor)| major > 4 || (major == 4 && minor >= 6))
-}
+/// Selects Messages wire defaults from the Claude model family and version.
+pub(crate) fn configure_model(profile: &mut crate::ModelCapabilities, model: &str) {
+    use crate::ReasoningLevels;
 
-/// Whether an adaptive-only Claude lacks the `xhigh` effort (Opus and Sonnet 4.6).
-pub(super) fn no_xhigh(model: &str) -> bool {
-    claude_line(model).is_some_and(|(_, major, minor)| major == 4 && minor == 6)
-}
-
-/// The `max_tokens` sent when a request names no output limit: the model's
-/// documented maximum output, conservatively, or 8192 for an unknown model.
-///
-/// Opus 4 and 4.1 write at most 32000 tokens; Sonnet 4.x, Haiku 4.5, and Opus
-/// 4.5 and later 64000 (Opus 4.6 allows more, but 64000 is valid everywhere).
-/// Families without a published limit get 32000.
-pub(super) fn default_max_tokens(model: &str) -> u32 {
-    match claude_line(model) {
-        Some(("opus", 4, minor)) if minor < 5 => 32_000,
-        Some(("opus" | "sonnet" | "haiku", major, _)) if major >= 4 => 64_000,
-        Some(("fable" | "mythos", _, _)) => 32_000,
-        _ => 8192,
-    }
-}
-
-/// Whether a Claude rejects `temperature`, `top_p`, and `top_k`.
-pub(super) fn sampling_refused(model: &str) -> bool {
     let Some((family, major, minor)) = claude_line(model) else {
-        return false;
+        return;
     };
-    match family {
+    if major == 4 && minor == 6 {
+        profile.reasoning_levels = ReasoningLevels::ClaudeMax;
+    }
+    profile.default_max_output_tokens = match family {
+        "opus" | "sonnet" | "haiku" if major >= 4 => 64_000,
+        "fable" | "mythos" => 32_000,
+        _ => profile.default_max_output_tokens,
+    };
+    profile.sampling = !match family {
         "fable" | "mythos" => major == 5,
         "opus" => (major == 4 && minor >= 7) || (major == 5 && (minor == 0 || minor == 5)),
         "sonnet" => major == 5 && (minor == 0 || minor == 5),
         "haiku" => major == 5 && minor == 5,
         _ => false,
-    }
-}
-
-/// Whether a non-Claude model on a Messages endpoint reads effort from
-/// `output_config.effort` beside a thinking budget (Z.ai GLM-5.2/5.3,
-/// `MiniMax` M3.1 Flash, and GPT models behind Messages relays).
-pub(super) fn effort_in_output_config(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    let delimited = |needle: &str| {
-        model.match_indices(needle).any(|(index, _)| {
-            model[index + needle.len()..]
-                .chars()
-                .next()
-                .is_none_or(|ch| matches!(ch, '-' | '.' | ':' | '/' | '['))
-        })
     };
-    if delimited("glm-5.2") || delimited("glm-5.3") || delimited("minimax-m3.1-flash") {
-        return true;
-    }
-    model.match_indices("gpt-").any(|(index, _)| {
-        let bounded = index == 0 || !model.as_bytes()[index - 1].is_ascii_alphanumeric();
-        bounded
-            && model[index + 4..]
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_ascii_digit())
-    })
 }
 
 /// Whether a tool name is accepted by Anthropic.

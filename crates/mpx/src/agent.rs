@@ -24,11 +24,12 @@ use tokio::{
     net::{TcpListener, UnixStream as AsyncUnixStream},
     process::{Child, Command},
     signal::unix::{SignalKind, signal},
-    sync::oneshot,
+    sync::{oneshot, watch},
+    task::JoinSet,
 };
 use uuid::Uuid;
 
-use crate::{Run, gateway, invalid, provider::Target, trace};
+use crate::{Run, gateway, invalid, pricing, provider::Target, trace};
 
 const TOKEN_ENV: &str = "MPX_AGENT_TOKEN";
 const CLAUDE_ENV: [(&str, &str); 5] = [
@@ -199,7 +200,6 @@ pub(crate) async fn run(run: Run) -> Result<ExitCode, BoxError> {
     let executable = find_executable(run.agent.executable())?;
     let protocol = run.agent.protocol();
     let target = Target::resolve(protocol, run.model, run.upstream, run.key_env)?;
-    let pricing = crate::pricing::Pricing::load().await?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let url = format!("http://{}", listener.local_addr()?);
     let token = Uuid::new_v4().to_string();
@@ -215,20 +215,29 @@ pub(crate) async fn run(run: Run) -> Result<ExitCode, BoxError> {
     let mut terminate = signal(SignalKind::terminate())?;
     let (path, database) = trace::create(run.trace_db)?;
     let recorder = Recorder::new(std::sync::Arc::new(database), RecorderConfig::default())?;
-    let gateway = gateway::build(target, protocol, &token, recorder.clone(), pricing)?;
+    let (pricing_updates, prices) = watch::channel(pricing::Pricing::default());
+    let gateway = gateway::build(target, protocol, &token, recorder.clone(), prices)?;
     let (stop, stopped) = oneshot::channel();
     let mut server = tokio::spawn(gateway::serve(listener, gateway, stopped));
     tracing::info!(path = %path.display(), "recording trace");
+    let mut pricing_tasks = JoinSet::new();
     let exit = match command.spawn() {
-        Ok(mut child) => tokio::select! {
-            status = wait(&mut child, &mut interrupt, &mut terminate) => status.map_err(BoxError::from),
-            result = &mut server => {
-                let _ = child.kill().await;
-                report(recorder.shutdown().await);
-                result??;
-                return Err(invalid("gateway stopped while the agent was running"));
+        Ok(mut child) => {
+            pricing_tasks.spawn(async move {
+                if let Err(error) = pricing::load(pricing_updates).await {
+                    eprintln!("MPX pricing: {error}");
+                }
+            });
+            tokio::select! {
+                status = wait(&mut child, &mut interrupt, &mut terminate) => status.map_err(BoxError::from),
+                result = &mut server => {
+                    let _ = child.kill().await;
+                    report(recorder.shutdown().await);
+                    result??;
+                    return Err(invalid("gateway stopped while the agent was running"));
+                }
             }
-        },
+        }
         Err(error) => Err(error.into()),
     };
     let _ = stop.send(());

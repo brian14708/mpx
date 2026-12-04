@@ -3,7 +3,7 @@ use std::{fmt, sync::Arc};
 use bytes::Bytes;
 use http::Request;
 
-use crate::{ClientContext, Diagnostics, Endpoint, ModelRequest, Protocol, RouteCapabilities};
+use crate::{ClientContext, Diagnostics, Endpoint, ModelRequest, RouteCapabilities};
 
 /// Metadata shared by request translation and model middleware.
 ///
@@ -69,8 +69,7 @@ impl RequestContext {
         self.route_capabilities = capabilities;
     }
 
-    /// Encodes subsequent upstream requests from the current model body
-    /// instead of replaying the client's original bytes.
+    /// Forces encoding from the model body, even for unchanged native generation.
     /// Raw passthrough keeps its original HTTP body.
     pub fn disable_replay(&mut self) {
         if matches!(self.original, Some(OriginalRequestBody::Model { .. })) {
@@ -82,7 +81,6 @@ impl RequestContext {
 #[derive(Clone)]
 pub(crate) enum OriginalRequestBody {
     Model {
-        protocol: Protocol,
         body: Bytes,
         value: Arc<ModelRequest>,
     },

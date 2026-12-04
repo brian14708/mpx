@@ -8,7 +8,7 @@ use sha2::{Digest as _, Sha256};
 use crate::{hex_bytes, invalid};
 
 mod cache;
-pub(crate) use cache::refresh;
+pub(crate) use cache::{load, refresh};
 
 const RATE_SCALE: u64 = 1_000_000;
 const OPENAI_DEFAULT_WRITE_SECONDS: u64 = 1800;
@@ -89,10 +89,6 @@ impl Pricing {
             source,
             ..Self::default()
         }
-    }
-
-    pub(crate) async fn load() -> Result<Self, BoxError> {
-        cache::load().await
     }
 
     pub(crate) fn price_bundle(&self, bundle: &mut Bundle) {

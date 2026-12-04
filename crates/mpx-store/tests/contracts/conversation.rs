@@ -41,6 +41,15 @@ fn record(id: &str, sequence: u64, request: ModelRequest, outcome: CallOutcome) 
         .build()
 }
 
+fn insert_call(snapshot: &mut Conversation, record: CallRecord) -> mpx_store::Result<()> {
+    let (call, nodes) = CompactCall::split(record)?;
+    snapshot.calls.insert(call.header.id.clone(), call);
+    snapshot
+        .nodes
+        .extend(nodes.into_iter().map(|node| (node.id.clone(), node)));
+    Ok(())
+}
+
 #[test]
 fn incremental_and_restored_graphs_recover_branched_requests() {
     let user = Message::text(Role::User, "weather");
@@ -223,11 +232,7 @@ fn reversible_atif_counts_rows_outside_the_selected_branch() -> mpx_store::Resul
             request(vec![Message::text(Role::User, id)], None),
             CallOutcome::complete(response(id, "reply")),
         );
-        let (call, nodes) = CompactCall::split(record)?;
-        snapshot.calls.insert(id.to_owned(), call);
-        snapshot
-            .nodes
-            .extend(nodes.into_iter().map(|node| (node.id.clone(), node)));
+        insert_call(&mut snapshot, record)?;
     }
     let limits = ReadLimits {
         rows: 3,
@@ -237,6 +242,71 @@ fn reversible_atif_counts_rows_outside_the_selected_branch() -> mpx_store::Resul
     assert!(matches!(
         snapshot.atif_with_limits("first", AtifMode::Reversible, limits),
         Err(Error::Limit("conversation rows"))
+    ));
+    Ok(())
+}
+
+#[test]
+fn atif_trajectories_reuse_the_deepest_replayed_reply() -> mpx_store::Result<()> {
+    let mut snapshot = Conversation::new(ConversationKey {
+        owner: "owner".into(),
+        conversation: "conversation".into(),
+    });
+    let question = |text| Message::text(Role::User, text);
+    let answer = |text| Message::text(Role::Assistant, text);
+    let history = [
+        question("q1"),
+        answer("a1"),
+        question("q2"),
+        answer("a2"),
+        question("q3"),
+    ];
+    let fork = [question("q1"), answer("a1"), question("fork question")];
+    for (sequence, id, messages, previous, reply) in [
+        (0, "first", &history[..1], None, "a1"),
+        (1, "second", &history[..3], None, "a2"),
+        (2, "third", &history[..], None, "a3"),
+        (3, "fork", &fork[..], Some("first"), "fork answer"),
+    ] {
+        insert_call(
+            &mut snapshot,
+            record(
+                id,
+                sequence,
+                request(messages.to_vec(), previous),
+                CallOutcome::complete(response(id, reply)),
+            ),
+        )?;
+    }
+    let mut trajectories = Vec::new();
+    snapshot.visit_atif_trajectories(ReadLimits::default(), |document| {
+        trajectories.push(document);
+        Ok(())
+    })?;
+    let actual: Vec<_> = trajectories
+        .iter()
+        .map(|document| {
+            let id = document["trajectory_id"].as_str().unwrap();
+            let messages: Vec<_> = document["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|step| step["message"].as_str().unwrap())
+                .collect();
+            (id, messages)
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("fork", vec!["q1", "a1", "fork question", "fork answer"]),
+            ("third", vec!["q1", "a1", "q2", "a2", "q3", "a3"]),
+        ]
+    );
+    snapshot.calls.get_mut("second").unwrap().header.length -= 1;
+    assert!(matches!(
+        snapshot.atif_trajectories(ReadLimits::default()),
+        Err(Error::Invalid("message path length"))
     ));
     Ok(())
 }
@@ -264,7 +334,7 @@ fn selecting_a_branch_rejects_mismatched_call_keys() -> mpx_store::Result<()> {
 #[test]
 fn call_serde_retains_decoded_request_flags_and_partial_outcomes() {
     let wire = ::http::Request::post("/v1/chat/completions").body(Bytes::from_static(
-        br#"{"model":"model","messages":[{"role":"user","content":"hello"}],"max_tokens":42,"stream":true,"stream_options":{"include_usage":true}}"#,
+        br#"{"model":"model","messages":[{"role":"user","content":"hello"}],"max_completion_tokens":42,"stream":true,"stream_options":{"include_usage":true}}"#,
     )).unwrap();
     let request = Translator::default()
         .decode_request(wire)

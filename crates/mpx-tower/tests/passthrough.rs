@@ -5,6 +5,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::stream;
@@ -85,6 +86,7 @@ async fn unmatched_routes_forward_raw_http_to_the_selected_upstream() {
         .body(Full::new(Bytes::from_static(&[0, 255])))
         .unwrap();
     let response = IngressLayer::new(Translator::default())
+        .stream_passthrough_requests()
         .layer(client)
         .oneshot(request)
         .await
@@ -102,6 +104,50 @@ async fn unmatched_routes_forward_raw_http_to_the_selected_upstream() {
     let collected = response.into_body().collect().await.unwrap();
     assert_eq!(collected.trailers().unwrap()["x-checksum"], "checksum");
     assert_eq!(collected.to_bytes(), &[255, 0][..]);
+}
+
+#[tokio::test]
+async fn native_upload_can_receive_a_response_before_the_client_finishes_sending() {
+    let transport = service_fn(|mut request: HttpRequest<Body>| async move {
+        let first = request.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(first.into_data().unwrap(), "upload prefix");
+        Ok::<_, BoxError>(
+            HttpResponse::builder()
+                .status(StatusCode::UNPROCESSABLE_ENTITY)
+                .body(Full::new(Bytes::from_static(b"provider response")))
+                .unwrap(),
+        )
+    });
+    let client = ClientLayer::new()
+        .default_upstream(Upstream::new(
+            Protocol::Passthrough,
+            Uri::from_static("https://upstream.example"),
+        ))
+        .layer(transport);
+    let frames = futures_util::StreamExt::chain(
+        stream::iter([Ok::<_, BoxError>(Frame::data(Bytes::from_static(
+            b"upload prefix",
+        )))]),
+        stream::pending(),
+    );
+    let request = HttpRequest::post("/v1/files")
+        .body(StreamBody::new(frames))
+        .unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        IngressLayer::new(Translator::default())
+            .stream_passthrough_requests()
+            .layer(client)
+            .oneshot(request),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "provider response"
+    );
 }
 
 #[tokio::test]

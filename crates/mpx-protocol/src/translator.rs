@@ -22,7 +22,7 @@ use crate::{
     operation::Operation,
     passthrough,
     prelude::*,
-    protocol_adapter::AdapterOptions,
+    protocol_adapter::{AdapterOptions, ReplayPolicy},
     request_context::OriginalRequestBody,
     sse::{
         StreamSnapshot, decode_event_stream, encode_event_body, encode_events, is_event_stream,
@@ -428,6 +428,14 @@ impl Translator {
         &self,
         request: http::Request<Bytes>,
     ) -> Result<http::Request<ModelRequest>> {
+        self.decode_request_for(request, None)
+    }
+
+    fn decode_request_for(
+        &self,
+        request: http::Request<Bytes>,
+        target: Option<Protocol>,
+    ) -> Result<http::Request<ModelRequest>> {
         let (mut parts, body) = request.into_parts();
         let endpoint = self.detect(&parts)?;
         crate::interactions::validate_resource_body(&endpoint, &body)?;
@@ -443,17 +451,21 @@ impl Translator {
             Some(self.protocol_adapter(endpoint.protocol())?)
         };
         let recorded = diagnostics.len();
-        let mut decoded = match adapter {
-            Some(adapter) if endpoint.is_count_tokens() => {
-                adapter.decode_count_tokens_request(&endpoint, &parts, &body, &cx)?
+        let (mut decoded, replay) = match adapter {
+            Some(adapter) if endpoint.is_count_tokens() => (
+                adapter.decode_count_tokens_request(&endpoint, &parts, &body, &cx)?,
+                ReplayPolicy::Reencode,
+            ),
+            Some(adapter) if target.is_none_or(|target| target == endpoint.protocol()) => {
+                adapter.decode_request_with_replay(&endpoint, &parts, &body, &cx)?
             }
-            Some(adapter) => adapter.decode_request(&endpoint, &parts, &body, &cx)?,
-            None => ModelRequest::default(),
+            Some(adapter) => (
+                adapter.decode_request(&endpoint, &parts, &body, &cx)?,
+                ReplayPolicy::Reencode,
+            ),
+            None => (ModelRequest::default(), ReplayPolicy::Reencode),
         };
-        // An adapter records a diagnostic whenever decoding changes the request
-        // (synthesized identifiers, dropped messages, reshaped fields). Such a
-        // request is re-encoded rather than replayed, so the repair reaches the wire.
-        let decode_changed = diagnostics.len() > recorded;
+        let replayable = replay == ReplayPolicy::Unchanged && diagnostics.len() == recorded;
         if let Some(model) = endpoint.model_from_path() {
             model.clone_into(&mut decoded.model);
         }
@@ -463,9 +475,8 @@ impl Translator {
         // Keep the body-derived session ID in the replay baseline so header overrides reach the wire.
         let original = if client.endpoint().is_native() {
             Some(OriginalRequestBody::Passthrough(body))
-        } else if adapter.is_some() && !decode_changed {
+        } else if replayable {
             Some(OriginalRequestBody::Model {
-                protocol: client.endpoint().protocol(),
                 body,
                 value: Arc::new(decoded.clone()),
             })
@@ -500,7 +511,7 @@ impl Translator {
         request: http::Request<Bytes>,
         protocol: Protocol,
     ) -> Result<PreparedRequest> {
-        let decoded = self.decode_request(request)?;
+        let decoded = self.decode_request_for(request, Some(protocol))?;
         self.encode_request(&decoded, protocol)
     }
 
@@ -563,12 +574,6 @@ impl Translator {
         let original = context.and_then(|context| context.original.as_ref());
         let mut namespaces = None;
         let mut encoded = if let Some(route) = endpoint.native_target() {
-            if endpoint.operation() == &Operation::Compact && protocol != Protocol::Responses {
-                return Err(Error::InvalidRequest {
-                    protocol,
-                    message: "compaction requires a Responses upstream".to_owned(),
-                });
-            }
             if endpoint.protocol() != Protocol::Passthrough && endpoint.protocol() != protocol {
                 return Err(Error::InvalidRequest {
                     protocol,
@@ -655,26 +660,40 @@ impl Translator {
             if let Some(manifest) = capabilities {
                 manifest.validate(&prepared, protocol)?;
             }
-            let cx = cx.with_count_tokens(count_tokens);
+            let override_profile = request
+                .extensions()
+                .get::<crate::ModelCapabilities>()
+                .filter(|profile| profile.protocol() == protocol);
             let replay = match original {
-                Some(OriginalRequestBody::Model {
-                    protocol: original_protocol,
-                    body,
-                    value,
-                }) if replayable && *original_protocol == protocol => {
-                    let can_replay = if count_tokens {
-                        adapter.can_replay_count_tokens_request(value)
-                    } else {
-                        adapter.can_replay_request(value)
-                    };
-                    can_replay.then_some((body, value.as_ref()))
+                Some(OriginalRequestBody::Model { body, value })
+                    if replayable
+                        && override_profile.is_none()
+                        && source_protocol == protocol
+                        && &*prepared == value.as_ref() =>
+                {
+                    Some(body)
                 }
                 _ => None,
             };
-            let mut encoded = encode_model_request(adapter, &prepared, client, &cx, replay)?;
-            if count_tokens {
-                encoded = adapter.encode_count_tokens_request(encoded, &prepared, &cx)?;
-            }
+            let replayed = replay.and_then(|body| adapter.replay_request(&prepared, body.clone()));
+            let encoded = if let Some(replayed) = replayed {
+                replayed?
+            } else {
+                let profile = override_profile.copied().unwrap_or_else(|| {
+                    crate::ModelCapabilities::for_model(protocol, &prepared.model)
+                });
+                let cx = cx
+                    .with_count_tokens(count_tokens)
+                    .with_model_capabilities(profile);
+                let mut encoded = adapter.encode_request(&prepared, client, &cx)?;
+                if let Some(body) = replay {
+                    *encoded.body_mut() = body.clone();
+                }
+                if count_tokens {
+                    encoded = adapter.encode_count_tokens_request(encoded, &prepared, &cx)?;
+                }
+                encoded
+            };
             endpoint = endpoint.with_stream(prepared.stream);
             encoded
         };
@@ -1177,90 +1196,6 @@ pub(crate) fn json_response<B>(status: StatusCode, body: B) -> http::Response<B>
         HeaderValue::from_static("application/json"),
     );
     response
-}
-
-fn encode_model_request(
-    adapter: &dyn ProtocolAdapter,
-    request: &ModelRequest,
-    client: Option<&ClientContext>,
-    cx: &AdapterContext,
-    replay: Option<(&Bytes, &ModelRequest)>,
-) -> Result<http::Request<Bytes>> {
-    let Some((original_body, original_request)) = replay else {
-        return adapter.encode_request(request, client, cx);
-    };
-
-    let unchanged = !cx.counts_tokens() && request == original_request;
-    // Let the adapter build only the request head when the body can be reused as-is.
-    if unchanged && let Some(replayed) = adapter.replay_request(request, original_body.clone()) {
-        return replayed;
-    }
-
-    let mut encoded = adapter.encode_request(request, client, cx)?;
-    if unchanged {
-        *encoded.body_mut() = original_body.clone();
-    } else if let Ok(previous) = adapter.encode_request(original_request, client, &cx.for_replay())
-    {
-        *encoded.body_mut() = if previous.body() == encoded.body() {
-            original_body.clone()
-        } else {
-            preserve_original_json(original_body, previous.body(), encoded.body())?
-        };
-    }
-    Ok(encoded)
-}
-
-fn preserve_original_json(original: &[u8], previous: &[u8], updated: &[u8]) -> Result<Bytes> {
-    let (Ok(mut original), Ok(previous), Ok(updated)) = (
-        serde_json::from_slice::<Value>(original),
-        serde_json::from_slice::<Value>(previous),
-        serde_json::from_slice::<Value>(updated),
-    ) else {
-        return Ok(Bytes::copy_from_slice(updated));
-    };
-    apply_json_changes(&mut original, &previous, &updated);
-    serde_json::to_vec(&original)
-        .map(Bytes::from)
-        .map_err(|error| Error::Internal {
-            message: error.to_string(),
-        })
-}
-
-fn apply_json_changes(original: &mut Value, previous: &Value, updated: &Value) {
-    if previous == updated {
-        return;
-    }
-    match (original, previous, updated) {
-        (Value::Object(original), Value::Object(previous), Value::Object(updated)) => {
-            for key in previous.keys() {
-                if !updated.contains_key(key) {
-                    original.remove(key);
-                }
-            }
-            for (key, new) in updated {
-                match (original.get_mut(key), previous.get(key)) {
-                    (Some(actual), Some(old)) => apply_json_changes(actual, old, new),
-                    (_, Some(old)) if old == new => {}
-                    _ => {
-                        original.insert(key.clone(), new.clone());
-                    }
-                }
-            }
-        }
-        (Value::Array(original), Value::Array(previous), Value::Array(updated))
-            if updated.starts_with(previous) =>
-        {
-            original.extend_from_slice(&updated[previous.len()..]);
-        }
-        (Value::Array(original), Value::Array(previous), Value::Array(updated))
-            if original.len() == previous.len() && previous.len() == updated.len() =>
-        {
-            for ((actual, old), new) in original.iter_mut().zip(previous).zip(updated) {
-                apply_json_changes(actual, old, new);
-            }
-        }
-        (original, _, updated) => original.clone_from(updated),
-    }
 }
 
 fn encode_response_error(

@@ -8,16 +8,16 @@ use std::{
 
 use bytes::Bytes;
 use http_body::Body as HttpBody;
-use http_body_util::{BodyExt, LengthLimitError, Limited};
+use http_body_util::BodyExt;
 use tower_layer::Layer;
 use tower_service::Service;
 
 use mpx_protocol::{
     ApiError, ApiErrorKind, Body, BoxError, Endpoint, Error as ProtocolError, ModelRequest,
-    Protocol, ResponseScope, ResponsesSocket, ResponsesStore, Translator, prelude::*,
+    Protocol, ResponseScope, ResponsesSocket, ResponsesStore, Translator, forward_body, prelude::*,
 };
 
-use crate::{ContinuationOrigin, ModelService, ServiceError};
+use crate::{ContinuationOrigin, ModelService, ServiceError, upstream::NativeUpload};
 
 /// Tower layer that collects client bodies and translates raw HTTP to and from model requests and responses.
 ///
@@ -29,7 +29,7 @@ use crate::{ContinuationOrigin, ModelService, ServiceError};
 #[derive(Clone)]
 pub struct IngressLayer {
     translator: Translator,
-    max_body_bytes: usize,
+    stream_passthrough_requests: bool,
     responses_store: Option<ResponsesStore>,
     response_scope_resolver: Option<ResponseScopeResolver>,
     #[cfg(feature = "store")]
@@ -46,18 +46,17 @@ impl fmt::Debug for IngressLayer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IngressLayer")
             .field("translator", &self.translator)
-            .field("max_body_bytes", &self.max_body_bytes)
             .finish_non_exhaustive()
     }
 }
 
 impl IngressLayer {
-    /// Creates an ingress layer with a 16 MiB request-body limit.
+    /// Creates an ingress layer without a request-body size limit.
     #[must_use]
     pub const fn new(translator: Translator) -> Self {
         Self {
             translator,
-            max_body_bytes: 16 * 1024 * 1024,
+            stream_passthrough_requests: false,
             responses_store: None,
             response_scope_resolver: None,
             #[cfg(feature = "store")]
@@ -66,10 +65,10 @@ impl IngressLayer {
         }
     }
 
-    /// Sets the maximum collected client request size.
+    /// Streams raw passthrough uploads to an inner [`crate::UpstreamService`] or [`crate::Client`].
     #[must_use]
-    pub const fn max_body_bytes(mut self, limit: usize) -> Self {
-        self.max_body_bytes = limit;
+    pub const fn stream_passthrough_requests(mut self) -> Self {
+        self.stream_passthrough_requests = true;
         self
     }
 
@@ -139,8 +138,8 @@ impl<S> Layer<S> for IngressLayer {
 /// Raw-HTTP ingress service produced by [`IngressLayer`].
 ///
 /// [`Service::poll_ready`] always returns ready. Ingress may answer a request
-/// without calling the model service (local responses, decode errors, body
-/// limits), so it does not reserve inner-service capacity up front. Instead,
+/// without calling the model service (local responses or decode errors),
+/// so it does not reserve inner-service capacity up front. Instead,
 /// each call clones the model service and waits for that clone to become ready
 /// once the request has been decoded, the documented Tower pattern for
 /// services that buffer their requests.
@@ -155,7 +154,6 @@ impl<S: fmt::Debug> fmt::Debug for Ingress<S> {
         f.debug_struct("Ingress")
             .field("inner", &self.inner)
             .field("translator", &self.layer.translator)
-            .field("max_body_bytes", &self.layer.max_body_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -217,12 +215,12 @@ async fn serve_http<S, B>(
 where
     S: ModelService + Send,
     S::Future: Send + 'static,
-    B: HttpBody<Data = Bytes>,
+    B: HttpBody<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
     let translator = &layer.translator;
     #[cfg(feature = "store")]
-    let body = std::pin::pin!(body);
+    let body = Box::pin(body);
     #[cfg(feature = "store")]
     let body = crate::capture::RequestGuard::observe_request(capture, body);
     let result = async {
@@ -279,38 +277,36 @@ async fn serve<S, B>(
 where
     S: ModelService + Send,
     S::Future: Send + 'static,
-    B: HttpBody<Data = Bytes>,
+    B: HttpBody<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
-    let IngressLayer {
-        translator,
-        max_body_bytes: limit,
-        responses_store,
-        ..
-    } = layer;
-    let limit = *limit;
-    let bytes = Limited::new(body, limit)
-        .collect()
-        .await
-        .map_err(|error| {
-            if error.is::<LengthLimitError>() {
-                ProtocolError::BodyTooLarge { limit }.to_api_error()
-            } else {
+    let translator = &layer.translator;
+    let endpoint = parts.extensions.get::<Endpoint>();
+    let native = endpoint.is_some_and(Endpoint::is_native);
+    let bytes = if layer.stream_passthrough_requests
+        && native
+        && endpoint.is_some_and(|endpoint| endpoint.protocol() == Protocol::Passthrough)
+    {
+        parts
+            .extensions
+            .insert(NativeUpload::new(forward_body(body)));
+        Bytes::new()
+    } else {
+        body.collect()
+            .await
+            .map_err(|error| {
+                let error: BoxError = error.into();
                 ApiError::new(
                     ApiErrorKind::InvalidRequest,
                     format!("HTTP request body error: {error}"),
                 )
-            }
-        })?
-        .to_bytes();
-    let bytes = if parts
-        .extensions
-        .get::<Endpoint>()
-        .is_some_and(Endpoint::is_native)
-    {
+            })?
+            .to_bytes()
+    };
+    let bytes = if native {
         bytes
     } else {
-        decode_content_encoding(&mut parts.headers, bytes, limit)?
+        decode_content_encoding(&mut parts.headers, bytes)?
     };
     let mut decoded = translator
         .decode_request(http::Request::from_parts(parts, bytes))
@@ -328,7 +324,7 @@ where
         let state = capture.submitted(decoded.body(), client.endpoint());
         decoded.extensions_mut().insert(state);
     }
-    let retention = if let Some(store) = responses_store {
+    let retention = if let Some(store) = &layer.responses_store {
         if ResponsesStore::supports_turn(client.endpoint())
             && decoded.extensions().get::<ResponseScope>().is_none()
             && let Some(scope) = layer
@@ -389,14 +385,7 @@ fn api_error(error: &BoxError) -> ApiError {
 }
 
 /// Decodes a `gzip`, `deflate`, or `zstd` request body before JSON decoding.
-///
-/// Codex sends zstd-compressed requests. The body limit applies to the
-/// decompressed size as well as to the bytes received.
-fn decode_content_encoding(
-    headers: &mut http::HeaderMap,
-    bytes: Bytes,
-    limit: usize,
-) -> Result<Bytes, ApiError> {
+fn decode_content_encoding(headers: &mut http::HeaderMap, bytes: Bytes) -> Result<Bytes, ApiError> {
     use std::io::Read;
 
     let codings = headers
@@ -423,29 +412,19 @@ fn decode_content_encoding(
                 format!("request body is not valid {coding}: {error}"),
             )
         };
-        let read_limited = |reader: &mut dyn Read| -> Result<Vec<u8>, ApiError> {
+        let decode = |reader: &mut dyn Read| -> Result<Vec<u8>, ApiError> {
             let mut output = Vec::new();
-            reader
-                .take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
-                .read_to_end(&mut output)
-                .map_err(invalid_encoding)?;
-            if output.len() > limit {
-                return Err(ProtocolError::BodyTooLarge { limit }.to_api_error());
-            }
+            reader.read_to_end(&mut output).map_err(invalid_encoding)?;
             Ok(output)
         };
         let decoded = match coding.as_str() {
-            "gzip" | "x-gzip" => read_limited(&mut flate2::read::MultiGzDecoder::new(&body[..]))?,
+            "gzip" | "x-gzip" => decode(&mut flate2::read::MultiGzDecoder::new(&body[..]))?,
             "deflate" => {
                 // HTTP deflate is zlib-wrapped, but some clients send raw deflate.
-                read_limited(&mut flate2::read::ZlibDecoder::new(&body[..])).or_else(|error| {
-                    if error.kind == ApiErrorKind::BodyTooLarge {
-                        return Err(error);
-                    }
-                    read_limited(&mut flate2::read::DeflateDecoder::new(&body[..]))
-                })?
+                decode(&mut flate2::read::ZlibDecoder::new(&body[..]))
+                    .or_else(|_| decode(&mut flate2::read::DeflateDecoder::new(&body[..])))?
             }
-            "zstd" => read_limited(
+            "zstd" => decode(
                 &mut zstd::stream::read::Decoder::with_buffer(body.as_ref())
                     .map_err(invalid_encoding)?,
             )?,

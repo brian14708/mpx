@@ -440,7 +440,6 @@ impl RequestFieldVisitor<'_> {
         for field in [
             &mut request.prompt_cache_key,
             &mut request.safety_identifier,
-            &mut request.user,
             &mut request.service_tier,
         ] {
             changed |= self.optional_string(field)?;
@@ -975,17 +974,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streamed_json_text_restores_values_without_changing_keys_or_escaping() {
+    async fn streamed_json_text_restores_escaped_values_and_leaves_keys_unchanged() {
         let secret = "a\"\\\n\0末";
         let rules = Rules::new([(Matcher::literal(secret), replacement())]);
         for close_block in [false, true] {
             let mut session = RedactionSession::new();
             let marker = session.mask(secret, &rules).unwrap();
+            let marker = marker.as_str();
             let masked =
-                serde_json::json!({secret: "key stays", "value": marker, "nested": [marker, 42]})
+                serde_json::json!({marker: "key stays", "value": marker, "nested": [marker, 42]})
                     .to_string();
             let expected =
-                serde_json::json!({secret: "key stays", "value": secret, "nested": [secret, 42]});
+                serde_json::json!({marker: "key stays", "value": secret, "nested": [secret, 42]});
             let mut events = vec![StreamEvent::BlockStart {
                 index: 0,
                 block: ContentBlock::text(" "),
@@ -996,72 +996,41 @@ mod tests {
                     delta: BlockDelta::Text(ch.to_string()),
                 });
             }
-            if close_block {
-                events.push(StreamEvent::BlockStop { index: 0 });
-            }
-            events.push(StreamEvent::MessageStop {
-                stop_reason: mpx_protocol::StopReason::EndTurn,
-            });
-            let restored = restore_stream(session, EventStream::from_events(events))
-                .into_events()
-                .await
-                .unwrap();
-            let mut accumulator = mpx_protocol::ResponseAccumulator::new();
-            accumulator.extend(restored);
-            let response = accumulator.finish();
-            let ContentBlock::Text { text, .. } = &response.content[0] else {
-                panic!("expected text")
-            };
-            assert_eq!(serde_json::from_str::<Value>(text).unwrap(), expected);
-        }
-    }
-
-    #[tokio::test]
-    async fn streamed_json_text_restores_values_with_json_escaping() {
-        let mut session = RedactionSession::new();
-        let rules = Rules::new([(Matcher::literal("a\"b\u{0}"), replacement())]);
-        let marker = session.mask("a\"b\u{0}", &rules).unwrap();
-        let original = serde_json::json!({"value": "a\"b\u{0}"}).to_string();
-        let masked = format!(r#"{{"value":"{marker}"}}"#);
-        let (head, tail) = masked.split_at(3);
-        let events = EventStream::from_events(vec![
-            StreamEvent::BlockStart {
-                index: 0,
-                block: ContentBlock::text(" "),
-            },
-            StreamEvent::BlockDelta {
-                index: 0,
-                delta: BlockDelta::Text(head.to_owned()),
-            },
-            StreamEvent::BlockDelta {
-                index: 0,
-                delta: BlockDelta::Text(tail.to_owned()),
-            },
-            StreamEvent::BlockStop { index: 0 },
-            StreamEvent::BlockStart {
-                index: 1,
-                block: ContentBlock::text(format!("plain {marker}")),
-            },
-        ]);
-        let actual = restore_stream(session, events).into_events().await.unwrap();
-        assert_eq!(
-            actual,
-            [
+            let mut expected = vec![
                 StreamEvent::BlockStart {
                     index: 0,
-                    block: ContentBlock::text("")
+                    block: ContentBlock::text(""),
                 },
                 StreamEvent::BlockDelta {
                     index: 0,
-                    delta: BlockDelta::Text(original),
+                    delta: BlockDelta::Text(expected.to_string()),
                 },
-                StreamEvent::BlockStop { index: 0 },
-                StreamEvent::BlockStart {
+            ];
+            if close_block {
+                let stop = StreamEvent::BlockStop { index: 0 };
+                events.push(stop.clone());
+                expected.push(stop);
+                events.push(StreamEvent::BlockStart {
                     index: 1,
-                    block: ContentBlock::text("plain a\"b\u{0}")
-                },
-            ]
-        );
+                    block: ContentBlock::text(format!("plain {marker}")),
+                });
+                expected.push(StreamEvent::BlockStart {
+                    index: 1,
+                    block: ContentBlock::text(format!("plain {secret}")),
+                });
+            } else {
+                let stop = StreamEvent::MessageStop {
+                    stop_reason: mpx_protocol::StopReason::EndTurn,
+                };
+                events.push(stop.clone());
+                expected.push(stop);
+            }
+            let actual = restore_stream(session, EventStream::from_events(events))
+                .into_events()
+                .await
+                .unwrap();
+            assert_eq!(actual, expected, "close_block={close_block}");
+        }
     }
 
     #[tokio::test]

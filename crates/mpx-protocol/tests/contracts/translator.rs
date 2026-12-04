@@ -156,7 +156,6 @@ async fn endpoints_round_trip_the_operation_and_native_target() {
     let operation = local.context().unwrap().endpoint().unwrap().operation();
     assert_eq!(*operation, Operation::ListModels);
     assert!(operation.is_local());
-    assert!(Operation::Compact.is_native());
     assert!(matches!(
         translator.encode_request(&local, Protocol::Messages),
         Err(mpx_protocol::Error::InvalidRequest { .. })
@@ -208,7 +207,6 @@ fn interaction_resource_validation_yields_to_configured_routes() {
 #[test]
 fn endpoints_reject_invalid_operations_and_native_paths() {
     for (protocol, operation) in [
-        (Protocol::Messages, Operation::Compact),
         (Protocol::Passthrough, Operation::Generate),
         (
             Protocol::ChatCompletions,
@@ -665,7 +663,7 @@ fn wire_shape_markers_are_not_reported_as_dropped_fields() {
     let decoded = translator
         .decode_request(request(
             "/v1/chat/completions",
-            &json!({"model":"m","max_tokens":8,"stream":true,
+            &json!({"model":"m","max_completion_tokens":8,"stream":true,
                 "stream_options":{"include_usage":true},
                 "messages":[{"role":"user","content":"hi"}]}),
         ))

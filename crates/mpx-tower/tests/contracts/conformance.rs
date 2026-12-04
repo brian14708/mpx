@@ -156,9 +156,8 @@ async fn exhausted_quota_is_not_retried() {
     );
 }
 
-async fn echo(limit: usize, request: Request<Full<Bytes>>) -> Response<Body> {
+async fn echo(request: Request<Full<Bytes>>) -> Response<Body> {
     IngressLayer::new(Translator::default())
-        .max_body_bytes(limit)
         .layer(service_fn(
             async |request: Request<mpx_protocol::ModelRequest>| {
                 let text = request
@@ -219,7 +218,7 @@ async fn compressed_request_bodies_are_decoded_at_ingress() {
     let json =
         json!({"model":"m","messages":[{"role":"user","content":"compressed hello"}]}).to_string();
     for encoding in ["zstd", "gzip", "deflate", "identity"] {
-        let response = echo(1 << 20, encoded_request(encoding, json.as_bytes())).await;
+        let response = echo(encoded_request(encoding, json.as_bytes())).await;
         assert_eq!(response.status(), StatusCode::OK, "{encoding}");
         let body = collect_json(response.into_body()).await;
         assert_eq!(
@@ -230,17 +229,7 @@ async fn compressed_request_bodies_are_decoded_at_ingress() {
 }
 
 #[tokio::test]
-async fn the_body_limit_applies_after_decompression() {
-    let filler = "x".repeat(64 * 1024);
-    let json = json!({"model":"m","messages":[{"role":"user","content":filler}]}).to_string();
-    for encoding in ["zstd", "gzip"] {
-        let response = echo(16 * 1024, encoded_request(encoding, json.as_bytes())).await;
-        assert_eq!(
-            response.status(),
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "{encoding}"
-        );
-    }
-    let response = echo(1 << 20, encoded_request("br", json.as_bytes())).await;
+async fn unsupported_request_encodings_return_a_client_error() {
+    let response = echo(encoded_request("br", b"{}")).await;
     assert!(response.status().is_client_error());
 }

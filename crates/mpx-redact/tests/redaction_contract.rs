@@ -1,9 +1,8 @@
 //! Public API redaction contracts.
 
-use std::fmt::Write as _;
-use std::ops::Range;
+use std::{fmt::Write as _, ops::Range};
 
-use mpx_redact::{Error, Matcher, RedactionSession, Replacement, Rules, Slot, SlotGenerator};
+use mpx_redact::{Error, Matcher, RedactionSession, Replacement, Rules, Slot, SlotGenerator, mask};
 
 mod common;
 use common::email_matcher;
@@ -227,40 +226,54 @@ fn mask_spans_falls_back_when_replacement_text_is_already_present() {
 }
 
 #[test]
-fn mask_spans_merges_overlaps_and_rejects_invalid_spans_without_side_effects() {
+fn supplied_spans_merge_overlaps_and_reject_invalid_ranges_without_side_effects() {
     let text = "aé末z09";
     let permanent = Replacement::mask("[m]");
     for (spans, expected) in [
+        (vec![], text),
         (vec![3..6, 1..6], "a[m]z09"),
         (vec![1..3, 3..6], "a[m][m]z09"),
     ] {
+        assert_eq!(mask(text, &spans, "[m]").unwrap(), expected);
         let mut session = RedactionSession::new();
         let masked = session.mask_spans(text, &spans, &permanent).unwrap();
         assert_eq!(masked, expected);
         assert_eq!(session.restore(&masked), masked);
-        let before = session.replacement_map().len();
-        // Empty, inside a multibyte character, past the end, and reversed.
-        #[expect(clippy::reversed_empty_ranges, reason = "invalid span under test")]
-        for invalid in [0..0, 2..3, text.len()..text.len() + 1, 4..3] {
-            assert!(matches!(
-                session.mask_spans(text, &[invalid], &permanent),
-                Err(Error::InvalidSpan { index: 0 })
-            ));
-            assert_eq!(session.replacement_map().len(), before);
-        }
+    }
+
+    let reversible = Replacement::kind("SECRET").unwrap();
+    let mut session = RedactionSession::new();
+    let issued = session
+        .mask_spans(text, std::slice::from_ref(&(6..7)), &reversible)
+        .unwrap();
+    // Empty, inside a multibyte character, past the end, and reversed.
+    #[expect(clippy::reversed_empty_ranges, reason = "invalid span under test")]
+    for invalid in [0..0, 2..3, text.len()..text.len() + 1, 4..3] {
+        let spans = [0..1, invalid];
+        assert!(matches!(
+            mask(text, &spans, "[m]"),
+            Err(Error::InvalidSpan { index: 1 })
+        ));
+        assert!(matches!(
+            session.mask_spans(text, &spans, &reversible),
+            Err(Error::InvalidSpan { index: 1 })
+        ));
+        assert_eq!(session.replacement_map().len(), 1);
+        assert_eq!(session.restore(&issued), text);
     }
 }
 
 #[test]
-fn custom_detector_failures_and_invalid_spans_mask_nothing() {
-    let text = "aé末z";
+fn custom_detectors_return_ranges_and_leave_no_mappings_on_failure() {
+    let text = "aé末zé";
     let failing = [
         Matcher::custom(|_| {
             Err(Error::DetectorFailed {
                 message: "detector failure".to_owned(),
             })
         }),
-        Matcher::custom(|_| Ok(vec![Range { start: 2, end: 3 }])), // Inside the two-byte character.
+        Matcher::custom(|_| Ok(std::iter::once(2..3).collect())), // Inside the two-byte character.
+        Matcher::custom(|_| Ok(std::iter::once(1..99).collect())),
     ];
     for detector in failing {
         let rules = tagged(detector);
@@ -268,7 +281,7 @@ fn custom_detector_failures_and_invalid_spans_mask_nothing() {
             rules.try_find(text),
             Err(Error::DetectorFailed { .. })
         ));
-        assert_eq!(rules.find(text).len(), 0);
+        assert_eq!(rules.find(text), Vec::<Range<usize>>::new());
         let mut session = RedactionSession::new();
         assert!(matches!(
             session.mask(text, &rules),
@@ -276,8 +289,13 @@ fn custom_detector_failures_and_invalid_spans_mask_nothing() {
         ));
         assert!(session.replacement_map().is_empty());
     }
-    let rules = tagged(Matcher::custom(|_| Ok(vec![Range { start: 1, end: 3 }])));
-    assert_eq!(rules.try_find(text).unwrap(), [Range { start: 1, end: 3 }]);
+    let rules = tagged(Matcher::custom(|text| {
+        Ok(text
+            .match_indices('é')
+            .map(|(start, value)| start..start + value.len())
+            .collect())
+    }));
+    assert_eq!(rules.try_find(text).unwrap(), [1..3, 7..9]);
     let mut session = RedactionSession::new();
     let masked = session.mask(text, &rules).unwrap();
     assert!(!masked.contains('é'));
@@ -741,15 +759,19 @@ fn mixed_unicode_text_round_trips_under_many_chunk_partitions() {
 #[test]
 fn markers_cannot_combine_with_preceding_text_into_another_marker() {
     // "|b" followed by the marker "|b|" reads as "|b|" then "b|".
-    let rules = Rules::new([(
-        Matcher::literal("secret"),
-        Replacement::template("|{}|", &[Slot::literal("b")]).unwrap(),
-    )]);
+    let marker = Replacement::template("|{}|", &[Slot::literal("b")]).unwrap();
+    let rules = Rules::new([(Matcher::literal("secret"), marker.clone())]);
     let text = "|bsecret";
+    let mut session = RedactionSession::new();
     assert!(matches!(
-        RedactionSession::new().mask(text, &rules),
+        session.mask(text, &rules),
         Err(Error::ReplacementUnavailable { .. })
     ));
+    assert!(matches!(
+        session.mask_spans(text, std::slice::from_ref(&(2..text.len())), &marker),
+        Err(Error::ReplacementUnavailable { .. })
+    ));
+    assert!(session.replacement_map().is_empty());
 
     let mut session = RedactionSession::new().with_fallback(Replacement::kind("SECRET").unwrap());
     let masked = session.mask(text, &rules).unwrap();

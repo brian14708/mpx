@@ -11,3 +11,5 @@ pub(crate) use policy::cache_write_hint;
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) use policy::configure_model;

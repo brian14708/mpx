@@ -1,16 +1,36 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, Row, params_from_iter};
-use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::value::RawValue;
 
-use super::{Sqlite, graph, read_logs, read_size, run, time};
-use crate::{ConversationKey, Error, MessageNode, Result, key_part, parquet::ArchiveWriter};
+use super::{Sqlite, graph::TranscriptDecoder, read_logs, read_size, run, time};
+use crate::{
+    CallHeader, CallOutcome, CallTokens, ConversationKey, Error, MessageNode, Result, key_part,
+    parquet::ArchiveWriter,
+};
 
 const SELECTED_SCOPES: &str = "SELECT scope FROM conversations WHERE owner = ?1 AND conversation IN (SELECT value FROM json_each(?2))";
 
 struct Selection {
     owner: String,
     sessions: String,
+}
+
+#[derive(Deserialize)]
+struct ExportCall<'a> {
+    header: CallHeader,
+    #[serde(borrow)]
+    envelope: ExportEnvelope<'a>,
+}
+
+#[derive(Deserialize)]
+struct ExportEnvelope<'a> {
+    user_agent: Option<String>,
+    #[serde(borrow)]
+    request: &'a RawValue,
+    outcome: CallOutcome,
+    tokens: Option<CallTokens>,
 }
 
 impl Sqlite {
@@ -142,12 +162,11 @@ fn export_requests(
     Ok(())
 }
 
-fn read_transcript<T: DeserializeOwned>(row: &Row<'_>, column: usize) -> Result<T> {
-    let frame = row
+fn transcript_frame<'a>(row: &'a Row<'_>, column: usize) -> Result<&'a [u8]> {
+    Ok(row
         .get_ref(column)?
         .as_blob()
-        .map_err(rusqlite::Error::from)?;
-    graph::decode_transcript(frame, read_size(row, column + 1)?)
+        .map_err(rusqlite::Error::from)?)
 }
 
 fn export_transcripts(
@@ -162,8 +181,20 @@ fn export_transcripts(
          WHERE 1{filter} ORDER BY a.scope, a.id",
     ))?;
     let mut rows = calls.query(parameters(selection))?;
+    let mut decoder = TranscriptDecoder::default();
     while let Some(row) = rows.next()? {
-        archive.write_call(&key(row)?, &read_transcript(row, 2)?)?;
+        let call: ExportCall<'_> = serde_json::from_slice(
+            decoder.payload(transcript_frame(row, 2)?, read_size(row, 3)?)?,
+        )?;
+        // Keep fields written by earlier versions, including fields the current model ignores.
+        archive.write_call_fields(
+            &key(row)?,
+            &call.header,
+            call.envelope.user_agent.as_deref(),
+            call.envelope.request.get().as_bytes().to_vec(),
+            &call.envelope.outcome,
+            call.envelope.tokens.as_ref(),
+        )?;
     }
 
     let mut messages = db.prepare(&format!(
@@ -182,7 +213,7 @@ fn export_transcripts(
         let node = MessageNode {
             id: row.get(2)?,
             parent: row.get(3)?,
-            message: read_transcript(row, 4)?,
+            message: decoder.decode(transcript_frame(row, 4)?, read_size(row, 5)?)?,
         };
         archive.write_message(&key(row)?, &node)?;
     }

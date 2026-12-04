@@ -9,8 +9,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    CallOutcome, CallRecord, CompactCall, Conversation, ConversationKey, Error, MessageNode,
-    ReadLimits, Result, StoreBackend, StoredMessage, agent_from_user_agent,
+    CallHeader, CallOutcome, CallRecord, CompactCall, Conversation, ConversationKey, Error,
+    MessageNode, ReadLimits, Result, StoreBackend, StoredMessage, agent_from_user_agent,
     conversation::{remove_parent_cycles, resolve_parents},
     graph::digest_counted,
 };
@@ -69,7 +69,25 @@ impl Conversation {
     ///
     /// # Errors
     /// Returns an error if a captured path is invalid or the export exceeds the limits.
-    pub fn atif_trajectories(&self, mut limits: ReadLimits) -> Result<Vec<Value>> {
+    pub fn atif_trajectories(&self, limits: ReadLimits) -> Result<Vec<Value>> {
+        let mut documents = Vec::new();
+        self.visit_atif_trajectories(limits, |document| {
+            documents.push(document);
+            Ok(())
+        })?;
+        Ok(documents)
+    }
+
+    /// Project and visit each trajectory in the same order and with the same limits as
+    /// [`Self::atif_trajectories`].
+    ///
+    /// # Errors
+    /// Returns an error for an invalid path, an exceeded limit, or a failed visitor.
+    pub fn visit_atif_trajectories(
+        &self,
+        mut limits: ReadLimits,
+        mut visit: impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
         self.check_row_limit(limits.rows)?;
         let mut calls: Vec<_> = self.calls.values().collect();
         calls.sort_unstable_by_key(|call| (call.header.sequence, call.header.id.as_str()));
@@ -85,7 +103,6 @@ impl Conversation {
         for &parent in parents.iter().flatten() {
             tips[parent] = false;
         }
-        let mut documents = Vec::new();
         let mut sizes = ProjectionSizes::default();
         for tip in (0..calls.len()).rev().filter(|&index| tips[index]) {
             let mut branch = Vec::new();
@@ -114,9 +131,9 @@ impl Conversation {
                 .rows
                 .checked_sub(document["steps"].as_array().map_or(0, Vec::len))
                 .ok_or(Error::Limit("ATIF projected steps"))?;
-            documents.push(document);
+            visit(document)?;
         }
-        Ok(documents)
+        Ok(())
     }
 
     fn link_replayed_calls(
@@ -126,27 +143,25 @@ impl Conversation {
         mut rows: usize,
     ) -> Result<Vec<Option<usize>>> {
         let mut path_keys = HashMap::new();
+        let mut pending = Vec::new();
         let mut replies = HashMap::new();
         let mut inferred = vec![None; calls.len()];
         for (index, call) in calls.iter().enumerate() {
             rows = rows
                 .checked_sub(call.header.length)
                 .ok_or(Error::Limit("ATIF history rows"))?;
-            let mut prefix = [0_u8; 32];
-            let mut parent = None;
-            for node in self.path(&call.header)? {
-                prefix = if let Some(key) = path_keys.get(node.id.as_str()) {
-                    *key
-                } else {
-                    let key = replay_key(prefix, &node.message.message()?)?;
-                    path_keys.insert(node.id.as_str(), key);
-                    key
-                };
-                if let Some(&earlier) = replies.get(&prefix) {
-                    parent = Some(earlier);
-                }
-            }
+            let prefix = self.index_replay_path(&call.header, &mut path_keys, &mut pending)?;
             if call.header.previous_response_id.is_none() {
+                // The deepest matching reply is the one followed by the fewest new messages.
+                let mut next = call.header.tip.as_deref();
+                let parent = loop {
+                    let Some(id) = next else { break None };
+                    let node = &path_keys[id];
+                    if let Some(&earlier) = replies.get(&node.key) {
+                        break Some(earlier);
+                    }
+                    next = node.parent;
+                };
                 parents[index] = parent;
                 inferred[index] = parent;
             }
@@ -160,6 +175,50 @@ impl Conversation {
             }
         }
         Ok(inferred)
+    }
+
+    fn index_replay_path<'a>(
+        &'a self,
+        header: &'a CallHeader,
+        indexed: &mut HashMap<&'a str, ReplayNode<'a>>,
+        pending: &mut Vec<(&'a str, &'a MessageNode)>,
+    ) -> Result<[u8; 32]> {
+        let mut next = header.tip.as_deref();
+        let mut depth = 0;
+        let mut key = [0_u8; 32];
+        // An indexed ancestor already has a validated path and its canonical replay key.
+        while let Some(id) = next {
+            if let Some(node) = indexed.get(id) {
+                depth = node.depth;
+                key = node.key;
+                break;
+            }
+            if pending.len() >= header.length {
+                return Err(Error::Invalid("message path length or cycle"));
+            }
+            let node = self
+                .nodes
+                .get(id)
+                .ok_or(Error::Invalid("missing message node"))?;
+            pending.push((id, node));
+            next = node.parent.as_deref();
+        }
+        if depth.checked_add(pending.len()) != Some(header.length) {
+            return Err(Error::Invalid("message path length"));
+        }
+        for (id, node) in pending.drain(..).rev() {
+            key = replay_key(key, node.message.message_view()?.as_ref())?;
+            depth += 1;
+            indexed.insert(
+                id,
+                ReplayNode {
+                    parent: node.parent.as_deref(),
+                    depth,
+                    key,
+                },
+            );
+        }
+        Ok(key)
     }
 
     fn project_atif<'a>(
@@ -179,8 +238,7 @@ impl Conversation {
         let mut tool_definitions = Vec::new();
         // The previous call's submitted path and reply. A continuation that resubmits them
         // replays history already projected, so only its new messages are steps.
-        let mut previous_path: Vec<&str> = Vec::new();
-        let mut previous_reply: Option<Message> = None;
+        let mut previous_call = None;
         for (call, replayed_prefix) in branch {
             rows = rows
                 .checked_sub(call.header.length.saturating_add(2))
@@ -200,37 +258,26 @@ impl Conversation {
                 }
             }
             project.update_instructions(&record.request.instructions);
-            let path = self.path(&call.header)?;
-            let replayed = if let Some(prefix) = replayed_prefix {
-                prefix
-            } else {
-                replayed_len(&path, &previous_path, previous_reply.as_ref())?
+            let path = self.path_suffix(&call.header, replayed_prefix.unwrap_or_default())?;
+            let skip = match replayed_prefix {
+                Some(_) => 0,
+                None => replayed_len(&path, previous_call)?,
             };
-            for node in &path[replayed..] {
+            for node in &path[skip..] {
                 consume_cached(&mut remaining, &mut sizes.messages, &node.message)?;
-                let message = node.message.message()?;
+                let message = node.message.message_view()?;
                 project.message(message.role, &message.content);
             }
-            previous_path = path.iter().map(|node| node.id.as_str()).collect();
-            let replay = match &record.outcome {
+            previous_call = Some(call);
+            match &record.outcome {
                 CallOutcome::Complete { response, reply } => {
-                    Some((reply.as_ref(), response, "complete"))
+                    project.response(reply.as_ref(), response, record, "complete");
                 }
                 CallOutcome::Interrupted {
                     partial: Some(response),
                     ..
-                } => Some((None, response, "interrupted")),
-                _ => None,
-            };
-            previous_reply = record
-                .outcome
-                .reply()
-                .map(Cow::into_owned)
-                .or_else(|| replay.map(|(_, response, _)| response.to_message()));
-            if let Some((reply, response, label)) = replay {
-                project.response(reply, response, record, label);
-            } else {
-                project.omissions.push(record.id.clone());
+                } => project.response(None, response, record, "interrupted"),
+                _ => project.omissions.push(record.id.clone()),
             }
         }
         let manifest = match mode {
@@ -259,8 +306,9 @@ impl Conversation {
             "trajectory_id": trajectory_id,
             "agent": agent,
             "final_metrics": project.final_metrics(),
-            "steps": project.steps,
+            "steps": null,
         });
+        document["steps"] = Value::Array(project.steps);
         if let Some(extra) =
             projection_extra(&project.omissions, project.losses, external, manifest)
         {
@@ -268,6 +316,12 @@ impl Conversation {
         }
         Ok(document)
     }
+}
+
+struct ReplayNode<'a> {
+    parent: Option<&'a str>,
+    depth: usize,
+    key: [u8; 32],
 }
 
 fn projection_extra(
@@ -365,22 +419,30 @@ fn replay_key(parent: [u8; 32], message: &Message) -> Result<[u8; 32]> {
 }
 
 /// Length of the prefix of `path` that replays the previous call's path and reply.
-fn replayed_len(
-    path: &[&MessageNode],
-    previous_path: &[&str],
-    previous_reply: Option<&Message>,
-) -> Result<usize> {
-    if path.len() < previous_path.len()
-        || !path
-            .iter()
-            .zip(previous_path)
-            .all(|(node, id)| node.id == *id)
+fn replayed_len(path: &[&MessageNode], previous_call: Option<&CompactCall>) -> Result<usize> {
+    let Some(previous_call) = previous_call else {
+        return Ok(0);
+    };
+    let previous = &previous_call.header;
+    let replayed = previous.length;
+    if path.len() < replayed
+        || (replayed > 0 && Some(path[replayed - 1].id.as_str()) != previous.tip.as_deref())
     {
         return Ok(0);
     }
-    let replayed = previous_path.len();
-    Ok(match (previous_reply, path.get(replayed)) {
-        (Some(reply), Some(node)) if node.message.message()? == *reply => replayed + 1,
+    let Some(node) = path.get(replayed) else {
+        return Ok(replayed);
+    };
+    let outcome = &previous_call.envelope.outcome;
+    let previous_reply = outcome.reply().or_else(|| match outcome {
+        CallOutcome::Interrupted {
+            partial: Some(response),
+            ..
+        } => Some(Cow::Owned(response.to_message())),
+        _ => None,
+    });
+    Ok(match previous_reply {
+        Some(reply) if node.message.message_view()? == reply => replayed + 1,
         _ => replayed,
     })
 }
@@ -458,19 +520,19 @@ pub async fn restore_atif(
 }
 
 #[derive(Default)]
-struct Projection {
+struct Projection<'a> {
     steps: Vec<Value>,
     outstanding: HashMap<String, Vec<(usize, String)>>,
     tool_call_ids: HashSet<String>,
-    instructions: Vec<ContentBlock>,
+    instructions: &'a [ContentBlock],
     omissions: Vec<String>,
     losses: usize,
 }
 
-impl Projection {
-    fn update_instructions(&mut self, blocks: &[ContentBlock]) {
+impl<'history> Projection<'history> {
+    fn update_instructions(&mut self, blocks: &'history [ContentBlock]) {
         if !blocks.is_empty() && self.instructions != blocks {
-            blocks.clone_into(&mut self.instructions);
+            self.instructions = blocks;
             self.message(Role::System, blocks);
         }
     }
@@ -544,13 +606,13 @@ impl Projection {
             return None;
         }
         let index = self.steps.len();
-        let mut step =
-            json!({"step_id": index + 1, "source": source, "message": render_content(parts)});
+        let mut step = json!({"step_id": index + 1, "source": source, "message": null});
+        step["message"] = render_content(parts);
         if !calls.is_empty() {
-            step["tool_calls"] = json!(calls);
+            step["tool_calls"] = Value::Array(calls);
         }
         if !reasoning.is_empty() {
-            step["reasoning_content"] = json!(reasoning.join("\n"));
+            step["reasoning_content"] = Value::String(reasoning.join("\n"));
         }
         if !observations.is_empty() {
             step["observation"] = json!({"results": observations});
@@ -631,16 +693,14 @@ impl Projection {
         if !response.model.is_empty() {
             step["model_name"] = json!(response.model);
         }
-        if let Some(reasoning) = &record.request.reasoning {
-            if let Some(effort) = reasoning
-                .effort
-                .as_deref()
-                .filter(|effort| !effort.is_empty())
-            {
-                step["reasoning_effort"] = json!(effort);
-            } else if let Some(budget) = reasoning.budget_tokens {
-                step["reasoning_effort"] = json!(budget);
-            }
+        if let Some(effort) = record
+            .request
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.effort.as_deref())
+            .filter(|effort| !effort.is_empty())
+        {
+            step["reasoning_effort"] = json!(effort);
         }
         if let Some(metrics) = response_metrics(response, record) {
             step["metrics"] = metrics;
@@ -778,7 +838,7 @@ fn render_content(parts: Vec<ContentPart<'_>>) -> Value {
                 ContentPart::Media(_) => None,
             })
             .collect();
-        json!(texts.join("\n"))
+        Value::String(texts.join("\n"))
     }
 }
 

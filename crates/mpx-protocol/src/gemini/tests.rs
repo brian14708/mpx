@@ -118,28 +118,19 @@ async fn gemini_pairs_idless_results_by_name_and_order_without_overriding_explic
     assert_eq!(messages[6]["content"], "Summarize the results");
 }
 
-#[tokio::test]
-async fn gemini_round_trips_dynamic_disabled_and_fixed_thinking_budgets() {
+#[test]
+fn gemini_rejects_retired_schema_and_thinking_fields() {
     let translator = Translator::default();
-    for budget in [-1, 0, 1024] {
-        let decoded = translator
-            .decode_request(request(
-                "/v1beta/models/gemini:generateContent",
-                &json!({
-                    "contents":[{"role":"user","parts":[{"text":"hello"}]}],
-                    "generationConfig":{"thinkingConfig":{"thinkingBudget":budget}}
-                }),
-            ))
-            .expect("Gemini request decodes");
-        let encoded = translator
-            .encode_request(&decoded, Protocol::GenerateContent)
-            .expect("Gemini request encodes");
-        let wire: Value =
-            serde_json::from_slice(&encoded.wire.into_body()).expect("encoded request is JSON");
-        assert_eq!(
-            wire["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-            budget
-        );
+    for fields in [
+        json!({"tools":[{"functionDeclarations":[{"name":"lookup","parameters":{}}]}]}),
+        json!({"generationConfig":{"responseSchema":{"type":"OBJECT"}}}),
+        json!({"generation_config":{"thinking_config":{"thinking_budget":1024}}}),
+    ] {
+        let result = translator.decode_request(request(
+            "/v1beta/models/gemini-4-argon:generateContent",
+            &fields,
+        ));
+        assert!(matches!(result, Err(crate::Error::InvalidRequest { .. })));
     }
 }
 
@@ -184,55 +175,41 @@ async fn gemini_passes_translated_json_schemas_through() {
 #[tokio::test]
 async fn gemini_keeps_native_schema_fields_when_schemas_are_edited() {
     let translator = Translator::default();
-    for (parameters_key, response_key, original, updated) in [
-        (
-            "parameters",
-            "responseSchema",
-            json!({"type": "OBJECT", "properties": {"value": {"type": "STRING", "nullable": true}}}),
-            json!({"type": "OBJECT", "properties": {"value": {"type": "STRING", "minLength": 1}}}),
-        ),
-        (
-            "parametersJsonSchema",
-            "responseJsonSchema",
-            json!({"type": "object", "properties": {"value": {"type": ["string", "null"]}}}),
-            json!({"type": "object", "properties": {"value": {"type": "string", "minLength": 1}}}),
-        ),
-    ] {
-        let mut decoded = translator
+    let original = json!({"type":"object","properties":{"value":{"type":["string","null"]}}});
+    let updated = json!({"type":"object","properties":{"value":{"type":"string","minLength":1}}});
+    let mut decoded = translator
             .decode_request(request(
                 "/v1beta/models/m:generateContent",
                 &json!({
                     "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
-                    "tools": [{"functionDeclarations": [{"name": "lookup", (parameters_key): original}]}],
-                    "generationConfig": {"responseMimeType": "application/json", (response_key): original}
+                    "tools": [{"functionDeclarations": [{"name": "lookup", "parametersJsonSchema": original}]}],
+                    "generationConfig": {"responseMimeType": "application/json", "responseJsonSchema": original}
                 }),
             ))
             .expect("request decodes");
-        let Tool::Function { parameters, .. } = &mut decoded.body_mut().tools[0] else {
-            panic!("expected a function tool");
-        };
-        *parameters = updated.clone();
-        decoded
-            .body_mut()
-            .output_format
-            .as_mut()
-            .expect("output format decodes")
-            .schema = Some(updated.clone());
+    let Tool::Function { parameters, .. } = &mut decoded.body_mut().tools[0] else {
+        panic!("expected a function tool");
+    };
+    *parameters = updated.clone();
+    decoded
+        .body_mut()
+        .output_format
+        .as_mut()
+        .expect("output format decodes")
+        .schema = Some(updated.clone());
 
-        let encoded = translator
-            .encode_request(&decoded, Protocol::GenerateContent)
-            .expect("edited request encodes");
-        let actual: Value =
-            serde_json::from_slice(&encoded.wire.into_body()).expect("request is JSON");
-        assert_eq!(
-            actual["tools"][0]["functionDeclarations"],
-            json!([{"name": "lookup", (parameters_key): updated}])
-        );
-        assert_eq!(
-            actual["generationConfig"],
-            json!({"responseMimeType": "application/json", (response_key): updated})
-        );
-    }
+    let encoded = translator
+        .encode_request(&decoded, Protocol::GenerateContent)
+        .expect("edited request encodes");
+    let actual: Value = serde_json::from_slice(&encoded.wire.into_body()).expect("request is JSON");
+    assert_eq!(
+        actual["tools"][0]["functionDeclarations"],
+        json!([{"name": "lookup", "parametersJsonSchema": updated}])
+    );
+    assert_eq!(
+        actual["generationConfig"],
+        json!({"responseMimeType": "application/json", "responseJsonSchema": updated})
+    );
 }
 
 #[tokio::test]
@@ -398,9 +375,8 @@ async fn nested_gemini_fields_named_like_response_fields_reencode_without_duplic
 }
 
 #[tokio::test]
-async fn gemini_reencodes_legacy_candidate_fields_and_preserves_real_top_level_fields() {
+async fn gemini_preserves_top_level_extension_fields_after_serialization() {
     let translator = Translator::default();
-    let grounding = json!({"webSearchQueries": ["test"], "vendorDetail": 1});
     let top_level = json!({"vendor": true});
     let wire = json!({
         "candidates": [{"index": 0, "finishReason": "STOP"}],
@@ -418,47 +394,27 @@ async fn gemini_reencodes_legacy_candidate_fields_and_preserves_real_top_level_f
         panic!("expected complete response");
     };
     let modern = serde_json::to_value(modern).unwrap();
-    let mut legacy = modern.clone();
-    legacy["extra"] = json!({
-        "protocol": "generate_content",
-        "fields": {
-            "gemini_candidate_fields": {"groundingMetadata": grounding},
-            "usageMetadata": {"legacy": true},
-        },
-    });
-
-    for (saved, expected_top, expected_grounding) in [
-        (modern, Some(&top_level), None),
-        (legacy, None, Some(&grounding)),
-    ] {
-        let response: crate::ModelResponse = serde_json::from_value(saved).unwrap();
-        for stream in [false, true] {
-            let encoded = translator
-                .encode_response(
-                    http::Response::new(ModelResponseBody::Complete(response.clone())),
-                    &ClientContext::new(
-                        Endpoint::from(Protocol::GenerateContent).with_stream(stream),
-                    ),
-                )
-                .await
-                .unwrap();
-            let bytes = collect_body(encoded.into_body()).await;
-            let chunk = if stream {
-                sse_data(&bytes).await.pop().unwrap()
-            } else {
-                String::from_utf8(bytes.to_vec()).unwrap()
-            };
-            let wire: Value = serde_json::from_str(&chunk).unwrap();
-            assert_eq!(wire.get("gemini_candidate_fields"), expected_top);
-            assert_eq!(
-                wire["candidates"][0].get("groundingMetadata"),
-                expected_grounding
-            );
-            translator
-                .decode_response(http::Response::new(body(chunk)), Protocol::GenerateContent)
-                .await
-                .expect("encoded response has no duplicate modeled fields");
-        }
+    let response: crate::ModelResponse = serde_json::from_value(modern).unwrap();
+    for stream in [false, true] {
+        let encoded = translator
+            .encode_response(
+                http::Response::new(ModelResponseBody::Complete(response.clone())),
+                &ClientContext::new(Endpoint::from(Protocol::GenerateContent).with_stream(stream)),
+            )
+            .await
+            .unwrap();
+        let bytes = collect_body(encoded.into_body()).await;
+        let chunk = if stream {
+            sse_data(&bytes).await.pop().unwrap()
+        } else {
+            String::from_utf8(bytes.to_vec()).unwrap()
+        };
+        let wire: Value = serde_json::from_str(&chunk).unwrap();
+        assert_eq!(wire["gemini_candidate_fields"], top_level);
+        translator
+            .decode_response(http::Response::new(body(chunk)), Protocol::GenerateContent)
+            .await
+            .expect("encoded response has no duplicate modeled fields");
     }
 }
 
@@ -597,7 +553,7 @@ async fn gemini_history_groups_parallel_results_in_call_order() {
 }
 
 #[tokio::test]
-async fn gemini_function_responses_are_objects_and_media_follows_on_gemini_2() {
+async fn gemini_function_responses_keep_media_in_the_tool_result() {
     let history = |model: &str| {
         json!({
             "model": model, "max_tokens": 64,
@@ -617,30 +573,20 @@ async fn gemini_function_responses_are_objects_and_media_follows_on_gemini_2() {
             ]
         })
     };
-    let wire = encode_to_gemini("/v1/messages", &history("gemini-2.5-pro"));
-    let contents = &wire["contents"];
+    let wire = encode_to_gemini("/v1/messages", &history("gemini-4-argon"));
+    let responses = &wire["contents"][2]["parts"];
     assert_eq!(
-        contents[2]["parts"][0]["functionResponse"]["response"],
+        responses[0]["functionResponse"]["response"],
         json!({"output":"an image"})
     );
-    assert!(
-        contents[2]["parts"][0]["functionResponse"]
-            .get("parts")
-            .is_none()
-    );
     assert_eq!(
-        contents[2]["parts"][1]["functionResponse"]["response"],
+        responses[1]["functionResponse"]["response"],
         json!({"output":"[1,2]"})
     );
-    assert_eq!(contents[3]["role"], "user");
-    assert_eq!(contents[3]["parts"][0]["inlineData"]["data"], "AAAA");
-
-    let wire = encode_to_gemini("/v1/messages", &history("gemini-3-pro-preview"));
     assert_eq!(
-        wire["contents"][2]["parts"][0]["functionResponse"]["parts"],
+        responses[0]["functionResponse"]["parts"],
         json!([{"inlineData":{"mimeType":"image/png","data":"AAAA"}}])
     );
-    assert_eq!(wire["contents"].as_array().map(Vec::len), Some(3));
 }
 
 #[tokio::test]
@@ -664,48 +610,7 @@ async fn gemini_usage_counts_thoughts_as_output() {
 }
 
 #[tokio::test]
-async fn gemini_legacy_schemas_become_json_schema_for_other_protocols() {
-    let translator = Translator::default();
-    let mut decoded = translator
-        .decode_request(request(
-            "/v1beta/models/gemini-2.5-flash:generateContent",
-            &json!({
-                "contents":[{"role":"user","parts":[{"text":"hi"}]}],
-                "tools":[{"functionDeclarations":[{"name":"lookup","parameters":{
-                    "type":"OBJECT","propertyOrdering":["q"],
-                    "properties":{"q":{"type":"STRING","nullable":true}}
-                }}]}],
-                "generationConfig":{"responseMimeType":"application/json",
-                    "responseSchema":{"type":"ARRAY","items":{"type":"INTEGER"}}}
-            }),
-        ))
-        .expect("request decodes");
-    let encoded = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
-        .expect("request encodes for Chat");
-    let chat: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
-    assert_eq!(
-        chat["tools"][0]["function"]["parameters"],
-        json!({"type":"object","properties":{"q":{"type":["string","null"]}}})
-    );
-    assert_eq!(
-        chat["response_format"]["json_schema"]["schema"],
-        json!({"type":"array","items":{"type":"integer"}})
-    );
-    // An edited legacy schema returns to Gemini in its own form.
-    decoded.context_mut().disable_replay();
-    let encoded = translator
-        .encode_request(&decoded, Protocol::GenerateContent)
-        .expect("request encodes for Gemini");
-    let gemini: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
-    assert_eq!(
-        gemini["tools"][0]["functionDeclarations"][0]["parameters"],
-        json!({"type":"OBJECT","properties":{"q":{"type":"STRING","nullable":true}}})
-    );
-}
-
-#[tokio::test]
-async fn gemini_thinking_config_uses_one_control_per_generation() {
+async fn gemini_thinking_levels_follow_model_capabilities() {
     let chat = |model: &str, effort: &str| {
         json!({"model": model, "reasoning_effort": effort,
             "messages":[{"role":"user","content":"hi"}]})
@@ -723,18 +628,18 @@ async fn gemini_thinking_config_uses_one_control_per_generation() {
             json!({"thinkingLevel":"minimal","includeThoughts":true}),
         ),
         (
-            "gemini-2.5-flash",
-            "high",
-            json!({"thinkingBudget":24000,"includeThoughts":true}),
+            "gemini-4-argon",
+            "xhigh",
+            json!({"thinkingLevel":"xhigh","includeThoughts":true}),
         ),
-        ("gemini-2.5-flash", "none", json!({"thinkingBudget":0})),
+        ("gemini-4-argon", "none", json!({"thinkingLevel":"low"})),
     ] {
         let wire = encode_to_gemini("/v1/chat/completions", &chat(model, effort));
         assert_eq!(config(&wire), expected, "{model} {effort}");
     }
 
     let native = json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],
-        "generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH","thinkingBudget":2048}}});
+        "generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}});
     let decoded = Translator::default()
         .decode_request(request(
             "/v1beta/models/gemini-3-pro:generateContent",
@@ -747,7 +652,6 @@ async fn gemini_thinking_config_uses_one_control_per_generation() {
         .as_ref()
         .expect("reasoning decodes");
     assert_eq!(reasoning.effort.as_deref(), Some("high"));
-    assert_eq!(reasoning.budget_tokens, Some(2048));
     let wire = encode_to_gemini("/v1beta/models/gemini-3-pro:generateContent", &native);
     assert_eq!(config(&wire), json!({"thinkingLevel":"high"}));
 }
@@ -812,7 +716,7 @@ async fn gemini_accepts_snake_case_request_fields() {
                 "tool_config":{"function_calling_config":{"mode":"ANY","allowed_function_names":["a"]}},
                 "generation_config":{"max_output_tokens":7,"top_p":0.5,
                     "response_mime_type":"text/plain",
-                    "thinking_config":{"thinking_budget":64,"include_thoughts":true}}
+                    "thinking_config":{"thinking_level":"low","include_thoughts":true}}
             }),
         ))
         .expect("snake_case request decodes");
@@ -826,7 +730,7 @@ async fn gemini_accepts_snake_case_request_fields() {
     assert_eq!(request.sampling.max_output_tokens, Some(7));
     assert_eq!(request.sampling.top_p, Some(0.5));
     let reasoning = request.reasoning.as_ref().expect("thinking decodes");
-    assert_eq!(reasoning.budget_tokens, Some(64));
+    assert_eq!(reasoning.effort.as_deref(), Some("low"));
     assert_eq!(reasoning.summary.as_deref(), Some("auto"));
 }
 
@@ -845,13 +749,6 @@ async fn gemini_3_calls_without_gemini_signatures_skip_validation() {
         wire["contents"][1]["parts"][0]["thoughtSignature"],
         "skip_thought_signature_validator"
     );
-    let wire = encode_to_gemini("/v1/chat/completions", &history("gemini-2.5-flash"));
-    assert!(
-        wire["contents"][1]["parts"][0]
-            .get("thoughtSignature")
-            .is_none()
-    );
-
     // An Interactions signature is a Gemini signature.
     let wire = encode_to_gemini(
         "/v1/interactions",
@@ -1158,7 +1055,7 @@ async fn gemini_part_and_nested_extensions_return_to_their_own_objects() {
             {"inlineData":{"mimeType":"image/png","data":"AAAA","vendor":3},"data":"part"}
         ]},
         {"role":"model","parts":[
-            {"functionCall":{"id":"c","name":"lookup","args":{},"vendor":4},"vendor":5}
+            {"functionCall":{"id":"c","name":"lookup","args":{},"vendor":4},"thoughtSignature":"sig","vendor":5}
         ]},
         {"role":"user","parts":[
             {"functionResponse":{"id":"c","name":"lookup","response":{"ok":true},"vendor":6},

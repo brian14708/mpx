@@ -522,7 +522,7 @@ fn encode_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Value> {
     merge(value, format.extra.as_ref(), cx, "response_format")
 }
 
-/// Maps the requested effort (or a budget's nearest effort) to an
+/// Maps the requested effort to an
 /// Interactions `thinking_level`: `minimal`, `low`, `medium`, `high`, or
 /// `xhigh`, as the model takes them. Thinking cannot be turned off.
 fn encode_thinking_level(
@@ -541,16 +541,11 @@ fn encode_thinking_level(
         }
         return Ok(None);
     };
-    if reasoning.effort.is_none() {
-        cx.diagnose(
-            DiagnosticKind::Approximated,
-            PROTOCOL,
-            "generation_config.thinking_level",
-            "a thinking budget was sent as the nearest thinking level",
-        )?;
-    }
     Ok(Some(
-        crate::gemini::compat::thinking_level(effort, model).to_owned(),
+        cx.model_capabilities(PROTOCOL, model)
+            .reasoning_levels
+            .gemini_level(effort)
+            .to_owned(),
     ))
 }
 

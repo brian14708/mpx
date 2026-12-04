@@ -121,6 +121,12 @@ impl ProtocolAdapter for ResponsesAdapter {
         _cx: &AdapterContext,
     ) -> Result<ModelRequest> {
         let wire: ResponsesRequest = crate::json::from_slice(Protocol::Responses, body)?;
+        if wire.extra.contains_key("user") {
+            return Err(Error::InvalidRequest {
+                protocol: Protocol::Responses,
+                message: "Responses uses safety_identifier for end-user identification".to_owned(),
+            });
+        }
         let instructions = match wire.instructions {
             Some(value) => decode_instruction_content(value),
             None => Vec::new(),
@@ -210,11 +216,20 @@ impl ProtocolAdapter for ResponsesAdapter {
         })
     }
 
-    fn can_replay_request(&self, req: &ModelRequest) -> bool {
-        !req.messages
+    fn decode_request_with_replay(
+        &self,
+        endpoint: &Endpoint,
+        parts: &http::request::Parts,
+        body: &[u8],
+        cx: &AdapterContext,
+    ) -> Result<(ModelRequest, crate::adapter::ReplayPolicy)> {
+        use crate::adapter::ReplayPolicy;
+        let request = self.decode_request(endpoint, parts, body, cx)?;
+        let replay = if request
+            .messages
             .iter()
             .flat_map(|message| &message.content)
-            .chain(&req.instructions)
+            .chain(&request.instructions)
             .any(|block| {
                 let ContentBlock::Text { extra, .. } = block else {
                     return false;
@@ -222,7 +237,12 @@ impl ProtocolAdapter for ResponsesAdapter {
                 Extra::field_for(extra.as_ref(), Protocol::Responses, "annotations")
                     .and_then(Value::as_array)
                     .is_some_and(|annotations| annotations.iter().any(is_offsetless_citation))
-            })
+            }) {
+            ReplayPolicy::Reencode
+        } else {
+            ReplayPolicy::Unchanged
+        };
+        Ok((request, replay))
     }
 
     fn replay_request(
@@ -1563,7 +1583,6 @@ fn decode_reasoning(value: Value) -> Option<ReasoningParams> {
     };
     Some(ReasoningParams {
         effort: wire::take_string(&mut map, "effort"),
-        budget_tokens: None,
         summary: wire::take_string(&mut map, "summary"),
         extra: wire::extra_fields(map),
     })
@@ -1572,8 +1591,7 @@ fn decode_reasoning(value: Value) -> Option<ReasoningParams> {
 /// Encodes `reasoning`.
 ///
 /// A Responses client's own values pass through unchanged. Otherwise the
-/// effort is normalized to a level `OpenAI` accepts, or derived from a
-/// thinking budget, which Responses has no field for.
+/// effort is normalized to a level `OpenAI` accepts.
 fn encode_reasoning(
     reasoning: &ReasoningParams,
     native: bool,
@@ -1620,29 +1638,6 @@ fn encode_reasoning(
         if let Some(summary) = summary {
             map.insert("summary".to_owned(), Value::String(summary.to_owned()));
         }
-    }
-    if let Some(budget) = reasoning.budget_tokens {
-        let explicit = reasoning
-            .effort
-            .as_deref()
-            .and_then(normalize_effort)
-            .is_some();
-        let message = match effort {
-            Some(_) if explicit => {
-                "fixed reasoning budgets are not supported; the requested effort was used"
-                    .to_owned()
-            }
-            Some(effort) => format!(
-                "fixed reasoning budget {budget} is not supported; effort `{effort}` was derived from it"
-            ),
-            None => "fixed reasoning budgets are not supported and were omitted".to_owned(),
-        };
-        cx.diagnose(
-            DiagnosticKind::Approximated,
-            Protocol::Responses,
-            "reasoning.budget_tokens",
-            message,
-        )?;
     }
     Ok(Value::Object(map))
 }

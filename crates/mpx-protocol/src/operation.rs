@@ -25,8 +25,6 @@ pub enum Operation {
     Generate,
     /// Count input tokens.
     CountTokens,
-    /// Compact a Responses conversation at the native Responses endpoint.
-    Compact,
     /// List models visible to the caller.
     ListModels,
     /// Fetch a model visible to the caller.
@@ -65,7 +63,6 @@ impl Operation {
         match self {
             Self::Generate => "generate",
             Self::CountTokens => "count_tokens",
-            Self::Compact => "compact",
             Self::ListModels => "list_models",
             Self::GetModel { .. } => "get_model",
             Self::GetResponse { .. } => "get_response",
@@ -86,10 +83,10 @@ impl Operation {
         )
     }
 
-    /// Whether the gateway forwards this operation as native HTTP, including compaction.
+    /// Whether the gateway forwards this operation as native HTTP.
     #[must_use]
     pub const fn is_native(&self) -> bool {
-        matches!(self, Self::Passthrough { .. } | Self::Compact)
+        matches!(self, Self::Passthrough { .. })
     }
 
     /// Whether the operation counts input tokens.
@@ -122,9 +119,6 @@ impl Operation {
                     .with_model_from_path(model)
                     .with_operation(Self::CountTokens)
                     .ok();
-            }
-            (&Method::POST, "/v1/responses/compact" | "/responses/compact") => {
-                (Self::Compact, Protocol::Responses)
             }
             (&Method::GET, "/v1beta/models" | "/v1beta/models/") => {
                 (Self::ListModels, Protocol::GenerateContent)

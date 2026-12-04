@@ -15,6 +15,11 @@ use mpx_store::{
     RecorderConfig, RequestLog, RequestQuery, Sqlite, StoreBackend, TraceContext, UsageSummary,
     import_jsonl, restore_atif, write_bundle,
 };
+#[cfg(feature = "parquet")]
+use parquet::{
+    file::reader::{FileReader as _, SerializedFileReader},
+    record::{Row, RowAccessor as _},
+};
 use sha2::{Digest as _, Sha256};
 
 fn key(owner: &str) -> ConversationKey {
@@ -82,7 +87,7 @@ fn bundle(scope: &ConversationKey, id: &str, sequence: u64, messages: Vec<Messag
             estimate: None,
             event,
             sent_tier: None,
-            cache_write_hint: Default::default(),
+            cache_write_hint: mpx_protocol::CacheWriteHint::default(),
             usage_incomplete: false,
             raw: None,
             raw_omission: None,
@@ -1093,14 +1098,37 @@ fn archive_price_estimate() -> mpx_store::AttemptCost {
     }
 }
 
+#[cfg(feature = "parquet")]
+fn archive_row(directory: &std::path::Path, name: &str) -> mpx_store::Result<Row> {
+    let reader = SerializedFileReader::new(std::fs::File::open(directory.join(name))?)?;
+    let schema_version = mpx_store::SCHEMA_VERSION.to_string();
+    let metadata = reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .unwrap();
+    assert!(
+        metadata.iter().any(|entry| {
+            entry.key == "schema_version" && entry.value.as_deref() == Some(schema_version.as_str())
+        }),
+        "{name}"
+    );
+    let mut rows = reader.get_row_iter(None)?;
+    let row = rows.next().unwrap()?;
+    assert!(rows.next().is_none(), "{name}");
+    Ok(row)
+}
+
+#[cfg(feature = "parquet")]
+fn column(row: &Row, name: &str) -> usize {
+    row.get_column_iter()
+        .position(|(field, _)| field == name)
+        .unwrap_or_else(|| panic!("missing Parquet column {name}"))
+}
+
 #[tokio::test]
 #[cfg(feature = "parquet")]
 async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_store::Result<()> {
-    use parquet::{
-        file::reader::{FileReader as _, SerializedFileReader},
-        record::{Row, RowAccessor as _},
-    };
-
     let db = Sqlite::memory()?;
     let scope = key("owner");
     let mut selected = bundle(
@@ -1132,34 +1160,7 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
     let archive = tempfile::tempdir()?;
     db.export_sessions_parquet(archive.path(), &scope.owner, &[&scope.conversation])
         .await?;
-    let schema_version = mpx_store::SCHEMA_VERSION.to_string();
-    let one_row = |name: &str| -> mpx_store::Result<Row> {
-        let file = std::fs::File::open(archive.path().join(name))?;
-        let reader = SerializedFileReader::new(file)?;
-        let metadata = reader
-            .metadata()
-            .file_metadata()
-            .key_value_metadata()
-            .unwrap();
-        assert!(
-            metadata.iter().any(|entry| {
-                entry.key == "schema_version"
-                    && entry.value.as_deref() == Some(schema_version.as_str())
-            }),
-            "{name}"
-        );
-        let mut rows = reader.get_row_iter(None)?;
-        let row = rows.next().unwrap()?;
-        assert!(rows.next().is_none(), "{name}");
-        Ok(row)
-    };
-    let column = |row: &Row, name: &str| {
-        row.get_column_iter()
-            .position(|(field, _)| field == name)
-            .unwrap()
-    };
-
-    let request = one_row("requests.parquet")?;
+    let request = archive_row(archive.path(), "requests.parquet")?;
     assert_eq!(request.get_ulong(column(&request, "attempt_count"))?, 1);
     assert_eq!(
         request.get_string(column(&request, "final_upstream_model"))?,
@@ -1171,7 +1172,7 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
         [0, 255]
     );
     assert!(!request.get_bool(column(&request, "request_complete"))?);
-    let attempt = one_row("attempts.parquet")?;
+    let attempt = archive_row(archive.path(), "attempts.parquet")?;
     assert_eq!(attempt.get_ulong(column(&attempt, "attempt_index"))?, 0);
     assert_eq!(attempt.get_ulong(column(&attempt, "cost_units"))?, 42);
     assert_eq!(
@@ -1185,16 +1186,44 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
         "selected"
     );
     assert!(!attempt.get_bool(column(&attempt, "capture_present"))?);
-    let session = one_row("sessions.parquet")?;
+    let session = archive_row(archive.path(), "sessions.parquet")?;
     assert_eq!(
         session.get_string(column(&session, "session_id"))?,
         &scope.conversation
     );
-    let call = one_row("calls.parquet")?;
-    let message = one_row("messages.parquet")?;
+    let call = archive_row(archive.path(), "calls.parquet")?;
+    let message = archive_row(archive.path(), "messages.parquet")?;
     assert_eq!(
         call.get_string(column(&call, "input_tip_id"))?,
         message.get_string(column(&message, "message_id"))?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg(feature = "parquet")]
+async fn parquet_preserves_the_stored_normalized_request_json() -> mpx_store::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store.sqlite3");
+    let db = Sqlite::open(&path)?;
+    let scope = key("owner");
+    db.ingest(vec![bundle(&scope, "id", 1, vec![])]).await?;
+    let snapshot = db.conversation(&scope, ReadLimits::default()).await?;
+    let mut call = serde_json::to_value(&snapshot.calls["id"])?;
+    call["envelope"]["request"]["reasoning"] = serde_json::json!({"legacy_budget_tokens": 128});
+    let expected = call["envelope"]["request"].to_string();
+    let payload = serde_json::to_vec(&call)?;
+    let frame = zstd::bulk::compress(&payload, zstd::DEFAULT_COMPRESSION_LEVEL)?;
+    rusqlite::Connection::open(&path)?.execute(
+        "UPDATE calls SET payload = ?, bytes = ? WHERE id = 'id'",
+        rusqlite::params![frame, i64::try_from(payload.len()).unwrap()],
+    )?;
+
+    db.export_parquet(tmp.path()).await?;
+    let row = archive_row(tmp.path(), "calls.parquet")?;
+    assert_eq!(
+        row.get_string(column(&row, "normalized_request"))?,
+        &expected
     );
     Ok(())
 }

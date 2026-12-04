@@ -6,18 +6,14 @@ use crate::{
     AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock,
     DiagnosticKind, Endpoint, Error, Extra, ImageDetail, MediaSource, Message, ModelRequest,
     ModelResponse, OutputFormat, OutputFormatKind, Protocol, ProtocolAdapter, ReasoningParams,
-    ReasoningSeal, Result, Role, SamplingParams, StopReason, Tool, ToolArguments, ToolCallId,
-    ToolChoice, Usage,
+    Result, Role, SamplingParams, StopReason, Tool, ToolArguments, ToolCallId, ToolChoice, Usage,
     json::{take_bool, take_object, take_str},
     media::{
-        decode_data_url, effective_media_type, inline_text, is_video, media_type_of_filename,
-        media_type_of_url, omitted_file_note, sniff_base64, url_source,
+        decode_data_url, effective_media_type, inline_text, media_type_of_filename,
+        omitted_file_note, sniff_base64, url_source,
     },
     request::take_session_id,
-    tool::{
-        effort_of_budget, normalize_effort, requested_effort, synthesized_tool_call_id,
-        unique_tool_call_id,
-    },
+    tool::{normalize_effort, requested_effort, synthesized_tool_call_id, unique_tool_call_id},
     translator::{json_response, unix_now},
 };
 
@@ -32,14 +28,41 @@ use super::{
     },
 };
 
-/// Request markers recording the client's wire spelling; see [`Extra::mark`].
-const LEGACY_MAX_TOKENS: &str = "marker:max_tokens";
 /// The client asked for usage in its stream (`stream_options.include_usage`).
 pub(crate) const INCLUDE_USAGE: &str = "marker:include_usage";
-/// The prefilled assistant message used `partial` rather than `prefix`.
-const PARTIAL_PREFILL: &str = "marker:partial";
 
 const URI: &str = "/v1/chat/completions";
+const RETIRED_REQUEST_FIELDS: &[(&[&str], &str)] = &[
+    (&["functions"], "use tools instead"),
+    (&["function_call"], "use tool_choice instead"),
+    (&["user"], "use safety_identifier instead"),
+    (&["max_tokens"], "use max_completion_tokens instead"),
+    (&["reasoning"], "use reasoning_effort instead"),
+    (&["thinking"], "use reasoning_effort instead"),
+    (&["output_config"], "use reasoning_effort instead"),
+    (&["enable_thinking"], "use reasoning_effort instead"),
+    (&["thinking_config"], "use reasoning_effort instead"),
+    (
+        &["prefix"],
+        "Chat Completions does not support assistant prefill",
+    ),
+    (
+        &["partial"],
+        "Chat Completions does not support assistant prefill",
+    ),
+    (
+        &["chat_template_kwargs", "enable_thinking"],
+        "use reasoning_effort instead",
+    ),
+    (
+        &["chat_template_kwargs", "thinking"],
+        "use reasoning_effort instead",
+    ),
+    (
+        &["extra_body", "google", "thinking_config"],
+        "use reasoning_effort instead",
+    ),
+];
 
 impl ProtocolAdapter for ChatCompletionsAdapter {
     fn protocol(&self) -> Protocol {
@@ -54,6 +77,15 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         cx: &AdapterContext,
     ) -> Result<ModelRequest> {
         let mut wire: RequestWire = crate::json::from_slice(Protocol::ChatCompletions, body)?;
+        if let Some((path, replacement)) = RETIRED_REQUEST_FIELDS
+            .iter()
+            .find(|(path, _)| has_extra_field(&wire.extra, path))
+        {
+            return Err(Error::InvalidRequest {
+                protocol: Protocol::ChatCompletions,
+                message: format!("{} is not supported; {replacement}", path.join(".")),
+            });
+        }
         if wire
             .extra
             .get("n")
@@ -71,49 +103,26 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             wire.model
         };
         let mut messages = Vec::with_capacity(wire.messages.len());
-        let last_index = wire.messages.len().saturating_sub(1);
-        let mut assistant_prefill = None;
-        let mut chat_partial_prefill = false;
-        for (index, mut message) in wire.messages.into_iter().enumerate() {
-            let prefix = message.extra.get("prefix") == Some(&Value::Bool(true));
-            let partial = message.extra.get("partial") == Some(&Value::Bool(true));
-            if (prefix || partial) && (index != last_index || message.role != WireRole::Assistant) {
+        for (index, message) in wire.messages.into_iter().enumerate() {
+            let path = format!("messages[{index}]");
+            if message.role.as_str() == "function" {
                 return Err(Error::InvalidRequest {
                     protocol: Protocol::ChatCompletions,
-                    message: "prefill requires the final assistant message".to_owned(),
+                    message: format!("{path} must use the tool role"),
                 });
             }
+            validate_message_shape(&message, &path, true)?;
             if silent_assistant(&message) {
                 // Recorded so the request is re-encoded (which drops it) rather
                 // than replayed byte-for-byte to a Chat upstream.
                 cx.diagnose(
                     DiagnosticKind::Dropped,
                     Protocol::ChatCompletions,
-                    format!("messages[{index}]"),
+                    &path,
                     "assistant message with no content or tool calls is dropped",
                 )?;
             }
-            if prefix || partial {
-                message.extra.remove("prefix");
-                message.extra.remove("partial");
-                chat_partial_prefill = partial && !prefix;
-            }
-            messages.push(decode_message(
-                message,
-                cx,
-                &format!("messages[{index}]"),
-                Some(index),
-            )?);
-            if prefix || partial {
-                assistant_prefill =
-                    Some(crate::AssistantPrefill::infer(&messages).ok_or_else(|| {
-                        Error::InvalidRequest {
-                            protocol: Protocol::ChatCompletions,
-                            message: "prefill requires answer or reasoning text without tool calls"
-                                .to_owned(),
-                        }
-                    })?);
-            }
+            messages.push(decode_message(message, cx, &path, Some(index))?);
         }
         normalize_tool_ids(&mut messages);
         if drop_nameless_calls(&mut messages) {
@@ -144,7 +153,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             .map(|format| decode_output_format(format, cx))
             .transpose()?
             .flatten();
-        let reasoning = decode_reasoning_params(wire.reasoning_effort, wire.reasoning, &wire.extra);
+        let reasoning = decode_reasoning_params(wire.reasoning_effort);
         let stop_sequences = match wire.stop {
             Some(StopWire::One(stop)) => vec![stop],
             Some(StopWire::Many(stops)) => stops,
@@ -161,33 +170,21 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         let mut shared = ModelRequest::default();
         shared.take_openai_shared(&mut wire.extra);
         let mut extra = make_extra(wire.extra);
-        for (marker, used) in [
-            (
-                LEGACY_MAX_TOKENS,
-                wire.max_tokens.is_some() && wire.max_completion_tokens.is_none(),
-            ),
-            (
-                INCLUDE_USAGE,
-                wire.stream_options
-                    .as_ref()
-                    .is_some_and(|options| options.include_usage),
-            ),
-            (PARTIAL_PREFILL, chat_partial_prefill),
-        ] {
-            if used {
-                Extra::mark(&mut extra, Protocol::ChatCompletions, marker);
-            }
+        if wire
+            .stream_options
+            .is_some_and(|options| options.include_usage)
+        {
+            Extra::mark(&mut extra, Protocol::ChatCompletions, INCLUDE_USAGE);
         }
         Ok(ModelRequest {
             model,
             session_id,
             instructions,
             messages,
-            assistant_prefill,
             tools,
             tool_choice,
             sampling: SamplingParams {
-                max_output_tokens: wire.max_completion_tokens.or(wire.max_tokens),
+                max_output_tokens: wire.max_completion_tokens,
                 temperature: wire.temperature,
                 top_p: wire.top_p,
                 top_k: wire.top_k,
@@ -236,6 +233,15 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         cx: &AdapterContext,
     ) -> Result<ModelResponse> {
         let wire: ResponseWire = crate::json::from_slice(Protocol::ChatCompletions, body)?;
+        if has_retired_message_fields(&wire.extra) {
+            return Err(retired_chat_shape("response"));
+        }
+        for (index, choice) in wire.choices.iter().enumerate() {
+            validate_message_shape(&choice.message, &format!("choices[{index}].message"), false)?;
+            if has_retired_message_fields(&choice.extra) {
+                return Err(retired_chat_shape(&format!("choices[{index}]")));
+            }
+        }
         if wire.choices.len() > 1 {
             cx.diagnose(
                 DiagnosticKind::Dropped,
@@ -433,6 +439,36 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
 /// message contains the word "json".
 const JSON_MODE_HINT: &str = "Respond with a single JSON value.";
 
+fn has_extra_field(fields: &Map<String, Value>, path: &[&str]) -> bool {
+    match path {
+        [field] => fields.contains_key(*field),
+        [parent, rest @ ..] => fields
+            .get(*parent)
+            .and_then(Value::as_object)
+            .is_some_and(|nested| has_extra_field(nested, rest)),
+        [] => false,
+    }
+}
+
+/// Removes a retired field and prunes parent objects only if that removal
+/// emptied them, preserving unrelated extras alongside the field.
+fn remove_extra_field(fields: &mut Map<String, Value>, path: &[&str]) -> bool {
+    match path {
+        [field] => fields.remove(*field).is_some(),
+        [parent, rest @ ..] => {
+            let Some(nested) = fields.get_mut(*parent).and_then(Value::as_object_mut) else {
+                return false;
+            };
+            let removed = remove_extra_field(nested, rest);
+            if removed && nested.is_empty() {
+                fields.remove(*parent);
+            }
+            removed
+        }
+        [] => false,
+    }
+}
+
 /// Encodes a request, given the client's protocol when known.
 ///
 /// A request from another protocol merges every system and developer
@@ -440,9 +476,6 @@ const JSON_MODE_HINT: &str = "Respond with a single JSON value.";
 /// upstreams reject `developer` or a system message after the first turn. A
 /// Chat client's own `developer` messages are kept as sent.
 ///
-/// Token limits use `max_completion_tokens`, which `OpenAI` requires for its
-/// reasoning models; a Chat client that sent only the legacy `max_tokens`
-/// keeps that field, since its upstream may only accept that one.
 #[allow(clippy::too_many_lines)]
 fn encode_chat_request(
     req: &ModelRequest,
@@ -505,27 +538,12 @@ fn encode_chat_request(
         if !same_protocol && matches!(message.role, Role::System | Role::Developer) {
             continue;
         }
-        let mut encoded = encode_message(
+        let encoded = encode_message(
             message,
             cx,
             &format!("messages[{index}]"),
             &mut messages.seen,
         )?;
-        if req.assistant_prefill.is_some()
-            && index + 1 == history.len()
-            && let Some(message) = encoded.last_mut()
-        {
-            let marker = if Extra::has_marker(
-                req.extra.as_ref(),
-                Protocol::ChatCompletions,
-                PARTIAL_PREFILL,
-            ) {
-                "partial"
-            } else {
-                "prefix"
-            };
-            message.extra.insert(marker.to_owned(), Value::Bool(true));
-        }
         messages.extend(encoded);
     }
     let messages = messages.finish();
@@ -569,7 +587,6 @@ fn encode_chat_request(
         "messages",
         "stream",
         "stream_options",
-        "max_tokens",
         "max_completion_tokens",
         "temperature",
         "top_p",
@@ -583,19 +600,14 @@ fn encode_chat_request(
         "parallel_tool_calls",
         "response_format",
         "reasoning_effort",
-        "reasoning",
         "metadata",
     ] {
         extra.remove(field);
     }
+    for (path, _) in RETIRED_REQUEST_FIELDS {
+        remove_extra_field(&mut extra, path);
+    }
     req.put_openai_shared(&mut extra);
-    let token_limit = req.sampling.max_output_tokens;
-    let legacy_token_limit = same_protocol
-        && Extra::has_marker(
-            req.extra.as_ref(),
-            Protocol::ChatCompletions,
-            LEGACY_MAX_TOKENS,
-        );
     let stop = match req.sampling.stop_sequences.as_slice() {
         [] => None,
         [stop] => Some(StopWire::One(stop.clone())),
@@ -610,8 +622,7 @@ fn encode_chat_request(
         messages,
         stream: req.stream.then_some(true),
         stream_options,
-        max_tokens: token_limit.filter(|_| legacy_token_limit),
-        max_completion_tokens: token_limit.filter(|_| !legacy_token_limit),
+        max_completion_tokens: req.sampling.max_output_tokens,
         temperature: req.sampling.temperature,
         top_p: req.sampling.top_p,
         top_k: req.sampling.top_k,
@@ -624,7 +635,6 @@ fn encode_chat_request(
         parallel_tool_calls: req.parallel_tool_calls,
         response_format,
         reasoning_effort,
-        reasoning: None,
         metadata: req.openai_metadata(),
         extra,
     };
@@ -708,7 +718,7 @@ fn user_parts_message(parts: Vec<ContentPartWire>) -> MessageWire {
 }
 
 /// Whether an assistant message says nothing: no content or blank text, and
-/// no tool calls, refusal, audio, or prefill marker.
+/// no tool calls, refusal, or audio.
 ///
 /// Strict upstreams (`DeepSeek`, Kimi) reject such a message with "content or
 /// `tool_calls` must be set", and `reasoning_content` does not count as content.
@@ -723,15 +733,12 @@ fn silent_assistant(message: &MessageWire) -> bool {
     {
         return false;
     }
-    if ["prefix", "partial", "function_call", "audio", "tool_calls"]
-        .iter()
-        .any(|key| {
-            message
-                .extra
-                .get(*key)
-                .is_some_and(|value| !value.is_null())
-        })
-    {
+    if ["audio", "tool_calls"].iter().any(|key| {
+        message
+            .extra
+            .get(*key)
+            .is_some_and(|value| !value.is_null())
+    }) {
         return false;
     }
     match &message.content {
@@ -802,26 +809,10 @@ pub(crate) fn detect(parts: &http::request::Parts) -> Option<Endpoint> {
     }
     let path = parts.uri.path();
     let base = path.strip_suffix("/chat/completions")?;
-    if !base.is_empty() && !base.starts_with('/') {
+    if (!base.is_empty() && !base.starts_with('/')) || path.contains("/openai/deployments/") {
         return None;
     }
-    let model_from_path = base
-        .rsplit_once("/openai/deployments/")
-        .and_then(|(_, deployment)| {
-            if deployment.is_empty() || deployment.contains('/') {
-                return None;
-            }
-            percent_encoding::percent_decode_str(deployment)
-                .decode_utf8()
-                .ok()
-                .map(std::borrow::Cow::into_owned)
-        });
-    let endpoint = Endpoint::from(Protocol::ChatCompletions);
-    Some(if let Some(model) = model_from_path {
-        endpoint.with_model_from_path(model)
-    } else {
-        endpoint
-    })
+    Some(Protocol::ChatCompletions.into())
 }
 
 pub(crate) fn make_extra(fields: Map<String, Value>) -> Option<Extra> {
@@ -833,13 +824,11 @@ pub(crate) fn same_extra(
     cx: &AdapterContext,
     path: &str,
 ) -> Result<Map<String, Value>> {
-    Extra::fields_for(extra, Protocol::ChatCompletions, cx, path)
+    let mut fields = Extra::fields_for(extra, Protocol::ChatCompletions, cx, path)?;
+    strip_retired_message_fields(&mut fields);
+    Ok(fields)
 }
 
-// Responses serialized before `Extra::nested` kept the message and choice
-// sub-objects under these top-level keys.
-const LEGACY_MESSAGE_EXTRA: &str = "__mpx_chat_message_extra";
-const LEGACY_CHOICE_EXTRA: &str = "__mpx_chat_choice_extra";
 /// Sub-object holding the unmodeled fields of `choices[0]`.
 const CHOICE: &str = "choice";
 
@@ -849,27 +838,13 @@ pub(super) fn response_extras(
     choice: Map<String, Value>,
 ) -> Option<Extra> {
     let mut extra = Extra::with_fields(Protocol::ChatCompletions, fields);
-    insert_response_sub_objects(&mut extra, message, choice);
-    (!extra.is_empty()).then_some(extra)
-}
-
-/// Records a response's message and choice sub-objects.
-///
-/// Once either sub-object is recorded, even empty, top-level fields named like
-/// the legacy keys are ordinary upstream fields rather than old nested ones.
-pub(crate) fn insert_response_sub_objects(
-    extra: &mut Extra,
-    message: Map<String, Value>,
-    choice: Map<String, Value>,
-) {
-    let legacy_named = extra.fields.contains_key(LEGACY_MESSAGE_EXTRA)
-        || extra.fields.contains_key(LEGACY_CHOICE_EXTRA);
     if !message.is_empty() {
         extra.insert_sub_object(Extra::MESSAGE, message);
     }
-    if !choice.is_empty() || legacy_named {
+    if !choice.is_empty() {
         extra.insert_sub_object(CHOICE, choice);
     }
+    (!extra.is_empty()).then_some(extra)
 }
 
 /// Model response fields split back into their original wire objects.
@@ -888,44 +863,46 @@ pub(super) fn split_response_extra(
     cx: &AdapterContext,
 ) -> Result<ResponseExtra> {
     let mut extra = Extra::cloned_for(extra, Protocol::ChatCompletions, cx, "extra")?;
-    let (message, choice) =
-        if extra.sub_object(Extra::MESSAGE).is_some() || extra.sub_object(CHOICE).is_some() {
-            let message = extra.take_sub_object(Extra::MESSAGE);
-            (
-                (!message.is_empty()).then_some(message),
-                extra.take_sub_object(CHOICE),
-            )
-        } else {
-            (
-                take_internal_extra(&mut extra.fields, LEGACY_MESSAGE_EXTRA),
-                take_internal_extra(&mut extra.fields, LEGACY_CHOICE_EXTRA).unwrap_or_default(),
-            )
-        };
+    let mut message = extra.take_sub_object(Extra::MESSAGE);
+    let mut choice = extra.take_sub_object(CHOICE);
     let mut fields = extra.fields;
+    for object in [&mut message, &mut choice, &mut fields] {
+        strip_retired_message_fields(object);
+    }
     let created = crate::json::take_opt_u64(&mut fields, "created");
     let object = take_str(&mut fields, "object");
     Ok(ResponseExtra {
         fields,
-        message,
+        message: (!message.is_empty()).then_some(message),
         choice,
         created,
         object,
     })
 }
 
-fn take_internal_extra(fields: &mut Map<String, Value>, key: &str) -> Option<Map<String, Value>> {
-    match fields.remove(key)? {
-        Value::Object(map) => Some(map),
-        _ => None,
+fn validate_message_shape(wire: &MessageWire, path: &str, request: bool) -> Result<()> {
+    if let Some(field) = RETIRED_MESSAGE_FIELDS
+        .iter()
+        .find(|key| wire.extra.contains_key(**key))
+    {
+        return Err(retired_chat_shape(&format!("{path}.{field}")));
     }
+    if request && wire.reasoning_content.is_some() {
+        return Err(retired_chat_shape(&format!("{path}.reasoning_content")));
+    }
+    if has_thought_signature(&wire.extra)
+        || matches!(&wire.content, Some(MessageContentWire::Parts(parts)) if parts.iter().any(retired_content_part))
+        || wire.tool_calls.iter().any(|call| {
+            has_thought_signature(&call.extra) || has_thought_signature(&call.function.extra)
+        })
+    {
+        return Err(retired_chat_shape(path));
+    }
+    Ok(())
 }
 
-/// Decodes one message.
-///
-/// `position` is the message's index in a request, used to give id-less tool
-/// calls identifiers unique within it; `None` (a response) uses random ones.
 fn decode_message(
-    mut wire: MessageWire,
+    wire: MessageWire,
     cx: &AdapterContext,
     path: &str,
     position: Option<usize>,
@@ -942,33 +919,15 @@ fn decode_message(
             discovered_tools: None,
             extra: None,
         });
-        if let Some(details) = wire.reasoning_details {
-            wire.extra.insert("reasoning_details".to_owned(), details);
-        }
     } else {
-        let reasoning_content = wire.reasoning_content.filter(|text| !text.is_empty());
-        let duplicate = matches!(
-            (&reasoning_content, &wire.reasoning),
-            (Some(text), Some(Value::String(other))) if text == other
-        );
-        let has_reasoning = reasoning_content.is_some() || wire.reasoning.is_some();
-        if let Some(reasoning) = reasoning_content {
-            content.push(reasoning_block(reasoning, Vec::new(), false, Map::new()));
-        }
-        if let Some(reasoning) = wire.reasoning.filter(|_| !duplicate) {
-            content.push(decode_reasoning_block(reasoning));
-        }
-        match wire.reasoning_details {
-            Some(details) if has_reasoning || details.is_null() => {
-                wire.extra.insert("reasoning_details".to_owned(), details);
-            }
-            Some(details) => {
-                let text = reasoning_details_text(&details);
-                let mut extra = Map::new();
-                extra.insert("reasoning_details".to_owned(), details);
-                content.push(reasoning_block(text, Vec::new(), false, extra));
-            }
-            None => {}
+        if let Some(text) = wire.reasoning_content.filter(|text| !text.is_empty()) {
+            content.push(ContentBlock::Reasoning {
+                text,
+                summary: Vec::new(),
+                seal: None,
+                redacted: false,
+                extra: None,
+            });
         }
         content.extend(decode_content(wire.content)?);
         if let Some(refusal) = wire.refusal {
@@ -994,30 +953,13 @@ fn decode_message(
     })
 }
 
-/// Joins the readable text of `OpenRouter`-style `reasoning_details`.
-pub(crate) fn reasoning_details_text(details: &Value) -> String {
-    let Some(details) = details.as_array() else {
-        return String::new();
-    };
-    details
-        .iter()
-        .filter_map(|detail| {
-            detail
-                .get("text")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-                .or_else(|| detail.get("summary").and_then(Value::as_str))
-        })
-        .collect()
-}
-
 fn decode_role(role: &WireRole, cx: &AdapterContext, path: &str) -> Result<Role> {
     match role {
         WireRole::System => Ok(Role::System),
         WireRole::Developer => Ok(Role::Developer),
         WireRole::User => Ok(Role::User),
         WireRole::Assistant => Ok(Role::Assistant),
-        WireRole::Tool | WireRole::Function => Ok(Role::Tool),
+        WireRole::Tool => Ok(Role::Tool),
         WireRole::Unknown(role) => {
             cx.diagnose(
                 DiagnosticKind::Approximated,
@@ -1041,6 +983,9 @@ fn decode_content(content: Option<MessageContentWire>) -> Result<Vec<ContentBloc
 }
 
 fn decode_content_part(mut part: ContentPartWire) -> Result<ContentBlock> {
+    if retired_content_part(&part) {
+        return Err(retired_chat_shape("message.content"));
+    }
     match &part.kind {
         ContentPartKind::Text | ContentPartKind::OutputText => {
             if let Some(text) = part.text {
@@ -1067,7 +1012,7 @@ fn decode_content_part(mut part: ContentPartWire) -> Result<ContentBlock> {
                 });
                 part.extra.append(&mut image_extra);
                 Ok(ContentBlock::Image {
-                    source: decode_image_source(&url),
+                    source: decode_image_source(url),
                     detail,
                     extra: make_extra(part.extra),
                 })
@@ -1076,15 +1021,14 @@ fn decode_content_part(mut part: ContentPartWire) -> Result<ContentBlock> {
             }
         }
         ContentPartKind::InputAudio => {
-            if let Some(audio) = part.input_audio {
-                let mut extra = part.extra;
-                extra.append(&mut audio.extra.clone());
+            if let Some(mut audio) = part.input_audio {
+                part.extra.append(&mut audio.extra);
                 Ok(ContentBlock::Audio {
                     source: MediaSource::Base64 {
                         media_type: audio_media_type(&audio.format),
                         data: audio.data.into(),
                     },
-                    extra: make_extra(extra),
+                    extra: make_extra(part.extra),
                 })
             } else {
                 native_content_part(part)
@@ -1139,20 +1083,6 @@ fn decode_content_part(mut part: ContentPartWire) -> Result<ContentBlock> {
             text: part.refusal.or(part.text).unwrap_or_default(),
             extra: make_extra(part.extra),
         }),
-        ContentPartKind::Reasoning | ContentPartKind::ReasoningContent => {
-            if let Some(text) = part.reasoning_content.clone().or_else(|| part.text.clone()) {
-                Ok(reasoning_block(text, Vec::new(), false, part.extra))
-            } else if let Some(reasoning) = part.reasoning {
-                Ok(decode_reasoning_block(reasoning))
-            } else {
-                native_content_part(part)
-            }
-        }
-        ContentPartKind::Unknown(kind) if kind == "video_url" => match decode_video_part(&mut part)
-        {
-            Some(block) => Ok(block),
-            None => native_content_part(part),
-        },
         ContentPartKind::Unknown(_) => native_content_part(part),
     }
 }
@@ -1166,53 +1096,14 @@ fn native_content_part(part: ContentPartWire) -> Result<ContentBlock> {
     })
 }
 
-fn decode_image_source(url: &str) -> MediaSource {
-    if let Some((None, data)) = decode_data_url(url) {
+fn decode_image_source(url: String) -> MediaSource {
+    if let Some((None, data)) = decode_data_url(&url) {
         return MediaSource::Base64 {
             media_type: sniff_base64(data).unwrap_or("image/*").to_owned(),
             data: data.into(),
         };
     }
-    url_source(url.to_owned(), None)
-}
-
-/// Decodes an `OpenRouter`- and vLLM-style `video_url` part as a video file.
-fn decode_video_part(part: &mut ContentPartWire) -> Option<ContentBlock> {
-    let mut video = match part.extra.remove("video_url")? {
-        Value::String(url) => Map::from_iter([("url".to_owned(), Value::String(url))]),
-        Value::Object(video) => video,
-        other => {
-            part.extra.insert("video_url".to_owned(), other);
-            return None;
-        }
-    };
-    let Some(Value::String(url)) = video.remove("url").filter(Value::is_string) else {
-        part.extra
-            .insert("video_url".to_owned(), Value::Object(video));
-        return None;
-    };
-    let named = decode_data_url(&url)
-        .and_then(|(media_type, _)| media_type)
-        .filter(|media_type| media_type.starts_with("video/"))
-        .or_else(|| media_type_of_url(&url).filter(|media_type| media_type.starts_with("video/")))
-        .unwrap_or("video/mp4")
-        .to_owned();
-    let source = match url_source(url, Some(named.clone())) {
-        MediaSource::Base64 { data, .. } => MediaSource::Base64 {
-            media_type: named,
-            data,
-        },
-        source => source,
-    };
-    let mut extra = std::mem::take(&mut part.extra);
-    if !video.is_empty() {
-        extra.insert("video_url".to_owned(), Value::Object(video));
-    }
-    Some(ContentBlock::File {
-        source,
-        filename: None,
-        extra: make_extra(extra),
-    })
+    url_source(url, None)
 }
 
 fn audio_media_type(format: &str) -> String {
@@ -1250,44 +1141,6 @@ fn decode_audio_output(audio: AudioOutputWire, content: &mut Vec<ContentBlock>) 
     }
 }
 
-pub(crate) fn decode_reasoning_block(value: Value) -> ContentBlock {
-    match value {
-        Value::String(text) => reasoning_block(text, Vec::new(), false, Map::new()),
-        Value::Object(mut object) => {
-            let text = take_str(&mut object, "text")
-                .or_else(|| take_str(&mut object, "content"))
-                .or_else(|| take_str(&mut object, "reasoning_content"))
-                .unwrap_or_default();
-            let summary = match object.remove("summary") {
-                Some(Value::String(summary)) => vec![summary],
-                Some(Value::Array(values)) => values
-                    .into_iter()
-                    .filter_map(|value| value.as_str().map(str::to_owned))
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let redacted = take_bool(&mut object, "redacted").unwrap_or(false);
-            reasoning_block(text, summary, redacted, object)
-        }
-        other => reasoning_block(other.to_string(), Vec::new(), false, Map::new()),
-    }
-}
-
-pub(crate) fn reasoning_block(
-    text: String,
-    summary: Vec<String>,
-    redacted: bool,
-    extra: Map<String, Value>,
-) -> ContentBlock {
-    ContentBlock::Reasoning {
-        text,
-        summary,
-        seal: None,
-        redacted,
-        extra: make_extra(extra),
-    }
-}
-
 fn decode_tool_call(
     call: ToolCallWire,
     fallback_id: String,
@@ -1317,7 +1170,11 @@ fn decode_tool_call(
     }
     let mut extra = call.extra;
     extra.extend(call.function.extra);
-    let seal = take_thought_signature(&mut extra);
+    if has_thought_signature(&extra) {
+        return Err(retired_chat_shape(&format!(
+            "{path}.tool_calls[{position}]"
+        )));
+    }
     let (name, arguments) = if call.kind == Some(ToolCallKind::Custom) {
         let (name, input) = take_custom_call(&mut extra);
         (
@@ -1335,7 +1192,7 @@ fn decode_tool_call(
         id: ToolCallId::new(call.id.filter(|id| !id.is_empty()).unwrap_or(fallback_id)),
         name,
         arguments,
-        seal,
+        seal: None,
         extra: make_extra(extra),
     })
 }
@@ -1374,62 +1231,73 @@ pub(super) fn put_custom_call(
     }
 }
 
-/// Takes Gemini's `extra_content.google.thought_signature` off a tool call.
-///
-/// Gemini's OpenAI-compatible API signs tool calls there and requires the
-/// signature back; it becomes the call's `GenerateContent` reasoning seal so
-/// it also survives a round trip through Gemini's native protocol.
-pub(crate) fn take_thought_signature(extra: &mut Map<String, Value>) -> Option<ReasoningSeal> {
-    let content = extra.get_mut("extra_content")?.as_object_mut()?;
-    let google = content.get_mut("google")?.as_object_mut()?;
-    let Some(Value::String(signature)) = google.remove("thought_signature") else {
-        return None;
-    };
-    if google.is_empty() {
-        content.remove("google");
-    }
-    if content.is_empty() {
-        extra.remove("extra_content");
-    }
-    Some(ReasoningSeal::new(Protocol::GenerateContent, signature))
+const RETIRED_MESSAGE_FIELDS: &[&str] = &[
+    "function_call",
+    "reasoning",
+    "reasoning_details",
+    "prefix",
+    "partial",
+    "video_url",
+];
+
+fn has_retired_message_fields(fields: &Map<String, Value>) -> bool {
+    RETIRED_MESSAGE_FIELDS
+        .iter()
+        .any(|key| fields.contains_key(*key))
+        || has_thought_signature(fields)
 }
 
-/// Puts a Gemini reasoning seal back as `extra_content.google.thought_signature`.
-///
-/// Returns whether the seal was representable.
-pub(crate) fn put_thought_signature(
-    extra: &mut Map<String, Value>,
-    seal: Option<&ReasoningSeal>,
-) -> bool {
-    let Some(seal) = seal else {
-        return true;
-    };
-    if seal.protocol != Protocol::GenerateContent {
-        return false;
+fn strip_retired_message_fields(fields: &mut Map<String, Value>) {
+    for key in RETIRED_MESSAGE_FIELDS {
+        fields.remove(*key);
     }
-    let content = extra
-        .entry("extra_content")
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !content.is_object() {
-        *content = Value::Object(Map::new());
+    strip_thought_signature(fields);
+}
+
+pub(super) fn retired_chat_shape(path: &str) -> Error {
+    Error::InvalidRequest {
+        protocol: Protocol::ChatCompletions,
+        message: format!("{path} contains a retired Chat compatibility field or content shape"),
     }
-    let google = content
-        .as_object_mut()
-        .map(|content| {
-            content
-                .entry("google")
-                .or_insert_with(|| Value::Object(Map::new()))
-        })
-        .filter(|google| google.is_object());
-    if let Some(Value::Object(google)) = google {
-        google.insert(
-            "thought_signature".to_owned(),
-            Value::String(seal.value.clone()),
-        );
-        true
-    } else {
-        false
+}
+
+pub(super) fn has_thought_signature(fields: &Map<String, Value>) -> bool {
+    fields
+        .get("extra_content")
+        .and_then(|value| value.get("google"))
+        .and_then(|value| value.get("thought_signature"))
+        .is_some()
+}
+
+pub(super) fn strip_thought_signature(fields: &mut Map<String, Value>) {
+    if let Some(content) = fields
+        .get_mut("extra_content")
+        .and_then(Value::as_object_mut)
+        && let Some(google) = content.get_mut("google").and_then(Value::as_object_mut)
+        && google.remove("thought_signature").is_some()
+    {
+        if google.is_empty() {
+            content.remove("google");
+        }
+        if content.is_empty() {
+            fields.remove("extra_content");
+        }
     }
+}
+
+fn retired_content_part(part: &ContentPartWire) -> bool {
+    matches!(
+        part.kind.as_str(),
+        "thinking" | "reasoning" | "reasoning_content" | "video_url"
+    ) || [
+        "thinking",
+        "reasoning",
+        "reasoning_content",
+        "reasoning_details",
+        "video_url",
+    ]
+    .iter()
+    .any(|key| part.extra.contains_key(*key))
 }
 
 /// Drops tool calls that name no function and the results answering them.
@@ -1467,6 +1335,18 @@ fn drop_nameless_calls(messages: &mut Vec<Message>) -> bool {
 }
 
 fn normalize_tool_ids(messages: &mut [Message]) {
+    if !messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .any(|block| match block {
+            ContentBlock::ToolCall { id, .. } | ContentBlock::ToolResult { call_id: id, .. } => {
+                id.as_str().is_empty()
+            }
+            _ => false,
+        })
+    {
+        return;
+    }
     let mut pending = Vec::new();
     let mut next = 0usize;
     for message in messages {
@@ -1523,12 +1403,14 @@ fn encode_message(
             if message.role == Role::Tool {
                 encoded.extend(encode_tool_message(message, cx, path, seen)?);
             } else {
-                encoded.push(encode_regular_message(message, cx, path, "\n")?);
+                encoded.push(encode_regular_message(message, cx, path, "\n", false)?);
             }
         }
         return Ok(encoded);
     }
-    Ok(vec![encode_regular_message(message, cx, path, "\n")?])
+    Ok(vec![encode_regular_message(
+        message, cx, path, "\n", false,
+    )?])
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1537,12 +1419,12 @@ fn encode_regular_message(
     cx: &AdapterContext,
     path: &str,
     text_separator: &str,
+    reply: bool,
 ) -> Result<MessageWire> {
     let role = encode_role(message.role);
     let mut parts = Vec::new();
     let mut tool_calls = Vec::new();
     let mut reasoning = Vec::new();
-    let mut reasoning_details: Vec<Value> = Vec::new();
     let mut refusal = Vec::new();
     for (index, block) in message.content.iter().enumerate() {
         let block_path = format!("{path}.content[{index}]");
@@ -1564,30 +1446,19 @@ fn encode_regular_message(
                 redacted,
                 extra,
             } => {
-                let mut fields = Extra::owned_fields(extra.as_ref(), Protocol::ChatCompletions);
-                if let Some(details) = fields.remove("reasoning_details") {
-                    // Decoded from `reasoning_details` alone: send it back as it came.
-                    match details {
-                        Value::Array(details) => reasoning_details.extend(details),
-                        other => reasoning_details.push(other),
-                    }
-                } else {
-                    if !text.is_empty() {
-                        reasoning.push(text.clone());
-                    }
-                    if !summary.is_empty() {
-                        reasoning.push(summary.join("\n"));
-                    }
+                if reply && !redacted {
+                    reasoning.extend([text.clone(), summary.join("\n")]);
                 }
-                let foreign_extra = extra.as_ref().is_some_and(|extra| {
-                    extra.protocol != Protocol::ChatCompletions && !extra.fields.is_empty()
-                });
-                if seal.is_some() || *redacted || !fields.is_empty() || foreign_extra {
+                if !reply
+                    || seal.is_some()
+                    || *redacted
+                    || extra.as_ref().is_some_and(|extra| !extra.is_empty())
+                {
                     cx.diagnose(
                         DiagnosticKind::Dropped,
                         Protocol::ChatCompletions,
                         &block_path,
-                        "reasoning seals, redaction state, and extension fields are not representable in message reasoning_content",
+                        "Chat cannot represent reasoning history, opaque state, or reasoning extensions",
                     )?;
                 }
             }
@@ -1602,7 +1473,8 @@ fn encode_regular_message(
                 ..
             } => {
                 let mut call_extra = same_extra(extra.as_ref(), cx, &block_path)?;
-                if !put_thought_signature(&mut call_extra, seal.as_ref()) {
+                strip_thought_signature(&mut call_extra);
+                if seal.is_some() {
                     cx.diagnose(
                         DiagnosticKind::Dropped,
                         Protocol::ChatCompletions,
@@ -1655,9 +1527,6 @@ fn encode_regular_message(
         tool_calls,
         refusal: join_nonempty(refusal),
         reasoning_content: join_nonempty(reasoning),
-        reasoning: None,
-        reasoning_details: (!reasoning_details.is_empty())
-            .then_some(Value::Array(reasoning_details)),
         audio: None,
         extra: same_extra(message.extra.as_ref(), cx, &format!("{path}.extra"))?,
     })
@@ -1671,7 +1540,7 @@ fn encode_response_message(content: &[ContentBlock], cx: &AdapterContext) -> Res
     };
     // Join model response text directly because providers can split an answer
     // into blocks mid-sentence, as with Anthropic citations.
-    encode_regular_message(&message, cx, "choices[0].message", "")
+    encode_regular_message(&message, cx, "choices[0].message", "", true)
 }
 
 const fn encode_role(role: Role) -> WireRole {
@@ -1732,15 +1601,13 @@ fn encode_tool_message(
                         images.push(part);
                     }
                 }
-                ContentBlock::Reasoning { text, summary, .. } => {
-                    let mut text = text.clone();
-                    if !summary.is_empty() {
-                        if !text.is_empty() {
-                            text.push('\n');
-                        }
-                        text.push_str(&summary.join("\n"));
-                    }
-                    parts.push(text_part(text, Map::new()));
+                ContentBlock::Reasoning { .. } => {
+                    cx.diagnose(
+                        DiagnosticKind::Dropped,
+                        Protocol::ChatCompletions,
+                        &content_path,
+                        "Chat tool results cannot represent reasoning",
+                    )?;
                 }
                 ContentBlock::Refusal { text, .. } => {
                     parts.push(text_part(text.clone(), Map::new()));
@@ -1797,8 +1664,6 @@ fn encode_tool_message(
             tool_calls: Vec::new(),
             refusal: None,
             reasoning_content: None,
-            reasoning: None,
-            reasoning_details: None,
             audio: None,
             extra: message_extra,
         });
@@ -1809,11 +1674,10 @@ fn encode_tool_message(
 fn flatten_result_text(content: &[ContentBlock]) -> Vec<ContentPartWire> {
     content
         .iter()
+        .filter(|block| !matches!(block, ContentBlock::Reasoning { .. }))
         .map(|block| match block {
             ContentBlock::Json { value, .. } => value.to_string(),
-            ContentBlock::Text { text, .. }
-            | ContentBlock::Refusal { text, .. }
-            | ContentBlock::Reasoning { text, .. } => text.clone(),
+            ContentBlock::Text { text, .. } | ContentBlock::Refusal { text, .. } => text.clone(),
             other => format!("[{}]", other.kind()),
         })
         .map(|text| text_part(text, Map::new()))
@@ -1912,10 +1776,6 @@ fn encode_content_part(
             extra,
         } => {
             let media_type = effective_media_type(source);
-            if is_video(media_type.as_deref()) && !matches!(source, MediaSource::File { .. }) {
-                return encode_video_part(source, media_type.as_deref(), extra.as_ref(), cx, path)
-                    .map(Some);
-            }
             // Chat reads PDF files only; a provider file's type is its owner's to check.
             if media_type.as_deref() != Some("application/pdf")
                 && !matches!(source, MediaSource::File { .. })
@@ -1971,39 +1831,12 @@ fn encode_content_part(
         }
         ContentBlock::Native { protocol, json } if *protocol == Protocol::ChatCompletions => {
             serde_json::from_value(json.clone())
-                .map_or_else(|_| fallback_part(block, cx, path), |part| Ok(Some(part)))
+                .ok()
+                .filter(|part| !retired_content_part(part))
+                .map_or_else(|| fallback_part(block, cx, path), |part| Ok(Some(part)))
         }
         _ => fallback_part(block, cx, path),
     }
-}
-
-/// Encodes a video as the `video_url` part Chat-compatible APIs that read
-/// video (`OpenRouter`, vLLM, `DashScope`) accept.
-fn encode_video_part(
-    source: &MediaSource,
-    media_type: Option<&str>,
-    extra: Option<&Extra>,
-    cx: &AdapterContext,
-    path: &str,
-) -> Result<ContentPartWire> {
-    let mut fields = same_extra(extra, cx, path)?;
-    let mut video = match fields.remove("video_url") {
-        Some(Value::Object(video)) => video,
-        _ => Map::new(),
-    };
-    let url = match source {
-        MediaSource::Base64 { data, .. } => {
-            format!("data:{};base64,{data}", media_type.unwrap_or("video/mp4"))
-        }
-        MediaSource::Url { url, .. } | MediaSource::File { file_id: url, .. } => url.clone(),
-    };
-    video.insert("url".to_owned(), Value::String(url));
-    fields.insert("video_url".to_owned(), Value::Object(video));
-    Ok(ContentPartWire {
-        kind: ContentPartKind::Unknown("video_url".to_owned()),
-        extra: fields,
-        ..ContentPartWire::default()
-    })
 }
 
 fn fallback_part(
@@ -2424,139 +2257,19 @@ fn encode_output_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Op
     Ok(Some(value))
 }
 
-/// Decodes the requested reasoning level.
-///
-/// `reasoning_effort` is the client's word when present. Otherwise the level
-/// comes from where relays put a translated client's: `reasoning.effort`
-/// (`OpenRouter`, new-api), Claude's `output_config.effort`, or a `thinking`
-/// budget. `reasoning_effort: "none"` and disabled thinking turn reasoning off.
-fn decode_reasoning_params(
-    effort: Option<String>,
-    reasoning: Option<Value>,
-    fields: &Map<String, Value>,
-) -> Option<ReasoningParams> {
-    let effort = effort
-        .filter(|effort| !effort.trim().is_empty())
-        .map(|effort| normalize_effort(&effort).map_or(effort, str::to_owned));
-    let mut object = match reasoning {
-        Some(Value::Object(object)) => object,
-        Some(Value::String(value)) if effort.is_none() => {
-            return Some(ReasoningParams {
-                effort: Some(normalize_effort(&value).map_or(value, str::to_owned)),
-                budget_tokens: None,
-                summary: None,
-                extra: None,
-            });
-        }
-        Some(Value::Null) | None => Map::new(),
-        Some(other) => {
-            let mut fields = Map::new();
-            fields.insert("value".to_owned(), other);
-            fields
-        }
-    };
-    let object_effort = take_str(&mut object, "effort")
-        .and_then(|effort| normalize_effort(&effort).map(str::to_owned));
-    let disabled = object.get("enabled") == Some(&Value::Bool(false));
-    let budget_of = |value: Option<Value>| {
-        value
-            .and_then(|value| value.as_u64())
-            .and_then(|value| u32::try_from(value).ok())
-    };
-    let mut budget_tokens = budget_of(object.remove("budget_tokens"));
-    let summary = take_str(&mut object, "summary");
-    let config_effort = fields
-        .get("output_config")
-        .and_then(|config| config.get("effort"))
-        .and_then(Value::as_str)
-        .and_then(normalize_effort)
-        .map(str::to_owned);
-    let thinking = fields.get("thinking").and_then(Value::as_object);
-    let thinking_type = thinking
-        .and_then(|thinking| thinking.get("type"))
-        .and_then(Value::as_str);
-    if budget_tokens.is_none() && thinking_type == Some("enabled") {
-        budget_tokens = budget_of(
-            thinking
-                .and_then(|thinking| thinking.get("budget_tokens"))
-                .cloned(),
-        );
-    }
-    let thinking_off = thinking_type == Some("disabled");
-    let effort = effort.or(object_effort).or(config_effort).or_else(|| {
-        if disabled || thinking_off {
-            Some("none".to_owned())
-        } else {
-            budget_tokens.map(|budget| effort_of_budget(budget).to_owned())
-        }
-    });
-    if effort.is_none() && budget_tokens.is_none() && summary.is_none() && object.is_empty() {
-        return thinking_toggles(fields);
-    }
+/// Decodes the single Chat request reasoning control.
+fn decode_reasoning_params(effort: Option<String>) -> Option<ReasoningParams> {
+    let effort = effort.filter(|effort| !effort.trim().is_empty())?;
     Some(ReasoningParams {
-        effort,
-        budget_tokens,
-        summary,
-        extra: make_extra(object),
-    })
-}
-
-/// Marks reasoning read from vendor thinking toggles, which return to a
-/// Chat upstream as the request's own fields rather than `reasoning_effort`.
-const THINKING_TOGGLE: &str = "marker:thinking_toggle";
-
-/// Reads vendor thinking switches: Qwen's `enable_thinking`, a chat
-/// template's `chat_template_kwargs.enable_thinking` or `thinking` (vLLM,
-/// `SGLang`), and Gemini's `thinking_config`, top-level or in
-/// `extra_body.google` (Gemini's OpenAI-compatible API).
-fn thinking_toggles(fields: &Map<String, Value>) -> Option<ReasoningParams> {
-    let kwargs = fields.get("chat_template_kwargs");
-    let switch = [
-        fields.get("enable_thinking"),
-        kwargs.and_then(|kwargs| kwargs.get("enable_thinking")),
-        kwargs.and_then(|kwargs| kwargs.get("thinking")),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(Value::as_bool);
-    let gemini = fields
-        .get("extra_body")
-        .and_then(|body| body.get("google"))
-        .and_then(|google| google.get("thinking_config"))
-        .or_else(|| fields.get("thinking_config"))
-        .and_then(Value::as_object);
-    if switch.is_none() && gemini.is_none() {
-        return None;
-    }
-    let field = |snake: &str, camel: &str| {
-        gemini.and_then(|config| config.get(snake).or_else(|| config.get(camel)))
-    };
-    let budget = field("thinking_budget", "thinkingBudget").and_then(Value::as_i64);
-    let level = field("thinking_level", "thinkingLevel")
-        .and_then(Value::as_str)
-        .and_then(normalize_effort);
-    let include = field("include_thoughts", "includeThoughts").and_then(Value::as_bool);
-    let budget_tokens = budget
-        .filter(|budget| *budget > 0)
-        .and_then(|budget| u32::try_from(budget).ok());
-    let effort = if switch == Some(false) || budget == Some(0) {
-        Some("none")
-    } else {
-        level.or_else(|| budget_tokens.map(effort_of_budget))
-    };
-    let mut extra = None;
-    Extra::mark(&mut extra, Protocol::ChatCompletions, THINKING_TOGGLE);
-    Some(ReasoningParams {
-        effort: effort.map(str::to_owned),
-        budget_tokens,
-        summary: include.map(|include| if include { "auto" } else { "none" }.to_owned()),
-        extra,
+        effort: Some(normalize_effort(&effort).map_or(effort, str::to_owned)),
+        summary: None,
+        extra: None,
     })
 }
 
 /// Encodes reasoning as `reasoning_effort`, the only Chat reasoning field.
 ///
-/// The level is normalized, or derived from a thinking budget. `max` becomes
+/// The level is normalized. `max` becomes
 /// `xhigh`, the highest level `OpenAI` accepts; `none` and `xhigh` are kept for
 /// models that accept them.
 fn encode_reasoning_params(
@@ -2566,14 +2279,6 @@ fn encode_reasoning_params(
     let Some(reasoning) = reasoning else {
         return Ok(None);
     };
-    if Extra::has_marker(
-        reasoning.extra.as_ref(),
-        Protocol::ChatCompletions,
-        THINKING_TOGGLE,
-    ) {
-        // The toggles themselves return with the request's fields.
-        return Ok(None);
-    }
     let fields = same_extra(reasoning.extra.as_ref(), cx, "reasoning.extra")?;
     if !fields.is_empty() || reasoning.summary.is_some() {
         cx.diagnostics.push(crate::Diagnostic {
@@ -2719,7 +2424,7 @@ pub(crate) fn decode_stop_reason(finish_reason: Option<&str>, has_tool_calls: bo
     let reason = match finish_reason {
         Some("stop") => StopReason::EndTurn,
         Some("length") => StopReason::MaxTokens,
-        Some("tool_calls" | "function_call") => StopReason::ToolUse,
+        Some("tool_calls") => StopReason::ToolUse,
         Some("content_filter") => StopReason::ContentFilter,
         Some("refusal") => StopReason::Refusal,
         Some("pause") => StopReason::PauseTurn,

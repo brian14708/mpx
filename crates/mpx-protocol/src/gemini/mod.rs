@@ -1,12 +1,13 @@
 //! Gemini `generateContent` and `streamGenerateContent` protocol support.
 
-pub(crate) mod compat;
+mod compat;
+pub(crate) use compat::model_reasoning_levels;
 mod conversion;
 mod stream;
 mod wire;
 
 use bytes::Bytes;
-pub(crate) use conversion::{CONTINUATION_TOKEN_FIELD, mark_legacy_schema, prepare_continuation};
+pub(crate) use conversion::{CONTINUATION_TOKEN_FIELD, prepare_continuation};
 use http::{Method, StatusCode};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde_json::Value;

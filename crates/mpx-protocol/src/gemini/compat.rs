@@ -3,8 +3,6 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use serde_json::{Map, Value};
-
 /// Stands in for a thought signature on a function call Gemini did not make.
 ///
 /// Gemini 3 validates signatures on replayed function calls; this documented
@@ -24,13 +22,12 @@ const IMAGE_TYPES: [&str; 5] = [
     "image/heif",
 ];
 
-/// Returns the major Gemini generation named by a model ID, if any.
+/// Returns the major Gemini generation named by a lowercase model ID, if any.
 ///
 /// Accepts `gemini-2.5-pro`, `models/gemini-3-flash`, and Vertex publisher
 /// paths. Aliases such as `gemini-flash-latest` name no generation.
-pub(crate) fn generation(model: &str) -> Option<u32> {
-    let model = model.to_ascii_lowercase();
-    let mut rest = model.as_str();
+fn generation(model: &str) -> Option<u32> {
+    let mut rest = model;
     while let Some(position) = rest.find("gemini-") {
         let preceded_ok = position == 0 || rest.as_bytes()[position - 1] == b'/';
         let tail = &rest[position + "gemini-".len()..];
@@ -41,21 +38,6 @@ pub(crate) fn generation(model: &str) -> Option<u32> {
         rest = tail;
     }
     None
-}
-
-/// Returns whether Gemini accepts multimodal `functionResponse.parts`.
-pub(super) fn supports_multimodal_function_responses(model: &str) -> bool {
-    generation(model).is_some_and(|generation| generation >= 3)
-}
-
-/// Returns whether the model uses `thinkingLevel` rather than a budget.
-pub(super) fn uses_thinking_level(model: &str) -> bool {
-    generation(model).is_some_and(|generation| generation >= 3)
-}
-
-/// Returns whether the model validates function-call thought signatures.
-pub(super) fn validates_signatures(model: &str) -> bool {
-    generation(model).is_some_and(|generation| generation >= 3)
 }
 
 /// Returns whether Gemini reads an inline image of this MIME type.
@@ -142,165 +124,23 @@ pub(super) fn restore_function_name(name: &str) -> Cow<'_, str> {
     String::from_utf8(restored).map_or(Cow::Borrowed(name), Cow::Owned)
 }
 
-/// Converts Gemini's OpenAPI-subset schema (`parameters`, `responseSchema`)
-/// to JSON Schema.
-///
-/// Type names are lowercased, `nullable: true` becomes a union with `null`,
-/// and Gemini-only `propertyOrdering` and `example` keywords are removed.
-pub(super) fn legacy_schema_to_json_schema(value: &Value) -> Value {
-    SchemaDirection::ToJson.convert(value)
-}
+pub(crate) fn model_reasoning_levels(model: &str) -> crate::ReasoningLevels {
+    use crate::ReasoningLevels;
 
-/// Converts JSON Schema back to Gemini's OpenAPI-subset schema.
-///
-/// Inverts [`legacy_schema_to_json_schema`] for a client that sent the
-/// legacy field: types are uppercased and a union with `null` becomes
-/// `nullable: true`. Other unions are left for Gemini to judge.
-pub(super) fn json_schema_to_legacy_schema(value: &Value) -> Value {
-    SchemaDirection::ToLegacy.convert(value)
-}
-
-#[derive(Clone, Copy)]
-enum SchemaDirection {
-    ToJson,
-    ToLegacy,
-}
-
-impl SchemaDirection {
-    fn convert(self, value: &Value) -> Value {
-        match value {
-            Value::Object(object) => {
-                let mut converted = Map::with_capacity(object.len());
-                for (key, value) in object {
-                    let value = match key.as_str() {
-                        "nullable" | "propertyOrdering" | "example"
-                            if matches!(self, Self::ToJson) =>
-                        {
-                            continue;
-                        }
-                        "type" => {
-                            self.insert_type(&mut converted, value);
-                            continue;
-                        }
-                        "properties" | "$defs" | "definitions" => match value {
-                            Value::Object(properties) => Value::Object(
-                                properties
-                                    .iter()
-                                    .map(|(name, schema)| (name.clone(), self.convert(schema)))
-                                    .collect(),
-                            ),
-                            other => other.clone(),
-                        },
-                        "enum" | "required" | "default" | "const" => value.clone(),
-                        _ => self.convert(value),
-                    };
-                    converted.insert(key.clone(), value);
-                }
-                if matches!(self, Self::ToJson)
-                    && object.get("nullable").and_then(Value::as_bool) == Some(true)
-                {
-                    add_null_type(&mut converted);
-                }
-                Value::Object(converted)
-            }
-            Value::Array(items) => {
-                Value::Array(items.iter().map(|item| self.convert(item)).collect())
-            }
-            other => other.clone(),
-        }
-    }
-
-    fn insert_type(self, converted: &mut Map<String, Value>, value: &Value) {
-        let (kind, nullable) = match (self, value) {
-            (Self::ToJson, _) => (lowercase_type(value), false),
-            (Self::ToLegacy, Value::String(kind)) => {
-                (Value::String(kind.to_ascii_uppercase()), false)
-            }
-            (Self::ToLegacy, Value::Array(kinds)) => {
-                let named: Vec<_> = kinds
-                    .iter()
-                    .filter(|kind| kind.as_str() != Some("null"))
-                    .collect();
-                if let [Value::String(kind)] = named.as_slice() {
-                    (
-                        Value::String(kind.to_ascii_uppercase()),
-                        named.len() < kinds.len(),
-                    )
-                } else {
-                    (value.clone(), false)
-                }
-            }
-            (Self::ToLegacy, _) => (value.clone(), false),
-        };
-        converted.insert("type".to_owned(), kind);
-        if nullable {
-            converted.insert("nullable".to_owned(), Value::Bool(true));
-        }
-    }
-}
-
-fn lowercase_type(value: &Value) -> Value {
-    match value {
-        Value::String(kind) => Value::String(kind.to_ascii_lowercase()),
-        Value::Array(kinds) => Value::Array(kinds.iter().map(lowercase_type).collect()),
-        other => other.clone(),
-    }
-}
-
-fn add_null_type(schema: &mut Map<String, Value>) {
-    let null = Value::String("null".to_owned());
-    match schema.get_mut("type") {
-        Some(Value::String(kind)) if kind != "null" => {
-            let kind = Value::String(std::mem::take(kind));
-            schema.insert("type".to_owned(), Value::Array(vec![kind, null]));
-        }
-        Some(Value::Array(kinds)) if !kinds.contains(&null) => kinds.push(null),
-        Some(_) => {}
-        None => {
-            // A typeless nullable schema (e.g. `anyOf`) admits null explicitly.
-            if let Some(Value::Array(any_of)) = schema.get_mut("anyOf") {
-                any_of.push(serde_json::json!({"type": "null"}));
-            }
-        }
-    }
-}
-
-/// Gemini thinking level for a normalized effort on a Gemini 3+ model.
-///
-/// Gemini 3 accepts `low` and `high` everywhere, `medium` and `minimal` on
-/// Flash models; disabling thinking is not possible, so `none` becomes the
-/// least level. `xhigh` exists from Gemini 4.
-pub(crate) fn thinking_level(effort: &str, model: &str) -> &'static str {
     let model = model.to_ascii_lowercase();
-    let flash = model.contains("flash");
-    let generation = generation(&model).unwrap_or(3);
-    match effort {
-        "none" | "minimal" if flash => "minimal",
-        "none" | "minimal" | "low" => "low",
-        "medium" if flash || generation > 3 => "medium",
-        "xhigh" | "max" if generation >= 4 => "xhigh",
-        _ => "high",
+    match (
+        model.contains("flash"),
+        generation(&model).is_some_and(|major| major >= 4),
+    ) {
+        (false, false) => ReasoningLevels::Gemini,
+        (false, true) => ReasoningLevels::GeminiExtended,
+        (true, false) => ReasoningLevels::GeminiFlash,
+        (true, true) => ReasoningLevels::GeminiFlashExtended,
     }
-}
-
-/// Gemini 2.x `thinkingBudget` for a normalized effort.
-///
-/// `none` disables thinking (budget 0) except on 2.5 Pro, whose least budget
-/// is 128.
-pub(super) fn thinking_budget(effort: &str, model: &str) -> i64 {
-    if effort == "none" {
-        return if model.to_ascii_lowercase().contains("pro") {
-            128
-        } else {
-            0
-        };
-    }
-    crate::tool::budget_of_effort(effort).map_or(-1, i64::from)
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
 
     use super::*;
 
@@ -334,29 +174,5 @@ mod tests {
         assert_eq!(wire_function_name("valid_name").0, "valid_name");
         assert_eq!(restore_function_name("default_api:bash"), "bash");
         assert!(!wire_function_name(&"9".repeat(80)).1);
-    }
-
-    #[test]
-    fn legacy_schema_becomes_json_schema() {
-        let legacy = json!({
-            "type": "OBJECT",
-            "propertyOrdering": ["a"],
-            "properties": {
-                "a": {"type": "STRING", "nullable": true, "example": "x"},
-                "type": {"type": "ARRAY", "items": {"type": "INTEGER"}}
-            },
-            "required": ["a"]
-        });
-        assert_eq!(
-            legacy_schema_to_json_schema(&legacy),
-            json!({
-                "type": "object",
-                "properties": {
-                    "a": {"type": ["string", "null"]},
-                    "type": {"type": "array", "items": {"type": "integer"}}
-                },
-                "required": ["a"]
-            })
-        );
     }
 }

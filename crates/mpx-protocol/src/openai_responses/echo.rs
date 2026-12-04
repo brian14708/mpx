@@ -49,7 +49,7 @@ impl ResponseEcho {
 }
 
 /// Model request fields a Responses object echoes.
-const ECHOED: [&str; 15] = [
+const ECHOED: [&str; 14] = [
     "model",
     "instructions",
     "tools",
@@ -64,7 +64,6 @@ const ECHOED: [&str; 15] = [
     "store",
     "metadata",
     "truncation",
-    "user",
 ];
 
 /// The [`ECHOED`] fields of a JSON object, parsed without materializing the rest.

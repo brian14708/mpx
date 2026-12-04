@@ -9,9 +9,9 @@ use super::{
 use crate::adapter_test_support::{encode_stream, json_frames};
 use crate::test_support::request;
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Extra,
-    MediaSource, ModelResponse, Protocol, ProtocolAdapter, SseEvent, StopReason, StreamDecoder,
-    StreamEvent, ToolArguments, ToolCallId, Translator, Usage, prelude::*,
+    AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock,
+    DiagnosticKind, Error, Extra, MediaSource, ModelResponse, Protocol, ProtocolAdapter, SseEvent,
+    StopReason, StreamDecoder, StreamEvent, ToolArguments, ToolCallId, Translator, Usage,
 };
 
 const CHAT: &str = "/v1/chat/completions";
@@ -191,7 +191,7 @@ fn null_logprobs_keep_one_text_block() {
 // 3. Id-less calls get identifiers unique within the request and across turns.
 #[tokio::test]
 async fn idless_calls_in_two_turns_get_distinct_ids_that_pair() {
-    let input = json!({"model":"m","max_tokens":10,"messages":[
+    let input = json!({"model":"m","max_completion_tokens":10,"messages":[
         {"role":"user","content":"go"},
         {"role":"assistant","tool_calls":[{"type":"function","function":{"name":"a","arguments":"{}"}}]},
         {"role":"tool","content":"one"},
@@ -295,16 +295,18 @@ async fn silent_assistant_messages_are_dropped() {
     assert_eq!(messages[0]["content"], "first\n\nsecond");
 }
 
-// 6. Reasoning is sent as `reasoning_effort` only, and read from relay fields.
-#[tokio::test]
-async fn reasoning_is_sent_as_reasoning_effort_only() {
+// 6. Chat accepts and sends only `reasoning_effort` as a reasoning control.
+#[test]
+fn reasoning_is_sent_as_reasoning_effort_only() {
     let wire = chat_wire(
         "/v1/messages",
-        &json!({"model":"m","max_tokens":30000,"thinking":{"type":"enabled","budget_tokens":20000},
+        &json!({"model":"claude-opus-4-7","max_tokens":30000,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},
                 "messages":[{"role":"user","content":"hi"}]}),
     );
     assert_eq!(wire["reasoning_effort"], "high");
-    assert!(wire.get("reasoning").is_none());
+    for field in ["reasoning", "thinking", "output_config"] {
+        assert!(wire.get(field).is_none(), "{wire}");
+    }
 
     let wire = chat_wire(
         "/v1/responses",
@@ -315,75 +317,36 @@ async fn reasoning_is_sent_as_reasoning_effort_only() {
 
     let decoded = decode_chat(
         &json!({"model":"m","messages":[{"role":"user","content":"hi"}],
-        "output_config":{"effort":"low"}}),
-    );
-    assert_eq!(decoded.reasoning.unwrap().effort.as_deref(), Some("low"));
-    let decoded = decode_chat(
-        &json!({"model":"m","messages":[{"role":"user","content":"hi"}],
-        "thinking":{"type":"enabled","budget_tokens":2000}}),
-    );
-    let reasoning = decoded.reasoning.unwrap();
-    assert_eq!(reasoning.effort.as_deref(), Some("low"));
-    assert_eq!(reasoning.budget_tokens, Some(2000));
-    let decoded = decode_chat(
-        &json!({"model":"m","messages":[{"role":"user","content":"hi"}],
         "reasoning_effort":"none"}),
     );
     let reasoning = decoded.reasoning.unwrap();
     assert_eq!(crate::tool::requested_effort(&reasoning), Some("none"));
 }
 
-#[tokio::test]
-async fn vendor_thinking_toggles_are_reasoning() {
-    let hi = json!([{"role":"user","content":"hi"}]);
-    for (toggle, effort) in [
-        (json!({"enable_thinking":false}), Some("none")),
-        (
-            json!({"chat_template_kwargs":{"enable_thinking":false}}),
-            Some("none"),
-        ),
-        (json!({"chat_template_kwargs":{"thinking":true}}), None),
-        (
-            json!({"extra_body":{"google":{"thinking_config":{"thinking_budget":0}}}}),
-            Some("none"),
-        ),
+#[test]
+fn retired_reasoning_request_controls_are_rejected() {
+    let translator = Translator::default();
+    for fields in [
+        json!({"reasoning":{"effort":"low"}}),
+        json!({"output_config":{"effort":"low"}}),
+        json!({"thinking":{"type":"enabled","budget_tokens":2000}}),
+        json!({"enable_thinking":false}),
+        json!({"thinking_config":{"thinking_budget":0}}),
+        json!({"chat_template_kwargs":{"enable_thinking":false}}),
+        json!({"chat_template_kwargs":{"thinking":true}}),
+        json!({"extra_body":{"google":{"thinking_config":{"thinking_budget":0}}}}),
     ] {
-        let mut body = json!({"model":"m","messages":hi});
-        body.as_object_mut()
+        let mut input = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+        input
+            .as_object_mut()
             .unwrap()
-            .extend(toggle.as_object().unwrap().clone());
-        let reasoning = decode_chat(&body).reasoning.expect("toggle is reasoning");
-        assert_eq!(
-            crate::tool::requested_effort(&reasoning),
-            effort,
-            "{toggle}"
+            .extend(fields.as_object().unwrap().clone());
+        let result = translator.decode_request(request(CHAT, &input));
+        assert!(
+            matches!(result, Err(Error::InvalidRequest { .. })),
+            "{fields}"
         );
     }
-    let reasoning = decode_chat(&json!({"model":"m","messages":hi,
-        "extra_body":{"google":{"thinking_config":{"thinking_level":"low","include_thoughts":true}}}}))
-    .reasoning
-    .unwrap();
-    assert_eq!(reasoning.effort.as_deref(), Some("low"));
-    assert_eq!(reasoning.summary.as_deref(), Some("auto"));
-
-    // A Chat upstream gets the toggle as the client sent it, and nothing more.
-    let mut decoded = Translator::default()
-        .decode_request(request(
-            CHAT,
-            &json!({"model":"m","messages":hi,"enable_thinking":false}),
-        ))
-        .unwrap();
-    decoded.context_mut().disable_replay();
-    let encoded = Translator::default()
-        .encode_request(&decoded, Protocol::ChatCompletions)
-        .unwrap();
-    let wire: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
-    assert_eq!(wire["enable_thinking"], false);
-    assert!(wire.get("reasoning_effort").is_none());
-    // Another protocol's upstream turns thinking off.
-    let wire = Translator::default().encode_request(&decoded, Protocol::Messages);
-    let wire: Value = serde_json::from_slice(&wire.unwrap().wire.into_body()).unwrap();
-    assert_eq!(wire["thinking"], json!({"type":"disabled"}));
 }
 
 // 7. Usage counts cache writes in the prompt and reads other vendors' names.
@@ -638,81 +601,120 @@ async fn text_parts_join_with_newlines_and_created_is_now() {
     assert!(json_frames(&frames)[0]["created"].as_u64().unwrap() > 1_600_000_000);
 }
 
-// 14. Mistral's typed content parts are read as text and thinking.
 #[test]
-fn array_content_in_deltas_is_read() {
-    let events = decode_stream(&[
-        chunk(&json!({"content":[
-            {"type":"thinking","thinking":[{"type":"text","text":"ponder"}]},
-            {"type":"text","text":"ok"}
-        ]})),
-        finish("stop"),
-    ]);
-    let deltas: Vec<&BlockDelta> = events
-        .iter()
-        .filter_map(|event| match event {
-            StreamEvent::BlockDelta { delta, .. } => Some(delta),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        deltas,
-        [
-            &BlockDelta::Reasoning("ponder".to_owned()),
-            &BlockDelta::Text("ok".to_owned())
-        ]
+fn noncanonical_stream_deltas_are_rejected() {
+    let cx = AdapterContext::default();
+    for delta in [
+        json!({"content":[{"type":"thinking","thinking":[{"type":"text","text":"ponder"}]},{"type":"text","text":"ok"}]}),
+        json!({"reasoning_content":"think","reasoning":"think"}),
+        json!({"reasoning_details":[{"type":"reasoning.text","text":" more"}]}),
+    ] {
+        assert!(
+            ChatStreamDecoder::new()
+                .decode(sse(&chunk(&delta).to_string()), &cx)
+                .is_err(),
+            "{delta}"
+        );
+    }
+}
+
+#[test]
+fn reasoning_content_is_kept_in_buffered_and_streaming_chat_replies() {
+    let response = decode_response(&json!({"id":"c","model":"m","choices":[{"index":0,
+        "message":{"role":"assistant","content":"done","reasoning_content":"think"},
+        "finish_reason":"stop"
+    }]}));
+    assert!(
+        matches!(&response.content[0], ContentBlock::Reasoning { text, .. } if text == "think")
     );
-}
+    let wire = encode_response(&response);
+    let message = &wire["choices"][0]["message"];
+    assert_eq!(message["reasoning_content"], "think");
+    assert_eq!(message["content"], "done");
 
-// 14. The same thought under both names is reported once.
-#[test]
-fn duplicate_reasoning_fields_are_deduplicated() {
-    let events = decode_stream(&[
-        chunk(&json!({"reasoning_content":"think","reasoning":"think"})),
-        chunk(&json!({"reasoning_details":[{"type":"reasoning.text","text":" more"}]})),
-        chunk(&json!({"content":"done"})),
-        finish("stop"),
-    ]);
-    let reasoning: String = events
-        .iter()
-        .filter_map(|event| match event {
-            StreamEvent::BlockDelta {
-                delta: BlockDelta::Reasoning(text),
-                ..
-            } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(reasoning, "think more");
-}
-
-// 14. `reasoning_details` on an inbound assistant message becomes reasoning.
-#[tokio::test]
-async fn inbound_reasoning_details_become_reasoning() {
-    let decoded = decode_chat(&json!({"model":"m","messages":[
-        {"role":"user","content":"hi"},
-        {"role":"assistant","content":"answer","reasoning_details":[
-            {"type":"reasoning.text","text":"because","signature":"sig"}]},
-        {"role":"user","content":"more"}
-    ]}));
-    assert!(matches!(
-        &decoded.messages[1].content[0],
-        ContentBlock::Reasoning { text, .. } if text == "because"
+    let frames = json_frames(&encode_events(
+        decode_stream(&[
+            chunk(&json!({"reasoning_content":"think"})),
+            chunk(&json!({"content":"done"})),
+            finish("stop"),
+        ]),
+        false,
     ));
-    let wire = chat_wire(
-        CHAT,
-        &json!({"model":"m","messages":[
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["choices"][0]["delta"]["reasoning_content"] == "think")
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["choices"][0]["delta"]["content"] == "done")
+    );
+}
+
+#[test]
+fn chat_rejects_reasoning_history_and_alternate_reply_reasoning_fields() {
+    let translator = Translator::default();
+    let parts = http::Response::new(()).into_parts().0;
+    let cx = AdapterContext::default();
+    for (field, value) in [
+        ("reasoning_content", json!("consider")),
+        ("reasoning", json!("consider")),
+        (
+            "reasoning_details",
+            json!([{"type":"reasoning.text","text":"consider","signature":"sig"}]),
+        ),
+    ] {
+        let assistant = json!({"role":"assistant","content":"answer",(field):value});
+        let input = json!({"model":"m","messages":[
+            {"role":"user","content":"hi"}, assistant, {"role":"user","content":"more"}
+        ]});
+        assert!(
+            translator.decode_request(request(CHAT, &input)).is_err(),
+            "{field}"
+        );
+        if field != "reasoning_content" {
+            let body = json!({"id":"c","model":"m","choices":[{"index":0,"message":assistant}]});
+            assert!(
+                ChatCompletionsAdapter
+                    .decode_response(&parts, body.to_string().as_bytes(), &cx)
+                    .is_err(),
+                "{field}"
+            );
+        }
+    }
+}
+
+#[test]
+fn chat_request_drops_reasoning_history_and_diagnoses_loss() {
+    let translator = Translator::default();
+    let decoded = translator.decode_request(request("/v1/messages", &json!({
+        "model":"m","max_tokens":10,"messages":[
             {"role":"user","content":"hi"},
-            {"role":"assistant","content":"answer","reasoning_details":[
-                {"type":"reasoning.text","text":"because","signature":"sig"}]},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"consider","signature":"sig"},
+                {"type":"text","text":"answer"}]},
             {"role":"user","content":"more"}
-        ]}),
-    );
+        ]
+    }))).unwrap();
+    let prepared = translator
+        .encode_request(&decoded, Protocol::ChatCompletions)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
     assert_eq!(
-        wire["messages"][1]["reasoning_details"][0]["signature"],
-        "sig"
+        wire["messages"][1],
+        json!({"role":"assistant","content":"answer"})
     );
-    assert!(wire["messages"][1].get("reasoning_content").is_none());
+    assert!(
+        prepared
+            .reply
+            .diagnostics()
+            .entries()
+            .iter()
+            .any(|diagnostic| diagnostic.kind == DiagnosticKind::Dropped
+                && diagnostic.protocol == Protocol::ChatCompletions
+                && diagnostic.path.starts_with("messages[1]")
+                && diagnostic.message.contains("reasoning"))
+    );
 }
 
 // 14. Interleaved tool-call fragments are released whole in index order.
@@ -728,7 +730,6 @@ fn interleaved_tool_call_fragments_stay_whole() {
         chunk(&json!({"tool_calls":[{"index":0,"function":{"name":"","arguments":"1}"}}]})),
         chunk(&json!({"tool_calls":[{"index":1,"function":{"name":"","arguments":"2}"}}]})),
         chunk(&json!({"tool_calls":[]})),
-        chunk(&json!({"function_call":{"name":"","arguments":""}})),
         finish("tool_calls"),
     ]);
     assert_eq!(
@@ -745,21 +746,18 @@ fn interleaved_tool_call_fragments_stay_whole() {
     );
 }
 
-// 14. Gemini's stream omits `index`; each new id is the next call.
 #[test]
-fn tool_calls_without_index_are_separated_by_id() {
-    let events = decode_stream(&[
-        chunk(
-            &json!({"tool_calls":[{"id":"g1","type":"function","function":{"name":"a","arguments":"{}"}}]}),
-        ),
-        chunk(
-            &json!({"tool_calls":[{"id":"g2","type":"function","function":{"name":"b","arguments":"{}"}}]}),
-        ),
-        finish("tool_calls"),
-    ]);
-    let calls = tool_calls(&events);
-    assert_eq!(calls.len(), 2);
-    assert_eq!((calls[0].1.as_str(), calls[1].1.as_str()), ("a", "b"));
+fn tool_call_deltas_require_an_explicit_index() {
+    let cx = AdapterContext::default();
+    let mut decoder = ChatStreamDecoder::new();
+    let result = decoder.decode(
+        sse(&chunk(&json!({"tool_calls":[
+            {"id":"call_a","type":"function","function":{"name":"a","arguments":"{}"}}
+        ]}))
+        .to_string()),
+        &cx,
+    );
+    assert!(result.unwrap_err().to_string().contains("index"));
 }
 
 // 15. Nameless calls and their results are dropped.
@@ -873,56 +871,97 @@ fn server_tool_calls_are_not_sent_to_chat_clients() {
     }));
 }
 
-// 18. Gemini thought signatures survive Chat and GenerateContent round trips.
-#[tokio::test]
-async fn gemini_thought_signatures_round_trip() {
+#[test]
+fn relay_thought_signatures_are_rejected_in_chat() {
+    let translator = Translator::default();
+    let call = json!({"id":"c1","type":"function", "function":{"name":"a","arguments":"{}"},
+        "extra_content":{"google":{"thought_signature":"SIG"}}});
     let input = json!({"model":"m","messages":[
         {"role":"user","content":"hi"},
-        {"role":"assistant","tool_calls":[{"id":"c1","type":"function",
-            "function":{"name":"a","arguments":"{}"},
-            "extra_content":{"google":{"thought_signature":"SIG"}}}]},
+        {"role":"assistant","tool_calls":[call]},
         {"role":"tool","tool_call_id":"c1","content":"done"}
     ]});
-    let decoded = decode_chat(&input);
-    assert!(matches!(
-        &decoded.messages[1].content[0],
-        ContentBlock::ToolCall { seal: Some(seal), .. }
-            if seal.protocol == Protocol::GenerateContent && seal.value == "SIG"
-    ));
-    let translator = Translator::default();
-    let mut request = translator.decode_request(request(CHAT, &input)).unwrap();
-    // Edit the request so it is re-encoded rather than replayed.
-    request.body_mut().sampling.temperature = Some(0.5);
-    let encoded = translator
-        .encode_request(&request, Protocol::ChatCompletions)
-        .unwrap();
-    let wire: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
-    assert_eq!(
-        wire["messages"][1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
-        "SIG"
+    assert!(translator.decode_request(request(CHAT, &input)).is_err());
+    let parts = http::Response::new(()).into_parts().0;
+    let cx = AdapterContext::default();
+    let body = json!({"id":"c","model":"m","choices":[{"index":0,
+        "message":{"role":"assistant","tool_calls":[call]}
+    }]});
+    assert!(
+        ChatCompletionsAdapter
+            .decode_response(&parts, body.to_string().as_bytes(), &cx)
+            .is_err()
     );
-    let encoded = translator
-        .encode_request(&request, Protocol::GenerateContent)
-        .unwrap();
-    let wire: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
-    assert!(wire.to_string().contains("\"thoughtSignature\":\"SIG\""));
 
-    let events = decode_stream(&[
-        chunk(
-            &json!({"tool_calls":[{"id":"c9","type":"function","function":{"name":"a","arguments":"{}"},
-            "extra_content":{"google":{"thought_signature":"S2"}}}]}),
-        ),
-        finish("tool_calls"),
-    ]);
-    let frames = encode_events(events, false);
-    let call = json_frames(&frames)
-        .into_iter()
-        .find(|frame| frame["choices"][0]["delta"].get("tool_calls").is_some())
-        .unwrap();
-    assert_eq!(
-        call["choices"][0]["delta"]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
-        "S2"
+    let mut indexed_call = call;
+    indexed_call["index"] = json!(0);
+    let frame = chunk(&json!({"tool_calls":[indexed_call]}));
+    assert!(
+        ChatStreamDecoder::new()
+            .decode(sse(&frame.to_string()), &cx)
+            .is_err()
     );
+}
+
+#[test]
+fn gemini_signatures_are_native_only() {
+    let translator = Translator::default();
+    let mut decoded = translator.decode_request(request("/v1beta/models/gemini-2.5-flash:generateContent", &json!({
+        "contents":[
+            {"role":"user","parts":[{"text":"hi"}]},
+            {"role":"model","parts":[{"functionCall":{"id":"c1","name":"a","args":{}},"thoughtSignature":"SIG"}]},
+            {"role":"user","parts":[{"functionResponse":{"id":"c1","name":"a","response":{"result":"done"}}}]}
+        ]
+    }))).unwrap();
+    decoded.body_mut().sampling.temperature = Some(0.5);
+    let call = &decoded.body().messages[1].content[0];
+    assert!(
+        matches!(call, ContentBlock::ToolCall { seal: Some(seal), .. }
+        if seal.protocol == Protocol::GenerateContent && seal.value == "SIG")
+    );
+    let native = translator
+        .encode_request(&decoded, Protocol::GenerateContent)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(native.wire.body()).unwrap();
+    assert_eq!(wire["contents"][1]["parts"][0]["thoughtSignature"], "SIG");
+
+    let chat = translator
+        .encode_request(&decoded, Protocol::ChatCompletions)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(chat.wire.body()).unwrap();
+    let chat_call = &wire["messages"][1]["tool_calls"][0];
+    assert_eq!(chat_call["id"], "c1");
+    assert!(chat_call.get("extra_content").is_none());
+
+    let response = ModelResponse::builder()
+        .id("response")
+        .model("m")
+        .content(vec![call.clone()])
+        .build();
+    let wire = encode_response(&response);
+    let chat_call = &wire["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(chat_call["id"], "c1");
+    assert!(chat_call.get("extra_content").is_none());
+    let frames = encode_events(
+        vec![
+            StreamEvent::BlockStart {
+                index: 0,
+                block: call.clone(),
+            },
+            StreamEvent::BlockStop { index: 0 },
+            StreamEvent::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ],
+        false,
+    );
+    let frames = json_frames(&frames);
+    let delta_call = frames
+        .iter()
+        .find_map(|frame| frame["choices"][0]["delta"]["tool_calls"].get(0))
+        .unwrap();
+    assert_eq!(delta_call["id"], "c1");
+    assert!(delta_call.get("extra_content").is_none());
 }
 
 // 19. A Chat client's own `developer` message is kept on a Chat relay.

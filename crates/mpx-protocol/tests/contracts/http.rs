@@ -30,7 +30,7 @@ async fn session_id_is_decoded_from_the_header() {
     let encoded: Value =
         serde_json::from_slice(&encoded.wire.into_body()).expect("request body is JSON");
     assert_eq!(encoded["metadata"]["session_id"], "session-123");
-    assert_eq!(encoded["input"], "hello");
+    assert_eq!(encoded["input"][0]["content"][0]["text"], "hello");
 
     let decoded = translator.decode_request(raw()).expect("request decodes");
     assert!(decoded.body().session_id.is_none());
@@ -125,7 +125,7 @@ async fn session_id_is_decoded_from_native_body_context() {
         ),
         (
             json!({"user_id":"user_device_account__session_legacy"}),
-            Some("legacy"),
+            None,
         ),
         (
             json!({"user_id":r#"{"session_id":false,"device_id":"user_device_session_bad"}"#}),
@@ -193,7 +193,7 @@ fn session_sources_are_reconciled_and_forwarded() {
             Some("s1"),
         ),
         (
-            messages(&json!({"metadata": {"user_id": "user_u_session_s1"}})),
+            messages(&json!({"metadata": {"user_id": {"session_id": "s1"}}})),
             &[("claude-code-session-id", "s1")],
             Some("s1"),
         ),
@@ -295,12 +295,12 @@ fn conflicting_session_sources_are_rejected() {
             Protocol::Responses,
         ),
         (
-            messages(&json!({"metadata": {"session_id": "s0", "user_id": "user_u_session_s1"}})),
+            messages(&json!({"metadata": {"session_id": "s0", "user_id": {"session_id": "s1"}}})),
             &[],
             Protocol::Messages,
         ),
         (
-            messages(&json!({"metadata": {"user_id": "user_u_session_s1"}})),
+            messages(&json!({"metadata": {"user_id": {"session_id": "s1"}}})),
             &[("x-claude-code-session-id", "s2")],
             Protocol::Messages,
         ),

@@ -36,14 +36,10 @@ pub(crate) const CONTINUATION_TOKEN_FIELD: &str = "continuationToken";
 // Wire sub-objects whose unmodeled fields are kept in `Extra::nested`.
 const CANDIDATE: &str = "candidate";
 pub(super) const PROMPT_FEEDBACK: &str = "promptFeedback";
-const LEGACY_CANDIDATE_FIELDS: &str = "gemini_candidate_fields";
 const INLINE_DATA: &str = "inlineData";
 const FILE_DATA: &str = "fileData";
 const FUNCTION_CALL: &str = "functionCall";
 const FUNCTION_RESPONSE: &str = "functionResponse";
-/// Marks a schema read from Gemini's legacy `parameters`/`responseSchema`
-/// form, so it returns to Gemini in that form.
-const LEGACY_SCHEMA: &str = "legacySchema";
 
 pub(super) fn take_continuation_token(fields: &mut Map<String, Value>) -> Option<Value> {
     let snake_case = fields.remove("continuation_token");
@@ -95,7 +91,7 @@ pub(super) fn decode_request(
         )?,
         None => Vec::new(),
     };
-    let mut tools = decode_tools(wire.tools);
+    let mut tools = decode_tools(wire.tools)?;
     link_tool_results(&mut messages)?;
     let tool_choice = match wire.tool_config {
         Some(config) => Some(decode_tool_config(config, &mut tools)?),
@@ -400,8 +396,7 @@ pub(super) fn response_extras(
     feedback: Map<String, Value>,
 ) -> Option<Extra> {
     let mut extra = Extra::with_fields(PROTOCOL, fields);
-    // Mark a real top-level field that happens to have the old internal name.
-    if !candidate.is_empty() || extra.fields.contains_key(LEGACY_CANDIDATE_FIELDS) {
+    if !candidate.is_empty() {
         extra.insert_sub_object(CANDIDATE, candidate);
     }
     if !feedback.is_empty() {
@@ -410,16 +405,12 @@ pub(super) fn response_extras(
     (!extra.is_empty()).then_some(extra)
 }
 
-/// Takes the candidate fields, including those from older serialized responses.
+/// Takes the unmodeled fields of the selected candidate.
 pub(super) fn take_candidate_extra(extra: &mut Extra) -> Map<String, Value> {
-    extra
-        .nested
-        .remove(CANDIDATE)
-        .unwrap_or_else(|| crate::json::take_object(&mut extra.fields, LEGACY_CANDIDATE_FIELDS))
+    extra.take_sub_object(CANDIDATE)
 }
 
-/// Removes modeled top-level keys that older responses may have copied from
-/// candidate or prompt-feedback extras.
+/// Filters response envelope fields that are written from the normalized response.
 pub(super) fn response_fields(mut fields: Map<String, Value>) -> Map<String, Value> {
     fields.retain(|key, _| {
         !matches!(
@@ -616,18 +607,15 @@ fn decode_message(
 /// role merged; one response per call; and a history that neither starts
 /// nor ends with a model turn.
 fn encode_contents(req: &ModelRequest, cx: &AdapterContext) -> Result<Vec<Content>> {
-    let multimodal = compat::supports_multimodal_function_responses(&req.model);
     let mut contents: Vec<Content> = Vec::with_capacity(req.messages.len());
     let mut answered = HashSet::new();
     for (message_index, message) in req.messages.iter().enumerate() {
         let message = drop_second_answers(message, message_index, &mut answered, cx)?;
         let content = encode_message(&message, message_index, cx)?;
-        push_content(&mut contents, content, multimodal);
+        push_content(&mut contents, content);
     }
     order_function_responses(&mut contents);
-    if compat::validates_signatures(&req.model) {
-        sign_function_calls(&mut contents);
-    }
+    sign_function_calls(&mut contents);
     if contents
         .first()
         .is_some_and(|content| content.role == Some(WireRole::Model))
@@ -716,30 +704,17 @@ fn is_response_turn(parts: &[Part]) -> bool {
 
 /// Appends a content, splitting function responses from user text and
 /// merging it into the previous turn when Gemini would see one turn.
-fn push_content(contents: &mut Vec<Content>, content: Content, multimodal: bool) {
+fn push_content(contents: &mut Vec<Content>, content: Content) {
     let Content {
         role,
         parts,
         mut extra,
     } = content;
     let groups = if role == Some(WireRole::User) && is_response_turn(&parts) {
-        let mut responses = Vec::new();
-        let mut media = Vec::new();
-        let mut said = Vec::new();
-        for mut part in parts {
-            if let Some(response) = &mut part.function_response {
-                if !multimodal {
-                    // Gemini 2.x has no multimodal function responses: the
-                    // media a tool returned follows in the user turn.
-                    media.append(&mut response.parts);
-                }
-                responses.push(part);
-            } else {
-                said.push(part);
-            }
-        }
-        media.append(&mut said);
-        vec![responses, media]
+        let (responses, said): (Vec<_>, Vec<_>) = parts
+            .into_iter()
+            .partition(|part| part.function_response.is_some());
+        vec![responses, said]
     } else {
         vec![parts]
     };
@@ -1483,29 +1458,25 @@ fn encode_function_result(
     Ok((value, parts))
 }
 
-fn decode_tools(tools: Vec<WireTool>) -> Vec<Tool> {
+fn decode_tools(tools: Vec<WireTool>) -> Result<Vec<Tool>> {
     let mut decoded = Vec::new();
     for tool in tools {
-        for mut declaration in tool.function_declarations {
-            let legacy_schema = declaration.parameters.is_some();
-            let parameters = match (declaration.parameters, declaration.parameters_json_schema) {
-                (Some(parameters), Some(json_schema)) => {
-                    declaration
-                        .extra
-                        .insert("parametersJsonSchema".to_owned(), json_schema);
-                    compat::legacy_schema_to_json_schema(&parameters)
-                }
-                (Some(parameters), None) => compat::legacy_schema_to_json_schema(&parameters),
-                (None, Some(parameters)) => parameters,
-                (None, None) => Value::Object(Map::new()),
-            };
+        for declaration in tool.function_declarations {
+            if declaration.extra.contains_key("parameters") {
+                return Err(Error::InvalidRequest {
+                    protocol: PROTOCOL,
+                    message: "Gemini function declarations use parametersJsonSchema".to_owned(),
+                });
+            }
             decoded.push(Tool::Function {
                 name: declaration.name,
                 description: declaration.description,
-                parameters,
+                parameters: declaration
+                    .parameters_json_schema
+                    .unwrap_or_else(|| Value::Object(Map::new())),
                 strict: None,
                 defer_loading: None,
-                extra: schema_extra(declaration.extra, legacy_schema),
+                extra: make_extra(declaration.extra),
             });
         }
         if !tool.extra.is_empty() {
@@ -1515,7 +1486,7 @@ fn decode_tools(tools: Vec<WireTool>) -> Vec<Tool> {
             });
         }
     }
-    decoded
+    Ok(decoded)
 }
 
 fn encode_tools(tools: &[Tool], cx: &AdapterContext) -> Result<Vec<WireTool>> {
@@ -1548,19 +1519,12 @@ fn encode_tools(tools: &[Tool], cx: &AdapterContext) -> Result<Vec<WireTool>> {
                         "Gemini function declarations do not support strict or deferred loading",
                     )?;
                 }
-                let (parameters, parameters_json_schema) = if has_legacy_schema(extra.as_ref()) {
-                    (Some(compat::json_schema_to_legacy_schema(parameters)), None)
-                } else if parameters.is_null() || parameters.as_object().is_some_and(Map::is_empty)
-                {
-                    (None, None)
-                } else {
-                    (None, Some(parameters.clone()))
-                };
                 declarations.push(FunctionDeclaration {
                     name: wire_function_name(name, cx, &format!("tools[{index}].name"))?,
                     description: description.clone(),
-                    parameters,
-                    parameters_json_schema,
+                    parameters_json_schema: (!parameters.is_null()
+                        && !parameters.as_object().is_some_and(Map::is_empty))
+                    .then(|| parameters.clone()),
                     extra: take_extra(extra.as_ref(), cx, &format!("tools[{index}].extra"))?,
                 });
             }
@@ -1739,15 +1703,13 @@ fn decode_generation_config(
         .thinking_config
         .map(decode_thinking_config)
         .transpose()?;
-    let legacy_schema = config.response_schema.is_some();
-    let raw_schema = config.response_schema.or(config.response_json_schema);
-    let schema_value = if legacy_schema {
-        raw_schema
-            .as_ref()
-            .map(compat::legacy_schema_to_json_schema)
-    } else {
-        raw_schema.clone()
-    };
+    if config.extra.contains_key("responseSchema") || config.extra.contains_key("response_schema") {
+        return Err(Error::InvalidRequest {
+            protocol: PROTOCOL,
+            message: "Gemini structured output uses responseJsonSchema".to_owned(),
+        });
+    }
+    let schema_value = config.response_json_schema;
     let schema_name = schema_value
         .is_some()
         .then(|| OUTPUT_FORMAT_NAME.to_owned());
@@ -1766,27 +1728,22 @@ fn decode_generation_config(
             schema: schema_value,
             name: schema_name,
             strict: None,
-            extra: schema_extra(Map::new(), legacy_schema),
+            extra: None,
         }),
         Some("text/plain") => Some(OutputFormat {
             kind: OutputFormatKind::Text,
             schema: schema_value,
             name: schema_name,
             strict: None,
-            extra: schema_extra(Map::new(), legacy_schema),
+            extra: None,
         }),
         Some(mime) => {
             output_extra.insert(
                 "responseMimeType".to_owned(),
                 Value::String(mime.to_owned()),
             );
-            if let Some(schema) = raw_schema {
-                let key = if legacy_schema {
-                    "responseSchema"
-                } else {
-                    "responseJsonSchema"
-                };
-                output_extra.insert(key.to_owned(), schema);
+            if let Some(schema) = schema_value {
+                output_extra.insert("responseJsonSchema".to_owned(), schema);
             }
             None
         }
@@ -1795,7 +1752,7 @@ fn decode_generation_config(
             schema: Some(schema),
             name: schema_name,
             strict: None,
-            extra: schema_extra(Map::new(), legacy_schema),
+            extra: None,
         }),
     };
     let mut generation_extra = config.extra;
@@ -1815,25 +1772,20 @@ fn decode_generation_config(
 }
 
 fn decode_thinking_config(thinking: ThinkingConfig) -> Result<ReasoningParams> {
-    let mut extra = thinking.extra;
-    let budget_tokens = match thinking.thinking_budget {
-        Some(-1) => {
-            extra.insert("thinkingBudget".to_owned(), Value::from(-1));
-            None
-        }
-        Some(budget) => Some(u32::try_from(budget).map_err(|_| Error::InvalidRequest {
+    if thinking.extra.contains_key("thinkingBudget")
+        || thinking.extra.contains_key("thinking_budget")
+    {
+        return Err(Error::InvalidRequest {
             protocol: PROTOCOL,
-            message: format!("invalid Gemini thinkingBudget: {budget}"),
-        })?),
-        None => None,
-    };
+            message: "Gemini reasoning uses thinkingLevel".to_owned(),
+        });
+    }
     let effort = thinking.thinking_level.map(|level| {
         crate::tool::normalize_effort(&level)
             .map_or_else(|| level.to_ascii_lowercase(), str::to_owned)
     });
     Ok(ReasoningParams {
         effort,
-        budget_tokens,
         summary: thinking.include_thoughts.map(|include| {
             if include {
                 "auto".to_owned()
@@ -1841,7 +1793,7 @@ fn decode_thinking_config(thinking: ThinkingConfig) -> Result<ReasoningParams> {
                 "none".to_owned()
             }
         }),
-        extra: make_extra(extra),
+        extra: make_extra(thinking.extra),
     })
 }
 
@@ -1891,14 +1843,7 @@ fn encode_generation_config(
             }
         }
         if matches!(output.kind, OutputFormatKind::JsonSchema) {
-            if has_legacy_schema(output.extra.as_ref()) {
-                config.response_schema = output
-                    .schema
-                    .as_ref()
-                    .map(compat::json_schema_to_legacy_schema);
-            } else {
-                config.response_json_schema.clone_from(&output.schema);
-            }
+            config.response_json_schema.clone_from(&output.schema);
         }
         merge_missing(
             &mut config.extra,
@@ -1915,10 +1860,6 @@ fn encode_thinking_config(
     cx: &AdapterContext,
 ) -> Result<ThinkingConfig> {
     let mut extra = take_extra(reasoning.extra.as_ref(), cx, "reasoning.extra")?;
-    let native_budget = extra
-        .remove("thinkingBudget")
-        .or_else(|| extra.remove("thinking_budget"))
-        .and_then(|value| value.as_i64());
     extra.remove("thinkingLevel");
     extra.remove("thinking_level");
     let effort = reasoning
@@ -1933,30 +1874,6 @@ fn encode_thinking_config(
             "an unrecognized reasoning effort was omitted",
         )?;
     }
-    let budget = reasoning.budget_tokens.map(i64::from).or(native_budget);
-    // Gemini rejects a thinkingConfig carrying both a budget and a level.
-    let (thinking_budget, thinking_level) = if compat::uses_thinking_level(model) {
-        let effort = effort.or_else(|| {
-            budget
-                .and_then(|budget| u32::try_from(budget).ok())
-                .map(crate::tool::effort_of_budget)
-        });
-        (
-            None,
-            effort.map(|effort| compat::thinking_level(effort, model)),
-        )
-    } else if compat::generation(model).is_some() || budget.is_some() || effort.is_none() {
-        (
-            budget.or_else(|| effort.map(|effort| compat::thinking_budget(effort, model))),
-            None,
-        )
-    } else {
-        // A model ID naming no generation (an alias) keeps the client's form.
-        (
-            None,
-            effort.map(|effort| compat::thinking_level(effort, model)),
-        )
-    };
     // A translated request asking for reasoning shows it, as the client's
     // own protocol would.
     let include_thoughts = match reasoning.summary.as_deref() {
@@ -1965,8 +1882,12 @@ fn encode_thinking_config(
         None => None,
     };
     Ok(ThinkingConfig {
-        thinking_budget,
-        thinking_level: thinking_level.map(str::to_owned),
+        thinking_level: effort.map(|effort| {
+            cx.model_capabilities(PROTOCOL, model)
+                .reasoning_levels
+                .gemini_level(effort)
+                .to_owned()
+        }),
         include_thoughts,
         extra,
     })
@@ -2152,27 +2073,6 @@ const fn error_status(kind: ApiErrorKind) -> &'static str {
 
 pub(super) fn make_extra(fields: Map<String, Value>) -> Option<Extra> {
     Extra::from_unknown(PROTOCOL, fields)
-}
-
-fn schema_extra(fields: Map<String, Value>, legacy_schema: bool) -> Option<Extra> {
-    if legacy_schema {
-        let mut extra = Extra::with_fields(PROTOCOL, fields);
-        mark_legacy_schema(&mut extra);
-        Some(extra)
-    } else {
-        make_extra(fields)
-    }
-}
-
-/// Records that the schema beside `extra` used Gemini's legacy form.
-pub(crate) fn mark_legacy_schema(extra: &mut Extra) {
-    extra.insert_sub_object(LEGACY_SCHEMA, Map::new());
-}
-
-fn has_legacy_schema(extra: Option<&Extra>) -> bool {
-    extra.is_some_and(|extra| {
-        extra.protocol == PROTOCOL && extra.sub_object(LEGACY_SCHEMA).is_some()
-    })
 }
 
 pub(super) fn take_extra(

@@ -4,6 +4,83 @@ use crate::{
     AssistantPrefill, ContentBlock, Error, ModelRequest, OutputFormatKind, Protocol, Result, Tool,
 };
 
+/// Reasoning effort labels accepted by the selected destination.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReasoningLevels {
+    /// Use the ordinary labels for this protocol.
+    #[default]
+    Default,
+    /// Claude Opus and Sonnet 4.6 use `max` in place of `xhigh`.
+    ClaudeMax,
+    /// Gemini accepts low and high.
+    Gemini,
+    /// Gemini also accepts medium and xhigh.
+    GeminiExtended,
+    /// Gemini Flash also accepts minimal and medium.
+    GeminiFlash,
+    /// Gemini Flash also accepts minimal, medium, and xhigh.
+    GeminiFlashExtended,
+}
+
+/// Wire capabilities for a selected model on one protocol.
+///
+/// Attach a profile as an HTTP request extension after routing to override
+/// model-name defaults, including for provider-specific aliases. The translator
+/// resolves the profile against the destination protocol and final model ID.
+/// Use [`RouteCapabilities`] for end-to-end feature support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ModelCapabilities {
+    protocol: Protocol,
+    /// Reasoning effort labels accepted by the destination.
+    pub reasoning_levels: ReasoningLevels,
+    /// Whether the destination accepts sampling controls.
+    pub sampling: bool,
+    /// Default output limit when a Messages request omits its required limit.
+    pub default_max_output_tokens: u32,
+}
+
+impl ModelCapabilities {
+    /// Returns the built-in defaults for a destination protocol and model ID.
+    #[must_use]
+    pub fn for_model(protocol: Protocol, model: &str) -> Self {
+        let mut profile = Self {
+            protocol,
+            reasoning_levels: ReasoningLevels::default(),
+            sampling: true,
+            default_max_output_tokens: 8192,
+        };
+        match protocol {
+            Protocol::Messages => crate::anthropic_messages::configure_model(&mut profile, model),
+            Protocol::GenerateContent | Protocol::Interactions => {
+                profile.reasoning_levels = crate::gemini::model_reasoning_levels(model);
+            }
+            _ => {}
+        }
+        profile
+    }
+
+    /// Returns the protocol this profile configures.
+    #[must_use]
+    pub const fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+}
+
+impl ReasoningLevels {
+    pub(crate) const fn gemini_level(self, effort: &str) -> &'static str {
+        let flash = matches!(self, Self::GeminiFlash | Self::GeminiFlashExtended);
+        let extended = matches!(self, Self::GeminiExtended | Self::GeminiFlashExtended);
+        match effort.as_bytes() {
+            b"none" | b"minimal" if flash => "minimal",
+            b"none" | b"minimal" | b"low" => "low",
+            b"medium" if flash || extended => "medium",
+            b"xhigh" | b"max" if extended => "xhigh",
+            _ => "high",
+        }
+    }
+}
+
 /// How a selected route implements a model feature.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Support {
@@ -18,8 +95,8 @@ pub enum Support {
 
 /// Feature manifest for a selected model and provider route.
 ///
-/// Supply the manifest as an HTTP request extension after selecting the
-/// route. Omitted features are unsupported when a manifest is present.
+/// Supply the manifest using [`crate::RequestContext::set_route_capabilities`]
+/// after routing. Omitted features are unsupported when a manifest is present.
 #[derive(Debug, Clone, Default, Builder)]
 pub struct RouteCapabilities {
     /// Streaming response output.

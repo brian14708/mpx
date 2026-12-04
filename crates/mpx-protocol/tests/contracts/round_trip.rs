@@ -211,6 +211,8 @@ async fn edits_keep_unmodeled_native_fields_and_apply_the_ir_change() {
     let actual: Value = serde_json::from_slice(&output.wire.into_body()).expect("request is JSON");
     let mut expected = original;
     expected["model"] = json!("new");
+    expected["input"] = json!([{"type":"message","role":"user",
+        "content":[{"type":"input_text","text":"hello"}],"vendor":{"a":false}}]);
     assert_eq!(actual, expected);
 }
 

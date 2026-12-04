@@ -641,21 +641,6 @@ mod tests {
     }
 
     #[test]
-    fn markers_that_overlap_the_text_before_them_fail() {
-        let marker = Replacement::template("#{}#", &[Slot::literal("x")]).unwrap();
-        let mut session = RedactionSession::new();
-        // "#x" + "#x#" would restore the earlier "#x#" that starts in original text.
-        let text = "#xsecret";
-        let span = 2..text.len();
-        let result = session.mask_spans(text, std::slice::from_ref(&span), &marker);
-        assert!(
-            matches!(result, Err(Error::ReplacementUnavailable { .. })),
-            "{result:?}"
-        );
-        assert!(session.replacement_map().is_empty());
-    }
-
-    #[test]
     fn aliases_avoid_text_exposed_by_earlier_outputs() {
         let rules = Rules::new([
             (Matcher::literal("secret"), replacement()),

@@ -61,7 +61,9 @@ pub(super) fn write_call(db: &Connection, scope: &[u8], call: &CompactCall) -> R
     let mut rows = statement.query(params![scope, id, bytes])?;
     if let Some(row) = rows.next()? {
         let existing = row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
-        if existing == frame || decode_payload(existing, payload.len())? == payload {
+        if existing == frame
+            || TranscriptDecoder::default().payload(existing, payload.len())? == payload
+        {
             return Ok(());
         }
     }
@@ -89,22 +91,34 @@ pub(super) fn write_node(db: &Connection, scope: &[u8], node: &MessageNode) -> R
     Ok(())
 }
 
-fn decode_payload(frame: &[u8], bytes: usize) -> Result<Vec<u8>> {
-    if zstd::decompressed_size(frame).and_then(|size| usize::try_from(size).ok()) != Some(bytes) {
-        return Err(Error::Invalid("stored transcript payload size"));
-    }
-    let payload = zstd::bulk::decompress(frame, bytes)?;
-    if payload.len() != bytes {
-        return Err(Error::Invalid("stored transcript payload size"));
-    }
-    Ok(payload)
+#[derive(Default)]
+pub(super) struct TranscriptDecoder {
+    decoder: zstd::bulk::Decompressor<'static>,
+    buffer: Vec<u8>,
 }
 
-pub(super) fn decode_transcript<T: serde::de::DeserializeOwned>(
-    frame: &[u8],
-    bytes: usize,
-) -> Result<T> {
-    Ok(serde_json::from_slice(&decode_payload(frame, bytes)?)?)
+impl TranscriptDecoder {
+    pub(super) fn payload(&mut self, frame: &[u8], bytes: usize) -> Result<&[u8]> {
+        if zstd::decompressed_size(frame).and_then(|size| usize::try_from(size).ok()) != Some(bytes)
+        {
+            return Err(Error::Invalid("stored transcript payload size"));
+        }
+        self.buffer.clear();
+        self.buffer.reserve(bytes);
+        self.decoder.decompress_to_buffer(frame, &mut self.buffer)?;
+        if self.buffer.len() != bytes {
+            return Err(Error::Invalid("stored transcript payload size"));
+        }
+        Ok(&self.buffer)
+    }
+
+    pub(super) fn decode<T: serde::de::DeserializeOwned>(
+        &mut self,
+        frame: &[u8],
+        bytes: usize,
+    ) -> Result<T> {
+        Ok(serde_json::from_slice(self.payload(frame, bytes)?)?)
+    }
 }
 
 pub(super) fn restore(
@@ -139,11 +153,12 @@ pub(super) fn read_conversation(
         "SELECT bytes, CASE WHEN bytes <= ? THEN payload END FROM calls WHERE scope = ?",
     )?;
     let mut rows = statement.query(params![sql_size(limits.bytes), scope])?;
+    let mut decoder = TranscriptDecoder::default();
     while let Some(row) = rows.next()? {
         let bytes = read_size(row, 0)?;
         spend(&mut limits, bytes)?;
         let frame = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
-        let call: CompactCall = decode_transcript(frame, bytes)?;
+        let call: CompactCall = decoder.decode(frame, bytes)?;
         snapshot.calls.insert(call.header.id.clone(), call);
     }
     read_conversation_nodes(db, &scope, &mut snapshot, limits)?;
@@ -186,6 +201,7 @@ fn read_conversation_nodes(
          FROM reachable r LEFT JOIN nodes n ON n.scope = ?1 AND n.id = r.id",
     )?;
     let mut rows = statement.query(params![scope, sql_size(limits.bytes)])?;
+    let mut decoder = TranscriptDecoder::default();
     while let Some(row) = rows.next()? {
         check_limits(1, 0, limits)?;
         if row.get_ref(2)? == ValueRef::Null {
@@ -200,7 +216,7 @@ fn read_conversation_nodes(
             MessageNode {
                 id,
                 parent: row.get(1)?,
-                message: decode_transcript(frame, bytes)?,
+                message: decoder.decode(frame, bytes)?,
             },
         );
     }
@@ -287,7 +303,7 @@ fn read_call(
         .map_err(rusqlite::Error::from)?
         .ok_or(Error::Limit("conversation bytes"))?;
     spend(limits, bytes)?;
-    decode_transcript(frame, bytes).map(Some)
+    TranscriptDecoder::default().decode(frame, bytes).map(Some)
 }
 
 fn read_path(
@@ -305,6 +321,7 @@ fn read_path(
         "SELECT parent, bytes, CASE WHEN bytes <= ? THEN payload END
          FROM nodes WHERE scope = ? AND id = ?",
     )?;
+    let mut decoder = TranscriptDecoder::default();
     while let Some(id) = next.take() {
         if snapshot.nodes.contains_key(&id) {
             break;
@@ -326,7 +343,7 @@ fn read_path(
             MessageNode {
                 id,
                 parent,
-                message: decode_transcript(frame, bytes)?,
+                message: decoder.decode(frame, bytes)?,
             },
         );
     }

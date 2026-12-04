@@ -112,16 +112,9 @@ impl BlockDelta {
         }
     }
 
-    pub(crate) fn text_annotation(&self) -> Option<std::borrow::Cow<'_, TextAnnotation>> {
+    pub(crate) const fn text_annotation(&self) -> Option<&TextAnnotation> {
         match self {
-            Self::Annotation(annotation) => Some(std::borrow::Cow::Borrowed(annotation)),
-            // Compatibility with serialized Responses streams from before the typed delta.
-            Self::Native {
-                protocol: crate::Protocol::Responses,
-                json,
-            } if json["type"] == crate::openai_responses::ANNOTATION_ADDED => {
-                crate::openai_responses::decode_text_annotation(json).map(std::borrow::Cow::Owned)
-            }
+            Self::Annotation(annotation) => Some(annotation),
             _ => None,
         }
     }

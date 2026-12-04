@@ -124,13 +124,21 @@ where
     B: HttpBody<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
-    let body = RawBody {
+    http::Response::from_parts(parts, ModelResponseBody::Passthrough(forward_body(body)))
+}
+
+/// Boxes a wire body while preserving its frames, trailers, and size hints.
+pub fn forward_body<B>(body: B) -> Body
+where
+    B: HttpBody<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    RawBody {
         end: body.is_end_stream(),
         size: body.size_hint(),
         inner: SyncWrapper::new(Box::pin(body)),
     }
-    .boxed();
-    http::Response::from_parts(parts, ModelResponseBody::Passthrough(body))
+    .boxed()
 }
 
 // Preserve framing and end-of-body signals without requiring the upstream body to be Sync.

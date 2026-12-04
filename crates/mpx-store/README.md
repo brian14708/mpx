@@ -77,6 +77,8 @@ attempts join by `(owner, request_id)` and carry typed usage, latency,
 estimator-defined cost units, and optional HTTP bodies. Sessions, calls, and
 messages join by `(owner, session_id)`. A call's `input_tip_id` and each
 message's `parent_message_id` link its submitted history.
+For SQLite exports, `normalized_request` preserves the JSON stored at capture
+time, including fields written by earlier versions.
 
 ## Streaming latency
 

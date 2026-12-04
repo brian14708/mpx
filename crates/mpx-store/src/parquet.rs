@@ -16,11 +16,11 @@ use ::parquet::{
 use serde::Serialize;
 
 use crate::{
-    AttemptLog, CompactCall, ConversationKey, Error, Event, MessageNode, RawExchange, RequestLog,
-    Result, SCHEMA_VERSION, StoredMessage,
+    AttemptLog, CallHeader, CallOutcome, CallTokens, CompactCall, ConversationKey, Error, Event,
+    MessageNode, RawExchange, RequestLog, Result, SCHEMA_VERSION, StoredMessage,
 };
 
-const ROW_GROUP_BYTES: usize = 64 * 1024 * 1024;
+const ROW_GROUP_BYTES: usize = 32 * 1024 * 1024;
 const ROW_GROUP_ROWS: usize = 4096;
 
 use Kind::{Binary, Boolean, Json, Text, Unsigned};
@@ -231,8 +231,26 @@ impl ArchiveWriter {
     /// # Errors
     /// Returns an error if the row cannot be written.
     pub fn write_call(&mut self, key: &ConversationKey, call: &CompactCall) -> Result<()> {
-        let header = &call.header;
         let record = &call.envelope;
+        self.write_call_fields(
+            key,
+            &call.header,
+            record.user_agent.as_deref(),
+            serde_json::to_vec(&record.request)?,
+            &record.outcome,
+            record.tokens.as_ref(),
+        )
+    }
+
+    pub(crate) fn write_call_fields(
+        &mut self,
+        key: &ConversationKey,
+        header: &CallHeader,
+        user_agent: Option<&str>,
+        request_json: Vec<u8>,
+        outcome: &CallOutcome,
+        tokens: Option<&CallTokens>,
+    ) -> Result<()> {
         self.calls.write_row([
             Cell::text(&key.owner),
             Cell::text(&key.conversation),
@@ -244,10 +262,10 @@ impl ArchiveWriter {
             ),
             Cell::optional_text(header.previous_response_id.as_deref()),
             Cell::optional_text(header.response_id.as_deref()),
-            Cell::optional_text(record.user_agent.as_deref()),
-            Cell::json(&record.request)?,
-            Cell::json(&record.outcome)?,
-            Cell::optional_json(record.tokens.as_ref())?,
+            Cell::optional_text(user_agent),
+            Cell::Bytes(request_json.into()),
+            Cell::json(outcome)?,
+            Cell::optional_json(tokens)?,
         ])
     }
 

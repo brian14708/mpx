@@ -16,7 +16,12 @@ use mpx_store::{ConversationKey, Recorder};
 use mpx_tower::{CaptureProvider, CaptureScope, ClientLayer, IngressLayer, StoreCapture};
 use serde_json::json;
 use subtle::ConstantTimeEq;
-use tokio::{net::TcpListener, sync::oneshot, task::JoinSet, time::timeout};
+use tokio::{
+    net::TcpListener,
+    sync::{oneshot, watch},
+    task::JoinSet,
+    time::timeout,
+};
 use tower::{Layer, ServiceExt, service_fn, util::BoxCloneSyncService};
 
 use crate::{OWNER, provider::Target};
@@ -28,7 +33,7 @@ pub(crate) fn build(
     protocol: Protocol,
     token: &str,
     recorder: Recorder,
-    pricing: crate::pricing::Pricing,
+    pricing: watch::Receiver<crate::pricing::Pricing>,
 ) -> Result<Gateway, BoxError> {
     let mut token = HeaderValue::from_str(&format!("Bearer {token}"))?;
     token.set_sensitive(true);
@@ -71,14 +76,16 @@ pub(crate) fn build(
         client.clone().oneshot(request)
     });
     let capture = StoreCapture::from_sink(move |mut bundle| {
-        pricing.price_bundle(&mut bundle);
+        pricing.borrow().price_bundle(&mut bundle);
         let _ = recorder.try_record(bundle);
     })
     .with_gateway_scheme(Scheme::HTTP);
-    let mut ingress = IngressLayer::new(translator.clone()).with_store_capture(capture);
+    let mut ingress = IngressLayer::new(translator.clone())
+        .stream_passthrough_requests()
+        .with_store_capture(capture);
     if translated && protocol == Protocol::Responses {
         ingress = ingress
-            .with_responses_store(ResponsesStore::new(256, 64 * 1024 * 1024))
+            .with_responses_store(ResponsesStore::new(256, usize::MAX))
             .with_response_scope_resolver(|request| {
                 // `prepare` authenticates every request before it can reach ingress.
                 request
@@ -117,14 +124,14 @@ pub(crate) fn build(
     })))
 }
 
-fn prepare(
-    request: Request<Incoming>,
+fn prepare<B>(
+    request: Request<B>,
     translator: &Translator,
     protocol: Protocol,
     token: &HeaderValue,
     catalog: Option<ModelCatalog>,
     provider: &str,
-) -> Result<Request<Incoming>, ApiError> {
+) -> Result<Request<B>, ApiError> {
     let (mut parts, body) = request.into_parts();
     if !parts
         .headers
@@ -241,4 +248,47 @@ pub(crate) async fn serve(
         connections.shutdown().await;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_paths_are_available_only_via_native_passthrough() {
+        let translator = Translator::default();
+        let token = HeaderValue::from_static("Bearer test");
+        for path in ["/v1/responses/compact", "/responses/compact"] {
+            let request = || {
+                Request::post(path)
+                    .header(header::AUTHORIZATION, token.clone())
+                    .body(())
+                    .unwrap()
+            };
+            let error = prepare(
+                request(),
+                &translator,
+                Protocol::Responses,
+                &token,
+                Some(ModelCatalog(vec![])),
+                "openai",
+            )
+            .unwrap_err();
+            assert_eq!(error, unsupported_route());
+            let request = prepare(
+                request(),
+                &translator,
+                Protocol::Responses,
+                &token,
+                None,
+                "openai",
+            )
+            .unwrap();
+            assert_eq!(request.uri().path(), path);
+            assert_eq!(
+                request.extensions().get::<Endpoint>().unwrap().protocol(),
+                Protocol::Passthrough
+            );
+        }
+    }
 }

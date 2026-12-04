@@ -127,10 +127,13 @@ async fn bundle_sink_receives_native_responses_options() -> Result<(), mpx_proto
     const REPLY: &[u8] = br#"{"id":"resp_1","model":"served","status":"completed","output":[],"usage":{"input_tokens":8500,"output_tokens":200,"input_tokens_details":{"cached_tokens":500,"cache_write_tokens":7000}}}"#;
     let db = Sqlite::memory()?;
     let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
-    let transport = service_fn(|_: Request<Body>| async {
-        Response::builder()
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from_static(REPLY)))
+    let transport = service_fn(|request: Request<Body>| async {
+        request.into_body().collect().await?;
+        Ok::<_, mpx_protocol::BoxError>(
+            Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(REPLY)))?,
+        )
     });
     let client = ClientLayer::new()
         .default_upstream(Upstream::new(
@@ -142,6 +145,7 @@ async fn bundle_sink_receives_native_responses_options() -> Result<(), mpx_proto
     let evidence = Arc::clone(&captured);
     let sink_recorder = recorder.clone();
     let gateway = IngressLayer::new(Translator::default())
+        .stream_passthrough_requests()
         .with_store_capture(StoreCapture::from_sink(move |bundle| {
             let [attempt] = bundle.attempts.as_slice() else {
                 panic!("expected one attempt")
@@ -158,7 +162,17 @@ async fn bundle_sink_receives_native_responses_options() -> Result<(), mpx_proto
             assert_eq!(event.service_tier, None);
             assert_eq!(event.usage.input_tokens, Some(1_000));
             assert_eq!(event.usage.cache_writes, [CacheWrite::new(7_000, None)]);
-            assert!(bundle.request.raw.is_some());
+            let gateway_body = bundle
+                .request
+                .raw
+                .as_ref()
+                .unwrap()
+                .request
+                .as_ref()
+                .unwrap();
+            let upstream_body = attempt.raw.as_ref().unwrap().request.as_ref().unwrap();
+            assert!(gateway_body.complete);
+            assert_eq!(gateway_body, upstream_body);
             evidence.lock().unwrap().push(attempt.cache_write_hint);
             assert!(sink_recorder.try_record(bundle));
         }))

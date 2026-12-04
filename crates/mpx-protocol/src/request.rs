@@ -236,10 +236,6 @@ pub struct ModelRequest {
     #[builder(into)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safety_identifier: Option<String>,
-    /// Legacy end-user identifier (`user`).
-    #[builder(into)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
     /// Requested processing tier, such as `auto`, `default`, `flex`, or `priority`.
     #[builder(into)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -252,18 +248,13 @@ pub struct ModelRequest {
 
 impl ModelRequest {
     /// Fields shared by Chat Completions and Responses, by wire name.
-    const OPENAI_SHARED: [&'static str; 4] = [
-        "prompt_cache_key",
-        "safety_identifier",
-        "user",
-        "service_tier",
-    ];
+    const OPENAI_SHARED: [&'static str; 3] =
+        ["prompt_cache_key", "safety_identifier", "service_tier"];
 
-    const fn openai_shared_mut(&mut self) -> [&mut Option<String>; 4] {
+    const fn openai_shared_mut(&mut self) -> [&mut Option<String>; 3] {
         [
             &mut self.prompt_cache_key,
             &mut self.safety_identifier,
-            &mut self.user,
             &mut self.service_tier,
         ]
     }
@@ -291,7 +282,6 @@ impl ModelRequest {
         let values = [
             &self.prompt_cache_key,
             &self.safety_identifier,
-            &self.user,
             &self.service_tier,
         ];
         for (name, value) in Self::OPENAI_SHARED.into_iter().zip(values) {

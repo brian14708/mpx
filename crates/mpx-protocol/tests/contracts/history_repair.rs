@@ -191,7 +191,7 @@ async fn same_protocol_messages_histories_are_repaired() {
 }
 
 #[tokio::test]
-async fn well_formed_same_protocol_histories_replay_unchanged() {
+async fn same_protocol_histories_with_reordered_results_still_keep_their_pairs() {
     let input = json!({"model":"m","max_tokens":64,
         "tools":[{"name":"lookup","input_schema":{"type":"object","properties":{}}}],
         "messages":[
@@ -206,7 +206,11 @@ async fn well_formed_same_protocol_histories_replay_unchanged() {
         ]}
     ]});
     let (body, diagnostics) = repaired("/v1/messages", &input, Protocol::Messages);
-    assert_eq!(body, input);
+    let results = &body["messages"][2]["content"];
+    assert_eq!(results[0]["tool_use_id"], "toolu_1");
+    assert_eq!(results[0]["content"][0]["text"], "1");
+    assert_eq!(results[1]["tool_use_id"], "toolu_2");
+    assert_eq!(results[1]["content"][0]["text"], "2");
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 

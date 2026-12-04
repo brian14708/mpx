@@ -9,8 +9,8 @@ use mpx_protocol::adapter::{
     AdapterContext, Capabilities, ProtocolAdapter, StreamDecoder, StreamEncoder,
 };
 use mpx_protocol::{
-    ApiError, ClientContext, Endpoint, Error, LossPolicy, ModelResponseBody, PreparedRequest,
-    Protocol, Result, Route, TokenCount, Translator,
+    ApiError, ClientContext, Endpoint, Error, ModelResponseBody, PreparedRequest, Protocol, Result,
+    Route, TokenCount, Translator,
 };
 use serde_json::{Value, json};
 
@@ -49,31 +49,25 @@ fn messages_count_strips_generation_fields_and_keeps_prompt_and_counting_beta() 
     let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
     assert_eq!(
         wire,
-        json!({"model": "m", "messages": messages, "system": "be brief", "tools": tools})
+        json!({"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}],
+            "system":[{"type":"text","text":"be brief"}],"tools":tools})
     );
 }
 
 #[test]
-fn messages_count_does_not_cap_thinking_to_generation_limits() {
+fn messages_count_preserves_current_thinking_modes_during_replay() {
     let translator = Translator::default();
-    for (limit, original, expected) in [
-        (None, Some(2048), 2048),
-        (None, Some(500), 1024),
-        (None, None, 10_000),
-        (Some(1500), Some(2000), 2000),
-        (Some(4000), Some(30_000), 30_000),
-        (Some(32_000), Some(2048), 2048),
+    for (thinking, output_config) in [
+        ("adaptive", json!({"effort":"xhigh"})),
+        ("disabled", Value::Null),
     ] {
         let mut input = json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "hello"}],
-            "thinking": {"type": "enabled", "note": "kept"},
+            "model":"claude-opus-4-7", "max_tokens":1500,
+            "messages":[{"role":"user","content":"hello"}],
+            "thinking":{"type":thinking}
         });
-        if let Some(limit) = limit {
-            input["max_tokens"] = json!(limit);
-        }
-        if let Some(budget) = original {
-            input["thinking"]["budget_tokens"] = json!(budget);
+        if !output_config.is_null() {
+            input["output_config"] = output_config;
         }
         let decoded = translator
             .decode_request(request(MESSAGES_COUNT, &input))
@@ -82,88 +76,9 @@ fn messages_count_does_not_cap_thinking_to_generation_limits() {
             .encode_request(&decoded, Protocol::Messages)
             .unwrap();
         let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
-        assert_eq!(
-            wire["thinking"],
-            json!({"type": "enabled", "budget_tokens": expected, "note": "kept"}),
-            "{input}"
-        );
-    }
-}
-
-#[test]
-fn messages_count_updates_reasoning_fields_during_same_protocol_replay() {
-    let translator = Translator::default();
-    let low = json!({"effort": "low"});
-    let minimal = json!({"effort": "minimal"});
-    let structured = json!({
-        "effort": "minimal",
-        "format": {"type": "json_schema", "schema": {"type": "object"}},
-    });
-    for (limit, budget, output_config, expected) in [
-        (1500, 2000, &minimal, &low),
-        (32_000, 2000, &minimal, &minimal),
-        (3000, 2500, &structured, &structured),
-    ] {
-        let input = json!({
-            "model": "glm-5.2", "max_tokens": limit,
-            "messages": [{"role": "user", "content": "hello"}],
-            "thinking": {"type": "enabled", "budget_tokens": budget},
-            "output_config": output_config,
-        });
-        let decoded = translator
-            .decode_request(request(MESSAGES_COUNT, &input))
-            .unwrap();
-        let prepared = translator
-            .encode_request(&decoded, Protocol::Messages)
-            .unwrap();
-        let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+        assert!(wire.get("max_tokens").is_none());
         assert_eq!(wire["thinking"], input["thinking"]);
-        assert_eq!(&wire["output_config"], expected, "{input}");
-    }
-}
-
-#[test]
-fn messages_count_preserves_thinking_modes_and_resolves_effort_budgets() {
-    let translator = Translator::default();
-    for (model, thinking, effort, expected) in [
-        (
-            "m",
-            "enabled",
-            Some("max"),
-            json!({"type": "enabled", "budget_tokens": 30_976}),
-        ),
-        (
-            "m",
-            "enabled",
-            Some("high"),
-            json!({"type": "enabled", "budget_tokens": 24_000}),
-        ),
-        (
-            "claude-opus-4-7",
-            "adaptive",
-            Some("xhigh"),
-            json!({"type": "adaptive"}),
-        ),
-        ("m", "disabled", None, json!({"type": "disabled"})),
-    ] {
-        let mut input = json!({
-            "model": model, "thinking": {"type": thinking},
-            "messages": [{"role": "user", "content": "hello"}],
-        });
-        if let Some(effort) = effort {
-            input["output_config"] = json!({"effort": effort});
-        }
-        let decoded = translator
-            .decode_request(request(MESSAGES_COUNT, &input))
-            .unwrap();
-        let prepared = translator
-            .encode_request(&decoded, Protocol::Messages)
-            .unwrap();
-        let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
-        assert_eq!(wire["thinking"], expected, "{input}");
-        if thinking == "adaptive" {
-            assert_eq!(wire["output_config"], input["output_config"]);
-        }
+        assert_eq!(wire["output_config"], input["output_config"]);
     }
 }
 
@@ -172,7 +87,7 @@ fn gemini_count_accepts_flat_and_wrapped_bodies_and_uses_route_model() {
     let translator = Translator::default();
     let contents = json!([{"role": "user", "parts": [{"text": "hello"}]}]);
     let generation_config =
-        json!({"maxOutputTokens": 50, "thinkingConfig": {"thinkingBudget": 700}});
+        json!({"maxOutputTokens": 50, "thinkingConfig": {"thinkingLevel": "low"}});
     let instructions = json!({"parts": [{"text": "be brief"}]});
     for (input, expected) in [
         (
@@ -210,7 +125,7 @@ async fn count_replies_translate_between_provider_fields() {
     let translator = Translator::default();
     let messages = json!({"model": "m", "messages": [{"role": "user", "content": "hello"}]});
     let gemini = json!({"contents": [{"role": "user", "parts": [{"text": "hello"}]}],
-        "generationConfig": {"thinkingConfig": {"thinkingBudget": 4096}}});
+        "generationConfig": {"thinkingConfig": {"thinkingLevel": "low"}}});
     for (path, input, upstream, field, expected) in [
         (
             MESSAGES_COUNT,
@@ -244,7 +159,7 @@ async fn count_replies_translate_between_provider_fields() {
                 assert_eq!(wire["messages"][0]["content"][0]["text"], "hello");
                 assert_eq!(
                     wire["thinking"],
-                    json!({"type": "enabled", "budget_tokens": 4096})
+                    json!({"type":"adaptive","display":"summarized"})
                 );
             }
             _ => unreachable!("test covers the two native count protocols"),
@@ -270,26 +185,19 @@ async fn count_replies_translate_between_provider_fields() {
 }
 
 #[test]
-fn count_encoding_respects_strict_loss_policy() {
-    let strict = Translator::builder()
-        .loss_policy(LossPolicy::Reject)
-        .build();
+fn messages_count_rejects_fixed_thinking_budgets() {
+    let translator = Translator::default();
     let input = json!({
-        "model": "m", "messages": [{"role": "user", "content": "hello"}],
-        "thinking": {"type": "enabled", "budget_tokens": 500},
+        "model":"claude-opus-4-7", "messages":[{"role":"user","content":"hello"}],
+        "thinking":{"type":"enabled","budget_tokens":500}
     });
-    let decoded = strict
-        .decode_request(request(MESSAGES_COUNT, &input))
-        .unwrap();
-    for (upstream, field) in [
-        (Protocol::Messages, "thinking.budget_tokens"),
-        (Protocol::GenerateContent, "reasoning.extra"),
-    ] {
-        assert!(matches!(
-            strict.encode_request(&decoded, upstream),
-            Err(Error::LossPolicy { message }) if message.starts_with(field)
-        ));
-    }
+    assert!(matches!(
+        translator.decode_request(request(MESSAGES_COUNT, &input)),
+        Err(Error::InvalidRequest {
+            protocol: Protocol::Messages,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -297,7 +205,7 @@ fn count_requests_keep_session_context_across_protocols() {
     let translator = Translator::default();
     let input = json!({
         "model": "m", "messages": [{"role": "user", "content": "hello"}],
-        "metadata": {"user_id": "user_u_session_s1"},
+        "metadata": {"user_id": {"session_id": "s1"}},
     });
     let mut raw = request(MESSAGES_COUNT, &input);
     raw.headers_mut()
@@ -389,11 +297,6 @@ impl ProtocolAdapter for CountingChat {
             body
         };
         self.decode_request(endpoint, parts, request.to_string().as_bytes(), cx)
-    }
-
-    // The count body wraps the generation request, so it is not replayed as one.
-    fn can_replay_count_tokens_request(&self, _request: &mpx_protocol::ModelRequest) -> bool {
-        !self.wrapped
     }
 
     fn encode_count_tokens_request(
@@ -494,7 +397,7 @@ fn counting_chat(wrapped: bool) -> Translator {
 }
 
 #[test]
-fn custom_count_replay_compares_count_encodings() {
+fn custom_count_is_encoded_from_current_model() {
     let translator = counting_chat(false);
     let mut decoded = translator
         .decode_request(request(
@@ -510,14 +413,14 @@ fn custom_count_replay_compares_count_encodings() {
         .encode_request(&decoded, Protocol::ChatCompletions)
         .unwrap();
     let body: Value = serde_json::from_slice(original.wire.body()).unwrap();
-    assert_eq!(body["count_variant"], "client spelling");
+    assert_eq!(body["count_variant"], "canonical");
 
     decoded.body_mut().model = "routed".to_owned();
     let rerouted = translator
         .encode_request(&decoded, Protocol::ChatCompletions)
         .unwrap();
     let body: Value = serde_json::from_slice(rerouted.wire.body()).unwrap();
-    assert_eq!(body["count_variant"], "client spelling");
+    assert_eq!(body["count_variant"], "canonical");
     assert_eq!(body["model"], "routed");
 }
 

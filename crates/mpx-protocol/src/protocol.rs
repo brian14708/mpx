@@ -35,8 +35,8 @@ impl Protocol {
         let model_api = !matches!(self, Self::Passthrough);
         let logprobs = matches!(self, Self::ChatCompletions | Self::Responses);
         crate::adapter::Capabilities {
-            assistant_prefill: matches!(self, Self::ChatCompletions | Self::Messages),
-            reasoning_prefill: matches!(self, Self::ChatCompletions),
+            assistant_prefill: matches!(self, Self::Messages),
+            reasoning_prefill: false,
             server_continuation: matches!(self, Self::Responses | Self::Interactions),
             pause_turn: matches!(
                 self,
@@ -185,11 +185,6 @@ impl Protocol {
             Self::GenerateContent => crate::gemini::count_tokens_generation_body(body),
             _ => None,
         }
-    }
-
-    /// Whether a client's token-count body can be replayed as a generation body.
-    pub(crate) const fn replays_count_tokens_request(self) -> bool {
-        !matches!(self, Self::GenerateContent)
     }
 
     /// Rewrites an encoded generation request as the family's token-count request.

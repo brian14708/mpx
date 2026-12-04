@@ -52,37 +52,9 @@ pub(crate) fn normalize_effort(effort: &str) -> Option<&'static str> {
     })
 }
 
-/// Maps an effort level to an Anthropic-style thinking budget.
-///
-/// Returns `None` for `none`, which disables thinking, and for unknown labels.
-pub(crate) fn budget_of_effort(effort: &str) -> Option<u32> {
-    Some(match normalize_effort(effort)? {
-        "none" => return None,
-        "minimal" | "low" => 4096,
-        "high" => 24_000,
-        "xhigh" | "max" => 32_000,
-        _ => 10_000,
-    })
-}
-
-/// Maps a thinking budget to the nearest effort level.
-pub(crate) const fn effort_of_budget(budget: u32) -> &'static str {
-    match budget {
-        0 => "none",
-        1..=4096 => "low",
-        4097..=12_000 => "medium",
-        12_001..=24_000 => "high",
-        _ => "xhigh",
-    }
-}
-
-/// Returns the requested effort, normalized, or one derived from a budget.
+/// Returns the normalized requested effort.
 pub(crate) fn requested_effort(reasoning: &ReasoningParams) -> Option<&'static str> {
-    reasoning
-        .effort
-        .as_deref()
-        .and_then(normalize_effort)
-        .or_else(|| reasoning.budget_tokens.map(effort_of_budget))
+    reasoning.effort.as_deref().and_then(normalize_effort)
 }
 
 /// Whether a [`ReasoningParams::summary`] value asks to see the reasoning.
@@ -220,8 +192,6 @@ pub struct ReasoningParams {
     /// Provider-neutral effort label such as `low`, `medium`, or `high`.
     #[builder(into)]
     pub effort: Option<String>,
-    /// Legacy fixed reasoning-token budget.
-    pub budget_tokens: Option<u32>,
     /// Requested reasoning visibility, the portable display intent.
     ///
     /// Responses `reasoning.summary` (`auto`, `concise`, `detailed`),

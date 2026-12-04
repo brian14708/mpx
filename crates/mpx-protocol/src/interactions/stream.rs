@@ -170,15 +170,11 @@ impl StreamDecoder for Decoder {
             .as_str()
             .or_else(|| crate::sse::event_name(&frame))
         {
-            // `interaction.start`, `interaction.complete`, and `content.*`
-            // are the pre-release names of the same events.
-            Some("interaction.created" | "interaction.start") => {
+            Some("interaction.created") => {
                 self.started = true;
                 Ok(vec![message_start(&value["interaction"])])
             }
-            Some("interaction.completed" | "interaction.complete") => {
-                self.completed(&value["interaction"])
-            }
+            Some("interaction.completed") => self.completed(&value["interaction"]),
             Some("interaction.status_update")
                 if matches!(
                     value["status"].as_str(),
@@ -195,23 +191,8 @@ impl StreamDecoder for Decoder {
                 }))
             }
             Some("step.start") => self.start_step(step_index(&value)?, value["step"].take()),
-            Some("content.start") => {
-                let content = value["content"].take();
-                let kind = content["type"].as_str().unwrap_or_default();
-                let step =
-                    if kind == "thought" || kind.ends_with("_call") || kind.ends_with("_result") {
-                        content
-                    } else if kind == "text" && content["text"].as_str().is_none_or(str::is_empty) {
-                        json!({"type": "model_output"})
-                    } else {
-                        json!({"type": "model_output", "content": [content]})
-                    };
-                self.start_step(step_index(&value)?, step)
-            }
-            Some("step.delta" | "content.delta") => {
-                self.delta(step_index(&value)?, value["delta"].take())
-            }
-            Some("step.stop" | "content.stop") => {
+            Some("step.delta") => self.delta(step_index(&value)?, value["delta"].take()),
+            Some("step.stop") => {
                 let index = step_index(&value)?;
                 let mut events = Vec::new();
                 if let Some(block) = self.steps.remove(&index).and_then(|step| step.block) {
@@ -448,10 +429,7 @@ impl StreamEncoder for Encoder {
                 Ok(Vec::new())
             }
             StreamEvent::ServiceTier { .. } => Ok(Vec::new()),
-            StreamEvent::ResponseMetadata { mut extra } => {
-                if let Some(id) = extra.take_legacy_response_id() {
-                    self.id = id;
-                }
+            StreamEvent::ResponseMetadata { extra } => {
                 if let Some(current) = self.metadata.as_mut()
                     && current.protocol == extra.protocol
                 {

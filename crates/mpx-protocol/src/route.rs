@@ -98,9 +98,7 @@ impl Endpoint {
             _ if self.protocol == Protocol::Passthrough => {
                 Some("the passthrough protocol requires a passthrough operation")
             }
-            Operation::Compact
-            | Operation::GetResponse { .. }
-            | Operation::DeleteResponse { .. }
+            Operation::GetResponse { .. } | Operation::DeleteResponse { .. }
                 if self.protocol != Protocol::Responses =>
             {
                 Some("this operation requires the Responses protocol")
@@ -133,7 +131,7 @@ impl Endpoint {
         self.operation.is_count_tokens()
     }
 
-    /// Returns whether the route forwards native HTTP, including Responses compaction.
+    /// Returns whether the route forwards native HTTP.
     #[must_use]
     pub const fn is_native(&self) -> bool {
         self.operation.is_native()
@@ -142,10 +140,6 @@ impl Endpoint {
     pub(crate) fn native_target(&self) -> Option<NativeRoute> {
         match &self.operation {
             Operation::Passthrough { target } => target.clone(),
-            Operation::Compact => Some(NativeRoute {
-                method: Method::POST,
-                path: PathAndQuery::from_static("/v1/responses/compact"),
-            }),
             _ => None,
         }
     }

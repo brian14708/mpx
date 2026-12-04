@@ -95,10 +95,10 @@ enum TraceAction {
         scope: String,
         /// SQLite file to export. Defaults to the shared trace database.
         path: Option<PathBuf>,
-        /// Defaults to Parquet for all and ATIF for session IDs.
-        #[arg(long, value_enum)]
-        format: Option<ExportFormat>,
-        /// New Parquet directory. Defaults to trace-parquet.
+        /// Output format.
+        #[arg(long, value_enum, default_value = "atif")]
+        format: ExportFormat,
+        /// New directory for --format parquet. Defaults to trace-parquet.
         #[arg(short, long, value_name = "DIR")]
         output: Option<PathBuf>,
     },

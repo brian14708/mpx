@@ -27,7 +27,7 @@ pub(crate) fn validate_request(
     for message in &request.messages {
         for block in &message.content {
             if let ContentBlock::ToolCall { id, .. } = block
-                && !calls.insert(id.clone())
+                && !calls.insert(id)
             {
                 return Err(Error::InvalidRequest {
                     protocol: target,
@@ -252,26 +252,32 @@ impl Exchange {
     /// accept and which keeps the request's prompt-cache bytes; a rebuilt
     /// set follows call order.
     fn is_paired(&self) -> bool {
-        let mut expected = self.calls.iter().collect::<HashSet<_>>();
+        let mut single = None;
+        let mut expected = HashSet::new();
+        if let [call] = self.calls.as_slice() {
+            single = Some(call);
+        } else {
+            expected.extend(&self.calls);
+        }
         let mut results_done = false;
         for message in &self.following {
             for block in &message.content {
                 if let ContentBlock::ToolResult { call_id, .. } = block {
                     if results_done
                         || !matches!(message.role, Role::User | Role::Tool)
-                        || !expected.remove(call_id)
+                        || !(single.take() == Some(call_id) || expected.remove(call_id))
                     {
                         return false;
                     }
                 } else {
-                    if !expected.is_empty() {
+                    if single.is_some() || !expected.is_empty() {
                         return false;
                     }
                     results_done = true;
                 }
             }
         }
-        expected.is_empty()
+        single.is_none() && expected.is_empty()
     }
 
     /// Emits the exchange's results in call order, then everything else.
@@ -427,9 +433,17 @@ fn unique_id(id: &ToolCallId, seen: &HashSet<ToolCallId>) -> ToolCallId {
 
 /// Joins consecutive assistant messages; returns whether any were joined.
 fn merge_split_assistant_messages(request: &mut ModelRequest) -> bool {
-    let mut joined = false;
-    let mut merged: Vec<Message> = Vec::with_capacity(request.messages.len());
     let prefill = prefill_index(request);
+    if !request
+        .messages
+        .windows(2)
+        .enumerate()
+        .any(|(index, pair)| can_merge_assistant(prefill, index + 1, &pair[0], &pair[1]))
+    {
+        return false;
+    }
+
+    let mut merged: Vec<Message> = Vec::with_capacity(request.messages.len());
     for (index, message) in request.messages.drain(..).enumerate() {
         if let Some(previous) = merged.last_mut()
             && can_merge_assistant(prefill, index, previous, &message)
@@ -438,11 +452,10 @@ fn merge_split_assistant_messages(request: &mut ModelRequest) -> bool {
             if previous.extra.is_none() {
                 previous.extra = message.extra;
             }
-            joined = true;
             continue;
         }
         merged.push(message);
     }
     request.messages = merged;
-    joined
+    true
 }
