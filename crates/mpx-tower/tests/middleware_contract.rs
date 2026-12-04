@@ -6,7 +6,7 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Full};
-use mpx_protocol::{Body, Endpoint, Protocol, Translator};
+use mpx_protocol::{Body, Endpoint, Protocol, Translator, UpstreamScope, prelude::*};
 use mpx_redact::{Matcher, RedactionSession, Replacement, ReplacementMap, Rules, Slot};
 use mpx_tower::{Ingress, IngressLayer, Upstream, UpstreamService};
 use mpx_tower::{Redaction, RedactionLayer};
@@ -40,6 +40,110 @@ fn gateway<T>(
                 Uri::from_static("https://upstream.example"),
             )),
         )
+}
+
+#[tokio::test]
+async fn redaction_scrubs_opaque_cache_metadata_even_without_visible_matches() {
+    let transport = service_fn(|request: Request<Body>| async move {
+        let bytes = request.into_body().collect().await.unwrap().to_bytes();
+        let wire: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(!std::str::from_utf8(&bytes).unwrap().contains(SECRET));
+        assert_eq!(wire["prompt_cache_options"], json!({"mode":"implicit"}));
+        assert!(
+            wire["messages"][0]["content"]
+                .to_string()
+                .contains("public")
+        );
+        assert!(
+            !std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains("prompt_cache_breakpoint")
+        );
+        Ok::<_, mpx_protocol::BoxError>(Response::new(Full::new(Bytes::from_static(
+            br#"{"id":"r","model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"done"}}]}"#,
+        ))))
+    });
+    let service = gateway(
+        transport,
+        RedactionLayer::new(Rules::new([(Matcher::literal(SECRET), replacement())])),
+        Protocol::ChatCompletions,
+    );
+    let input = json!({"model":"gpt-5.6-sol","prompt_cache_options":{"mode":"implicit","vendor":SECRET},
+        "messages":[{"role":"user","content":[{"type":"text","text":"public",
+        "prompt_cache_breakpoint":{"mode":"explicit","vendor":SECRET}}, {"type":"text","text":"suffix"}]}]});
+    let mut request = Request::post("/v1/chat/completions")
+        .body(Full::new(Bytes::from(input.to_string())))
+        .unwrap();
+    let context = request.context_mut();
+    context.set_source_prompt_cache_scope(UpstreamScope {
+        protocol: Protocol::ChatCompletions,
+        base_uri: Uri::from_static("https://upstream.example"),
+        account_id: None,
+    });
+    context.set_prompt_cache_profile(mpx_protocol::PromptCacheProfile::OpenAi);
+    let response = service.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn redaction_rejects_opaque_cache_prewarm_before_dispatch() {
+    async fn unexpected_dispatch(
+        _: Request<Body>,
+    ) -> Result<Response<Full<Bytes>>, mpx_protocol::BoxError> {
+        panic!("redaction must not dispatch a prewarm as normal generation");
+    }
+
+    let service = gateway(
+        service_fn(unexpected_dispatch),
+        RedactionLayer::new(Rules::new([])),
+        Protocol::Responses,
+    );
+    let input = json!({"model":"gpt-5.6-sol","input":"public",
+        "prompt_cache_options":{"mode":"implicit","prewarm":true,"vendor":SECRET}});
+    let request = Request::post("/v1/responses")
+        .body(Full::new(Bytes::from(input.to_string())))
+        .unwrap();
+    let response = service.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let error = std::str::from_utf8(&body).unwrap();
+    assert!(error.contains("prewarm"));
+    assert!(!error.contains(SECRET));
+}
+
+#[tokio::test]
+async fn redaction_keeps_typed_cache_marks_on_the_masked_blocks() {
+    let transport = service_fn(|request: Request<Body>| async move {
+        let bytes = request.into_body().collect().await.unwrap().to_bytes();
+        let wire: Value = serde_json::from_slice(&bytes).unwrap();
+        let parts = &wire["messages"][0]["content"];
+        assert!(!std::str::from_utf8(&bytes).unwrap().contains(SECRET));
+        assert_eq!(
+            parts[0]["cache_control"],
+            json!({"type":"ephemeral","ttl":"1h"})
+        );
+        assert_eq!(parts[1]["text"], "suffix");
+        assert!(parts[1].get("cache_control").is_none());
+        Ok::<_, mpx_protocol::BoxError>(Response::new(Full::new(Bytes::from_static(
+            br#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}"#,
+        ))))
+    });
+    let service = gateway(
+        transport,
+        RedactionLayer::new(Rules::new([(Matcher::literal(SECRET), replacement())])),
+        Protocol::Messages,
+    );
+    let input = json!({"model":"claude-test","max_tokens":32,"messages":[{"role":"user","content":[
+        {"type":"text","text":SECRET,"cache_control":{"type":"ephemeral","ttl":"1h"}},
+        {"type":"text","text":"suffix"}]}]});
+    let mut request = Request::post("/v1/messages")
+        .body(Full::new(Bytes::from(input.to_string())))
+        .unwrap();
+    request
+        .context_mut()
+        .set_prompt_cache_profile(mpx_protocol::PromptCacheProfile::Anthropic);
+    let response = service.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]

@@ -84,7 +84,12 @@ mod openai_chat;
 mod openai_responses;
 mod operation;
 mod passthrough;
+mod prompt_cache;
 mod protocol;
+pub use prompt_cache::{
+    AutomaticCache, Breakpoint, Lifetime, PromptBoundary, PromptCache, PromptCacheProfile,
+    PromptGap,
+};
 mod protocol_adapter;
 mod reasoning;
 mod request;

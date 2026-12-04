@@ -11,10 +11,10 @@ use crate::json::{insert_option, take_array, take_object};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, CacheWrite, ClientContext, ContentBlock, Continuation,
     Diagnostic, DiagnosticKind, Endpoint, Error, Extra, MediaSource, Message, ModelRequest,
-    ModelResponse, OutputFormat, OutputFormatKind, Protocol, ProtocolAdapter, ReasoningParams,
-    ReasoningSeal, RequestExt, ResponseId, Result, Role, SamplingParams, SearchResult, StopReason,
-    StreamDecoder, StreamEncoder, Tool, ToolArguments, ToolCallId, ToolChoice, UpstreamScope,
-    Usage,
+    ModelResponse, OutputFormat, OutputFormatKind, PromptBoundary, Protocol, ProtocolAdapter,
+    ReasoningParams, ReasoningSeal, RequestExt, ResponseId, Result, Role, SamplingParams,
+    SearchResult, StopReason, StreamDecoder, StreamEncoder, Tool, ToolArguments, ToolCallId,
+    ToolChoice, UpstreamScope, Usage,
     openai_responses::{
         ResponseEcho,
         stream::{ResponsesStreamDecoder, ResponsesStreamEncoder},
@@ -31,9 +31,6 @@ use crate::{
 };
 
 const RETRY_EFFORT: &str = "retry_effort";
-const CACHE_CONTROL: &str = "cache_control";
-const CACHE_BREAKPOINT: &str = "prompt_cache_breakpoint";
-const CACHE_OPTIONS: &str = "prompt_cache_options";
 
 /// Lists the session identifiers a decoded request carries in its extension
 /// fields: a top-level `session_id` and `client_metadata.session_id`.
@@ -59,14 +56,12 @@ pub(crate) fn body_session_ids(request: &ModelRequest) -> Vec<String> {
 pub(crate) struct ResponsesAdapter {
     // Each translator registers its own adapter. Its clones share this cache.
     reasoning_efforts: UpstreamCache<String, SupportedEfforts>,
-    rejected_cache_breakpoints: UpstreamCache<String, ()>,
 }
 
 impl Default for ResponsesAdapter {
     fn default() -> Self {
         Self {
             reasoning_efforts: UpstreamCache::new(256, Duration::from_mins(15)),
-            rejected_cache_breakpoints: UpstreamCache::new(256, Duration::from_mins(15)),
         }
     }
 }
@@ -86,22 +81,15 @@ impl ProtocolAdapter for ResponsesAdapter {
         upstream: &UpstreamScope,
     ) -> bool {
         let key = (upstream.clone(), request.body().model.clone());
-        let cache_repaired = self
-            .rejected_cache_breakpoints
-            .get(&key, Instant::now())
-            .is_some()
-            && remove_cache_breakpoint(request);
         let Some(effort) = request_wire_effort(request) else {
-            return cache_repaired;
+            return false;
         };
         if !EFFORTS.contains(&effort) {
-            return cache_repaired;
+            return false;
         }
-        let effort_repaired = self
-            .reasoning_efforts
+        self.reasoning_efforts
             .get(&key, Instant::now())
-            .is_some_and(|allowed| repair_effort(request, allowed, RepairSource::Cache));
-        cache_repaired || effort_repaired
+            .is_some_and(|allowed| repair_effort(request, allowed, RepairSource::Cache))
     }
 
     fn prepare_retry_for_upstream(
@@ -263,102 +251,20 @@ impl ProtocolAdapter for ResponsesAdapter {
         client: Option<&ClientContext>,
         cx: &AdapterContext,
     ) -> Result<http::Request<Bytes>> {
-        let portable = crate::media::portable_files(req, Protocol::Responses, cx)?;
-        let req = portable.as_ref().unwrap_or(req);
-        let mut object = extra_map(req.extra.as_ref(), cx, "request.extra")?;
-        if let Some(logprobs) = req.logprobs {
-            if logprobs.enabled.unwrap_or_else(|| logprobs.top.is_some()) {
-                let include = object.entry("include").or_insert_with(|| json!([]));
-                if let Some(include) = include.as_array_mut()
-                    && !include
-                        .iter()
-                        .any(|value| value.as_str() == Some("message.output_text.logprobs"))
-                {
-                    include.push(json!("message.output_text.logprobs"));
-                }
-            }
-            if let Some(top) = logprobs.top {
-                object.insert("top_logprobs".to_owned(), json!(top));
-            }
-        }
-        object.insert("model".to_owned(), Value::String(req.model.clone()));
-        req.put_openai_shared(&mut object);
-        object.insert("stream".to_owned(), Value::Bool(req.stream));
-        let translated =
-            client.is_some_and(|client| client.endpoint().protocol() != Protocol::Responses);
-        let (instructions, messages) = if translated {
-            fold_system_turns(req, cx)?
-        } else {
-            (
-                std::borrow::Cow::Borrowed(req.instructions.as_slice()),
-                std::borrow::Cow::Borrowed(req.messages.as_slice()),
-            )
-        };
-        let mut input = encode_instructions(req, client, &instructions, &mut object, cx)?;
-        input.extend(encode_input(&messages, cx)?);
-        object.insert("input".to_owned(), Value::Array(input));
-        if !req.tools.is_empty() {
-            let mut tools = Vec::new();
-            for tool in &req.tools {
-                if let Some(tool) = encode_tool(tool, cx)? {
-                    tools.push(tool);
-                }
-            }
-            object.insert("tools".to_owned(), Value::Array(tools));
-        }
-        if let Some(choice) = &req.tool_choice {
-            object.insert("tool_choice".to_owned(), encode_tool_choice(choice, cx)?);
-        }
-        diagnose_unsupported_sampling(req, cx)?;
-        insert_option(
-            &mut object,
-            "max_output_tokens",
-            req.sampling.max_output_tokens.map(Value::from),
-        );
-        insert_option(
-            &mut object,
-            "temperature",
-            req.sampling.temperature.map(Value::from),
-        );
-        insert_option(&mut object, "top_p", req.sampling.top_p.map(Value::from));
-        insert_option(
-            &mut object,
-            "parallel_tool_calls",
-            req.parallel_tool_calls.map(Value::Bool),
-        );
-        insert_option(
-            &mut object,
-            "metadata",
-            req.openai_metadata().map(Value::Object),
-        );
-        if let Some(continuation) = &req.continuation {
-            object.insert(
-                "previous_response_id".to_owned(),
-                Value::String(continuation.previous_response_id.as_str().to_owned()),
-            );
-            insert_option(&mut object, "store", continuation.store.map(Value::Bool));
-        }
-        if let Some(reasoning) = &req.reasoning {
-            let native =
-                client.is_some_and(|client| client.endpoint().protocol() == Protocol::Responses);
-            object.insert(
-                "reasoning".to_owned(),
-                encode_reasoning(reasoning, native, cx)?,
-            );
-        }
-        if let Some(format) = &req.output_format {
-            let mut text = take_object(&mut object, "text");
-            text.insert("format".to_owned(), encode_output_format(format));
-            object.insert("text".to_owned(), Value::Object(text));
-        }
-        if client.is_some_and(|client| client.endpoint().protocol() != Protocol::Responses) {
-            translated_defaults(req, &mut object);
-        }
-        crate::translator::json_request(
-            "/v1/responses",
-            req.stream,
-            Bytes::from(Value::Object(object).to_string()),
-        )
+        let (parts, body) = encode_responses_request(req, client, cx)?.into_parts();
+        Ok(http::Request::from_parts(
+            parts,
+            crate::json::to_bytes(Protocol::Responses, &body)?,
+        ))
+    }
+
+    fn encode_request_json(
+        &self,
+        req: &ModelRequest,
+        client: Option<&ClientContext>,
+        cx: &AdapterContext,
+    ) -> Option<Result<http::Request<Value>>> {
+        Some(encode_responses_request(req, client, cx))
     }
 
     fn decode_response(
@@ -488,6 +394,105 @@ pub(crate) struct DecodedItem(
     pub(crate) Vec<ContentBlock>,
     pub(crate) Option<Extra>,
 );
+
+fn encode_responses_request(
+    req: &ModelRequest,
+    client: Option<&ClientContext>,
+    cx: &AdapterContext,
+) -> Result<http::Request<Value>> {
+    let portable = crate::media::portable_files(req, Protocol::Responses, cx)?;
+    let req = portable.as_ref().unwrap_or(req);
+    let mut object = extra_map(req.extra.as_ref(), cx, "request.extra")?;
+    if let Some(logprobs) = req.logprobs {
+        if logprobs.enabled.unwrap_or_else(|| logprobs.top.is_some()) {
+            let include = object.entry("include").or_insert_with(|| json!([]));
+            if let Some(include) = include.as_array_mut()
+                && !include
+                    .iter()
+                    .any(|value| value.as_str() == Some("message.output_text.logprobs"))
+            {
+                include.push(json!("message.output_text.logprobs"));
+            }
+        }
+        if let Some(top) = logprobs.top {
+            object.insert("top_logprobs".to_owned(), json!(top));
+        }
+    }
+    object.insert("model".to_owned(), Value::String(req.model.clone()));
+    req.put_openai_shared(&mut object);
+    object.insert("stream".to_owned(), Value::Bool(req.stream));
+    let translated =
+        client.is_some_and(|client| client.endpoint().protocol() != Protocol::Responses);
+    let (instructions, messages) = if translated {
+        fold_system_turns(req, cx)?
+    } else {
+        (
+            std::borrow::Cow::Borrowed(req.instructions.as_slice()),
+            std::borrow::Cow::Borrowed(req.messages.as_slice()),
+        )
+    };
+    let mut input = encode_instructions(req, client, &instructions, &mut object, cx)?;
+    input.extend(encode_input(&messages, cx)?);
+    object.insert("input".to_owned(), Value::Array(input));
+    if !req.tools.is_empty() {
+        let mut tools = Vec::new();
+        for tool in &req.tools {
+            if let Some(tool) = encode_tool(tool, cx)? {
+                tools.push(tool);
+            }
+        }
+        object.insert("tools".to_owned(), Value::Array(tools));
+    }
+    if let Some(choice) = &req.tool_choice {
+        object.insert("tool_choice".to_owned(), encode_tool_choice(choice, cx)?);
+    }
+    diagnose_unsupported_sampling(req, cx)?;
+    insert_option(
+        &mut object,
+        "max_output_tokens",
+        req.sampling.max_output_tokens.map(Value::from),
+    );
+    insert_option(
+        &mut object,
+        "temperature",
+        req.sampling.temperature.map(Value::from),
+    );
+    insert_option(&mut object, "top_p", req.sampling.top_p.map(Value::from));
+    insert_option(
+        &mut object,
+        "parallel_tool_calls",
+        req.parallel_tool_calls.map(Value::Bool),
+    );
+    insert_option(
+        &mut object,
+        "metadata",
+        req.openai_metadata().map(Value::Object),
+    );
+    if let Some(continuation) = &req.continuation {
+        object.insert(
+            "previous_response_id".to_owned(),
+            Value::String(continuation.previous_response_id.as_str().to_owned()),
+        );
+        insert_option(&mut object, "store", continuation.store.map(Value::Bool));
+    }
+    if let Some(reasoning) = &req.reasoning {
+        let native =
+            client.is_some_and(|client| client.endpoint().protocol() == Protocol::Responses);
+        object.insert(
+            "reasoning".to_owned(),
+            encode_reasoning(reasoning, native, cx)?,
+        );
+    }
+    if let Some(format) = &req.output_format {
+        let mut text = take_object(&mut object, "text");
+        text.insert("format".to_owned(), encode_output_format(format));
+        object.insert("text".to_owned(), Value::Object(text));
+    }
+    if client.is_some_and(|client| client.endpoint().protocol() != Protocol::Responses) {
+        translated_defaults(req, &mut object);
+    }
+    crate::translator::json_request("/v1/responses", req.stream, Value::Object(object))
+}
 
 fn decode_input_items(items: Vec<Value>) -> Vec<Message> {
     let mut messages: Vec<Message> = Vec::new();
@@ -1682,14 +1687,6 @@ impl ResponsesAdapter {
         error: &ApiError,
         upstream: Option<&UpstreamScope>,
     ) -> bool {
-        if rejects_cache_breakpoint(error) && remove_cache_breakpoint(request) {
-            if let Some(upstream) = upstream {
-                let key = (upstream.clone(), request.body().model.clone());
-                self.rejected_cache_breakpoints
-                    .insert(key, (), Instant::now());
-            }
-            return true;
-        }
         let Some(allowed) =
             request_wire_effort(request).and_then(|rejected| supported_efforts(error, rejected))
         else {
@@ -1717,59 +1714,6 @@ fn responses_source(request: &http::Request<ModelRequest>) -> bool {
         .is_some_and(|endpoint| endpoint.protocol() == Protocol::Responses)
 }
 
-fn rejects_cache_breakpoint(error: &ApiError) -> bool {
-    if error.kind != ApiErrorKind::InvalidRequest {
-        return false;
-    }
-    let names_field = |text: &str| text.contains(CACHE_BREAKPOINT) || text.contains(CACHE_OPTIONS);
-    if error.param.as_deref().is_some_and(names_field) {
-        return true;
-    }
-    let message = error.message.to_ascii_lowercase();
-    names_field(&message)
-        && [
-            "unknown",
-            "unrecognized",
-            "unsupported",
-            "not supported",
-            "unexpected",
-            "extra fields",
-        ]
-        .iter()
-        .any(|phrase| message.contains(phrase))
-}
-
-fn remove_cache_breakpoint(request: &mut http::Request<ModelRequest>) -> bool {
-    if !request
-        .context()
-        .and_then(crate::RequestContext::endpoint)
-        .is_some_and(|endpoint| endpoint.protocol() == Protocol::Messages)
-        || !supports_cache_breakpoints(&request.body().model)
-        || !request.body().instructions.iter().all(is_instruction_text)
-        || system_cache_breakpoint(&request.body().instructions).is_none()
-    {
-        return false;
-    }
-    for block in &mut request.body_mut().instructions {
-        if let ContentBlock::Text {
-            extra: Some(extra), ..
-        } = block
-            && extra.protocol == Protocol::Messages
-        {
-            extra.fields.remove(CACHE_CONTROL);
-        }
-    }
-    request.context_mut().diagnostics().push(
-        Diagnostic::builder()
-            .kind(DiagnosticKind::Dropped)
-            .protocol(Protocol::Responses)
-            .path(CACHE_BREAKPOINT)
-            .message("omitted an explicit cache breakpoint unsupported by the upstream")
-            .build(),
-    );
-    true
-}
-
 enum RepairSource {
     Cache,
     Rejection,
@@ -1781,10 +1725,7 @@ fn repair_effort(
     source: RepairSource,
 ) -> bool {
     let native = responses_source(request);
-    let Some(reasoning) = request.body_mut().reasoning.as_mut() else {
-        return false;
-    };
-    let Some(rejected) = wire_effort(reasoning, native) else {
+    let Some(rejected) = request_wire_effort(request) else {
         return false;
     };
     let Some(replacement) = allowed.replacement(rejected) else {
@@ -1798,19 +1739,26 @@ fn repair_effort(
             format!("upstream rejected effort `{rejected}`; retrying at `{replacement}`")
         }
     };
-    if !native && rejected == "none" && reasoning.summary.is_none() {
-        // Preserve the client's original visibility on the repaired turn.
-        reasoning.summary = Some("none".to_owned());
-    }
-    reasoning.effort = Some(replacement.to_owned());
-    if replacement == "max" && !native {
-        // The provider explicitly advertised max, so send it verbatim.
-        let protocol = reasoning
-            .extra
-            .as_ref()
-            .map_or(Protocol::Responses, |extra| extra.protocol);
-        Extra::mark(&mut reasoning.extra, protocol, RETRY_EFFORT);
-    }
+    let preserve_visibility = !native && rejected == "none";
+    PromptBoundary::edit_request(request.body_mut(), |request| {
+        let reasoning = request
+            .reasoning
+            .as_mut()
+            .expect("wire effort has reasoning");
+        if preserve_visibility && reasoning.summary.is_none() {
+            // Preserve the client's original visibility on the repaired turn.
+            reasoning.summary = Some("none".to_owned());
+        }
+        reasoning.effort = Some(replacement.to_owned());
+        if replacement == "max" && !native {
+            // The provider explicitly advertised max, so send it verbatim.
+            let protocol = reasoning
+                .extra
+                .as_ref()
+                .map_or(Protocol::Responses, |extra| extra.protocol);
+            Extra::mark(&mut reasoning.extra, protocol, RETRY_EFFORT);
+        }
+    });
     request.context_mut().diagnostics().push(
         Diagnostic::builder()
             .kind(DiagnosticKind::Approximated)
@@ -2345,70 +2293,6 @@ fn blocks_text(blocks: &[ContentBlock]) -> String {
     output
 }
 
-// GPT-5.6 introduced explicit cache breakpoints on input content blocks.
-pub(crate) fn supports_cache_breakpoints(model: &str) -> bool {
-    let model = model.rsplit('/').next().unwrap_or(model);
-    let Some((family, version)) = model.split_once('-') else {
-        return false;
-    };
-    if !family.eq_ignore_ascii_case("gpt") {
-        return false;
-    }
-    let version = version.split('-').next().unwrap_or_default();
-    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
-    match (major.parse::<u32>(), minor.parse::<u32>()) {
-        (Ok(major), Ok(minor)) => (major, minor) >= (5, 6),
-        _ => false,
-    }
-}
-
-pub(crate) fn cache_write_hint(body: &Map<String, Value>) -> crate::CacheWriteHint {
-    use crate::{CacheWriteHint, json::array};
-
-    let options = match body.get(CACHE_OPTIONS) {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(options)) => Some(options),
-        _ => return CacheWriteHint::Unknown,
-    };
-    let default = cache_ttl(options.and_then(|value| value.get("ttl")), Some(1800));
-    let implicit = match options.and_then(|value| value.get("mode")) {
-        None => Some(default),
-        Some(mode) if mode == "implicit" => Some(default),
-        Some(mode) if mode == "explicit" => None,
-        _ => return CacheWriteHint::Unknown,
-    };
-    let breakpoints = array(body.get("input"))
-        .iter()
-        .flat_map(|item| std::iter::once(item).chain(array(item.get("content"))))
-        .filter_map(|item| item.get(CACHE_BREAKPOINT))
-        .map(|breakpoint| cache_ttl(breakpoint.as_object()?.get("ttl"), default));
-    CacheWriteHint::from_lifetimes(implicit.into_iter().chain(breakpoints))
-}
-
-fn cache_ttl(value: Option<&Value>, default: Option<u64>) -> Option<u64> {
-    match value {
-        None => default,
-        Some(Value::String(ttl)) => match ttl.as_str() {
-            "30m" => Some(1800),
-            "12h" => Some(43200),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn system_cache_breakpoint(blocks: &[ContentBlock]) -> Option<usize> {
-    blocks.iter().rposition(|block| {
-        let ContentBlock::Text { extra, .. } = block else {
-            return false;
-        };
-        Extra::field_for(extra.as_ref(), Protocol::Messages, CACHE_CONTROL)
-            .and_then(|control| control.get("type"))
-            .and_then(Value::as_str)
-            == Some("ephemeral")
-    })
-}
-
 fn encode_instructions(
     req: &ModelRequest,
     client: Option<&ClientContext>,
@@ -2437,36 +2321,24 @@ fn encode_instructions(
         );
     }
     let source = client.map(|client| client.endpoint().protocol());
-    if !supports_cache_breakpoints(&req.model) || source == Some(Protocol::Responses) {
+    let profile = cx
+        .cache_profile
+        .unwrap_or(crate::PromptCacheProfile::OpenAi);
+    if !profile.uses_late_instructions(Protocol::Responses, &req.model)
+        || source == Some(Protocol::Responses)
+        || req.continuation.is_some()
+    {
         body.insert(
             "instructions".to_owned(),
             Value::String(blocks_text(instructions)),
         );
         return Ok(Vec::new());
     }
-    let breakpoint = (source == Some(Protocol::Messages))
-        .then(|| system_cache_breakpoint(&req.instructions))
-        .flatten();
-    if breakpoint.is_some() {
-        body.insert(CACHE_OPTIONS.to_owned(), json!({"mode":"implicit"}));
-    }
-    Ok(vec![developer_instructions(instructions, breakpoint)])
-}
-
-fn developer_instructions(blocks: &[ContentBlock], breakpoint: Option<usize>) -> Value {
-    let content = if let Some(index) = breakpoint {
-        let (prefix, tail) = blocks.split_at(index + 1);
-        let mut marked = json!({"type":"input_text", "text":blocks_text(prefix)});
-        marked[CACHE_BREAKPOINT] = json!({"mode":"explicit"});
-        let mut content = vec![marked];
-        if !tail.is_empty() {
-            content.push(json!({"type":"input_text", "text":format!("\n{}", blocks_text(tail))}));
-        }
-        content
-    } else {
-        vec![json!({"type":"input_text", "text":blocks_text(blocks)})]
-    };
-    json!({"type":"message", "role":"developer", "content":content})
+    encode_message_items(
+        &Message::text(Role::Developer, blocks_text(instructions)),
+        cx,
+        ItemTarget::Request,
+    )
 }
 
 fn diagnose_unsupported_sampling(req: &ModelRequest, cx: &AdapterContext) -> Result<()> {

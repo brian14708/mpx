@@ -223,6 +223,9 @@ pub struct ModelRequest {
     /// Client metadata retained for the origin protocol.
     #[builder(default)]
     pub metadata: Map<String, Value>,
+    /// Automatic placement and checked explicit prompt-cache breakpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<crate::PromptCache>,
     /// Key grouping requests that share a prompt cache (`prompt_cache_key`).
     #[builder(into)]
     #[serde(default, skip_serializing_if = "Option::is_none")]

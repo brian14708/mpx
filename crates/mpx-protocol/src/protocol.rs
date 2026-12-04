@@ -68,30 +68,49 @@ impl Protocol {
     /// Unsupported formats and invalid bodies yield empty hints.
     #[must_use]
     pub fn request_usage_hints(self, body: &[u8]) -> crate::RequestUsageHints {
-        use crate::{CacheWriteHint, RequestUsageHints, json};
+        self.request_usage_hints_for(crate::PromptCacheProfile::for_protocol(self), body)
+    }
 
+    /// Reads native request hints using the selected endpoint's cache profile.
+    #[must_use]
+    pub fn request_usage_hints_for(
+        self,
+        profile: crate::PromptCacheProfile,
+        body: &[u8],
+    ) -> crate::RequestUsageHints {
         if !matches!(
             self,
             Self::Messages | Self::Responses | Self::ChatCompletions
         ) {
-            return RequestUsageHints::default();
+            return crate::RequestUsageHints::default();
         }
-        let Ok(mut body) =
-            json::from_slice::<serde_json::Map<String, serde_json::Value>>(self, body)
+        let Some(fields) = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .filter(serde_json::Value::is_object)
         else {
-            return RequestUsageHints::default();
+            return crate::RequestUsageHints::default();
         };
-        let cache_write = match self {
-            Self::Messages => crate::anthropic_messages::cache_write_hint(&body),
-            Self::Responses => crate::openai_responses::cache_write_hint(&body),
-            _ => CacheWriteHint::Unknown,
+        self.usage_hints(
+            &fields,
+            crate::prompt_cache::inspect(self, profile, &fields),
+        )
+    }
+
+    pub(crate) fn usage_hints(
+        self,
+        fields: &serde_json::Value,
+        cache_write: crate::CacheWriteHint,
+    ) -> crate::RequestUsageHints {
+        let string = |key| {
+            fields
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
         };
-        let speed = (self == Self::Messages)
-            .then(|| json::take_str(&mut body, "speed"))
-            .flatten();
-        RequestUsageHints {
-            model: json::take_str(&mut body, "model"),
-            service_tier: speed.or_else(|| json::take_str(&mut body, "service_tier")),
+        let speed = (self == Self::Messages).then(|| string("speed")).flatten();
+        crate::RequestUsageHints {
+            model: string("model"),
+            service_tier: speed.or_else(|| string("service_tier")),
             cache_write,
         }
     }
@@ -99,11 +118,7 @@ impl Protocol {
     /// Whether the built-in wire format supports explicit prompt-cache breakpoints for this model.
     #[must_use]
     pub fn supports_cache_breakpoints(self, model: &str) -> bool {
-        match self {
-            Self::Messages => true,
-            Self::Responses => crate::openai_responses::supports_cache_breakpoints(model),
-            _ => false,
-        }
+        crate::PromptCacheProfile::for_protocol(self).supports_breakpoints(self, model)
     }
 }
 
@@ -267,8 +282,8 @@ mod tests {
     fn explicit_responses_cache_ignores_the_unused_default_lifetime() {
         let hints = Protocol::Responses.request_usage_hints(
             br#"{
-            "prompt_cache_options":{"mode":"explicit","ttl":"12h"},
-            "input":[{"content":[{"prompt_cache_breakpoint":{"ttl":"30m"}}]}]
+            "model":"gpt-6.2-sol", "prompt_cache_options":{"mode":"explicit","ttl":"12h"},
+            "input":[{"role":"user","content":[{"type":"input_text","text":"hello","prompt_cache_breakpoint":{"mode":"explicit","ttl":"30m"}}]}]
         }"#,
         );
         assert_eq!(hints.cache_write, CacheWriteHint::Uniform { seconds: 1800 });

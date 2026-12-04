@@ -329,34 +329,30 @@ impl RequestState {
     pub(crate) fn dispatch(
         &self,
         protocol: Protocol,
+        native: Option<Protocol>,
         submitted: &ModelRequest,
         provider: Option<&CaptureProvider>,
         wire: &Request<Bytes>,
         streaming_upload: bool,
     ) -> AttemptGuard {
-        let native = if protocol == Protocol::Passthrough && wire.method() == Method::POST {
-            match (
-                provider.map(|provider| provider.0.as_str()),
-                wire.uri().path(),
-            ) {
-                (Some("anthropic"), path) if path.ends_with("/v1/messages") => {
-                    Some(Protocol::Messages)
-                }
-                (Some("openai"), path) if path.ends_with("/v1/responses") => {
-                    Some(Protocol::Responses)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
+        use mpx_protocol::PromptCacheProfile;
+        let cache_profile = wire
+            .extensions()
+            .get::<PromptCacheProfile>()
+            .copied()
+            .unwrap_or(PromptCacheProfile::Unknown);
         let wire_protocol = native.unwrap_or(protocol);
         let RequestUsageHints {
             model,
             service_tier,
             cache_write,
         } = if wire.method() == Method::POST && !streaming_upload {
-            wire_protocol.request_usage_hints(wire.body())
+            wire.extensions()
+                .get::<RequestUsageHints>()
+                .cloned()
+                .unwrap_or_else(|| {
+                    wire_protocol.request_usage_hints_for(cache_profile, wire.body())
+                })
         } else {
             RequestUsageHints::default()
         };
@@ -403,6 +399,7 @@ impl RequestState {
             started: Instant::now(),
             raw,
             native,
+            cache_profile,
             streaming_upload,
         }
     }
@@ -884,6 +881,7 @@ pub(crate) struct AttemptGuard {
     started: Instant,
     raw: RawCapture,
     native: Option<Protocol>,
+    cache_profile: mpx_protocol::PromptCacheProfile,
     streaming_upload: bool,
 }
 
@@ -1086,7 +1084,7 @@ impl Drop for AttemptGuard {
                     model,
                     service_tier,
                     cache_write,
-                } = protocol.request_usage_hints(&body.bytes);
+                } = protocol.request_usage_hints_for(self.cache_profile, &body.bytes);
                 attempt.event.model = model.filter(|value| valid_label(value));
                 attempt.sent_tier = service_tier.filter(|value| valid_label(value));
                 attempt.cache_write_hint = cache_write;

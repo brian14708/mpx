@@ -9,8 +9,8 @@ use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use mpx_protocol::{
     ApiError, ApiErrorKind, Body, ContentBlock, EventStream, ModelRequest, ModelResponse,
-    ModelResponseBody, Protocol, ResponseScope, ResponsesSocket, ResponsesStore, StopReason,
-    StreamEvent, Translator,
+    ModelResponseBody, PromptCacheProfile, Protocol, ResponseScope, ResponsesSocket,
+    ResponsesStore, StopReason, StreamEvent, Translator, prelude::*,
 };
 use mpx_tower::{ClientLayer, IngressLayer, Upstream};
 use serde_json::{Value, json};
@@ -34,6 +34,81 @@ fn resource_request(method: Method, uri: &str, caller: &str) -> Request<Full<Byt
             .body(Full::new(Bytes::new()))
             .unwrap(),
     )
+}
+
+#[tokio::test]
+async fn responses_replays_marked_continuations_at_the_shifted_sites() {
+    let translator = Translator::default();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let transport = service_fn({
+        let requests = Arc::clone(&requests);
+        move |request: Request<Body>| {
+            let requests = Arc::clone(&requests);
+            async move {
+                let body = collect_json(request.into_body()).await;
+                requests.lock().unwrap().push(body);
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                    br#"{"id":"upstream_1","model":"gpt-5.6-sol","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}"#,
+                ))))
+            }
+        }
+    });
+    let ingress = IngressLayer::new(translator.clone())
+        .with_responses_store(ResponsesStore::new(8, 64 * 1024))
+        .layer(
+            ClientLayer::new()
+                .with_translator(translator)
+                .default_upstream(Upstream::new(
+                    Protocol::Responses,
+                    "https://api.openai.com".parse().unwrap(),
+                ))
+                .layer(transport),
+        );
+    let mut first = scoped(
+        "alice",
+        post_json(
+            "/v1/responses",
+            &json!({"model":"gpt-5.6-sol","input":"original"}),
+        ),
+    );
+    first
+        .context_mut()
+        .set_prompt_cache_profile(PromptCacheProfile::OpenAi);
+    let response = ingress.clone().oneshot(first).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let original = collect_json(response.into_body()).await;
+    let mark = json!({"mode":"explicit"});
+    let mut continuation = scoped(
+        "alice",
+        post_json(
+            "/v1/responses",
+            &json!({
+                "model":"gpt-5.6-sol", "previous_response_id":original["id"], "store":false,
+                "prompt_cache_options":{"mode":"explicit"},
+                "input":[
+                    {"role":"user", "content":[{"type":"input_text", "text":"follow-up", "prompt_cache_breakpoint":mark}]},
+                    {"type":"function_call", "call_id":"call_1", "name":"lookup", "arguments":"{}"},
+                    {"type":"function_call_output", "call_id":"call_1", "output":[{"type":"input_text", "text":"result", "prompt_cache_breakpoint":mark}]}
+                ]
+            }),
+        ),
+    );
+    continuation
+        .context_mut()
+        .set_prompt_cache_profile(PromptCacheProfile::OpenAi);
+    let response = ingress.oneshot(continuation).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let replayed = requests.lock().unwrap().pop().unwrap();
+    assert!(replayed.get("previous_response_id").is_none());
+    assert_eq!(replayed["store"], false);
+    assert_eq!(replayed["prompt_cache_options"]["mode"], "explicit");
+    let items = replayed["input"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[2]["content"][0]["text"], "follow-up");
+    assert_eq!(items[2]["content"][0]["prompt_cache_breakpoint"], mark);
+    assert_eq!(items[4]["output"][0]["text"], "result");
+    assert_eq!(items[4]["output"][0]["prompt_cache_breakpoint"], mark);
 }
 
 #[tokio::test]

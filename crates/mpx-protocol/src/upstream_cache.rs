@@ -23,9 +23,11 @@ pub struct UpstreamScope {
     pub account_id: Option<String>,
 }
 
+type Entries<K, V> = LinkedHashMap<(UpstreamScope, K), (Instant, V)>;
+
 #[derive(Debug)]
 pub(crate) struct UpstreamCache<K, V> {
-    entries: Mutex<LinkedHashMap<(UpstreamScope, K), (Instant, V)>>,
+    entries: Mutex<Entries<K, V>>,
     capacity: usize,
     ttl: Duration,
 }
@@ -52,12 +54,31 @@ impl<K: Eq + Hash, V: Copy> UpstreamCache<K, V> {
         current
     }
 
+    pub(crate) fn merge(
+        &self,
+        key: (UpstreamScope, K),
+        value: V,
+        now: Instant,
+        merge: impl FnOnce(V, V) -> V,
+    ) {
+        if let Ok(mut entries) = self.entries.lock() {
+            let value = entries
+                .get(&key)
+                .filter(|(observed, _)| now.duration_since(*observed) < self.ttl)
+                .map_or(value, |(_, previous)| merge(*previous, value));
+            self.write(&mut entries, key, value, now);
+        }
+    }
+
     pub(crate) fn insert(&self, key: (UpstreamScope, K), value: V, now: Instant) {
         if let Ok(mut entries) = self.entries.lock() {
-            entries.insert(key, (now, value));
-            if entries.len() > self.capacity {
-                entries.pop_front();
-            }
+            self.write(&mut entries, key, value, now);
+        }
+    }
+    fn write(&self, entries: &mut Entries<K, V>, key: (UpstreamScope, K), value: V, now: Instant) {
+        entries.insert(key, (now, value));
+        if entries.len() > self.capacity {
+            entries.pop_front();
         }
     }
 }

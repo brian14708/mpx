@@ -429,27 +429,23 @@ fn anthropic_default_max_tokens_follow_the_model() {
 }
 
 #[test]
-fn chat_part_cache_control_reaches_anthropic() {
-    let hour = json!({"type":"ephemeral","ttl":"1h"});
-    let body = json!({"model":"claude-sonnet-4-5","messages":[
-        {"role":"system","content":[{"type":"text","text":"Long prompt","cache_control":hour}]},
-        {"role":"user","content":[
-            {"type":"text","text":"Big document","cache_control":{"type":"ephemeral"}},
-            {"type":"text","text":"Question"}
-        ]}
-    ]});
-    let (wire, diagnostics) =
-        try_translate("/v1/chat/completions", &body, Protocol::Messages).expect("translates");
-    assert_eq!(wire["system"][0]["cache_control"], hour);
+fn scoped_chat_cache_control_reaches_anthropic() {
+    use crate::prelude::*;
+    let body = json!({"model":"claude-sonnet-4-5","messages":[{"role":"user","content":[
+        {"type":"text","text":"Big document","cache_control":{"type":"ephemeral"}},
+        {"type":"text","text":"Question"}]}]});
+    let mut request = request("/v1/chat/completions", &body);
+    request
+        .context_mut()
+        .set_source_prompt_cache_profile(crate::PromptCacheProfile::OpenRouterClaude);
+    let wire = Translator::default()
+        .translate_request(request, Protocol::Messages)
+        .unwrap()
+        .wire;
+    let wire: Value = serde_json::from_slice(wire.body()).unwrap();
     assert_eq!(
         wire["messages"][0]["content"][0]["cache_control"],
         json!({"type":"ephemeral"})
-    );
-    assert!(
-        diagnostics
-            .iter()
-            .all(|d| !d.message.contains("extension fields")),
-        "{diagnostics:?}"
     );
 }
 

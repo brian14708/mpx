@@ -11,7 +11,8 @@ use std::{
 use futures_util::StreamExt;
 use mpx_protocol::{
     ApiError, ApiErrorKind, BlockDelta, BoxError, ContentBlock, Error, EventStream, Extra,
-    ModelRequest, ModelResponseBody, RequestContext, StreamEvent, Tool, ToolArguments, prelude::*,
+    ModelRequest, ModelResponseBody, PromptBoundary, RequestContext, StreamEvent, Tool,
+    ToolArguments, prelude::*,
 };
 use serde_json::Value;
 use tower_layer::Layer;
@@ -205,11 +206,13 @@ fn mask_request(
     };
     visitor.request(request.body_mut())?;
     visitor.pass = RequestPass::Mask;
-    let changed = visitor.request(request.body_mut())?;
+    let changed = PromptBoundary::edit_request(request.body_mut(), |body| visitor.request(body))?;
     session.clear_reserved_replacements();
-    if changed {
-        // Keep native replay when the model request was unchanged.
-        request.context_mut().disable_replay();
+    if let Some(context) = request.extensions_mut().get_mut::<RequestContext>() {
+        context.scrub_opaque_cache_metadata()?;
+        if changed {
+            context.disable_replay();
+        }
     }
     Ok(session)
 }

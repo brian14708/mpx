@@ -1103,3 +1103,67 @@ async fn gemini_stop_without_content_is_an_empty_reply() {
     .await;
     assert!(!counted.is_empty_reply());
 }
+
+#[test]
+fn cached_content_requires_verified_origin_for_replay_and_reencoding() {
+    use crate::UpstreamScope;
+
+    let translator = Translator::default();
+    let origin = UpstreamScope {
+        protocol: Protocol::GenerateContent,
+        base_uri: "https://provider.example/project-a".parse().unwrap(),
+        account_id: Some("account-a".into()),
+    };
+    for key in ["cachedContent", "cached_content"] {
+        let body = json!({
+            (key): "cachedContents/thread",
+            "contents": [{"role": "user", "parts": [{"text": "question"}]}]
+        });
+        let mut raw = request("/v1beta/models/gemini-3-pro-preview:generateContent", &body);
+        let unverified = translator
+            .decode_request(request(
+                "/v1beta/models/gemini-3-pro-preview:generateContent",
+                &body,
+            ))
+            .unwrap();
+        assert!(
+            translator
+                .encode_request_for_upstream(&unverified, &origin)
+                .is_err()
+        );
+        raw.context_mut()
+            .set_source_prompt_cache_scope(origin.clone());
+        let mut decoded = translator.decode_request(raw).unwrap();
+        for force_reencode in [false, true] {
+            if force_reencode {
+                decoded.context_mut().disable_replay();
+            }
+            let wire = translator
+                .encode_request_for_upstream(&decoded, &origin)
+                .unwrap()
+                .wire;
+            let outgoing: Value = serde_json::from_slice(wire.body()).unwrap();
+            assert_eq!(outgoing[key], body[key]);
+            for different in [
+                UpstreamScope {
+                    base_uri: "https://provider.example/project-b".parse().unwrap(),
+                    ..origin.clone()
+                },
+                UpstreamScope {
+                    account_id: Some("account-b".into()),
+                    ..origin.clone()
+                },
+                UpstreamScope {
+                    protocol: Protocol::Responses,
+                    ..origin.clone()
+                },
+            ] {
+                assert!(
+                    translator
+                        .encode_request_for_upstream(&decoded, &different)
+                        .is_err()
+                );
+            }
+        }
+    }
+}

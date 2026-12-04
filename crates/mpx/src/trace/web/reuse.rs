@@ -65,7 +65,24 @@ pub(super) async fn load(
 }
 
 type PrefixDigest = [u8; 32];
-type BlockEncodings = HashMap<[u8; 32], ([u8; 32], usize)>;
+type BlockEncodings = HashMap<(Protocol, Section, [u8; 32]), ([u8; 32], usize)>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Section {
+    Tools,
+    Settings,
+    Instructions,
+    Messages,
+}
+
+const CACHE_MARKERS: [&str; 2] = ["cache_control", "prompt_cache_breakpoint"];
+
+const fn has_cache_annotations(protocol: Protocol) -> bool {
+    matches!(
+        protocol,
+        Protocol::Messages | Protocol::ChatCompletions | Protocol::Responses
+    )
+}
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct PromptCache(Arc<Mutex<CachedPrompts>>);
@@ -273,12 +290,22 @@ fn parse_prompt(
         fields.remove("client_metadata");
         fields.remove("max_output_tokens");
     }
+    if has_cache_annotations(protocol) {
+        for name in [
+            "cache_control",
+            "prompt_cache_options",
+            "prompt_cache_breakpoint",
+        ] {
+            fields.remove(name);
+        }
+    }
     let settings = if fields.is_empty() {
         None
     } else {
         Some(serde_json::value::to_raw_value(&fields).ok()?)
     };
     let blocks = fingerprint_prefixes(
+        protocol,
         [tools, settings.as_deref(), instructions, messages],
         block_encodings,
     )?;
@@ -298,13 +325,20 @@ fn parse_prompt(
 }
 
 fn fingerprint_prefixes(
+    protocol: Protocol,
     sections: [Option<&RawValue>; 4],
     block_encodings: &mut BlockEncodings,
 ) -> Option<Box<[(PrefixDigest, usize)]>> {
     let mut blocks = Vec::new();
     let mut prefix = PrefixDigest::default();
     let mut prefix_bytes = 0;
-    for (kind, section) in (0_u8..).zip(sections) {
+    let kinds = [
+        Section::Tools,
+        Section::Settings,
+        Section::Instructions,
+        Section::Messages,
+    ];
+    for (kind, section) in kinds.into_iter().zip(sections) {
         let Some(section) = section.filter(|value| value.get() != "null") else {
             continue;
         };
@@ -314,11 +348,11 @@ fn fingerprint_prefixes(
             vec![section]
         };
         for value in values {
-            let (digest, bytes) = block_encoding(value, block_encodings)?;
+            let (digest, bytes) = block_encoding(protocol, kind, value, block_encodings)?;
             // Chaining the digests identifies each complete prefix, including block order.
             let mut hasher = Sha256::new();
             hasher.update(prefix);
-            hasher.update([kind]);
+            hasher.update([kind as u8]);
             hasher.update(digest);
             prefix = hasher.finalize().into();
             prefix_bytes += bytes;
@@ -328,16 +362,259 @@ fn fingerprint_prefixes(
     (!blocks.is_empty()).then(|| blocks.into_boxed_slice())
 }
 
-fn block_encoding(value: &RawValue, encodings: &mut BlockEncodings) -> Option<([u8; 32], usize)> {
-    // Equal wire JSON can reuse its canonical fingerprint and byte count within this scan.
-    let wire_digest: [u8; 32] = Sha256::digest(value.get()).into();
-    if let Some(&encoding) = encodings.get(&wire_digest) {
+fn block_encoding(
+    protocol: Protocol,
+    section: Section,
+    value: &RawValue,
+    encodings: &mut BlockEncodings,
+) -> Option<([u8; 32], usize)> {
+    // Equal wire JSON can reuse its canonical fingerprint and byte count within a site context.
+    let wire_digest = Sha256::digest(value.get()).into();
+    let key = (protocol, section, wire_digest);
+    if let Some(&encoding) = encodings.get(&key) {
         return Some(encoding);
     }
-    let value = serde_json::from_str::<Value>(value.get()).ok()?;
+    let mut value = serde_json::from_str::<Value>(value.get()).ok()?;
+    strip_cache_annotations(protocol, section, &mut value);
     let encoding = digest_counted(&value).ok()?;
     if encodings.len() < MAX_BLOCK_ENCODINGS_PER_SCAN {
-        encodings.insert(wire_digest, encoding);
+        encodings.insert(key, encoding);
     }
     Some(encoding)
+}
+
+fn strip_cache_annotations(protocol: Protocol, section: Section, block: &mut Value) {
+    if !has_cache_annotations(protocol) {
+        return;
+    }
+    // Follow the wire envelope: tool definitions, Messages system blocks, and message
+    // objects and their immediate parts. Never descend into schemas or content payloads.
+    match section {
+        Section::Tools => strip_cache_markers(block),
+        Section::Instructions if protocol == Protocol::Messages => strip_cache_markers(block),
+        Section::Messages if protocol == Protocol::Responses => match block["type"].as_str() {
+            None | Some("message") => {
+                strip_cache_markers(block);
+                strip_part_markers(block, "content", |_| true);
+            }
+            Some("function_call_output" | "custom_tool_call_output") => {
+                // Only wire content parts in a result array have an annotation envelope.
+                strip_part_markers(block, "output", |part| {
+                    matches!(
+                        part["type"].as_str(),
+                        Some(
+                            "input_text"
+                                | "text"
+                                | "input_image"
+                                | "image_url"
+                                | "input_file"
+                                | "file"
+                                | "input_audio"
+                        )
+                    )
+                });
+            }
+            Some(_) => {}
+        },
+        Section::Messages => {
+            strip_cache_markers(block);
+            strip_part_markers(block, "content", |_| true);
+        }
+        Section::Settings | Section::Instructions => {}
+    }
+}
+
+fn strip_part_markers(block: &mut Value, field: &str, is_annotation_site: impl Fn(&Value) -> bool) {
+    if let Some(parts) = block.get_mut(field).and_then(Value::as_array_mut) {
+        for part in parts.iter_mut().filter(|part| is_annotation_site(part)) {
+            strip_cache_markers(part);
+        }
+    }
+}
+
+fn strip_cache_markers(block: &mut Value) {
+    if let Some(fields) = block.as_object_mut() {
+        for key in CACHE_MARKERS {
+            fields.remove(key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn prompt(protocol: Protocol, body: &Value, encodings: &mut BlockEncodings) -> Prompt {
+        let event = serde_json::from_value(json!({
+            "started_at":1, "observed_at":2, "duration_ns":1,
+            "protocol":protocol.as_str(), "http":{"url":"https://provider.example/generate"},
+            "outcome":"complete", "streaming":false, "usage":{}
+        }))
+        .unwrap();
+        parse_prompt(&event, &serde_json::to_vec(body).unwrap(), encodings).unwrap()
+    }
+
+    #[test]
+    fn wire_cache_directives_do_not_change_prompt_fingerprints() {
+        let mut encodings = BlockEncodings::new();
+        let messages = json!({"model":"test",
+            "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+            "system":[{"type":"text","text":"instructions"}],
+            "messages":[{"role":"user","content":[{"type":"text","text":"question"}]}]
+        });
+        let mut marked = messages.clone();
+        let cache_control = json!({"type":"ephemeral","ttl":"1h"});
+        marked["cache_control"] = cache_control.clone();
+        marked["tools"][0]["cache_control"] = cache_control.clone();
+        marked["system"][0]["cache_control"] = cache_control.clone();
+        marked["messages"][0]["content"][0]["cache_control"] = cache_control;
+        assert_eq!(
+            prompt(Protocol::Messages, &messages, &mut encodings).blocks,
+            prompt(Protocol::Messages, &marked, &mut encodings).blocks,
+        );
+
+        let chat = json!({"model":"test", "messages":[
+            {"role":"developer","content":"instructions"},
+            {"role":"user","content":[{"type":"text","text":"question"}]}
+        ]});
+        let mut marked = chat.clone();
+        marked["prompt_cache_options"] = json!({"mode":"explicit","ttl":"1h"});
+        marked["messages"][0]["prompt_cache_breakpoint"] = json!({"mode":"explicit"});
+        marked["messages"][1]["content"][0]["cache_control"] = json!({"type":"ephemeral"});
+        assert_eq!(
+            prompt(Protocol::ChatCompletions, &chat, &mut encodings).blocks,
+            prompt(Protocol::ChatCompletions, &marked, &mut encodings).blocks,
+        );
+
+        let responses = json!({"model":"test", "input":[
+            {"type":"function_call_output","call_id":"call_1","output":[
+                {"type":"input_text","text":"result"}
+            ]}
+        ]});
+        let mut marked = responses.clone();
+        marked["prompt_cache_options"] = json!({"mode":"implicit","ttl":"12h"});
+        marked["prompt_cache_retention"] = json!("24h");
+        marked["input"][0]["output"][0]["prompt_cache_breakpoint"] = json!({"ttl":"30m"});
+        assert_eq!(
+            prompt(Protocol::Responses, &responses, &mut encodings).blocks,
+            prompt(Protocol::Responses, &marked, &mut encodings).blocks,
+        );
+    }
+
+    #[test]
+    fn same_named_schema_and_payload_fields_still_change_fingerprints() {
+        let mut encodings = BlockEncodings::new();
+        let original = json!({"model":"test",
+            "tools":[{"name":"lookup","input_schema":{"type":"object","properties":{
+                "cache_control":{"type":"string"}
+            }}}],
+            "messages":[
+                {"role":"user","content":[{"type":"text","text":"prompt_cache_breakpoint"}]},
+                {"role":"assistant","content":[
+                    {"type":"tool_use","id":"call_1","name":"lookup","input":{"cache_control":"value"}}
+                ]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"call_1","content":[
+                        {"type":"text","text":"result","prompt_cache_breakpoint":"payload"}
+                    ]}
+                ]}
+            ]
+        });
+        let before = prompt(Protocol::Messages, &original, &mut encodings);
+        for (path, value) in [
+            (
+                "/tools/0/input_schema/properties/cache_control/type",
+                "number",
+            ),
+            ("/messages/0/content/0/text", "cache_control"),
+            ("/messages/1/content/0/input/cache_control", "other"),
+            (
+                "/messages/2/content/0/content/0/prompt_cache_breakpoint",
+                "other",
+            ),
+        ] {
+            let mut changed = original.clone();
+            *changed.pointer_mut(path).unwrap() = json!(value);
+            assert_ne!(
+                before.blocks,
+                prompt(Protocol::Messages, &changed, &mut encodings).blocks,
+                "payload at {path} must affect the fingerprint",
+            );
+        }
+
+        let original = json!({"model":"test", "input":[
+            {"type":"function_call_output","call_id":"call_1","output":{"cache_control":"payload"}},
+            {"type":"function_call_output","call_id":"call_2","output":[{"cache_control":"payload"}]},
+            {"type":"tool_search_output","call_id":"call_3","output":[{"prompt_cache_breakpoint":"payload"}]}
+        ]});
+        let before = prompt(Protocol::Responses, &original, &mut encodings);
+        for path in [
+            "/input/0/output/cache_control",
+            "/input/1/output/0/cache_control",
+            "/input/2/output/0/prompt_cache_breakpoint",
+        ] {
+            let mut changed = original.clone();
+            *changed.pointer_mut(path).unwrap() = json!("other");
+            assert_ne!(
+                before.blocks,
+                prompt(Protocol::Responses, &changed, &mut encodings).blocks,
+                "payload at {path} must affect the fingerprint",
+            );
+        }
+    }
+
+    #[test]
+    fn cache_keys_and_gemini_cache_resources_still_affect_reuse() {
+        let mut encodings = BlockEncodings::new();
+        let first = json!({"model":"test","input":"question","prompt_cache_key":"first"});
+        let mut second = first.clone();
+        second["prompt_cache_key"] = json!("second");
+        let first = prompt(Protocol::Responses, &first, &mut encodings);
+        let second = prompt(Protocol::Responses, &second, &mut encodings);
+        assert_eq!(first.blocks, second.blocks);
+        assert_ne!(first.scope, second.scope);
+
+        for field in ["cachedContent", "cached_content"] {
+            let mut first = json!({"model":"test", "contents":[
+                {"role":"user","parts":[{"text":"question"}]}
+            ]});
+            first[field] = json!("cachedContents/first");
+            let mut second = first.clone();
+            second[field] = json!("cachedContents/second");
+            assert_ne!(
+                prompt(Protocol::GenerateContent, &first, &mut encodings).blocks,
+                prompt(Protocol::GenerateContent, &second, &mut encodings).blocks,
+            );
+        }
+    }
+
+    #[test]
+    fn memoized_blocks_are_specific_to_their_wire_site() {
+        let mut encodings = BlockEncodings::new();
+        let annotated = serde_json::value::to_raw_value(&json!({
+            "type":"text","text":"instructions","cache_control":{"type":"ephemeral"}
+        }))
+        .unwrap();
+        let plain = serde_json::value::to_raw_value(&json!({
+            "type":"text","text":"instructions"
+        }))
+        .unwrap();
+        let mut encoding = |protocol, section, value: &RawValue| {
+            block_encoding(protocol, section, value, &mut encodings).unwrap()
+        };
+        assert_eq!(
+            encoding(Protocol::Messages, Section::Instructions, &annotated),
+            encoding(Protocol::Messages, Section::Instructions, &plain),
+        );
+        assert_ne!(
+            encoding(Protocol::Messages, Section::Settings, &annotated),
+            encoding(Protocol::Messages, Section::Settings, &plain),
+        );
+        assert_ne!(
+            encoding(Protocol::Responses, Section::Instructions, &annotated),
+            encoding(Protocol::Responses, Section::Instructions, &plain),
+        );
+    }
 }

@@ -56,6 +56,7 @@ struct ModeTariff {
 struct Tariff {
     base: Rates,
     context: BTreeMap<u64, Rates>,
+    max_prompt: Option<u64>,
 }
 
 struct ResolvedRate<'a> {
@@ -66,12 +67,15 @@ struct ResolvedRate<'a> {
 
 impl Tariff {
     fn rates(&self, prompt: u128, prompt_complete: bool) -> Option<&Rates> {
-        if !prompt_complete
+        let outside_base_limit = self
+            .max_prompt
+            .is_some_and(|max| !prompt_complete || prompt > u128::from(max));
+        let context_uncertain = !prompt_complete
             && self
                 .context
                 .last_key_value()
-                .is_some_and(|(&threshold, _)| prompt <= u128::from(threshold))
-        {
+                .is_some_and(|(&threshold, _)| prompt <= u128::from(threshold));
+        if outside_base_limit || context_uncertain {
             return None;
         }
         let tier = self
@@ -149,54 +153,35 @@ impl Pricing {
         let prompt_complete = usage.input_tokens.is_some()
             && (protocol != Protocol::Messages
                 || (usage.cached_input_tokens.is_some() && !usage.cache_writes.is_empty()));
-        let standard = &resolved.tariffs.standard;
         let tier = effective_tier(attempt, protocol, resolved.maker)?;
-        let rates = if matches!(tier, "default" | "standard") {
-            standard.rates(prompt, prompt_complete)?
-        } else {
-            let mode = resolved.tariffs.mode(tier, event.started_at)?;
-            // An independently listed mode's base rates apply below the standard
-            // threshold. Above that, require a tariff for the combination.
-            if mode.context.is_empty()
-                && standard
-                    .context
-                    .first_key_value()
-                    .is_some_and(|(&threshold, _)| {
-                        !prompt_complete || prompt > u128::from(threshold)
-                    })
-            {
-                return None;
-            }
-            mode.rates(prompt, prompt_complete)?
-        };
-        let writes = &usage.cache_writes;
-        let inferred_lifetime = attempt.cache_write_hint.inferred_lifetime(writes);
-        let write_buckets = writes.iter().map(|write| {
-            let lifetime = write.lifetime_seconds.or(inferred_lifetime);
-            let bucket = lifetime.map_or(RateBucket::CacheWrite, RateBucket::CacheWriteLifetime);
-            let bucket = if rates.contains_key(&bucket) {
-                bucket
-            } else {
-                RateBucket::CacheWrite
-            };
-            let inferred = write.lifetime_seconds.is_none()
-                && inferred_lifetime.is_some()
-                && matches!(bucket, RateBucket::CacheWriteLifetime(_));
-            (bucket, Some(write.tokens), inferred)
-        });
+        let tariff = resolved.tariffs.tariff(tier, event.started_at)?;
+        let rates = tariff.rates(prompt, prompt_complete)?;
         let token_buckets = [
-            (RateBucket::Input, usage.input_tokens, false),
-            (RateBucket::Output, usage.output_tokens, false),
-            (RateBucket::CacheRead, Some(usage.cached_input()), false),
-        ];
+            (RateBucket::Input, usage.input_tokens),
+            (RateBucket::Output, usage.output_tokens),
+            (RateBucket::CacheRead, Some(usage.cached_input())),
+        ]
+        .into_iter()
+        .map(|(bucket, tokens)| (tokens, rates.get_key_value(&bucket), false));
+        let writes = &usage.cache_writes;
+        let lifetime_hint = attempt.cache_write_hint.inferred_lifetime(writes);
+        let write_buckets = writes.iter().map(|write| {
+            let lifetime = write.lifetime_seconds.or(lifetime_hint);
+            let inferred = write.lifetime_seconds.is_none() && lifetime_hint.is_some();
+            (
+                Some(write.tokens),
+                cache_write_rate(rates, lifetime),
+                inferred,
+            )
+        });
         let mut total = 0_u128;
         let mut partial = false;
         let mut applied = Vec::new();
-        for (bucket, tokens, inferred_lifetime) in token_buckets.into_iter().chain(write_buckets) {
+        for (tokens, priced, inferred) in token_buckets.chain(write_buckets) {
             if tokens == Some(0) {
                 continue;
             }
-            let Some((tokens, &rate)) = tokens.zip(rates.get(&bucket)) else {
+            let Some((tokens, (&bucket, &rate))) = tokens.zip(priced) else {
                 partial = true;
                 continue;
             };
@@ -204,7 +189,7 @@ impl Pricing {
             applied.push(AppliedRate {
                 bucket: bucket.key(),
                 tokens,
-                inferred_lifetime,
+                inferred_lifetime: inferred && matches!(bucket, RateBucket::CacheWriteLifetime(_)),
             });
         }
         if partial && applied.is_empty() {
@@ -284,6 +269,31 @@ impl Pricing {
     }
 }
 
+fn cache_write_rate(rates: &Rates, lifetime: Option<u64>) -> Option<(&RateBucket, &u64)> {
+    let Some(lifetime) = lifetime else {
+        return rates
+            .iter()
+            .filter(|&(&bucket, _)| {
+                matches!(
+                    bucket,
+                    RateBucket::CacheWrite | RateBucket::CacheWriteLifetime(_)
+                )
+            })
+            .min_by_key(|&(&bucket, &rate)| (rate, bucket));
+    };
+    let closest = rates
+        .iter()
+        .filter_map(|entry| match *entry.0 {
+            RateBucket::CacheWriteLifetime(seconds) => {
+                Some(((lifetime.abs_diff(seconds), seconds), entry))
+            }
+            _ => None,
+        })
+        .min_by_key(|&(distance, _)| distance)
+        .map(|(_, entry)| entry);
+    closest.or_else(|| rates.get_key_value(&RateBucket::CacheWrite))
+}
+
 fn lookup_rate<'a>(
     maker: &'a String,
     models: &'a BTreeMap<String, ModelRates>,
@@ -298,7 +308,10 @@ fn lookup_rate<'a>(
 }
 
 impl ModelRates {
-    fn mode(&self, tier: &str, started_at: u64) -> Option<&Tariff> {
+    fn tariff(&self, tier: &str, started_at: u64) -> Option<&Tariff> {
+        if matches!(tier, "default" | "standard") {
+            return Some(&self.standard);
+        }
         let mode = self.modes.get(tier)?;
         Some(
             mode.scheduled
@@ -412,7 +425,10 @@ mod tests {
                 "input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5,
                 "tiers": [{"tier": {"type": "context", "size": 272000},
                            "input": 4, "output": 15, "cache_read": 0.2, "cache_write": 5}]
-            }},
+            }, "experimental": {"modes": {"flex": {
+                "provider": {"body": {"service_tier": "flex"}},
+                "cost": {"input": 1, "output": 5}
+            }}}},
             "gpt-6.2-sol-healthcare": {"cost": {"input": 4, "output": 10}},
             "gpt-5": {"cost": {"input": 2, "output": 10, "cache_read": 0.1},
                 "experimental": {"modes": {"flex": {
@@ -479,7 +495,7 @@ mod tests {
     #[test]
     fn responds_to_cache_write_lifetime_evidence() -> Result<(), BoxError> {
         let pricing = cache::parse(CATALOG)?;
-        let known = Usage::builder()
+        let usage = Usage::builder()
             .input_tokens(1_000)
             .output_tokens(200)
             .cached_input_tokens(500)
@@ -488,7 +504,8 @@ mod tests {
                 CacheWrite::new(4_000, Some(43200)),
             ])
             .build();
-        let cost = pricing.estimate(&input(&known, "gpt-6.2-sol")).unwrap();
+        let mut attempt = input(&usage, "gpt-6.2-sol");
+        let cost = pricing.estimate(&attempt).unwrap();
         assert_eq!(cost.units, 31_550_000);
         assert!(!cost.partial);
         assert!(
@@ -499,10 +516,8 @@ mod tests {
                     && !row.inferred_lifetime)
         );
 
-        let mut unknown = known;
-        unknown.cache_writes = vec![CacheWrite::new(7_000, None)];
-        let mut attempt = input(&unknown, "gpt-6.2-sol");
-        attempt.cache_write_hint = CacheWriteHint::Uniform { seconds: 43200 };
+        attempt.event.usage.cache_writes = vec![CacheWrite::new(7_000, None)];
+        attempt.cache_write_hint = CacheWriteHint::Uniform { seconds: 43_201 };
         let cost = pricing.estimate(&attempt).unwrap();
         assert_eq!(cost.units, 39_050_000);
         assert!(!cost.partial);
@@ -514,10 +529,68 @@ mod tests {
                     && row.inferred_lifetime)
         );
 
-        attempt.cache_write_hint = CacheWriteHint::Mixed;
+        for hint in [CacheWriteHint::Mixed, CacheWriteHint::Unknown] {
+            attempt.cache_write_hint = hint;
+            let cost = pricing.estimate(&attempt).unwrap();
+            assert_eq!((cost.units, cost.partial), (21_550_000, false), "{hint:?}");
+            assert_eq!(
+                cost.applied.last(),
+                Some(&AppliedRate {
+                    bucket: "cache_write_1800s".into(),
+                    tokens: 7_000,
+                    inferred_lifetime: false,
+                }),
+                "{hint:?}"
+            );
+        }
+        attempt.event.model = Some("gpt-5".into());
         let cost = pricing.estimate(&attempt).unwrap();
-        assert_eq!(cost.units, 4_050_000);
-        assert!(cost.partial);
+        assert_eq!((cost.units, cost.partial), (4_050_000, true));
+        Ok(())
+    }
+
+    #[test]
+    fn falls_back_to_the_lowest_write_price_even_if_its_lifetime_is_longer() {
+        let rates = Rates::from([
+            (RateBucket::Input, 1),
+            (RateBucket::CacheWrite, 3),
+            (RateBucket::CacheWriteLifetime(300), 4),
+            (RateBucket::CacheWriteLifetime(3600), 2),
+        ]);
+        assert_eq!(
+            cache_write_rate(&rates, None),
+            Some((&RateBucket::CacheWriteLifetime(3600), &2))
+        );
+    }
+
+    #[test]
+    fn prices_cache_writes_at_closest_catalog_lifetime() -> Result<(), BoxError> {
+        let pricing = cache::parse(CATALOG)?;
+        let usage = Usage::builder().input_tokens(0).output_tokens(0).build();
+        let mut attempt = input(&usage, "gpt-6.2-sol");
+        for (seconds, bucket, units) in [
+            (300, "cache_write_1800s", 2_500),
+            (22_500, "cache_write_1800s", 2_500),
+            (22_501, "cache_write_43200s", 5_000),
+            (u64::MAX, "cache_write_43200s", 5_000),
+        ] {
+            attempt.event.usage.cache_writes = vec![CacheWrite::new(1, Some(seconds))];
+            let estimate = pricing.estimate(&attempt).unwrap();
+            assert_eq!(
+                (estimate.units, estimate.partial),
+                (units, false),
+                "{seconds}s"
+            );
+            assert_eq!(
+                estimate.applied,
+                [AppliedRate {
+                    bucket: bucket.into(),
+                    tokens: 1,
+                    inferred_lifetime: false,
+                }],
+                "{seconds}s"
+            );
+        }
         Ok(())
     }
 
@@ -531,58 +604,73 @@ mod tests {
             .cache_writes(vec![CacheWrite::new(1_001, Some(1800))])
             .build();
         let mut attempt = input(&usage, "gpt-6.2-sol");
-        let standard = pricing.estimate(&attempt).unwrap();
-        assert_eq!(standard.units, 1_100_205_000);
-        attempt.sent_tier = Some("priority".into());
-        assert_eq!(
-            pricing.estimate(&attempt).unwrap().units,
-            2 * standard.units
-        );
-        attempt.event.service_tier = Some("default".into());
-        assert_eq!(pricing.estimate(&attempt).unwrap().units, standard.units);
-        attempt.event.service_tier = Some("ultrafast".into());
-        assert_eq!(
-            pricing.estimate(&attempt).unwrap().units,
-            3 * standard.units
-        );
-        attempt.event.started_at = ULTRAFAST_RATE_CHANGE;
-        assert_eq!(
-            pricing.estimate(&attempt).unwrap().units,
-            6 * standard.units
-        );
+        let before_change = attempt.event.started_at;
+        let standard_units = 1_100_205_000;
+        for (sent, reported, started_at, multiplier) in [
+            (None, None, before_change, 1),
+            (Some("priority"), None, before_change, 2),
+            (Some("priority"), Some("default"), before_change, 1),
+            (None, Some("ultrafast"), before_change, 3),
+            (None, Some("ultrafast"), ULTRAFAST_RATE_CHANGE, 6),
+        ] {
+            attempt.sent_tier = sent.map(str::to_owned);
+            attempt.event.service_tier = reported.map(str::to_owned);
+            attempt.event.started_at = started_at;
+            assert_eq!(
+                pricing.estimate(&attempt).unwrap().units,
+                standard_units * multiplier,
+                "sent {sent:?}, reported {reported:?}, started at {started_at}"
+            );
+        }
+        Ok(())
+    }
 
-        let mut boundary = usage;
-        boundary.input_tokens = Some(269_999);
-        assert_eq!(
-            pricing
-                .estimate(&input(&boundary, "gpt-6.2-sol"))
-                .unwrap()
-                .rates["input"],
-            2_000_000
-        );
+    #[test]
+    fn limits_base_only_tiers_to_the_standard_context_threshold() -> Result<(), BoxError> {
+        let pricing = cache::parse(CATALOG)?;
+        let usage = Usage::builder().output_tokens(1_000).build();
+        let mut attempt = input(&usage, "gpt-6.2-sol");
+        for (prompt, standard, flex) in [
+            (Some(272_000), Some(554_000_000), Some(277_000_000)),
+            (Some(272_001), Some(1_103_004_000), None),
+            (None, None, None),
+        ] {
+            attempt.event.usage.input_tokens = prompt;
+            for (tier, expected) in [("standard", standard), ("flex", flex)] {
+                attempt.event.service_tier = Some(tier.into());
+                assert_eq!(
+                    pricing.estimate(&attempt).map(|cost| cost.units),
+                    expected,
+                    "{tier} with {prompt:?} input tokens"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_catalog_service_tiers() -> Result<(), BoxError> {
+        let pricing = cache::parse(CATALOG)?;
         let usage = Usage::builder()
             .input_tokens(300_000)
             .output_tokens(1_000)
             .build();
-        assert_eq!(
-            pricing
-                .estimate(&input(&usage, "gpt-6.2-sol"))
-                .unwrap()
-                .units,
-            1_215_000_000
-        );
         let mut attempt = input(&usage, "gpt-5");
-        attempt.event.service_tier = Some("flex".into());
-        assert_eq!(pricing.estimate(&attempt).unwrap().units, 305_000_000);
-        for tier in ["fast", "priority"] {
-            attempt.event.service_tier = Some(tier.into());
-            assert_eq!(pricing.estimate(&attempt).unwrap().units, 915_000_000);
+        for (sent, reported, units) in [
+            (None, Some("flex"), Some(305_000_000)),
+            (None, Some("fast"), Some(915_000_000)),
+            (None, Some("priority"), Some(915_000_000)),
+            (None, Some("unknown"), None),
+            (Some("auto"), None, None),
+        ] {
+            attempt.sent_tier = sent.map(str::to_owned);
+            attempt.event.service_tier = reported.map(str::to_owned);
+            assert_eq!(
+                pricing.estimate(&attempt).map(|cost| cost.units),
+                units,
+                "sent {sent:?}, reported {reported:?}"
+            );
         }
-        attempt.event.service_tier = Some("unknown".into());
-        assert!(pricing.estimate(&attempt).is_none());
-        attempt.sent_tier = Some("auto".into());
-        attempt.event.service_tier = None;
-        assert!(pricing.estimate(&attempt).is_none());
         Ok(())
     }
 
@@ -607,7 +695,8 @@ mod tests {
 
         attempt.event.usage.cache_writes = vec![CacheWrite::new(10_000, None)];
         attempt.event.service_tier = None;
-        assert!(pricing.estimate(&attempt).unwrap().partial);
+        let fallback = pricing.estimate(&attempt).unwrap();
+        assert_eq!((fallback.units, fallback.partial), (52_400_000, false));
         attempt.cache_write_hint = CacheWriteHint::Uniform { seconds: 3600 };
         let inferred = pricing.estimate(&attempt).unwrap();
         assert_eq!(inferred.units, 82_400_000);

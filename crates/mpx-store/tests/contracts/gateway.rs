@@ -138,7 +138,7 @@ async fn bundle_sink_receives_native_responses_options() -> Result<(), mpx_proto
     let client = ClientLayer::new()
         .default_upstream(Upstream::new(
             Protocol::Passthrough,
-            "https://example.test".parse()?,
+            "https://api.openai.com".parse()?,
         ))
         .layer(transport);
     let captured = Arc::new(Mutex::new(Vec::new()));
@@ -156,7 +156,7 @@ async fn bundle_sink_receives_native_responses_options() -> Result<(), mpx_proto
                 Some(Protocol::Responses.as_str())
             );
             assert_eq!(event.provider.as_deref(), Some("openai"));
-            assert_eq!(event.model.as_deref(), Some("submitted"));
+            assert_eq!(event.model.as_deref(), Some("gpt-6.2-sol"));
             assert_eq!(event.response_model.as_deref(), Some("served"));
             assert_eq!(attempt.sent_tier.as_deref(), Some("priority"));
             assert_eq!(event.service_tier, None);
@@ -178,8 +178,8 @@ async fn bundle_sink_receives_native_responses_options() -> Result<(), mpx_proto
         }))
         .layer(client);
     for body in [
-        br#"{"model":"submitted","input":"hello","service_tier":"priority","prompt_cache_options":{"ttl":"12h"}}"#.as_slice(),
-        br#"{"model":"submitted","service_tier":"priority","prompt_cache_options":{"ttl":"12h"},"input":[{"role":"user","content":[{"type":"input_text","text":"hello","prompt_cache_breakpoint":{"mode":"explicit","ttl":"30m"}}]}]}"#,
+        br#"{"model":"gpt-6.2-sol","input":"hello","service_tier":"priority","prompt_cache_options":{"ttl":"12h"}}"#.as_slice(),
+        br#"{"model":"gpt-6.2-sol","service_tier":"priority","prompt_cache_options":{"ttl":"12h"},"input":[{"role":"user","content":[{"type":"input_text","text":"hello","prompt_cache_breakpoint":{"mode":"explicit","ttl":"30m"}}]}]}"#,
     ] {
         let request = native_request("/v1/responses", "openai")?.map(|_| Full::new(Bytes::from_static(body)));
         let response = gateway.clone().oneshot(request).await?;
@@ -290,7 +290,7 @@ async fn captures_outbound_cache_lifetimes_without_raw_bodies() -> Result<(), mp
     let client = ClientLayer::new()
         .default_upstream(Upstream::new(
             Protocol::Messages,
-            "https://example.test".parse()?,
+            "https://api.anthropic.com".parse()?,
         ))
         .layer(transport);
     let gateway = IngressLayer::new(Translator::default())

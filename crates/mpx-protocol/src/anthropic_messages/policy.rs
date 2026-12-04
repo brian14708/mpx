@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::{ApiErrorKind, CacheWriteHint, json::array, tool::unique_tool_call_id};
+use crate::{ApiErrorKind, tool::unique_tool_call_id};
 
 /// Model families whose versions select Anthropic request rules.
 const FAMILIES: [&str; 5] = ["opus", "sonnet", "haiku", "fable", "mythos"];
@@ -279,87 +279,4 @@ pub(super) fn message_id(id: &str) -> String {
         return id.to_owned();
     }
     format!("msg_{}", id.strip_prefix("chatcmpl-").unwrap_or(id))
-}
-
-fn cache_controls(body: &Map<String, Value>) -> impl Iterator<Item = &Value> {
-    let content = array(body.get("messages"))
-        .iter()
-        .flat_map(|message| array(message.get("content")));
-    body.get("cache_control")
-        .into_iter()
-        .chain(
-            array(body.get("system"))
-                .iter()
-                .chain(array(body.get("tools")))
-                .chain(content)
-                .filter_map(|block| block.get("cache_control")),
-        )
-        .filter(|control| !control.is_null())
-}
-
-pub(crate) fn cache_write_hint(body: &Map<String, Value>) -> CacheWriteHint {
-    // Hosted tools can write cache entries with their own lifetime.
-    if array(body.get("tools"))
-        .iter()
-        .any(|tool| !matches!(tool["type"].as_str(), None | Some("custom")))
-        || !array(body.get("mcp_servers")).is_empty()
-    {
-        return CacheWriteHint::Unknown;
-    }
-    CacheWriteHint::from_lifetimes(cache_controls(body).map(|control| {
-        if control["type"] != "ephemeral" {
-            return None;
-        }
-        match control.get("ttl") {
-            None => Some(300),
-            Some(ttl) if ttl == "5m" => Some(300),
-            Some(ttl) if ttl == "1h" => Some(3600),
-            _ => None,
-        }
-    }))
-}
-
-/// Marks the stable prefix and the conversation tail when the client
-/// has left breakpoint placement to the adapter.
-pub(super) fn add_cache_breakpoints(body: &mut Map<String, Value>, hour: bool) {
-    if cache_controls(body).next().is_some() {
-        return;
-    }
-
-    let mark = if hour {
-        json!({"type":"ephemeral","ttl":"1h"})
-    } else {
-        json!({"type":"ephemeral"})
-    };
-    let prefix = if body.contains_key("system") {
-        "system"
-    } else {
-        "tools"
-    };
-    if let Some(block) = body
-        .get_mut(prefix)
-        .and_then(Value::as_array_mut)
-        .and_then(|blocks| blocks.last_mut())
-        .and_then(Value::as_object_mut)
-    {
-        block.insert("cache_control".to_owned(), mark.clone());
-    }
-    if let Some(block) = body
-        .get_mut("messages")
-        .and_then(Value::as_array_mut)
-        .and_then(|messages| messages.last_mut())
-        .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
-        .and_then(|message| message.get_mut("content"))
-        .and_then(Value::as_array_mut)
-        .and_then(|blocks| blocks.last_mut())
-        .and_then(Value::as_object_mut)
-        .filter(|block| {
-            !matches!(
-                block.get("type").and_then(Value::as_str),
-                Some("thinking" | "redacted_thinking")
-            )
-        })
-    {
-        block.insert("cache_control".to_owned(), mark);
-    }
 }

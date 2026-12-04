@@ -271,6 +271,34 @@ struct CountingChat {
     wrapped: bool,
 }
 
+#[test]
+fn wrapping_chat_adapter_can_edit_the_generation_body() {
+    let builtin = Translator::default();
+    let translator = Translator::builder()
+        .adapters(vec![Arc::new(CountingChat {
+            chat: builtin.adapter(Protocol::ChatCompletions).unwrap(),
+            wrapped: true,
+        })])
+        .build();
+    let request = Request::new(
+        mpx_protocol::ModelRequest::builder()
+            .model("gpt-5.6-sol".to_owned())
+            .build(),
+    );
+    let prepared = translator
+        .encode_request(&request, Protocol::ChatCompletions)
+        .unwrap();
+    let body: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+    assert_eq!(body["model"], "rewritten-chat");
+    assert!(body.get("prompt_cache_options").is_none());
+    let hints = prepared
+        .wire
+        .extensions()
+        .get::<mpx_protocol::RequestUsageHints>()
+        .unwrap();
+    assert_eq!(hints.model.as_deref(), Some("rewritten-chat"));
+}
+
 impl ProtocolAdapter for CountingChat {
     fn protocol(&self) -> Protocol {
         Protocol::ChatCompletions
@@ -338,6 +366,11 @@ impl ProtocolAdapter for CountingChat {
         if cx.counts_tokens() && !self.wrapped {
             let mut body: Value = serde_json::from_slice(encoded.body()).unwrap();
             body["count_variant"] = json!("canonical");
+            *encoded.body_mut() = Bytes::from(body.to_string());
+        } else if !cx.counts_tokens() && self.wrapped {
+            let mut body: Value = serde_json::from_slice(encoded.body()).unwrap();
+            body["model"] = json!("rewritten-chat");
+            body["prompt_cache_options"] = json!({"mode": "explicit"});
             *encoded.body_mut() = Bytes::from(body.to_string());
         }
         Ok(encoded)

@@ -9,9 +9,9 @@ use crate::json::{insert_option, take_object};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, ClientContext, ContentBlock, DiagnosticKind, Endpoint,
     Error, Extra, MediaSource, Message, ModelRequest, ModelResponse, OutputFormat,
-    OutputFormatKind, PromptCacheRetention, Protocol, ProtocolAdapter, ReasoningParams,
-    ReasoningSeal, Result, Role, SamplingParams, SearchResult, StopReason, StreamDecoder,
-    StreamEncoder, Tool, ToolArguments, ToolCallId, ToolChoice, Usage,
+    OutputFormatKind, Protocol, ProtocolAdapter, ReasoningParams, ReasoningSeal, Result, Role,
+    SamplingParams, SearchResult, StopReason, StreamDecoder, StreamEncoder, Tool, ToolArguments,
+    ToolCallId, ToolChoice, Usage,
     anthropic_messages::{
         policy,
         stream::{MessagesStreamDecoder, MessagesStreamEncoder},
@@ -237,9 +237,20 @@ impl ProtocolAdapter for MessagesAdapter {
         client: Option<&ClientContext>,
         cx: &AdapterContext,
     ) -> Result<http::Request<Bytes>> {
-        let portable = crate::media::portable_files(req, Protocol::Messages, cx)?;
-        let req = portable.as_ref().unwrap_or(req);
-        encode_messages_request(req, client.map(|client| client.endpoint().protocol()), cx)
+        let (parts, body) = encode_messages_request(req, client, cx)?.into_parts();
+        Ok(http::Request::from_parts(
+            parts,
+            crate::json::to_bytes(Protocol::Messages, &body)?,
+        ))
+    }
+
+    fn encode_request_json(
+        &self,
+        req: &ModelRequest,
+        client: Option<&ClientContext>,
+        cx: &AdapterContext,
+    ) -> Option<Result<http::Request<Value>>> {
+        Some(encode_messages_request(req, client, cx))
     }
 
     fn decode_response(
@@ -342,9 +353,12 @@ impl ProtocolAdapter for MessagesAdapter {
 
 fn encode_messages_request(
     req: &ModelRequest,
-    source: Option<Protocol>,
+    client: Option<&ClientContext>,
     cx: &AdapterContext,
-) -> Result<http::Request<Bytes>> {
+) -> Result<http::Request<Value>> {
+    let portable = crate::media::portable_files(req, Protocol::Messages, cx)?;
+    let req = portable.as_ref().unwrap_or(req);
+    let source = client.map(|client| client.endpoint().protocol());
     if req.assistant_prefill.is_none()
         && !cx.counts_tokens()
         && crate::AssistantPrefill::infer(&req.messages) == Some(crate::AssistantPrefill::Answer)
@@ -504,24 +518,11 @@ fn encode_messages_request(
     }
     let messages = encode_messages(messages, translated, cx)?;
     object.insert("messages".to_owned(), Value::Array(messages));
-    if translated && !cx.counts_tokens() {
-        let hour = match &req.prompt_cache_retention {
-            Some(PromptCacheRetention::Seconds(seconds)) => *seconds >= 3600,
-            Some(_) => false,
-            None => cx
-                .options
-                .default_prompt_cache_duration
-                .is_some_and(|duration| duration.as_secs() >= 3600),
-        };
-        policy::add_cache_breakpoints(&mut object, hour);
-    }
-
-    let bytes = Bytes::from(Value::Object(object).to_string());
-    messages_request(req.stream, bytes)
+    messages_request(req.stream, Value::Object(object))
 }
 
 /// Wraps a Messages body in the request head Anthropic expects.
-fn messages_request(stream: bool, body: Bytes) -> Result<http::Request<Bytes>> {
+fn messages_request<B>(stream: bool, body: B) -> Result<http::Request<B>> {
     let mut request = crate::translator::json_request("/v1/messages", stream, body)?;
     request.headers_mut().insert(
         "anthropic-version",
@@ -2014,22 +2015,6 @@ pub(crate) fn with_extra(
     cx: &AdapterContext,
     path: &str,
 ) -> Result<Value> {
-    // OpenRouter-style Chat parts carry Anthropic's own `cache_control`.
-    if let Some(extra) = extra.filter(|extra| extra.protocol != Protocol::Messages)
-        && let Some(cache_control) = extra
-            .fields
-            .get("cache_control")
-            .filter(|value| value.is_object())
-    {
-        let mut rest = extra.clone();
-        rest.fields.remove("cache_control");
-        let mut value = Extra::merge_into(value, Some(&rest), Protocol::Messages, cx, path)?;
-        if let Value::Object(map) = &mut value {
-            map.entry("cache_control")
-                .or_insert_with(|| cache_control.clone());
-        }
-        return Ok(value);
-    }
     Extra::merge_into(value, extra, Protocol::Messages, cx, path)
 }
 

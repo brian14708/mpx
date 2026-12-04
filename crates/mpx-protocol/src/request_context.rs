@@ -3,7 +3,10 @@ use std::{fmt, sync::Arc};
 use bytes::Bytes;
 use http::Request;
 
-use crate::{ClientContext, Diagnostics, Endpoint, ModelRequest, RouteCapabilities};
+use crate::{
+    ClientContext, Diagnostics, Endpoint, ModelRequest, PromptCacheProfile, Protocol, Result,
+    RouteCapabilities, UpstreamScope, prompt_cache::CacheSource,
+};
 
 /// Metadata shared by request translation and model middleware.
 ///
@@ -15,7 +18,11 @@ use crate::{ClientContext, Diagnostics, Endpoint, ModelRequest, RouteCapabilitie
 pub struct RequestContext {
     pub(crate) client: Option<ClientContext>,
     pub(crate) original: Option<OriginalRequestBody>,
-    diagnostics: Diagnostics,
+    pub(crate) diagnostics: Diagnostics,
+    pub(crate) cache_source: CacheSource,
+    source_prompt_cache_profile: Option<PromptCacheProfile>,
+    source_prompt_cache_scope: Option<UpstreamScope>,
+    prompt_cache_profile: Option<PromptCacheProfile>,
     route_capabilities: Option<RouteCapabilities>,
 }
 
@@ -67,6 +74,52 @@ impl RequestContext {
     /// Sets or clears the selected route's capability overrides.
     pub const fn set_route_capabilities(&mut self, capabilities: Option<RouteCapabilities>) {
         self.route_capabilities = capabilities;
+    }
+
+    /// Supplies the inbound provider contract before decoding an HTTP request.
+    pub const fn set_source_prompt_cache_profile(&mut self, profile: PromptCacheProfile) {
+        self.source_prompt_cache_profile = Some(profile);
+    }
+
+    /// Returns the inbound provider override, if supplied.
+    #[must_use]
+    pub const fn source_prompt_cache_profile(&self) -> Option<PromptCacheProfile> {
+        self.source_prompt_cache_profile
+    }
+
+    /// Records the verified inbound cache route, including account identity when available.
+    /// Use this before decode to enable origin-scoped replay on compatible deployments.
+    pub fn set_source_prompt_cache_scope(&mut self, scope: UpstreamScope) {
+        self.source_prompt_cache_scope = Some(scope);
+    }
+
+    pub(crate) const fn source_prompt_cache_scope(&self) -> Option<&UpstreamScope> {
+        self.source_prompt_cache_scope.as_ref()
+    }
+
+    /// Supplies the verified destination cache contract after routing.
+    pub const fn set_prompt_cache_profile(&mut self, profile: PromptCacheProfile) {
+        self.prompt_cache_profile = Some(profile);
+    }
+
+    /// Returns the destination provider override, if supplied.
+    #[must_use]
+    pub const fn prompt_cache_profile(&self) -> Option<PromptCacheProfile> {
+        self.prompt_cache_profile
+    }
+
+    /// Discards opaque cache controls that cannot be inspected in the model body.
+    /// Typed cache policy and source routing metadata are retained. When opaque
+    /// data was discarded, raw generation replay is also disabled. A prewarm
+    /// request is rejected rather than silently turned into ordinary generation.
+    pub fn scrub_opaque_cache_metadata(&mut self) -> Result<()> {
+        let protocol = self
+            .endpoint()
+            .map_or(Protocol::Passthrough, Endpoint::protocol);
+        if self.cache_source.scrub_opaque(protocol)? {
+            self.disable_replay();
+        }
+        Ok(())
     }
 
     /// Forces encoding from the model body, even for unchanged native generation.

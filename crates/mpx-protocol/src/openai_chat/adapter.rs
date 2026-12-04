@@ -6,12 +6,14 @@ use crate::{
     AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock,
     DiagnosticKind, Endpoint, Error, Extra, ImageDetail, MediaSource, Message, ModelRequest,
     ModelResponse, OutputFormat, OutputFormatKind, Protocol, ProtocolAdapter, ReasoningParams,
-    Result, Role, SamplingParams, StopReason, Tool, ToolArguments, ToolCallId, ToolChoice, Usage,
+    RequestUsageHints, Result, Role, SamplingParams, StopReason, Tool, ToolArguments, ToolCallId,
+    ToolChoice, Usage,
     json::{take_bool, take_object, take_str},
     media::{
         decode_data_url, effective_media_type, inline_text, media_type_of_filename,
         omitted_file_note, sniff_base64, url_source,
     },
+    prompt_cache::{UnmarkedChatUsage, has_untyped_fields, unmarked_chat_write_hint},
     request::take_session_id,
     tool::{normalize_effort, requested_effort, synthesized_tool_call_id, unique_tool_call_id},
     translator::{json_response, unix_now},
@@ -138,7 +140,8 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             .first()
             .is_some_and(|message| message.role == Role::System)
         {
-            let message = messages.remove(0);
+            let mut message = messages.remove(0);
+            crate::prompt_cache::merge_message_probe(&mut message, cx.cache_probe.as_deref());
             instructions.extend(message.content);
         }
         let tools = wire
@@ -516,7 +519,7 @@ fn encode_chat_request(
     let mut system = req.instructions.clone();
     if !same_protocol {
         for message in history.iter() {
-            if matches!(message.role, Role::System | Role::Developer) {
+            if message.role.is_instruction() {
                 system.extend(message.content.iter().cloned());
             }
         }
@@ -535,7 +538,7 @@ fn encode_chat_request(
         messages.extend(encoded);
     }
     for (index, message) in history.iter().enumerate() {
-        if !same_protocol && matches!(message.role, Role::System | Role::Developer) {
+        if !same_protocol && message.role.is_instruction() {
             continue;
         }
         let encoded = encode_message(
@@ -638,11 +641,44 @@ fn encode_chat_request(
         metadata: req.openai_metadata(),
         extra,
     };
-    crate::translator::json_request(
+    let mut request = crate::translator::json_request(
         URI,
         req.stream,
         crate::json::to_bytes(Protocol::ChatCompletions, &wire)?,
-    )
+    )?;
+    if cx.check_unmarked_chat
+        && let Some(profile) = cx.cache_profile
+        && !has_cache_fields(&wire)
+    {
+        let hints = UnmarkedChatUsage {
+            body: request.body().clone(),
+            usage: RequestUsageHints {
+                cache_write: unmarked_chat_write_hint(profile, &wire.model),
+                model: Some(wire.model),
+                service_tier: wire
+                    .extra
+                    .get("service_tier")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            },
+        };
+        request.extensions_mut().insert(hints);
+    }
+    Ok(request)
+}
+
+fn has_cache_fields(wire: &RequestWire) -> bool {
+    has_untyped_fields(&wire.extra)
+        || wire
+            .tools
+            .iter()
+            .filter_map(Value::as_object)
+            .any(has_untyped_fields)
+        || wire.messages.iter().any(|message| {
+            has_untyped_fields(&message.extra)
+                || matches!(&message.content, Some(MessageContentWire::Parts(parts))
+                    if parts.iter().any(|part| has_untyped_fields(&part.extra)))
+        })
 }
 
 /// Whether JSON mode is requested while no text mentions JSON.
@@ -1521,7 +1557,7 @@ fn encode_regular_message(
     }
     Ok(MessageWire {
         role,
-        content: parts_to_content_joined(parts, text_separator),
+        content: parts_to_content_joined(parts, text_separator, cx.preserve_cache_parts && !reply),
         name: None,
         tool_call_id: None,
         tool_calls,
@@ -1657,7 +1693,8 @@ fn encode_tool_message(
         messages.push(MessageWire {
             role: WireRole::Tool,
             content: Some(
-                parts_to_content(parts).unwrap_or_else(|| MessageContentWire::Text(String::new())),
+                parts_to_content_joined(parts, "\n", cx.preserve_cache_parts)
+                    .unwrap_or_else(|| MessageContentWire::Text(String::new())),
             ),
             name,
             tool_call_id: Some(call_id.as_str().to_owned()),
@@ -1875,10 +1912,6 @@ fn text_part(text: String, extra: Map<String, Value>) -> ContentPartWire {
     }
 }
 
-fn parts_to_content(parts: Vec<ContentPartWire>) -> Option<MessageContentWire> {
-    parts_to_content_joined(parts, "\n")
-}
-
 /// Collapses plain text parts into one string joined by `separator`.
 ///
 /// Model request text parts join with a newline, as chat templates render a list of
@@ -1887,6 +1920,7 @@ fn parts_to_content(parts: Vec<ContentPartWire>) -> Option<MessageContentWire> {
 fn parts_to_content_joined(
     parts: Vec<ContentPartWire>,
     separator: &str,
+    preserve_parts: bool,
 ) -> Option<MessageContentWire> {
     if parts.is_empty() {
         return None;
@@ -1894,7 +1928,7 @@ fn parts_to_content_joined(
     let plain_text = parts.iter().all(|part| {
         matches!(part.kind, ContentPartKind::Text) && part.extra.is_empty() && part.text.is_some()
     });
-    if plain_text {
+    if plain_text && (!preserve_parts || parts.len() == 1) {
         // Separate parts the way chat templates render a list of text parts.
         let text = parts
             .into_iter()

@@ -273,10 +273,7 @@ where
             let status = response.status();
             if status == StatusCode::BAD_REQUEST
                 && !self.repaired_request
-                && let ModelResponseBody::Error(error) = response.body()
-                && self
-                    .upstream
-                    .prepare_retry(&mut self.request, status, error)
+                && self.upstream.prepare_retry(&mut self.request, &response)
             {
                 self.repaired_request = true;
                 self.retries -= 1;

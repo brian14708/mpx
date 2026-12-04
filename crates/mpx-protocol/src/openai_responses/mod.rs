@@ -9,9 +9,7 @@ mod adapter;
 mod stream;
 mod wire;
 
-pub(crate) use adapter::{
-    ResponsesAdapter, body_session_ids, cache_write_hint, supports_cache_breakpoints,
-};
+pub(crate) use adapter::{ResponsesAdapter, body_session_ids};
 
 pub(crate) const ANNOTATION_ADDED: &str = "response.output_text.annotation.added";
 

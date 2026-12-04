@@ -229,6 +229,10 @@ pub struct AdapterContext {
     pub diagnostics: Diagnostics,
     count_tokens: bool,
     model_capabilities: Option<ModelCapabilities>,
+    pub(crate) cache_probe: Option<Arc<str>>,
+    pub(crate) cache_profile: Option<crate::PromptCacheProfile>,
+    pub(crate) check_unmarked_chat: bool,
+    pub(crate) preserve_cache_parts: bool,
 }
 
 impl Default for AdapterContext {
@@ -246,6 +250,10 @@ impl AdapterContext {
             diagnostics,
             count_tokens: false,
             model_capabilities: None,
+            cache_probe: None,
+            cache_profile: None,
+            check_unmarked_chat: false,
+            preserve_cache_parts: false,
         }
     }
 
@@ -462,6 +470,21 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
         client: Option<&ClientContext>,
         cx: &AdapterContext,
     ) -> Result<http::Request<Bytes>>;
+
+    /// Builds an upstream generation request with its JSON object still editable.
+    /// The translator calls this when re-encoding a request in a protocol
+    /// that supports prompt-cache controls. It applies those controls
+    /// before serializing the object.
+    /// Return `None` to use [`Self::encode_request`], the default.
+    /// Return the same request head and JSON object that the byte encoder would emit.
+    fn encode_request_json(
+        &self,
+        _req: &ModelRequest,
+        _client: Option<&ClientContext>,
+        _cx: &AdapterContext,
+    ) -> Option<Result<http::Request<Value>>> {
+        None
+    }
 
     /// Decodes a token-count request body.
     ///

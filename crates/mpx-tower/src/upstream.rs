@@ -191,12 +191,20 @@ impl<C> UpstreamService<C> {
     pub(crate) fn prepare_retry(
         &self,
         request: &mut http::Request<ModelRequest>,
-        status: http::StatusCode,
-        error: &mpx_protocol::ApiError,
+        response: &http::Response<ModelResponseBody>,
     ) -> bool {
         self.scope_for(request).is_some_and(|upstream| {
+            if self
+                .translator
+                .prepare_cache_retry(request, &upstream, response)
+            {
+                return true;
+            }
+            let ModelResponseBody::Error(error) = response.body() else {
+                return false;
+            };
             self.translator
-                .prepare_retry_for_upstream(request, &upstream, status, error)
+                .prepare_retry_for_upstream(request, &upstream, response.status(), error)
         })
     }
 
@@ -207,15 +215,19 @@ impl<C> UpstreamService<C> {
     }
 
     fn scope_for(&self, request: &http::Request<ModelRequest>) -> Option<UpstreamScope> {
-        let upstream = self.upstream_for(request)?;
-        Some(UpstreamScope {
+        self.upstream_for(request)
+            .map(|upstream| Self::scope(upstream, request))
+    }
+
+    fn scope(upstream: &Upstream, request: &http::Request<ModelRequest>) -> UpstreamScope {
+        UpstreamScope {
             protocol: upstream.protocol,
             base_uri: upstream.base_uri.clone(),
             account_id: request
                 .extensions()
                 .get::<UpstreamIdentity>()
                 .map(|identity| identity.0.clone()),
-        })
+        }
     }
 
     /// Encodes the request for its upstream, or answers it locally.
@@ -230,8 +242,10 @@ impl<C> UpstreamService<C> {
             return Ok(Dispatch::Local(response));
         }
         validate_origin(request, upstream)?;
-        let PreparedRequest { mut wire, reply } =
-            self.translator.encode_request(request, upstream.protocol)?;
+        let scope = Self::scope(upstream, request);
+        let PreparedRequest { mut wire, reply } = self
+            .translator
+            .encode_request_for_upstream(request, &scope)?;
         upstream.apply(wire.uri_mut())?;
         let upload = request
             .extensions()
@@ -239,6 +253,54 @@ impl<C> UpstreamService<C> {
             .map(NativeUpload::take)
             .transpose()?;
         Ok(Dispatch::Upstream(wire, reply, upstream.protocol, upload))
+    }
+}
+
+#[cfg(feature = "store")]
+fn native_generation_protocol(
+    protocol: Protocol,
+    provider: Option<&crate::CaptureProvider>,
+    wire: &http::Request<Bytes>,
+) -> Option<Protocol> {
+    use mpx_protocol::PromptCacheProfile;
+    if protocol != Protocol::Passthrough || wire.method() != http::Method::POST {
+        return None;
+    }
+    let profile = wire
+        .extensions()
+        .get::<PromptCacheProfile>()
+        .copied()
+        .unwrap_or(PromptCacheProfile::Unknown);
+    let provider = provider.map(|provider| provider.0.as_str());
+    let path = wire.uri().path();
+    let compatible = matches!(
+        profile,
+        PromptCacheProfile::Kimi | PromptCacheProfile::Alibaba
+    );
+    let openai = provider == Some("openai")
+        || matches!(
+            profile,
+            PromptCacheProfile::OpenAi
+                | PromptCacheProfile::OpenAiDeployment { .. }
+                | PromptCacheProfile::OpenRouterOpenAi
+        );
+    if (provider == Some("anthropic") || compatible || profile == PromptCacheProfile::Anthropic)
+        && path.ends_with("/v1/messages")
+    {
+        Some(Protocol::Messages)
+    } else if (openai || compatible) && path.ends_with("/v1/responses") {
+        Some(Protocol::Responses)
+    } else if (openai
+        || compatible
+        || matches!(
+            profile,
+            PromptCacheProfile::OpenRouterClaude | PromptCacheProfile::OpenRouterGemini
+        ))
+        && path.ends_with("/v1/chat/completions")
+    {
+        Some(Protocol::ChatCompletions)
+    } else {
+        None
     }
 }
 
@@ -282,10 +344,12 @@ where
                         .extensions()
                         .get::<crate::capture::RequestState>()
                         .map(|state| {
+                            let provider = request.extensions().get::<crate::CaptureProvider>();
                             state.dispatch(
                                 protocol,
+                                native_generation_protocol(protocol, provider, &wire),
                                 request.body(),
-                                request.extensions().get::<crate::CaptureProvider>(),
+                                provider,
                                 &wire,
                                 upload.is_some(),
                             )

@@ -1,4 +1,8 @@
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bytes::Bytes;
 use futures_util::TryStreamExt;
@@ -9,9 +13,9 @@ use serde_json::Value;
 
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, BoxError, ClientContext, Diagnostic, DiagnosticKind,
-    Diagnostics, Endpoint, Error, LossPolicy, ModelRequest, ModelResponseBody, Protocol,
-    ProtocolAdapter, RequestContext, Result, Route, RouteCapabilities, Support, TokenCount,
-    UpstreamScope,
+    Diagnostics, Endpoint, Error, LossPolicy, ModelRequest, ModelResponseBody, PromptCacheProfile,
+    Protocol, ProtocolAdapter, RequestContext, Result, Route, RouteCapabilities, Support,
+    TokenCount, UpstreamScope,
     anthropic_messages::MessagesAdapter,
     gemini::GenerateContentAdapter,
     http_headers::{forward_header, is_forbidden_request_header, request_headers},
@@ -22,12 +26,14 @@ use crate::{
     operation::Operation,
     passthrough,
     prelude::*,
+    prompt_cache::{self, CacheDestination, CacheRestrictions, CacheSource, SentCache},
     protocol_adapter::{AdapterOptions, ReplayPolicy},
     request_context::OriginalRequestBody,
     sse::{
         StreamSnapshot, decode_event_stream, encode_event_body, encode_events, is_event_stream,
         prepend_buffered_response,
     },
+    upstream_cache::UpstreamCache,
     validate::{history_may_change, needs_repair, repair_history, validate_request},
 };
 
@@ -85,7 +91,11 @@ impl ReplyTranslator {
     where
         B: UpstreamBody,
     {
-        self.upstream.decode(upstream).await
+        let mut response = self.upstream.decode(upstream).await?;
+        if let Some(cache) = &self.upstream.sent_cache {
+            response.extensions_mut().insert(cache.clone());
+        }
+        Ok(response)
     }
 
     /// Encodes an edited or synthesized response in the original client's format.
@@ -118,6 +128,7 @@ struct UpstreamReply {
     endpoint: Endpoint,
     diagnostics: Diagnostics,
     namespaces: Option<Arc<Namespaces>>,
+    sent_cache: Option<SentCache>,
 }
 
 impl UpstreamReply {
@@ -242,6 +253,7 @@ struct OriginalBody<T> {
 
 struct TranslatorInner {
     adapters: Vec<(Protocol, Arc<dyn ProtocolAdapter>)>,
+    cache_rejections: UpstreamCache<(String, PromptCacheProfile), CacheRestrictions>,
     options: Arc<AdapterOptions>,
     routes: Vec<Route>,
     token_count_policy: TokenCountPolicy,
@@ -451,19 +463,38 @@ impl Translator {
             Some(self.protocol_adapter(endpoint.protocol())?)
         };
         let recorded = diagnostics.len();
-        let (mut decoded, replay) = match adapter {
+        let ((mut decoded, replay), cache_source) = match adapter {
             Some(adapter) if endpoint.is_count_tokens() => (
-                adapter.decode_count_tokens_request(&endpoint, &parts, &body, &cx)?,
-                ReplayPolicy::Reencode,
+                (
+                    adapter.decode_count_tokens_request(&endpoint, &parts, &body, &cx)?,
+                    ReplayPolicy::Reencode,
+                ),
+                CacheSource::default(),
             ),
-            Some(adapter) if target.is_none_or(|target| target == endpoint.protocol()) => {
-                adapter.decode_request_with_replay(&endpoint, &parts, &body, &cx)?
+            Some(adapter) => {
+                let protocol = endpoint.protocol();
+                let profile = parts
+                    .extensions
+                    .get::<RequestContext>()
+                    .and_then(RequestContext::source_prompt_cache_profile)
+                    .unwrap_or_else(|| PromptCacheProfile::for_protocol(protocol));
+                prompt_cache::decode(protocol, profile, &body, |bytes, probe| {
+                    let mut cx = cx.clone();
+                    cx.cache_probe = probe.map(Arc::from);
+                    if target.is_none_or(|target| target == protocol) {
+                        adapter.decode_request_with_replay(&endpoint, &parts, bytes, &cx)
+                    } else {
+                        Ok((
+                            adapter.decode_request(&endpoint, &parts, bytes, &cx)?,
+                            ReplayPolicy::Reencode,
+                        ))
+                    }
+                })?
             }
-            Some(adapter) => (
-                adapter.decode_request(&endpoint, &parts, &body, &cx)?,
-                ReplayPolicy::Reencode,
+            None => (
+                (ModelRequest::default(), ReplayPolicy::Reencode),
+                CacheSource::default(),
             ),
-            None => (ModelRequest::default(), ReplayPolicy::Reencode),
         };
         let replayable = replay == ReplayPolicy::Unchanged && diagnostics.len() == recorded;
         if let Some(model) = endpoint.model_from_path() {
@@ -493,6 +524,7 @@ impl Translator {
         let context = parts.extensions.get_or_insert_default::<RequestContext>();
         context.client = Some(client);
         context.original = original;
+        context.cache_source = cache_source;
         Ok(http::Request::from_parts(parts, decoded))
     }
 
@@ -531,6 +563,63 @@ impl Translator {
         request: &http::Request<ModelRequest>,
         protocol: Protocol,
     ) -> Result<PreparedRequest> {
+        self.encode_routed(request, protocol, None, None)
+    }
+
+    /// Encodes for the selected upstream, using the verified route profile and learned capabilities.
+    /// Gemini cached-content references also require a matching verified origin recorded with
+    /// [`RequestContext::set_source_prompt_cache_scope`].
+    pub fn encode_request_for_upstream(
+        &self,
+        request: &http::Request<ModelRequest>,
+        scope: &UpstreamScope,
+    ) -> Result<PreparedRequest> {
+        self.encode_routed(request, scope.protocol, Some(scope), None)
+    }
+
+    /// Learns a rejection of an emitted cache field. Returns true only if the
+    /// original model request can be re-encoded under the narrowed capability.
+    pub fn prepare_cache_retry(
+        &self,
+        request: &http::Request<ModelRequest>,
+        scope: &UpstreamScope,
+        response: &http::Response<ModelResponseBody>,
+    ) -> bool {
+        if response.status() != StatusCode::BAD_REQUEST {
+            return false;
+        }
+        let ModelResponseBody::Error(error) = response.body() else {
+            return false;
+        };
+        let Some(sent) = response.extensions().get::<SentCache>() else {
+            return false;
+        };
+        let rejected = sent.rejected(error);
+        if !rejected.any() {
+            return false;
+        }
+        let profile = cache_profile(request, scope.protocol, Some(scope));
+        let key = (scope.clone(), (request.body().model.clone(), profile));
+        let now = Instant::now();
+        self.inner
+            .cache_rejections
+            .merge(key, rejected, now, CacheRestrictions::merge);
+        self.encode_routed(
+            request,
+            scope.protocol,
+            Some(scope),
+            Some(Diagnostics::default()),
+        )
+        .is_ok()
+    }
+
+    fn encode_routed(
+        &self,
+        request: &http::Request<ModelRequest>,
+        protocol: Protocol,
+        scope: Option<&UpstreamScope>,
+        diagnostics_override: Option<Diagnostics>,
+    ) -> Result<PreparedRequest> {
         let context = request.context();
         let client = context.and_then(RequestContext::client_context);
         let source = context.and_then(RequestContext::endpoint);
@@ -566,12 +655,35 @@ impl Translator {
         let mut endpoint =
             passthrough::resolve_endpoint(endpoint, request.method(), request.uri())?;
         let source_protocol = source.map_or(protocol, Endpoint::protocol);
-        let diagnostics = context
-            .map(RequestContext::diagnostics)
-            .cloned()
+        let diagnostics = diagnostics_override
+            .or_else(|| context.map(RequestContext::diagnostics).cloned())
             .unwrap_or_default();
         let cx = AdapterContext::new(Arc::clone(&self.inner.options), diagnostics.clone());
         let original = context.and_then(|context| context.original.as_ref());
+        let profile = cache_profile(request, protocol, scope);
+        let origin_matches = match (
+            context.and_then(RequestContext::source_prompt_cache_scope),
+            scope,
+        ) {
+            (Some(origin), Some(scope)) => origin == scope,
+            (None, None) => true,
+            (None, Some(scope)) => {
+                scope.account_id.is_none()
+                    && profile != PromptCacheProfile::Unknown
+                    && PromptCacheProfile::for_upstream(&scope.base_uri) == profile
+            }
+            (Some(_), None) => false,
+        };
+        let default_source = CacheSource::default();
+        let cache_source = context.map_or(&default_source, |context| &context.cache_source);
+        let restrictions = scope
+            .and_then(|scope| {
+                self.inner.cache_rejections.get(
+                    &(scope.clone(), (request.body().model.clone(), profile)),
+                    Instant::now(),
+                )
+            })
+            .unwrap_or_default();
         let mut namespaces = None;
         let mut encoded = if let Some(route) = endpoint.native_target() {
             if endpoint.protocol() != Protocol::Passthrough && endpoint.protocol() != protocol {
@@ -600,7 +712,22 @@ impl Translator {
             let adapter_capabilities = adapter.capabilities();
             // Copied only when a step below must change the client's request.
             let mut prepared = std::borrow::Cow::Borrowed(request.body());
+            if ["cachedContent", "cached_content"].iter().any(|key| {
+                crate::Extra::field_for(prepared.extra.as_ref(), Protocol::GenerateContent, key)
+                    .is_some_and(|value| !value.is_null())
+            }) && (protocol != Protocol::GenerateContent
+                || source_protocol != Protocol::GenerateContent
+                || !scope.is_some_and(|scope| {
+                    context.and_then(RequestContext::source_prompt_cache_scope) == Some(scope)
+                }))
+            {
+                return Err(Error::InvalidRequest {
+                    protocol,
+                    message: "cachedContent requires its origin generation route".into(),
+                });
+            }
             let count_tokens = endpoint.is_count_tokens();
+            prompt_cache::validate(&prepared, protocol)?;
             if count_tokens && prepared.stream {
                 prepared.to_mut().stream = false;
             }
@@ -669,31 +796,74 @@ impl Translator {
                     if replayable
                         && override_profile.is_none()
                         && source_protocol == protocol
-                        && &*prepared == value.as_ref() =>
+                        && prompt_cache::replay_allowed(
+                            cache_source,
+                            profile,
+                            restrictions.any(),
+                            origin_matches,
+                        )
+                        && &*prepared == value.as_ref()
+                        && prompt_cache::replay_honors_opt_out(
+                            protocol, profile, &prepared, body,
+                        ) =>
                 {
                     Some(body)
                 }
                 _ => None,
             };
             let replayed = replay.and_then(|body| adapter.replay_request(&prepared, body.clone()));
-            let encoded = if let Some(replayed) = replayed {
+            let mut encoded = if let Some(replayed) = replayed {
                 replayed?
             } else {
-                let profile = override_profile.copied().unwrap_or_else(|| {
+                let model_capabilities = override_profile.copied().unwrap_or_else(|| {
                     crate::ModelCapabilities::for_model(protocol, &prepared.model)
                 });
-                let cx = cx
+                let mut cx = cx
                     .with_count_tokens(count_tokens)
-                    .with_model_capabilities(profile);
-                let mut encoded = adapter.encode_request(&prepared, client, &cx)?;
+                    .with_model_capabilities(model_capabilities);
+                cx.cache_profile = Some(profile);
+                cx.preserve_cache_parts = prompt_cache::preserve_parts(&prepared, cache_source);
                 if let Some(body) = replay {
+                    let mut encoded = adapter.encode_request(&prepared, client, &cx)?;
                     *encoded.body_mut() = body.clone();
+                    encoded
+                } else if count_tokens {
+                    let encoded = adapter.encode_request(&prepared, client, &cx)?;
+                    adapter.encode_count_tokens_request(encoded, &prepared, &cx)?
+                } else {
+                    let destination = CacheDestination {
+                        protocol,
+                        profile,
+                        source: cache_source,
+                        translated: source_protocol != protocol,
+                        origin_matches,
+                        restrictions,
+                    };
+                    cx.check_unmarked_chat = destination.can_skip_chat_cache_processing(&prepared);
+                    let project = |bytes: &[u8], probe: &str| {
+                        let mut probe_cx = AdapterContext::default();
+                        probe_cx.cache_probe = Some(Arc::from(probe));
+                        let endpoint = Endpoint::from(protocol);
+                        let (parts, ()) = http::Request::new(()).into_parts();
+                        adapter.decode_request(&endpoint, &parts, bytes, &probe_cx)
+                    };
+                    if prompt_cache::supports_controls(protocol)
+                        && let Some(wire) = adapter.encode_request_json(&prepared, client, &cx)
+                    {
+                        prompt_cache::encode_json(destination, &prepared, wire?, &cx, project)?
+                    } else {
+                        let mut encoded = adapter.encode_request(&prepared, client, &cx)?;
+                        prompt_cache::encode(destination, &prepared, &mut encoded, &cx, project)?;
+                        encoded
+                    }
                 }
-                if count_tokens {
-                    encoded = adapter.encode_count_tokens_request(encoded, &prepared, &cx)?;
-                }
-                encoded
             };
+            if replay.is_some()
+                && !count_tokens
+                && let Some(sent) = SentCache::from_bytes(protocol, encoded.body())
+            {
+                encoded.extensions_mut().insert(sent);
+            }
             endpoint = endpoint.with_stream(prepared.stream);
             encoded
         };
@@ -726,6 +896,8 @@ impl Translator {
                 }
             }
         }
+        let sent_cache = encoded.extensions_mut().remove::<SentCache>();
+        encoded.extensions_mut().insert(profile);
         let client = client
             .cloned()
             .unwrap_or_else(|| ClientContext::new(endpoint.clone()));
@@ -738,6 +910,7 @@ impl Translator {
                     endpoint,
                     diagnostics,
                     namespaces,
+                    sent_cache,
                 },
             },
         })
@@ -1171,7 +1344,7 @@ fn replay_json_response(parts: http::response::Parts, bytes: Bytes) -> http::Res
 }
 
 /// Builds an upstream POST with a JSON body, accepting SSE when `stream`.
-pub(crate) fn json_request(uri: &str, stream: bool, body: Bytes) -> Result<http::Request<Bytes>> {
+pub(crate) fn json_request<B>(uri: &str, stream: bool, body: B) -> Result<http::Request<B>> {
     http::Request::post(uri)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, accept(stream))
@@ -1324,12 +1497,29 @@ impl Translator {
         Self {
             inner: Arc::new(TranslatorInner {
                 adapters: registered_adapters,
+                cache_rejections: UpstreamCache::new(256, Duration::from_mins(15)),
                 options: Arc::new(options),
                 routes,
                 token_count_policy,
             }),
         }
     }
+}
+
+fn cache_profile(
+    request: &http::Request<ModelRequest>,
+    protocol: Protocol,
+    scope: Option<&UpstreamScope>,
+) -> PromptCacheProfile {
+    request
+        .context()
+        .and_then(RequestContext::prompt_cache_profile)
+        .unwrap_or_else(|| {
+            scope.map_or_else(
+                || PromptCacheProfile::for_protocol(protocol),
+                |scope| PromptCacheProfile::for_upstream(&scope.base_uri),
+            )
+        })
 }
 
 pub(crate) async fn collect_upstream<B>(body: B, limit: usize) -> Result<Bytes>
@@ -1488,17 +1678,19 @@ fn estimate_token_count(
 
 fn estimate_input_tokens(request: &ModelRequest) -> u64 {
     const MEDIA_TOKENS: u64 = 1024;
-    let mut prompt = request.clone();
     let mut media = 0_u64;
-    prompt.visit_blocks_mut(&mut |block| {
-        if let Some(source) = block.media_source_mut() {
-            media = media.saturating_add(MEDIA_TOKENS);
-            *source = crate::MediaSource::Url {
-                url: String::new(),
-                media_type: None,
-            };
-        }
-    });
+    let mut prompt = std::borrow::Cow::Borrowed(request);
+    if any_media_source(request, |_| true) {
+        prompt.to_mut().visit_blocks_mut(&mut |block| {
+            if let Some(source) = block.media_source_mut() {
+                media = media.saturating_add(MEDIA_TOKENS);
+                *source = crate::MediaSource::Url {
+                    url: String::new(),
+                    media_type: None,
+                };
+            }
+        });
+    }
     let bytes = [
         crate::sse::serialized_size(&prompt.instructions),
         crate::sse::serialized_size(&prompt.messages),
@@ -1518,16 +1710,30 @@ fn estimate_input_tokens(request: &ModelRequest) -> u64 {
 /// The rewrite is lossless, so it is recorded without consulting the loss policy.
 /// Whether any inline media in `request` needs base64 normalization.
 fn needs_media_normalization(request: &ModelRequest) -> bool {
-    fn any(blocks: &[crate::ContentBlock]) -> bool {
+    any_media_source(request, crate::MediaSource::needs_base64_normalization)
+}
+
+fn any_media_source(
+    request: &ModelRequest,
+    predicate: impl Fn(&crate::MediaSource) -> bool,
+) -> bool {
+    fn any(
+        blocks: &[crate::ContentBlock],
+        predicate: &impl Fn(&crate::MediaSource) -> bool,
+    ) -> bool {
         blocks.iter().any(|block| match block {
             crate::ContentBlock::Image { source, .. }
             | crate::ContentBlock::File { source, .. }
-            | crate::ContentBlock::Audio { source, .. } => source.needs_base64_normalization(),
-            crate::ContentBlock::ToolResult { content, .. } => any(content),
+            | crate::ContentBlock::Audio { source, .. } => predicate(source),
+            crate::ContentBlock::ToolResult { content, .. } => any(content, predicate),
             _ => false,
         })
     }
-    any(&request.instructions) || request.messages.iter().any(|message| any(&message.content))
+    any(&request.instructions, &predicate)
+        || request
+            .messages
+            .iter()
+            .any(|message| any(&message.content, &predicate))
 }
 
 fn normalize_inline_media(request: &mut ModelRequest, target: Protocol, diagnostics: &Diagnostics) {

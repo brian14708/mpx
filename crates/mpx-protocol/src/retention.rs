@@ -1,12 +1,13 @@
 use std::{
-    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use hashlink::LinkedHashMap;
+
 use crate::{
     ApiError, ApiErrorKind, ClientContext, Message, ModelRequest, ModelResponse, ModelResponseBody,
-    Operation, Protocol, StopReason, StreamEvent, prelude::*,
+    Operation, PromptBoundary, Protocol, StopReason, StreamEvent, prelude::*,
 };
 
 /// Authenticated identity and conversation for retained Responses.
@@ -73,8 +74,7 @@ impl std::fmt::Debug for ResponsesStore {
 
 #[derive(Debug, Default)]
 struct State {
-    entries: HashMap<String, Entry>,
-    order: VecDeque<String>,
+    entries: LinkedHashMap<String, Entry>,
     bytes: usize,
     sequence: u64,
 }
@@ -142,7 +142,6 @@ impl ResponsesStore {
         };
         state.entries.remove(id);
         state.bytes -= bytes;
-        state.order.retain(|previous| previous != id);
         true
     }
 
@@ -176,19 +175,16 @@ impl ResponsesStore {
         };
         let mut state = self.state();
         while state.entries.len() >= self.max_entries || state.bytes > remaining {
-            let Some(first) = state.order.pop_front() else {
+            let Some((_, entry)) = state.entries.pop_front() else {
                 return Err(ApiError::new(
                     ApiErrorKind::Internal,
                     "cannot retain response: the store eviction order is empty",
                 ));
             };
-            if let Some(entry) = state.entries.remove(&first) {
-                state.bytes -= entry.bytes;
-            }
+            state.bytes -= entry.bytes;
         }
         let id = response.id.clone();
         state.bytes += bytes;
-        state.order.push_back(id.clone());
         state.entries.insert(
             id,
             Entry {
@@ -204,19 +200,21 @@ impl ResponsesStore {
 
 fn replay(request: &mut ModelRequest, turn: &RetainedTurn) {
     let mut history = turn.history.clone();
-    history.append(&mut request.messages);
-    request.messages = history;
-    if let Some(store) = request
-        .continuation
-        .take()
-        .and_then(|continuation| continuation.store)
-    {
-        request
-            .extra
-            .get_or_insert_with(|| crate::Extra::new(Protocol::Responses))
-            .fields
-            .insert("store".into(), serde_json::Value::Bool(store));
-    }
+    PromptBoundary::edit_request_with_history(request, history.len(), |request| {
+        history.append(&mut request.messages);
+        request.messages = history;
+        if let Some(store) = request
+            .continuation
+            .take()
+            .and_then(|continuation| continuation.store)
+        {
+            request
+                .extra
+                .get_or_insert_with(|| crate::Extra::new(Protocol::Responses))
+                .fields
+                .insert("store".into(), serde_json::Value::Bool(store));
+        }
+    });
 }
 
 pub(crate) fn retained_history(request: &ModelRequest) -> Vec<Message> {
@@ -456,4 +454,70 @@ fn retention_limit_error(reason: String) -> ApiError {
         format!("cannot retain response: {reason}"),
     )
     .with_code(Some("response_retention_limit_exceeded"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Breakpoint, ContentBlock, Continuation, PromptCache, PromptGap, ResponseId, Role, Tool,
+    };
+
+    #[test]
+    fn replay_keeps_tool_and_instruction_gaps_and_shifts_message_gaps() {
+        let mut request = ModelRequest {
+            tools: vec![Tool::function(
+                "lookup",
+                "Look up a value",
+                serde_json::json!({"type":"object"}),
+            )],
+            instructions: vec![ContentBlock::text("instructions")],
+            messages: vec![Message::text(Role::User, "next")],
+            continuation: Some(Continuation {
+                previous_response_id: ResponseId::new("resp_old"),
+                store: Some(false),
+            }),
+            ..ModelRequest::default()
+        };
+        let gaps = [
+            PromptGap::Tool(0),
+            PromptGap::Instruction(0),
+            PromptGap::Message(0),
+        ];
+        request.prompt_cache = Some(PromptCache {
+            automatic: None,
+            breakpoints: gaps
+                .into_iter()
+                .map(|gap| Breakpoint {
+                    after: PromptBoundary::bind(&request, gap).unwrap(),
+                    lifetime: None,
+                })
+                .collect(),
+        });
+        let turn = RetainedTurn {
+            history: vec![
+                Message::text(Role::User, "earlier"),
+                Message::text(Role::Assistant, "answer"),
+            ],
+            response: ModelResponse::default(),
+        };
+
+        replay(&mut request, &turn);
+
+        let marks = &request.prompt_cache.as_ref().unwrap().breakpoints;
+        assert_eq!(
+            marks
+                .iter()
+                .map(|mark| mark.after.gap())
+                .collect::<Vec<_>>(),
+            [
+                PromptGap::Tool(0),
+                PromptGap::Instruction(0),
+                PromptGap::Message(2)
+            ]
+        );
+        assert!(marks.iter().all(|mark| mark.after.matches(&request)));
+        assert!(request.continuation.is_none());
+        assert_eq!(request.extra.as_ref().unwrap().fields["store"], false);
+    }
 }

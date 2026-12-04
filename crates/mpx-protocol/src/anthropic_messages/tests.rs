@@ -745,11 +745,11 @@ mod conformance {
 
     #[test]
     fn translated_requests_get_cache_breakpoints() {
-        let mut req = request("claude", vec![user("hi"), user("there")]);
-        req.instructions = vec![ContentBlock::text("system")];
-        req.tools = vec![Tool::function("a", "", json!({"type":"object"}))];
-        let cx = AdapterContext::default();
-        let body = encode_with(&req, Some(Protocol::ChatCompletions), &cx);
+        let body = json!({"model":"claude","tools":[{"type":"function","function":{
+            "name":"a","parameters":{"type":"object"}
+        }}],"messages":[{"role":"system","content":"system"},{"role":"user","content":"hi"},
+            {"role":"user","content":"there"}]});
+        let body = translated("/v1/chat/completions", &body, Protocol::Messages);
         let mark = json!({"type":"ephemeral","ttl":"1h"});
         assert_eq!(body["system"][0]["cache_control"], mark);
         assert!(body["tools"][0].get("cache_control").is_none());
@@ -759,35 +759,6 @@ mod conformance {
                 .get("cache_control")
                 .is_none()
         );
-
-        let native = encode_with(&req, Some(Protocol::Messages), &cx);
-        assert!(native["system"][0].get("cache_control").is_none());
-
-        let mut marked = req;
-        marked.messages = (0..4)
-            .map(|index| {
-                let role = if index % 2 == 0 {
-                    Role::User
-                } else {
-                    Role::Assistant
-                };
-                Message::builder()
-                    .role(role)
-                    .content(vec![ContentBlock::Text {
-                        text: format!("m{index}"),
-                        extra: Some(Extra::with_fields(
-                            Protocol::Messages,
-                            serde_json::Map::from_iter([(
-                                "cache_control".to_owned(),
-                                json!({"type":"ephemeral"}),
-                            )]),
-                        )),
-                    }])
-                    .build()
-            })
-            .collect();
-        let body = encode_with(&marked, Some(Protocol::Responses), &cx);
-        assert!(body["system"][0].get("cache_control").is_none());
     }
 
     fn translated(path: &str, body: &Value, target: Protocol) -> Value {
@@ -847,40 +818,17 @@ mod conformance {
     }
 
     #[test]
-    fn responses_one_hour_cache_marks_respect_retention_and_explicit_marks() {
-        let cx = AdapterContext::default();
-        let mut req = request("model", vec![user("question")]);
-        req.tools = vec![Tool::function("lookup", "", json!({"type":"object"}))];
-        let encode = |req: &ModelRequest| encode_with(req, Some(Protocol::Responses), &cx);
-        let hour = json!({"type":"ephemeral","ttl":"1h"});
-        let body = encode(&req);
-        assert_eq!(body["tools"][0]["cache_control"], hour);
-        assert_eq!(body["messages"][0]["content"][0]["cache_control"], hour);
-
-        req.prompt_cache_retention = Some("24h".to_owned().into());
-        let body = encode_with(&req, Some(Protocol::Responses), &AdapterContext::default());
-        assert_eq!(body["tools"][0]["cache_control"], hour);
-
-        req.prompt_cache_retention = Some(crate::PromptCacheRetention::InMemory);
-        let body = encode(&req);
-        assert_eq!(
-            body["tools"][0]["cache_control"],
-            json!({"type":"ephemeral"})
+    fn responses_cache_retention_does_not_set_the_messages_breakpoint_ttl() {
+        let body = translated(
+            "/v1/responses",
+            &json!({
+                "model":"claude","input":"question","prompt_cache_retention":"in_memory"
+            }),
+            Protocol::Messages,
         );
-
-        req.instructions = vec![ContentBlock::Text {
-            text: "policy".to_owned(),
-            extra: Some(Extra::with_fields(
-                Protocol::Messages,
-                serde_json::Map::from_iter([("cache_control".to_owned(), hour.clone())]),
-            )),
-        }];
-        let body = encode(&req);
-        assert_eq!(body["system"][0]["cache_control"], hour);
-        assert!(
-            body["messages"][0]["content"][0]
-                .get("cache_control")
-                .is_none()
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type":"ephemeral","ttl":"1h"})
         );
     }
 

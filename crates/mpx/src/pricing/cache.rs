@@ -330,6 +330,14 @@ impl Provider {
                     .collect::<Result<_, BoxError>>()?;
                 modes.insert(rule.tier.into(), ModeTariff { current, scheduled });
             }
+            if let Some((&threshold, _)) = standard.context.first_key_value() {
+                for mode in modes
+                    .values_mut()
+                    .filter(|mode| mode.current.context.is_empty())
+                {
+                    mode.current.max_prompt = Some(threshold);
+                }
+            }
             catalog.insert(id, ModelRates { standard, modes });
         }
         Ok(catalog)
@@ -351,6 +359,7 @@ impl Tariff {
                 .iter()
                 .map(|(&threshold, rates)| Ok((threshold, scale(rates)?)))
                 .collect::<Result<_, BoxError>>()?,
+            max_prompt: self.max_prompt,
         })
     }
 }
@@ -369,7 +378,11 @@ impl Cost {
                 context.insert(size, tier.rates.overlay(base.clone(), writes)?);
             }
         }
-        Ok(Some(Tariff { base, context }))
+        Ok(Some(Tariff {
+            base,
+            context,
+            max_prompt: None,
+        }))
     }
 }
 

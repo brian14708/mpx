@@ -5,10 +5,62 @@ use crate::test_support::{
     body, collect_body, collect_json, request, sse_data, sse_frames, sse_json,
 };
 use crate::{
-    BlockDelta, ClientContext, ContentBlock, Endpoint, Error, EventStream, Extra, LossPolicy,
-    Message, ModelResponse, ModelResponseBody, Protocol, ResponsesSocket, Role, StreamEvent,
-    Translator, prelude::*,
+    ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Endpoint, Error, EventStream,
+    Extra, LossPolicy, Message, ModelResponse, ModelResponseBody, Protocol, ResponsesSocket, Role,
+    StreamEvent, Translator, UpstreamScope, prelude::*,
 };
+
+#[test]
+fn responses_reasoning_repair_rebinds_valid_marks_but_not_stale_ones() {
+    let translator = Translator::default();
+    let input = json!({"model":"gpt-5.6-sol","reasoning":{"effort":"high"},
+        "prompt_cache_options":{"mode":"explicit"},
+        "input":[{"role":"user","content":[
+            {"type":"input_text","text":"prefix","prompt_cache_breakpoint":{"mode":"explicit"}},
+            {"type":"input_text","text":"suffix"}]}]});
+    let decode = || {
+        translator
+            .decode_request(request("/v1/responses", &input))
+            .unwrap()
+    };
+    let upstream = UpstreamScope {
+        protocol: Protocol::Responses,
+        base_uri: "https://api.openai.com".parse().unwrap(),
+        account_id: None,
+    };
+    let mut error = ApiError::new(ApiErrorKind::InvalidRequest, "Supported values are: 'low'.");
+    error.param = Some("reasoning.effort".to_owned());
+    let mut retried = decode();
+    assert!(translator.prepare_retry_for_upstream(
+        &mut retried,
+        &upstream,
+        http::StatusCode::BAD_REQUEST,
+        &error
+    ));
+    let mut cached = decode();
+    assert!(translator.apply_cached_repair(&mut cached, &upstream));
+    for repaired in [retried, cached] {
+        let encoded = translator
+            .encode_request(&repaired, Protocol::Responses)
+            .unwrap();
+        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        assert_eq!(wire["reasoning"]["effort"], "low");
+        let parts = &wire["input"][0]["content"];
+        assert_eq!(parts[0]["prompt_cache_breakpoint"]["mode"], "explicit");
+        assert!(parts[1].get("prompt_cache_breakpoint").is_none());
+    }
+
+    let mut stale = decode();
+    stale.body_mut().messages[0].content[0] = ContentBlock::text("caller changed this prefix");
+    assert!(translator.apply_cached_repair(&mut stale, &upstream));
+    assert!(
+        translator
+            .encode_request(&stale, Protocol::Responses)
+            .unwrap_err()
+            .to_string()
+            .contains("stale")
+    );
+}
 
 #[tokio::test]
 async fn responses_preserves_storage_preference_with_or_without_continuation() {
@@ -1059,7 +1111,7 @@ mod conformance {
     }
 
     #[test]
-    fn modern_gpt_translation_places_marked_system_prefix_before_the_user_input() {
+    fn anthropic_marks_do_not_disable_responses_implicit_caching() {
         let sol = "gpt-6.2-sol";
         let synthetic_variant = format!("openai/{sol}-fixture");
         for model in [
@@ -1086,30 +1138,61 @@ mod conformance {
             };
             let first = translated("First transcript");
             let second = translated("Second transcript");
-            assert!(first.get("instructions").is_none());
-            assert_eq!(first["prompt_cache_options"], json!({"mode":"implicit"}));
-            assert_eq!(
-                first["input"][0],
-                json!({"type":"message","role":"developer","content":[
-                    {"type":"input_text","text":"First system block\nStable policy",
-                     "prompt_cache_breakpoint":{"mode":"explicit"}},
-                    {"type":"input_text","text":"\nExtra instructions"}
-                ]})
-            );
-            assert_eq!(first["input"][0], second["input"][0]);
-            assert_eq!(first["input"][1]["content"][0]["text"], "First transcript");
+            assert!(first.get("prompt_cache_options").is_none());
+            let policy = "First system block\nStable policy\nExtra instructions";
+            if model == "gpt-5.6-sol" || model == "gpt-6-sol" {
+                assert_eq!(first["instructions"], policy);
+                assert_eq!(first["instructions"], second["instructions"]);
+                assert_eq!(first["input"][0]["content"][0]["text"], "First transcript");
+            } else {
+                assert!(first.get("instructions").is_none());
+                assert_eq!(
+                    first["input"][0],
+                    json!({"type":"message","role":"developer","content":[{
+                        "type":"input_text","text":policy
+                    }]})
+                );
+                assert_eq!(first["input"][0], second["input"][0]);
+                assert_eq!(first["input"][1]["content"][0]["text"], "First transcript");
+            }
         }
 
-        let older = translate(
-            "/v1/messages",
-            &json!({"model":"gpt-5.5","max_tokens":64,
-                "system":[{"type":"text","text":"Policy","cache_control":{"type":"ephemeral"}}],
-                "messages":[{"role":"user","content":"Transcript"}]}),
-            Protocol::Responses,
-        );
-        assert_eq!(older["instructions"], "Policy");
-        assert_eq!(older["input"][0]["role"], "user");
-        assert!(older.get("prompt_cache_options").is_none());
+        let translator = Translator::default();
+        for (model, upstream) in [
+            ("gpt-5.5", "https://api.openai.com"),
+            ("gpt-6.2-sol", "https://relay.example"),
+        ] {
+            let decoded = translator.decode_request(request("/v1/messages", &json!({
+                "model": model, "max_tokens": 64,
+                "system": [{"type":"text","text":"Policy","cache_control":{"type":"ephemeral"}}],
+                "messages": [{"role":"user","content":"Transcript"}]
+            }))).unwrap();
+            let cache = decoded.body().prompt_cache.as_ref().unwrap();
+            assert_eq!(cache.breakpoints.len(), 1);
+            assert!(cache.automatic.is_none());
+            let encoded = translator
+                .encode_request_for_upstream(
+                    &decoded,
+                    &crate::UpstreamScope {
+                        protocol: Protocol::Responses,
+                        base_uri: upstream.parse().unwrap(),
+                        account_id: None,
+                    },
+                )
+                .unwrap();
+            let body: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+            assert_eq!(body["instructions"], "Policy");
+            assert_eq!(body["input"][0]["content"][0]["text"], "Transcript");
+            assert!(body.get("prompt_cache_options").is_none());
+            assert!(
+                encoded
+                    .reply
+                    .diagnostics()
+                    .entries()
+                    .iter()
+                    .any(|diagnostic| diagnostic.path == "prompt_cache.breakpoints[0]")
+            );
+        }
 
         let native = translate(
             "/v1/responses",

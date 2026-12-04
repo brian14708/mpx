@@ -511,6 +511,13 @@ impl ContentBlock {
 
     /// Returns mutable access to the original provider fields attached to this block.
     pub const fn extra_mut(&mut self) -> Option<&mut Extra> {
+        match self.extra_slot_mut() {
+            Some(slot) => slot.as_mut(),
+            None => None,
+        }
+    }
+
+    pub(crate) const fn extra_slot_mut(&mut self) -> Option<&mut Option<Extra>> {
         match self {
             Self::Text { extra, .. }
             | Self::Json { extra, .. }
@@ -521,7 +528,7 @@ impl ContentBlock {
             | Self::ToolCall { extra, .. }
             | Self::ToolResult { extra, .. }
             | Self::WebSearchResult { extra, .. }
-            | Self::Refusal { extra, .. } => extra.as_mut(),
+            | Self::Refusal { extra, .. } => Some(extra),
             Self::Native { .. } => None,
         }
     }
