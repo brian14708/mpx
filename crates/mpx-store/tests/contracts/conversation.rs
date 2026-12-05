@@ -1,15 +1,18 @@
 //! Contract tests for the in-memory conversation graph.
 
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use mpx_protocol::{
-    ApiError, ApiErrorKind, ContentBlock, Continuation, Message, ModelRequest, ModelResponse, Role,
-    StopReason, Translator,
+    ApiError, ApiErrorKind, CacheWrite, ContentBlock, Continuation, MediaSource, Message,
+    ModelRequest, ModelResponse, Role, StopReason, Translator, Usage,
 };
 use mpx_store::{
     AtifMode, CallOutcome, CallRecord, CallTokens, CompactCall, Conversation, ConversationKey,
-    Error, ReadLimits,
+    Error, HttpHeader, ReadLimits, agents,
     conversation::{Call, ConversationError, ConversationGraph},
 };
+use serde_json::json;
 
 fn request(messages: Vec<Message>, previous: Option<&str>) -> ModelRequest {
     let mut request = ModelRequest::builder()
@@ -247,6 +250,227 @@ fn reversible_atif_counts_rows_outside_the_selected_branch() -> mpx_store::Resul
 }
 
 #[test]
+fn atif_reports_only_known_token_counts_and_totals() -> mpx_store::Result<()> {
+    let mut snapshot = Conversation::new(ConversationKey {
+        owner: "owner".into(),
+        conversation: "conversation".into(),
+    });
+    for (sequence, id, previous, usage) in [
+        (
+            1,
+            "explicit-zero",
+            None,
+            Usage::builder()
+                .input_tokens(0)
+                .output_tokens(0)
+                .cached_input_tokens(0)
+                .build(),
+        ),
+        (
+            2,
+            "cached",
+            Some("explicit-zero"),
+            Usage::builder()
+                .input_tokens(7)
+                .output_tokens(2)
+                .cached_input_tokens(5)
+                .cache_writes(vec![CacheWrite::new(3, None)])
+                .build(),
+        ),
+        (
+            3,
+            "output-only",
+            Some("cached"),
+            Usage::builder().output_tokens(3).build(),
+        ),
+        (
+            4,
+            "cache-only",
+            Some("output-only"),
+            Usage::builder().cached_input_tokens(4).build(),
+        ),
+    ] {
+        let mut response = response(id, "reply");
+        response.usage = usage;
+        insert_call(
+            &mut snapshot,
+            record(
+                id,
+                sequence,
+                request(vec![], previous),
+                CallOutcome::complete(response),
+            ),
+        )?;
+    }
+    let reported = snapshot.atif("cached", AtifMode::Branch)?;
+    assert_eq!(
+        reported["steps"][0]["metrics"],
+        json!({"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0})
+    );
+    assert_eq!(
+        reported["steps"][1]["metrics"],
+        json!({"prompt_tokens": 15, "completion_tokens": 2, "cached_tokens": 5, "extra": {"cache_write_input_tokens": 3}})
+    );
+    assert_eq!(
+        reported["final_metrics"],
+        json!({"total_steps": 2, "total_prompt_tokens": 15, "total_completion_tokens": 2, "total_cached_tokens": 5})
+    );
+
+    let output_only = snapshot.atif("output-only", AtifMode::Branch)?;
+    assert_eq!(
+        output_only["steps"][2]["metrics"],
+        json!({"completion_tokens": 3})
+    );
+    assert_eq!(
+        output_only["final_metrics"],
+        json!({"total_steps": 3, "total_completion_tokens": 5})
+    );
+
+    let trajectories = snapshot.atif_trajectories(ReadLimits::default())?;
+    assert_eq!(trajectories.len(), 1);
+    let cache_only = &trajectories[0];
+    assert_eq!(
+        cache_only["steps"][3]["metrics"],
+        json!({"cached_tokens": 4})
+    );
+    assert_eq!(cache_only["final_metrics"], json!({"total_steps": 4}));
+    Ok(())
+}
+
+#[test]
+fn atif_preserves_outcomes_without_inventing_failed_replies() -> mpx_store::Result<()> {
+    let mut snapshot = Conversation::new(ConversationKey {
+        owner: "owner".into(),
+        conversation: "conversation".into(),
+    });
+    let error = ApiError::builder()
+        .kind(ApiErrorKind::RateLimit)
+        .message("Rate limited")
+        .code("quota")
+        .status(429)
+        .build();
+    let mut partial = response("partial", "until disconnect");
+    partial.stop_reason = StopReason::Incomplete;
+    for (sequence, id, outcome) in [
+        (
+            1,
+            "failed",
+            CallOutcome::Error {
+                error: error.clone(),
+            },
+        ),
+        (
+            2,
+            "interrupted",
+            CallOutcome::Interrupted {
+                partial: None,
+                error: None,
+            },
+        ),
+        (
+            3,
+            "partial",
+            CallOutcome::Interrupted {
+                partial: Some(partial),
+                error: Some(error),
+            },
+        ),
+    ] {
+        insert_call(
+            &mut snapshot,
+            record(id, sequence, request(vec![], None), outcome),
+        )?;
+    }
+    let failed = snapshot.atif("failed", AtifMode::Branch)?;
+    assert_eq!(
+        failed["steps"],
+        json!([{"step_id": 1, "source": "system", "message": "", "extra": {"mpx": {"empty_projection": true}}}])
+    );
+    assert_eq!(failed["extra"]["mpx"]["omitted_calls"], json!(["failed"]));
+    assert_eq!(
+        failed["extra"]["mpx"]["call_failures"],
+        json!([{
+            "call_id": "failed", "outcome": "error", "error": {"kind": "rate_limit", "code": "quota", "status": 429},
+        }])
+    );
+    let interrupted = snapshot.atif("interrupted", AtifMode::Branch)?;
+    assert_eq!(
+        interrupted["extra"]["mpx"]["call_failures"],
+        json!([{"call_id": "interrupted", "outcome": "interrupted"}])
+    );
+    let partial = snapshot.atif("partial", AtifMode::Branch)?;
+    assert_eq!(partial["steps"][0]["message"], "until disconnect");
+    assert_eq!(
+        partial["steps"][0]["extra"]["mpx"],
+        json!({
+            "call_id": "partial", "outcome": "interrupted", "stop_reason": "incomplete",
+            "error": {"kind": "rate_limit", "code": "quota", "status": 429},
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn atif_preserves_repeated_media_and_reports_omissions() -> mpx_store::Result<()> {
+    let image = |source| ContentBlock::Image {
+        source,
+        detail: None,
+        extra: None,
+    };
+    let png = image(MediaSource::Base64 {
+        media_type: "image/png".into(),
+        data: "iVBORw0KGgo=".into(),
+    });
+    let message = Message::builder()
+        .role(Role::User)
+        .content(vec![
+            ContentBlock::text("Compare these images"),
+            png.clone(),
+            png,
+            image(MediaSource::File {
+                file_id: "provider-file".into(),
+                media_type: None,
+                owner: None,
+            }),
+            image(MediaSource::Url {
+                url: "https://example.test/pixel.svg".into(),
+                media_type: Some("image/svg+xml".into()),
+            }),
+            image(MediaSource::Base64 {
+                media_type: "image/png".into(),
+                data: "a💥".into(),
+            }),
+        ])
+        .build();
+    let mut snapshot = Conversation::new(ConversationKey {
+        owner: "owner".into(),
+        conversation: "conversation".into(),
+    });
+    insert_call(
+        &mut snapshot,
+        record(
+            "main",
+            1,
+            request(vec![message], None),
+            CallOutcome::complete(response("main", "reply")),
+        ),
+    )?;
+    let documents = snapshot.atif_trajectories(ReadLimits::default())?;
+    let document = &documents[0];
+    assert_eq!(document["extra"]["mpx"]["omitted_content"], 3);
+    assert_eq!(
+        document["extra"]["mpx"]["omitted_media"],
+        json!({"image": {
+            "invalid_base64": 1, "provider_file_reference": 1, "unsupported_media_type": 1,
+        }})
+    );
+    let parts = document["steps"][0]["message"].as_array().unwrap();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[1], parts[2]);
+    Ok(())
+}
+
+#[test]
 fn atif_trajectories_reuse_the_deepest_replayed_reply() -> mpx_store::Result<()> {
     let mut snapshot = Conversation::new(ConversationKey {
         owner: "owner".into(),
@@ -308,6 +532,461 @@ fn atif_trajectories_reuse_the_deepest_replayed_reply() -> mpx_store::Result<()>
         snapshot.atif_trajectories(ReadLimits::default()),
         Err(Error::Invalid("message path length"))
     ));
+    Ok(())
+}
+
+fn launch_messages(
+    id: &str,
+    name: &str,
+    arguments: &serde_json::Value,
+    is_error: bool,
+) -> [Message; 2] {
+    [
+        Message::builder()
+            .role(Role::Assistant)
+            .content(vec![ContentBlock::tool_call(
+                id,
+                name,
+                arguments.to_string(),
+            )])
+            .build(),
+        Message::builder()
+            .role(Role::Tool)
+            .content(vec![ContentBlock::ToolResult {
+                call_id: id.into(),
+                name: Some(name.into()),
+                content: vec![ContentBlock::text("result")],
+                discovered_tools: None,
+                is_error,
+                extra: None,
+            }])
+            .build(),
+    ]
+}
+
+#[test]
+fn atif_embeds_nested_agents_on_the_launch_branch() -> mpx_store::Result<()> {
+    let launch = |prompt: &str, id: &str, name: &str, is_error| {
+        launch_messages(
+            id,
+            name,
+            &serde_json::json!({"prompt": prompt, "description": prompt}),
+            is_error,
+        )
+    };
+    let mut snapshot = Conversation::new(ConversationKey {
+        owner: "owner".into(),
+        conversation: "conversation".into(),
+    });
+    let message = |text| Message::text(Role::User, text);
+    for (sequence, id, messages) in [
+        (
+            1,
+            "parent-launch",
+            std::iter::once(message("main"))
+                .chain(launch("unrelated tool", "reused", "check", true))
+                .chain(launch("worker", "reused", "Agent", false))
+                .collect(),
+        ),
+        (
+            2,
+            "parent-latest",
+            std::iter::once(message("main"))
+                .chain(launch("unobserved worker", "reused", "Agent", false))
+                .collect(),
+        ),
+        (
+            3,
+            "worker-launch",
+            std::iter::once(message("worker"))
+                .chain(launch("nested", "reused", "Agent", false))
+                .collect(),
+        ),
+        (
+            4,
+            "worker-latest",
+            vec![message("worker"), message("another branch")],
+        ),
+        (5, "nested", vec![message("nested")]),
+    ] {
+        insert_call(
+            &mut snapshot,
+            record(
+                id,
+                sequence,
+                request(messages, None),
+                CallOutcome::complete(response(id, "reply")),
+            ),
+        )?;
+    }
+    let documents = snapshot.atif_trajectories(ReadLimits::default())?;
+    assert_eq!(documents.len(), 2);
+    assert_eq!(documents[0]["trajectory_id"], "parent-latest");
+    assert!(documents[0].get("subagent_trajectories").is_none());
+    let parent = &documents[1];
+    assert_eq!(parent["trajectory_id"], "parent-launch");
+    let workers = parent["subagent_trajectories"].as_array().unwrap();
+    assert_eq!(workers.len(), 2);
+    let refs = parent
+        .pointer("/steps/2/observation/results/0/subagent_trajectory_ref")
+        .unwrap();
+    for (worker, id) in workers.iter().zip(["worker-latest", "worker-launch"]) {
+        assert_eq!(worker["trajectory_id"], id);
+        assert_eq!(worker["extra"]["mpx"]["agent_label"], "worker");
+    }
+    assert_eq!(refs[0]["trajectory_id"], workers[0]["trajectory_id"]);
+    assert_eq!(refs[1]["trajectory_id"], workers[1]["trajectory_id"]);
+    assert_eq!(
+        parent.pointer("/steps/2/observation/results/0/source_call_id"),
+        parent.pointer("/steps/2/tool_calls/0/tool_call_id"),
+    );
+    assert!(workers[0].get("subagent_trajectories").is_none());
+    let nested = &workers[1]["subagent_trajectories"][0];
+    assert_eq!(nested["trajectory_id"], "nested");
+    assert_eq!(nested["steps"][0]["step_id"], 1);
+    assert_eq!(
+        workers[1]
+            .pointer("/steps/1/observation/results/0/subagent_trajectory_ref/0/trajectory_id"),
+        nested.get("trajectory_id"),
+    );
+    Ok(())
+}
+
+fn codex_headers(thread: &str, parent: Option<&str>) -> Vec<HttpHeader> {
+    let mut headers = vec![HttpHeader {
+        name: "x-codex-turn-metadata".into(),
+        value: serde_json::json!({
+            "thread_id": thread,
+            "thread_source": if parent.is_none() { "user" } else { "subagent" },
+        })
+        .to_string(),
+    }];
+    if let Some(parent) = parent {
+        headers.push(HttpHeader {
+            name: "x-codex-parent-thread-id".into(),
+            value: parent.into(),
+        });
+    }
+    headers
+}
+
+fn trajectories_with_headers(
+    snapshot: &Conversation,
+    headers: &BTreeMap<String, Vec<HttpHeader>>,
+) -> mpx_store::Result<Vec<serde_json::Value>> {
+    let mut documents = Vec::new();
+    snapshot.visit_atif_trajectories_with_headers(ReadLimits::default(), headers, |document| {
+        documents.push(document);
+        Ok(())
+    })?;
+    Ok(documents)
+}
+
+#[test]
+fn combines_thread_metadata_with_launches_across_tool_formats() -> mpx_store::Result<()> {
+    let mut snapshot = Conversation::new(ConversationKey {
+        owner: "owner".into(),
+        conversation: "conversation".into(),
+    });
+    let launches = [
+        (
+            "worker-a",
+            "subagent",
+            serde_json::json!({"prompt": "worker-a", "agent": "explore"}),
+        ),
+        (
+            "worker-b",
+            "task",
+            serde_json::json!({"prompt": "worker-b", "subagent_type": "explore"}),
+        ),
+        (
+            "worker-c",
+            "spawn_agent",
+            serde_json::json!({"message": "worker-c", "task_name": "Check"}),
+        ),
+        (
+            "ordinary-task",
+            "task",
+            serde_json::json!({"prompt": "ordinary-task"}),
+        ),
+    ];
+    let messages = std::iter::once(Message::text(Role::User, "Coordinate work"))
+        .chain(
+            launches
+                .iter()
+                .flat_map(|(id, name, args)| launch_messages(id, name, args, false)),
+        )
+        .collect();
+    let histories = std::iter::once(("main", messages)).chain(
+        [
+            "worker-a",
+            "worker-b",
+            "worker-c",
+            "ordinary-task",
+            "explicit",
+        ]
+        .into_iter()
+        .map(|id| (id, vec![Message::text(Role::User, id)])),
+    );
+    for (sequence, (id, messages)) in (0..).zip(histories) {
+        insert_call(
+            &mut snapshot,
+            record(
+                id,
+                sequence,
+                request(messages, None),
+                CallOutcome::complete(response(id, "reply")),
+            ),
+        )?;
+    }
+    let headers = BTreeMap::from([
+        ("main".into(), codex_headers("conversation", None)),
+        (
+            "explicit".into(),
+            codex_headers("explicit", Some("conversation")),
+        ),
+    ]);
+    let graph = agents::resolve(
+        &snapshot.key,
+        snapshot.calls.values().map(|call| &call.header),
+        &snapshot.nodes,
+        &headers,
+    );
+    assert_eq!(
+        graph.default_call().map(|call| call.id.as_str()),
+        Some("main")
+    );
+    assert!(graph.agent_for_call("ordinary-task").is_none());
+    for id in ["worker-a", "worker-b", "worker-c", "explicit"] {
+        assert_eq!(
+            graph.root_agent(graph.agent_for_call(id).unwrap()),
+            graph.main()
+        );
+    }
+    let roots = trajectories_with_headers(&snapshot, &headers)?;
+    assert_eq!(roots.len(), 2);
+    let main = &roots[1];
+    assert_eq!(main["trajectory_id"], "main");
+    assert_eq!(main["subagent_trajectories"].as_array().unwrap().len(), 4);
+    let references: Vec<_> = main["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|step| {
+            step.pointer("/observation/results/0/subagent_trajectory_ref/0/trajectory_id")?
+                .as_str()
+        })
+        .collect();
+    assert_eq!(references, ["worker-a", "worker-b", "worker-c"]);
+    Ok(())
+}
+
+#[test]
+fn claude_forked_skill_links_to_the_main_history_that_records_the_launch() -> mpx_store::Result<()>
+{
+    let mut snapshot = Conversation::new(ConversationKey {
+        owner: "owner".into(),
+        conversation: "conversation".into(),
+    });
+    let launch = concat!(
+        "<local-command-stdout>Running in the background as @review</local-command-stdout>\n",
+        r#"<forked-skill-launch>{"agentId":"worker","skillName":"review"}</forked-skill-launch>"#,
+    );
+    let prompt = Message::text(Role::User, "/review");
+    let worker = Message::text(Role::User, "Review the changes");
+    let classifier = Message::text(Role::User, format!("<transcript>{launch}</transcript>"));
+    let reply = "Reply";
+    let mut headers = BTreeMap::new();
+    for (i, (id, messages, agent_id)) in [
+        ("title", vec![Message::text(Role::User, "Title")], None),
+        ("worker-start", vec![worker.clone()], Some("worker")),
+        (
+            "worker-end",
+            vec![
+                worker,
+                Message::text(Role::Assistant, reply),
+                Message::text(Role::User, "Finish the review"),
+            ],
+            Some("worker"),
+        ),
+        (
+            "main",
+            vec![prompt.clone(), Message::text(Role::User, launch)],
+            None,
+        ),
+        ("classifier", vec![classifier], None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        insert_call(
+            &mut snapshot,
+            record(
+                id,
+                i as u64,
+                request(messages, None),
+                CallOutcome::complete(response(id, reply)),
+            ),
+        )?;
+        let mut request_headers = vec![HttpHeader {
+            name: "x-claude-code-session-id".into(),
+            value: "conversation".into(),
+        }];
+        if let Some(agent_id) = agent_id {
+            request_headers.push(HttpHeader {
+                name: "x-claude-code-agent-id".into(),
+                value: agent_id.into(),
+            });
+        }
+        headers.insert(id.into(), request_headers);
+    }
+    let graph = agents::resolve(
+        &snapshot.key,
+        snapshot.calls.values().map(|call| &call.header),
+        &snapshot.nodes,
+        &headers,
+    );
+    assert_eq!(graph.default_call().unwrap().id, "main");
+    assert_eq!(graph.agents().len(), 2);
+    let worker = graph.agent_for_call("worker-start").unwrap();
+    assert_eq!(graph.agent_for_call("worker-end"), Some(worker));
+    assert_eq!(graph.root_agent(worker), graph.main());
+    assert_eq!(graph.agents()[worker].label.as_deref(), Some("review"));
+    assert!(graph.agent_for_call("classifier").is_none());
+
+    insert_call(
+        &mut snapshot,
+        record(
+            "other-main-branch",
+            5,
+            request(vec![prompt], None),
+            CallOutcome::complete(response("other-main-branch", reply)),
+        ),
+    )?;
+    let documents = trajectories_with_headers(&snapshot, &headers)?;
+    assert_eq!(documents.len(), 4);
+    let main = documents
+        .iter()
+        .find(|doc| doc["trajectory_id"] == "main")
+        .unwrap();
+    let children = main["subagent_trajectories"].as_array().unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0]["trajectory_id"], "worker-end");
+    assert_eq!(
+        children[0]["extra"]["mpx"]["parent_agent_id"],
+        main["extra"]["mpx"]["agent_id"]
+    );
+    Ok(())
+}
+
+fn trajectory_call_ids(trajectory: &serde_json::Value) -> Vec<&str> {
+    trajectory["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|step| step.pointer("/extra/mpx/call_id")?.as_str())
+        .collect()
+}
+
+#[test]
+fn atif_restricts_replays_and_response_continuations_to_their_threads() -> mpx_store::Result<()> {
+    let mut snapshot = Conversation::new(ConversationKey {
+        owner: "owner".into(),
+        conversation: "conversation".into(),
+    });
+    let headers = [
+        ("main", "conversation", None),
+        ("main-latest", "conversation", None),
+        ("worker", "worker", Some("conversation")),
+        ("worker-latest", "worker", Some("conversation")),
+        ("nested", "nested", Some("worker")),
+    ]
+    .into_iter()
+    .map(|(id, thread, parent)| (id.into(), codex_headers(thread, parent)))
+    .collect();
+    let history: &[Message] = &[
+        Message::text(Role::User, "Question"),
+        Message::text(Role::Assistant, "Reply"),
+    ];
+    for (sequence, (id, messages, previous, reply_id)) in (1..).zip([
+        ("main", &history[..1], None, "shared-id"),
+        ("worker", history, None, "shared-id"),
+        ("main-latest", history, Some("shared-id"), "main-latest"),
+        ("worker-latest", history, None, "worker-latest"),
+        ("nested", history, Some("main-latest"), "nested"),
+        ("unknown", history, None, "unknown"),
+        ("ambiguous", history, Some("shared-id"), "ambiguous"),
+    ]) {
+        insert_call(
+            &mut snapshot,
+            record(
+                id,
+                sequence,
+                request(messages.to_vec(), previous),
+                CallOutcome::complete(response(reply_id, "Reply")),
+            ),
+        )?;
+    }
+    let documents = trajectories_with_headers(&snapshot, &headers)?;
+    assert_eq!(documents.len(), 3);
+    assert_eq!(trajectory_call_ids(&documents[0]), ["ambiguous"]);
+    assert_eq!(documents[0]["extra"]["mpx"]["external_parent"], "shared-id");
+    assert_eq!(trajectory_call_ids(&documents[1]), ["unknown"]);
+    let main = &documents[2];
+    assert_eq!(trajectory_call_ids(main), ["main", "main-latest"]);
+    let workers = main["subagent_trajectories"].as_array().unwrap();
+    assert_eq!(workers.len(), 2);
+    assert_eq!(trajectory_call_ids(&workers[0]), ["worker-latest"]);
+    assert_eq!(trajectory_call_ids(&workers[1]), ["worker"]);
+    let nested = &workers[0]["subagent_trajectories"][0];
+    assert_eq!(trajectory_call_ids(nested), ["nested"]);
+    assert_eq!(nested["extra"]["mpx"]["external_parent"], "main-latest");
+    Ok(())
+}
+
+#[test]
+fn atif_infers_worker_for_headerless_continuations() -> mpx_store::Result<()> {
+    let mut snapshot = Conversation::new(ConversationKey {
+        owner: "owner".into(),
+        conversation: "conversation".into(),
+    });
+    let headers = BTreeMap::from([
+        ("main".into(), codex_headers("conversation", None)),
+        (
+            "worker".into(),
+            codex_headers("worker", Some("conversation")),
+        ),
+    ]);
+    for (sequence, (id, previous)) in (1..).zip([
+        ("main", None),
+        ("worker-start", None),
+        ("worker", Some("worker-start")),
+        ("worker-follow-up", Some("worker")),
+        ("worker-end", Some("worker-follow-up")),
+    ]) {
+        insert_call(
+            &mut snapshot,
+            record(
+                id,
+                sequence,
+                request(vec![Message::text(Role::User, id)], previous),
+                CallOutcome::complete(response(id, "Reply")),
+            ),
+        )?;
+    }
+
+    let documents = trajectories_with_headers(&snapshot, &headers)?;
+    assert_eq!(documents.len(), 1);
+    assert_eq!(documents[0]["trajectory_id"], "main");
+    let workers = documents[0]["subagent_trajectories"].as_array().unwrap();
+    assert_eq!(workers.len(), 1);
+    let worker = &workers[0];
+    assert_eq!(worker["trajectory_id"], "worker-end");
+    assert!(worker.pointer("/extra/mpx/external_parent").is_none());
+    assert_eq!(
+        trajectory_call_ids(worker),
+        ["worker-start", "worker", "worker-follow-up", "worker-end"]
+    );
     Ok(())
 }
 

@@ -661,18 +661,17 @@ impl Translator {
         let cx = AdapterContext::new(Arc::clone(&self.inner.options), diagnostics.clone());
         let original = context.and_then(|context| context.original.as_ref());
         let profile = cache_profile(request, protocol, scope);
-        let origin_matches = match (
-            context.and_then(RequestContext::source_prompt_cache_scope),
-            scope,
-        ) {
-            (Some(origin), Some(scope)) => origin == scope,
+        let origin = context.and_then(RequestContext::source_prompt_cache_scope);
+        // A native cache reference requires an explicitly verified origin.
+        let verified_origin = origin.is_some() && origin == scope;
+        let origin_matches = match (origin, scope) {
+            (Some(_), _) => verified_origin,
             (None, None) => true,
             (None, Some(scope)) => {
                 scope.account_id.is_none()
                     && profile != PromptCacheProfile::Unknown
                     && PromptCacheProfile::for_upstream(&scope.base_uri) == profile
             }
-            (Some(_), None) => false,
         };
         let default_source = CacheSource::default();
         let cache_source = context.map_or(&default_source, |context| &context.cache_source);
@@ -712,22 +711,8 @@ impl Translator {
             let adapter_capabilities = adapter.capabilities();
             // Copied only when a step below must change the client's request.
             let mut prepared = std::borrow::Cow::Borrowed(request.body());
-            if ["cachedContent", "cached_content"].iter().any(|key| {
-                crate::Extra::field_for(prepared.extra.as_ref(), Protocol::GenerateContent, key)
-                    .is_some_and(|value| !value.is_null())
-            }) && (protocol != Protocol::GenerateContent
-                || source_protocol != Protocol::GenerateContent
-                || !scope.is_some_and(|scope| {
-                    context.and_then(RequestContext::source_prompt_cache_scope) == Some(scope)
-                }))
-            {
-                return Err(Error::InvalidRequest {
-                    protocol,
-                    message: "cachedContent requires its origin generation route".into(),
-                });
-            }
             let count_tokens = endpoint.is_count_tokens();
-            prompt_cache::validate(&prepared, protocol)?;
+            prompt_cache::validate(&prepared, source_protocol, protocol, verified_origin)?;
             if count_tokens && prepared.stream {
                 prepared.to_mut().stream = false;
             }

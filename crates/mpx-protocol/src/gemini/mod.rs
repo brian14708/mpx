@@ -18,6 +18,13 @@ use crate::{
     protocol_adapter::ReplayPolicy,
 };
 
+pub(crate) fn has_cached_content(request: &ModelRequest) -> bool {
+    ["cachedContent", "cached_content"].iter().any(|key| {
+        crate::Extra::field_for(request.extra.as_ref(), Protocol::GenerateContent, key)
+            .is_some_and(|value| !value.is_null())
+    })
+}
+
 const PATH_SEGMENT: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')

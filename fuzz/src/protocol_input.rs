@@ -45,7 +45,6 @@ impl CaseKind {
 pub struct Fixture {
     pub protocol: Protocol,
     pub name: &'static str,
-    pub request: &'static [u8],
     pub response: &'static [u8],
     pub stream: &'static [u8],
 }
@@ -55,11 +54,6 @@ macro_rules! fixture {
         Fixture {
             protocol: Protocol::$protocol,
             name: $name,
-            request: include_bytes!(concat!(
-                "../../crates/mpx-protocol/src/",
-                $module,
-                "/fixtures/request.json"
-            )),
             response: include_bytes!(concat!(
                 "../../crates/mpx-protocol/src/",
                 $module,
@@ -132,7 +126,7 @@ fn header<const N: usize>(data: &[u8]) -> ([u8; N], &[u8]) {
     (header, data.get(N..).unwrap_or_default())
 }
 
-/// Builds a complete JSON body for a request or response case.
+/// Builds a complete JSON response body.
 fn json_body(kind: CaseKind, fixture: &'static [u8], payload: &[u8], protocol: Protocol) -> Bytes {
     match kind {
         CaseKind::Raw => Bytes::copy_from_slice(payload),
@@ -155,33 +149,6 @@ fn json_body(kind: CaseKind, fixture: &'static [u8], payload: &[u8], protocol: P
             serde_json::to_vec(&value)
                 .expect("generated JSON serializes")
                 .into()
-        }
-    }
-}
-
-/// Layout: kind, client selector, translator flags, request flags, payload.
-#[derive(Debug)]
-pub struct RequestInput {
-    pub kind: CaseKind,
-    pub client: u8,
-    pub flags: u8,
-    pub session: u8,
-    pub body: Bytes,
-}
-
-impl RequestInput {
-    #[must_use]
-    pub fn from_bytes(data: &[u8]) -> Self {
-        let ([kind, client, flags, session], payload) = header(data);
-        let kind = CaseKind::from_byte(kind);
-        let fixture = fixture(client);
-        let body = json_body(kind, fixture.request, payload, fixture.protocol);
-        Self {
-            kind,
-            client,
-            flags,
-            session,
-            body,
         }
     }
 }
@@ -365,7 +332,7 @@ macro_rules! arbitrary_input {
     };
 }
 
-arbitrary_input!(RequestInput, ResponseInput, StreamInput, RoundtripInput);
+arbitrary_input!(ResponseInput, StreamInput, RoundtripInput);
 
 #[cfg(test)]
 mod tests {
@@ -374,7 +341,7 @@ mod tests {
     #[test]
     fn short_inputs_are_raw_and_keep_their_payload() {
         for bytes in [vec![], vec![0], vec![0, 3, 2, 1, 0xff, 0, 0xef]] {
-            let input = RequestInput::from_bytes(&bytes);
+            let input = ResponseInput::from_bytes(&bytes);
             assert_eq!(input.kind, CaseKind::Raw);
             assert_eq!(&input.body[..], bytes.get(4..).unwrap_or_default());
         }
@@ -384,7 +351,6 @@ mod tests {
     fn fixtures_follow_protocol_order_and_are_well_formed() {
         for (fixture, protocol) in FIXTURES.iter().zip(PROTOCOLS) {
             assert_eq!(fixture.protocol, protocol);
-            serde_json::from_slice::<Value>(fixture.request).unwrap();
             serde_json::from_slice::<Value>(fixture.response).unwrap();
             assert!(fixture.stream.ends_with(b"\n\n"), "{}", fixture.name);
         }

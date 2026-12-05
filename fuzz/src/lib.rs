@@ -34,12 +34,6 @@ pub mod flags {
         }
 
         #[derive(Clone, Copy)]
-        pub struct RequestFlags: u8 {
-            const SESSION_ID = 1;
-            const DISABLE_REPLAY = 2;
-        }
-
-        #[derive(Clone, Copy)]
         pub struct SelectorFlags: u8 {
             const DISABLE_RESPONSE_REPLAY = 0x40;
             const STREAM = 0x80;
@@ -100,19 +94,6 @@ pub fn status(selector: u8) -> http::StatusCode {
 #[must_use]
 pub const fn status_selector(index: usize, status: usize) -> u8 {
     selector(index, (status as u8) << 5)
-}
-
-/// Returns a client-facing path that the built-in router maps to `protocol`.
-#[must_use]
-pub fn request_path(protocol: Protocol, stream: bool) -> &'static str {
-    match protocol {
-        Protocol::ChatCompletions => "/v1/chat/completions",
-        Protocol::Responses => "/v1/responses",
-        Protocol::Messages => "/v1/messages",
-        Protocol::GenerateContent if stream => "/v1beta/models/gemini-fuzz:streamGenerateContent",
-        Protocol::GenerateContent => "/v1beta/models/gemini-fuzz:generateContent",
-        _ => "/v1beta/interactions",
-    }
 }
 
 /// Builds a translator whose options are selected by the bits of `flags`.

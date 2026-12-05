@@ -1,10 +1,10 @@
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     io,
 };
 
-use mpx_protocol::{ContentBlock, MediaSource, Message, ModelResponse, Role, Tool, Usage};
+use mpx_protocol::{ApiError, ContentBlock, Message, ModelResponse, Role, Tool};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::{
@@ -15,9 +15,11 @@ use tokio::{
 use crate::{
     CallHeader, CallOutcome, CallRecord, CompactCall, Conversation, ConversationKey, Error,
     MessageNode, ReadLimits, Result, StoreBackend, StoredMessage, agent_from_user_agent,
-    conversation::{remove_parent_cycles, resolve_parents},
     graph::digest_counted,
 };
+
+mod media;
+mod trajectories;
 
 const ATIF_SCHEMA: &str = "ATIF-v1.8";
 const MANIFEST_VERSION: u8 = 1;
@@ -63,122 +65,6 @@ impl Conversation {
         )?;
         consume_budget(&mut limits.bytes, &document)?;
         Ok(document)
-    }
-
-    /// Export each captured conversation branch as a separate Harbor ATIF trajectory.
-    ///
-    /// Uses explicit continuations and replays of earlier complete replies to
-    /// join successive calls. The latest branch comes first. Set `limits.bytes`
-    /// to `usize::MAX` to skip byte counting.
-    ///
-    /// # Errors
-    /// Returns an error if a captured path is invalid or the export exceeds the limits.
-    pub fn atif_trajectories(&self, limits: ReadLimits) -> Result<Vec<Value>> {
-        let mut documents = Vec::new();
-        self.visit_atif_trajectories(limits, |document| {
-            documents.push(document);
-            Ok(())
-        })?;
-        Ok(documents)
-    }
-
-    /// Project and visit each trajectory in the same order and with the same limits as
-    /// [`Self::atif_trajectories`].
-    ///
-    /// # Errors
-    /// Returns an error for an invalid path, an exceeded limit, or a failed visitor.
-    pub fn visit_atif_trajectories(
-        &self,
-        mut limits: ReadLimits,
-        mut visit: impl FnMut(Value) -> Result<()>,
-    ) -> Result<()> {
-        self.check_row_limit(limits.rows)?;
-        let mut calls: Vec<_> = self.calls.values().collect();
-        calls.sort_unstable_by_key(|call| (call.header.sequence, call.header.id.as_str()));
-        let mut parents = resolve_parents(calls.iter().map(|call| {
-            (
-                call.header.previous_response_id.as_deref(),
-                call.header.response_id.as_deref(),
-            )
-        }));
-        let replays = self.link_replayed_calls(&calls, &mut parents, limits.rows)?;
-        remove_parent_cycles(&mut parents);
-        let mut tips = vec![true; calls.len()];
-        for &parent in parents.iter().flatten() {
-            tips[parent] = false;
-        }
-        let mut sizes = ProjectionSizes::default();
-        for tip in (0..calls.len()).rev().filter(|&index| tips[index]) {
-            let mut branch = Vec::new();
-            let mut position = tip;
-            let external = loop {
-                let parent = parents[position];
-                let replayed = parent.and_then(|parent| {
-                    (replays[position] == Some(parent)).then_some(calls[parent].header.length + 1)
-                });
-                branch.push((calls[position], replayed));
-                let Some(parent) = parent else {
-                    break calls[position].header.previous_response_id.as_deref();
-                };
-                position = parent;
-            };
-            let document = self.project_atif(
-                branch.into_iter().rev(),
-                &calls[tip].header.id,
-                external,
-                AtifMode::Branch,
-                limits,
-                &mut sizes,
-            )?;
-            consume_budget(&mut limits.bytes, &document)?;
-            limits.rows = limits
-                .rows
-                .checked_sub(document["steps"].as_array().map_or(0, Vec::len))
-                .ok_or(Error::Limit("ATIF projected steps"))?;
-            visit(document)?;
-        }
-        Ok(())
-    }
-
-    fn link_replayed_calls(
-        &self,
-        calls: &[&CompactCall],
-        parents: &mut [Option<usize>],
-        mut rows: usize,
-    ) -> Result<Vec<Option<usize>>> {
-        let mut path_keys = HashMap::new();
-        let mut pending = Vec::new();
-        let mut replies = HashMap::new();
-        let mut inferred = vec![None; calls.len()];
-        for (index, call) in calls.iter().enumerate() {
-            rows = rows
-                .checked_sub(call.header.length)
-                .ok_or(Error::Limit("ATIF history rows"))?;
-            let prefix = self.index_replay_path(&call.header, &mut path_keys, &mut pending)?;
-            if call.header.previous_response_id.is_none() {
-                // The deepest matching reply is the one followed by the fewest new messages.
-                let mut next = call.header.tip.as_deref();
-                let parent = loop {
-                    let Some(id) = next else { break None };
-                    let node = &path_keys[id];
-                    if let Some(&earlier) = replies.get(&node.key) {
-                        break Some(earlier);
-                    }
-                    next = node.parent;
-                };
-                parents[index] = parent;
-                inferred[index] = parent;
-            }
-            if let Some(reply) = call.envelope.outcome.reply()
-                && reply
-                    .content
-                    .iter()
-                    .any(|block| !matches!(block, ContentBlock::Reasoning { .. }))
-            {
-                replies.insert(replay_key(prefix, &reply)?, index);
-            }
-        }
-        Ok(inferred)
     }
 
     fn index_replay_path<'a>(
@@ -273,16 +159,7 @@ impl Conversation {
                 project.message(message.role, &message.content);
             }
             previous_call = Some(call);
-            match &record.outcome {
-                CallOutcome::Complete { response, reply } => {
-                    project.response(reply.as_ref(), response, record, "complete");
-                }
-                CallOutcome::Interrupted {
-                    partial: Some(response),
-                    ..
-                } => project.response(None, response, record, "interrupted"),
-                _ => project.omissions.push(record.id.clone()),
-            }
+            project.outcome(record);
         }
         let manifest = match mode {
             AtifMode::Branch => None,
@@ -304,21 +181,19 @@ impl Conversation {
         }
         project.set_default_model(&mut agent);
         project.ensure_nonempty();
-        let mut document = json!({
-            "schema_version": ATIF_SCHEMA,
-            "session_id": self.key.conversation,
-            "trajectory_id": trajectory_id,
-            "agent": agent,
-            "final_metrics": project.final_metrics(),
-            "steps": null,
-        });
-        document["steps"] = Value::Array(project.steps);
-        if let Some(extra) =
-            projection_extra(&project.omissions, project.losses, external, manifest)
-        {
-            document["extra"] = extra;
+        let extra = projection_extra(&project, external, manifest);
+        let mut document = serde_json::Map::from_iter([
+            ("schema_version".into(), ATIF_SCHEMA.into()),
+            ("session_id".into(), self.key.conversation.as_str().into()),
+            ("trajectory_id".into(), trajectory_id.into()),
+            ("agent".into(), agent),
+            ("final_metrics".into(), project.final_metrics()),
+            ("steps".into(), Value::Array(project.steps)),
+        ]);
+        if let Some(extra) = extra {
+            document.insert("extra".into(), extra);
         }
-        Ok(document)
+        Ok(Value::Object(document))
     }
 }
 
@@ -329,17 +204,25 @@ struct ReplayNode<'a> {
 }
 
 fn projection_extra(
-    omitted_calls: &[String],
-    omitted_content: usize,
+    project: &Projection<'_>,
     external: Option<&str>,
     manifest: Option<Value>,
 ) -> Option<Value> {
     let mut extra = serde_json::Map::new();
-    if !omitted_calls.is_empty() {
-        extra.insert("omitted_calls".into(), json!(omitted_calls));
+    if !project.omissions.is_empty() {
+        let ids: Vec<_> = project
+            .omissions
+            .iter()
+            .map(|failure| failure.call_id)
+            .collect();
+        extra.insert("omitted_calls".into(), json!(ids));
+        extra.insert("call_failures".into(), json!(project.omissions));
     }
-    if omitted_content != 0 {
-        extra.insert("omitted_content".into(), json!(omitted_content));
+    if project.losses != 0 {
+        extra.insert("omitted_content".into(), json!(project.losses));
+    }
+    if !project.omitted_media.is_empty() {
+        extra.insert("omitted_media".into(), json!(project.omitted_media));
     }
     if let Some(id) = external {
         extra.insert("external_parent".into(), json!(id));
@@ -348,6 +231,33 @@ fn projection_extra(
         extra.insert("manifest".into(), manifest);
     }
     (!extra.is_empty()).then(|| json!({ "mpx": extra }))
+}
+
+#[derive(Serialize)]
+struct CallFailure<'a> {
+    call_id: &'a str,
+    outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<FailureDetails<'a>>,
+}
+
+#[derive(Serialize)]
+struct FailureDetails<'a> {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+}
+
+impl<'a> From<&'a ApiError> for FailureDetails<'a> {
+    fn from(error: &'a ApiError) -> Self {
+        Self {
+            kind: error.kind.as_str(),
+            code: error.code.as_deref(),
+            status: error.status,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -501,6 +411,23 @@ pub async fn restore_atif(
     reader: impl AsyncRead + Unpin,
     limits: ReadLimits,
 ) -> Result<()> {
+    let conversation = read_atif(destination, reader, limits).await?;
+    backend.restore(conversation, limits).await
+}
+
+/// Read and validate the compact manifest in an MPX-generated ATIF document.
+///
+/// The returned conversation is scoped to the supplied destination. Requires a
+/// Tokio runtime for decoding and validation on a blocking worker.
+///
+/// # Errors
+/// Returns an error for an invalid destination or manifest, exceeded limits,
+/// a failed read, or an unavailable worker.
+pub async fn read_atif(
+    destination: ConversationKey,
+    reader: impl AsyncRead + Unpin,
+    limits: ReadLimits,
+) -> Result<Conversation> {
     destination.validate()?;
     let runtime = Handle::try_current().map_err(io::Error::other)?;
     let mut data = Vec::new();
@@ -511,7 +438,7 @@ pub async fn restore_atif(
     if data.len() > limits.bytes {
         return Err(Error::Limit("ATIF document"));
     }
-    let conversation = runtime
+    runtime
         .spawn_blocking(move || {
             let mut document: Value = serde_json::from_slice(&data)?;
             if document["schema_version"] != ATIF_SCHEMA {
@@ -530,8 +457,7 @@ pub async fn restore_atif(
             Ok(conversation)
         })
         .await
-        .map_err(io::Error::other)??;
-    backend.restore(conversation, limits).await
+        .map_err(io::Error::other)?
 }
 
 #[derive(Default)]
@@ -540,8 +466,9 @@ struct Projection<'a> {
     outstanding: HashMap<String, Vec<(usize, String)>>,
     tool_call_ids: HashSet<String>,
     instructions: &'a [ContentBlock],
-    omissions: Vec<String>,
+    omissions: Vec<CallFailure<'a>>,
     losses: usize,
+    omitted_media: BTreeMap<&'static str, BTreeMap<&'static str, usize>>,
 }
 
 impl<'history> Projection<'history> {
@@ -667,8 +594,21 @@ impl<'history> Projection<'history> {
             ContentBlock::Json { value, .. } => {
                 Some(ContentPart::Text(Cow::Owned(value.to_string())))
             }
-            ContentBlock::Image { source, .. } => media_part("image", source),
-            ContentBlock::Audio { source, .. } => media_part("audio", source),
+            ContentBlock::Image { source, .. } | ContentBlock::Audio { source, .. } => {
+                let kind = block.kind();
+                match media::part(kind, source) {
+                    media::Part::Included(part) => Some(ContentPart::Media(part)),
+                    media::Part::Omitted(reason) => {
+                        *self
+                            .omitted_media
+                            .entry(kind)
+                            .or_default()
+                            .entry(reason)
+                            .or_default() += 1;
+                        None
+                    }
+                }
+            }
             _ => None,
         };
         if let Some(part) = part {
@@ -688,13 +628,33 @@ impl<'history> Projection<'history> {
         calls.pop()
     }
 
-    fn response(
-        &mut self,
-        reply: Option<&Message>,
-        response: &ModelResponse,
-        record: &CallRecord,
-        outcome: &str,
-    ) {
+    fn outcome(&mut self, record: &'history CallRecord) {
+        let (outcome, error) = match &record.outcome {
+            CallOutcome::Complete { response, reply } => {
+                self.response(reply.as_ref(), response, record);
+                return;
+            }
+            CallOutcome::Interrupted {
+                partial: Some(response),
+                ..
+            } => {
+                self.response(None, response, record);
+                return;
+            }
+            CallOutcome::Error { error } => ("error", Some(error)),
+            CallOutcome::Interrupted {
+                partial: None,
+                error,
+            } => ("interrupted", error.as_ref()),
+        };
+        self.omissions.push(CallFailure {
+            call_id: &record.id,
+            outcome,
+            error: error.map(Into::into),
+        });
+    }
+
+    fn response(&mut self, reply: Option<&Message>, response: &ModelResponse, record: &CallRecord) {
         let blocks = reply.map_or(response.content.as_slice(), |message| {
             message.content.as_slice()
         });
@@ -721,9 +681,14 @@ impl<'history> Projection<'history> {
             step["metrics"] = metrics;
         }
         step["llm_call_count"] = json!(1);
-        step["extra"]["mpx"]["call_id"] = json!(record.id);
-        if outcome != "complete" {
-            step["extra"]["mpx"]["outcome"] = json!(outcome);
+        let extra = &mut step["extra"]["mpx"];
+        extra["call_id"] = json!(record.id);
+        extra["stop_reason"] = json!(response.stop_reason);
+        if let CallOutcome::Interrupted { error, .. } = &record.outcome {
+            extra["outcome"] = json!("interrupted");
+            if let Some(error) = error {
+                extra["error"] = json!(FailureDetails::from(error));
+            }
         }
     }
 
@@ -747,10 +712,12 @@ impl<'history> Projection<'history> {
 
     fn ensure_nonempty(&mut self) {
         if self.steps.is_empty() {
-            self.message(
-                Role::System,
-                &[ContentBlock::text("No message content was captured.")],
-            );
+            self.steps.push(json!({
+                "step_id": 1,
+                "source": "system",
+                "message": "",
+                "extra": {"mpx": {"empty_projection": true}},
+            }));
         }
     }
 
@@ -781,25 +748,34 @@ impl<'history> Projection<'history> {
 
 fn response_metrics(response: &ModelResponse, record: &CallRecord) -> Option<Value> {
     let usage = &response.usage;
-    if *usage == Usage::default() {
-        return None;
-    }
-    let mut metrics = json!({
-        "prompt_tokens": usage.prompt_tokens(),
-        "completion_tokens": usage.output_tokens,
+    let cache_writes = usage
+        .cache_writes
+        .iter()
+        .try_fold(0_u64, |total, write| total.checked_add(write.tokens));
+    let prompt_tokens = usage.input_tokens.and_then(|input| {
+        input
+            .checked_add(usage.cached_input())?
+            .checked_add(cache_writes?)
     });
-    if let Some(cached) = usage.cached_input_tokens {
-        metrics["cached_tokens"] = json!(cached);
+    let mut metrics = Value::Null;
+    for (field, count) in [
+        ("prompt_tokens", prompt_tokens),
+        ("completion_tokens", usage.output_tokens),
+        ("cached_tokens", usage.cached_input_tokens),
+    ] {
+        if let Some(count) = count {
+            metrics[field] = json!(count);
+        }
     }
-    if !usage.cache_writes.is_empty() {
-        metrics["extra"]["cache_write_input_tokens"] = json!(usage.cache_creation_input());
+    if let Some(writes) = cache_writes.filter(|_| !usage.cache_writes.is_empty()) {
+        metrics["extra"]["cache_write_input_tokens"] = json!(writes);
     }
     if let Some(reasoning) = usage.reasoning_tokens {
         metrics["extra"]["reasoning_output_tokens"] = json!(reasoning);
     }
     if let Some(tokens) = &record.tokens {
         if !tokens.prompt_ids.is_empty()
-            && u64::try_from(tokens.prompt_ids.len()).ok() == Some(usage.prompt_tokens())
+            && u64::try_from(tokens.prompt_ids.len()).ok() == prompt_tokens
         {
             metrics["prompt_token_ids"] = json!(tokens.prompt_ids);
         }
@@ -823,7 +799,7 @@ fn response_metrics(response: &ModelResponse, record: &CallRecord) -> Option<Val
             metrics["logprobs"] = json!(scores);
         }
     }
-    Some(metrics)
+    (!metrics.is_null()).then_some(metrics)
 }
 
 enum ContentPart<'a> {
@@ -855,38 +831,4 @@ fn render_content(parts: Vec<ContentPart<'_>>) -> Value {
             .collect();
         Value::String(texts.join("\n"))
     }
-}
-
-fn media_part<'a>(kind: &str, source: &'a MediaSource) -> Option<ContentPart<'a>> {
-    let MediaSource::Url { url, .. } = source else {
-        return None;
-    };
-    if !url.contains("://") {
-        return None;
-    }
-    let media_type = source
-        .effective_media_type()?
-        .split(';')
-        .next()?
-        .trim()
-        .to_ascii_lowercase();
-    // Use Harbor's canonical MIME types for audio aliases.
-    let media_type = match (kind, media_type.as_str()) {
-        ("image", "image/jpeg" | "image/png" | "image/gif" | "image/webp")
-        | (
-            "audio",
-            "audio/wav" | "audio/mpeg" | "audio/mp4" | "audio/aac" | "audio/ogg" | "audio/flac"
-            | "audio/webm" | "audio/aiff",
-        ) => media_type.as_str(),
-        ("audio", "audio/mp3" | "audio/mpga" | "audio/x-mpeg") => "audio/mpeg",
-        ("audio", "audio/x-wav" | "audio/wave" | "audio/vnd.wave") => "audio/wav",
-        ("audio", "audio/x-m4a" | "audio/m4a") => "audio/mp4",
-        ("audio", "audio/x-aac") => "audio/aac",
-        ("audio", "audio/x-flac") => "audio/flac",
-        ("audio", "audio/x-aiff") => "audio/aiff",
-        _ => return None,
-    };
-    Some(ContentPart::Media(json!({
-        "type": kind, "source": {"path": url, "media_type": media_type},
-    })))
 }

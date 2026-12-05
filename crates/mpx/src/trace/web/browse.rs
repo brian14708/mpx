@@ -8,13 +8,13 @@ use topcoat::{
 };
 
 use self::pagination::{Boundary, Direction, PAGE_SIZE, PageQuery, Pagination, Position, page_url};
+use super::transcript::conversation_url;
 use super::{
     Viewer, compact_duration, document, duration, identifier, number, query, recorded_time, reuse,
     token_percentage, url,
 };
 use crate::OWNER;
 
-mod conversations;
 mod pagination;
 mod usage;
 
@@ -238,7 +238,7 @@ async fn request_listing(cx: &Cx, path: &'static str, filters: Filters) -> Resul
     );
     let session = if let Some(id) = filters.id.as_deref().filter(|_| path == "/session") {
         let (conversation, usage, reuse) = tokio::try_join!(
-            conversations::load(store, id),
+            store.session_conversation(OWNER, id),
             store.usage_summary(
                 OWNER,
                 RequestQuery {
@@ -249,7 +249,7 @@ async fn request_listing(cx: &Cx, path: &'static str, filters: Filters) -> Resul
             reuse::load(store, &viewer.prompt_cache, id, &rows),
         )?;
         Some(SessionOverview {
-            conversation,
+            transcript: conversation.map(|key| conversation_url(&key, None)),
             usage,
             reuse,
         })
@@ -270,7 +270,7 @@ async fn request_listing(cx: &Cx, path: &'static str, filters: Filters) -> Resul
 }
 
 struct SessionOverview {
-    conversation: Option<conversations::Conversation>,
+    transcript: Option<String>,
     usage: UsageSummary,
     reuse: reuse::PrefixReuse,
 }
@@ -290,11 +290,16 @@ fn listing(
         .map(|session| std::mem::take(&mut session.reuse.rows));
     view! {
         <header class="page-heading">
-            <div class="min-w-0">
+            <div class="w-full min-w-0">
                 if !request_page {
                     <a href="/sessions" class="back-link">"← Sessions"</a>
                 }
-                <h1 id="listing-title" class="page-title">(title)</h1>
+                <div class="flex items-center justify-between gap-4">
+                    <h1 id="listing-title" class="page-title">(title)</h1>
+                    if let Some(transcript) = session.as_ref().and_then(|session| session.transcript.as_deref()) {
+                        <a class="button button-primary shrink-0" href=(transcript)>"Transcript"</a>
+                    }
+                </div>
                 if !request_page && let Some(id) = &filters.id {
                     <p class="page-identifier">(id)</p>
                 }
@@ -303,11 +308,8 @@ fn listing(
         if request_page {
             (filter_bar(cx, path, &filters).boxed())
         }
-        if let Some(SessionOverview { conversation, usage, reuse }) = session {
+        if let Some(SessionOverview { usage, reuse, .. }) = session {
             (usage::session_metrics(cx, &usage, &reuse).boxed())
-            if let Some(conversation) = conversation {
-                (conversations::section(cx, conversation).boxed())
-            }
         }
         (request_results(cx, &filters, rows, pagination, path, estimates).boxed())
     }
@@ -639,6 +641,7 @@ pub(super) mod tests {
         let body = to_bytes(session.into_body(), usize::MAX).await.unwrap();
         let html = str::from_utf8(&body).unwrap();
         assert!(html.contains(r#"id="request-list""#));
+        assert!(!html.contains(">Transcript</a>"));
         assert!(html.contains(r#"#request-list" rel="next">Older"#));
         assert!(html.contains(&format!(
             r#"href="/request?id={latest_id}#attempt-1">Attempt 2</a>"#

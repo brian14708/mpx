@@ -99,7 +99,33 @@ fn bundle(scope: &ConversationKey, id: &str, sequence: u64, messages: Vec<Messag
 }
 
 #[tokio::test]
-async fn session_pages_omit_title_only_sessions_before_pagination() -> mpx_store::Result<()> {
+async fn conversation_call_timestamps_include_only_matching_calls() -> mpx_store::Result<()> {
+    let db = Sqlite::memory()?;
+    let scope = key("owner");
+    let mut captured = bundle(&scope, "captured", 1, vec![]);
+    captured.request.event.observed_at = u64::MAX;
+    let mut uncaptured = bundle(&scope, "uncaptured", 2, vec![]);
+    uncaptured.call = None;
+    let other_scope = ConversationKey {
+        conversation: "unrelated".to_owned(),
+        ..scope.clone()
+    };
+    db.ingest(vec![
+        captured,
+        uncaptured,
+        bundle(&key("other"), "captured", 3, vec![]),
+        bundle(&other_scope, "another", 4, vec![]),
+    ])
+    .await?;
+    assert_eq!(
+        db.conversation_call_timestamps(&scope).await?,
+        vec![("captured".to_owned(), u64::MAX)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_pages_require_a_non_title_generation_request() -> mpx_store::Result<()> {
     let db = Sqlite::memory()?;
     let request = |session: &str, id: &str, sequence, metadata: Option<&str>| {
         let scope = ConversationKey {
@@ -115,32 +141,51 @@ async fn session_pages_omit_title_only_sessions_before_pagination() -> mpx_store
         });
         record
     };
+    let non_generation = |session, id, sequence, operation: &str| {
+        let mut record = request(session, id, sequence, None);
+        record.request.event.operation = Some(operation.into());
+        record.request.event.model = None;
+        record.call = None;
+        record.attempts.clear();
+        record
+    };
     let title = Some(r#"{"thread_source":"thread_title"}"#);
+    let mut failed_generation = request(
+        "normal",
+        "normal",
+        1,
+        Some("malformed thread_title metadata"),
+    );
+    failed_generation.request.event.outcome = Outcome::Error;
+    failed_generation.request.event.http.status = Some(400);
+    failed_generation.call = None;
+    failed_generation.attempts.clear();
     db.ingest(vec![
-        request(
-            "normal",
-            "normal",
-            1,
-            Some("malformed thread_title metadata"),
-        ),
+        failed_generation,
         request("mixed", "mixed-main", 2, None),
         request("mixed", "mixed-title", 3, title),
-        request("title-only", "title-only", 4, title),
+        non_generation("mixed", "mixed-list", 4, "list_models"),
+        request("title-only", "title-only", 5, title),
+        non_generation("discovery-only", "list-only", 6, "list_models"),
+        non_generation("discovery-only", "get-only", 7, "get_model"),
+        non_generation("count-only", "count-only", 8, "count_tokens"),
     ])
     .await?;
 
     let first = db.session_summaries("owner", None, 1).await?;
     assert_eq!(first[0].id, "mixed");
     assert_eq!(first[0].model.as_deref(), Some("example"));
+    assert_eq!(first[0].requests, 3);
     let second = db
-        .session_summaries("owner", Some((3, "mixed".into())), 1)
+        .session_summaries("owner", Some((4, "mixed".into())), 1)
         .await?;
     assert_eq!(second[0].id, "normal");
     let newer = db
         .newer_session_summaries("owner", (1, "normal".into()), 2)
         .await?;
     assert_eq!(newer, first);
-    assert_eq!(db.conversations("owner", None, 10).await?.len(), 3);
+    assert_eq!(db.conversations("owner", None, 10).await?.len(), 5);
+    assert!(db.request("owner", "list-only").await?.is_some());
     Ok(())
 }
 
@@ -456,7 +501,7 @@ async fn jsonl_round_trip_checks_export_and_import_limits() -> mpx_store::Result
 }
 
 #[tokio::test]
-async fn shared_paths_exact_queries_pruning_and_atif_restore() -> mpx_store::Result<()> {
+async fn shared_paths_support_exact_queries_and_pruning() -> mpx_store::Result<()> {
     let db = Sqlite::memory()?;
     let scope = key("owner");
     let a = Message::text(Role::User, "first");
@@ -498,33 +543,14 @@ async fn shared_paths_exact_queries_pruning_and_atif_restore() -> mpx_store::Res
         .await?;
     assert_eq!(rows, vec![first.request.clone()]);
     let selected = db.branch(&scope, "b", ReadLimits::default()).await?;
-    assert_eq!(
-        selected.atif("b", AtifMode::Branch)?,
-        graph.atif("b", AtifMode::Branch)?
-    );
+    let branch = graph.atif("b", AtifMode::Branch)?;
+    assert_eq!(selected.atif("b", AtifMode::Branch)?, branch);
+    assert_eq!(branch["steps"].as_array().unwrap().len(), 4);
     assert_eq!(selected.calls.len(), 1);
-    let atif = graph.atif("b", AtifMode::Reversible)?;
-    assert_eq!(atif["steps"].as_array().unwrap().len(), 4);
-    if let Some(path) = std::env::var_os("MPX_TEST_ATIF_OUTPUT") {
-        std::fs::write(path, serde_json::to_vec_pretty(&atif)?)?;
-    }
     let bundles = db
         .bundles("owner", RequestQuery::default(), ReadLimits::default())
         .await?;
-    assert_eq!(bundles, vec![second.clone(), first.clone()]);
-    let restored = key("restored");
-    let encoded = serde_json::to_vec(&atif)?;
-    let (mut writer, reader) = duplex(64);
-    tokio::try_join!(
-        async move { writer.write_all(&encoded).await.map_err(Error::from) },
-        restore_atif(&db, restored.clone(), reader, ReadLimits::default())
-    )?;
-    assert_eq!(
-        db.conversation(&restored, ReadLimits::default())
-            .await?
-            .call("b")?,
-        second.call
-    );
+    assert_eq!(bundles, vec![second, first]);
     assert_eq!(db.conversations("owner", None, 10).await?[0].started_at, 2);
     assert_eq!(db.prune("owner", 2, 100).await?, 1);
     db.checkpoint().await?;
@@ -541,13 +567,6 @@ async fn shared_paths_exact_queries_pruning_and_atif_restore() -> mpx_store::Res
         db.conversation(&scope, ReadLimits::default())
             .await?
             .nodes
-            .is_empty()
-    );
-    assert_eq!(db.delete_conversation(&restored).await?, 0);
-    assert!(
-        db.conversation(&restored, ReadLimits::default())
-            .await?
-            .calls
             .is_empty()
     );
     Ok(())
@@ -589,6 +608,46 @@ async fn pruning_a_large_graph_defers_cleanup_and_allows_revival() -> mpx_store:
     let scopes: i64 =
         inspector.query_row("SELECT count(*) FROM conversations", [], |row| row.get(0))?;
     assert_eq!(scopes, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reversible_atif_recovers_submitted_calls_in_a_new_scope() -> mpx_store::Result<()> {
+    let db = Sqlite::memory()?;
+    let source = key("source");
+    let destination = ConversationKey {
+        owner: "destination".into(),
+        conversation: "imported".into(),
+    };
+    let prompt = Message::text(Role::User, "original prompt");
+    let bundles = [
+        bundle(&source, "main", 1, vec![prompt.clone()]),
+        bundle(
+            &source,
+            "fork",
+            2,
+            vec![prompt, Message::text(Role::User, "fork prompt")],
+        ),
+    ];
+    db.ingest(bundles.to_vec()).await?;
+
+    let limits = ReadLimits::default();
+    let mut snapshot = db.conversation(&source, limits).await?;
+    let document = snapshot.atif("main", AtifMode::Reversible)?;
+    let encoded = serde_json::to_vec(&document)?;
+    restore_atif(&db, destination.clone(), encoded.as_slice(), limits).await?;
+
+    assert_eq!(db.conversation(&source, limits).await?, snapshot);
+    snapshot.key = destination.clone();
+    assert_eq!(db.conversation(&destination, limits).await?, snapshot);
+    for bundle in bundles {
+        let id = &bundle.request.request_id;
+        assert_eq!(
+            db.call(&destination, id, limits).await?,
+            bundle.call,
+            "restored call {id}"
+        );
+    }
     Ok(())
 }
 
@@ -1079,6 +1138,21 @@ async fn upstream_request_frames_can_reuse_the_gateway_request() -> mpx_store::R
     assert!(usize::try_from(size).unwrap() < upstream.len() / 8);
     let retry = db.request_exchange("owner", "id", Some(1)).await?.unwrap();
     assert_eq!(retry.raw, record.attempts[1].raw);
+    assert_eq!(
+        db.exchange_body("owner", "id", Some(1), mpx_store::BodyPart::Request)
+            .await?,
+        retry.raw.unwrap().request
+    );
+    assert!(
+        db.exchange_body("other", "id", Some(1), mpx_store::BodyPart::Request)
+            .await?
+            .is_none()
+    );
+    assert!(
+        db.exchange_body("owner", "id", Some(1), mpx_store::BodyPart::Response)
+            .await?
+            .is_none()
+    );
     assert_eq!(
         db.request("owner", "id").await?,
         Some((record.request, record.attempts))

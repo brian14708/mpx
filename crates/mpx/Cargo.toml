@@ -11,6 +11,7 @@ bytes.workspace = true
 clap = { version = "4", features = ["derive"] }
 flate2.workspace = true
 form_urlencoded = "1"
+futures-util.workspace = true
 hashlink = "0.12"
 http.workspace = true
 http-body-util.workspace = true
@@ -28,7 +29,8 @@ signal-hook = { version = "0.4.6", features = ["extended-siginfo"], default-feat
 subtle = "2"
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 topcoat = { version = "0.12.1", default-features = false, features = ["compression", "serve"] }
 tower = { workspace = true, features = ["util"] }

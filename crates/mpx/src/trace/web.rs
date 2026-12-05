@@ -30,6 +30,7 @@ use assets::{ASSET_CACHE, asset_route};
 
 const STYLESHEET: &str = env!("MPX_STYLESHEET_URL");
 const TIME_SCRIPT: &str = env!("MPX_TIME_SCRIPT_URL");
+const REQUEST_SCRIPT: &str = env!("MPX_REQUEST_SCRIPT_URL");
 const TRANSCRIPT_SCRIPT: &str = env!("MPX_TRANSCRIPT_SCRIPT_URL");
 const TRACE_CACHE: HeaderValue = HeaderValue::from_static("no-store");
 
@@ -60,7 +61,9 @@ pub(super) async fn serve(path: &Path, address: SocketAddr) -> std::result::Resu
         .page(detail::request_page)
         .page(transcript::transcript)
         .page(transcript::conversation_page)
+        .route(transcript::download_atif)
         .route(payload::download_exchange)
+        .route(payload::body_preview)
         .route(asset_route(
             STYLESHEET,
             "text/css; charset=utf-8",
@@ -68,6 +71,7 @@ pub(super) async fn serve(path: &Path, address: SocketAddr) -> std::result::Resu
         ));
     for (path, bytes) in [
         (TIME_SCRIPT, include_bytes!("web/time.js").as_slice()),
+        (REQUEST_SCRIPT, include_bytes!("web/request.js").as_slice()),
         (
             TRANSCRIPT_SCRIPT,
             include_bytes!("web/transcript.js").as_slice(),

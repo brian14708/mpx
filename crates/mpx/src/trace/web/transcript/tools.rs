@@ -146,7 +146,7 @@ pub(super) fn call_view(
                     <code class="tool-argument-preview">(preview)</code>
                     <span class="tool-argument-label">"Arguments"</span>
                 </summary>
-                <p class="tool-id">"Call ID " <code>(id)</code></p>
+                <p class="tool-id"><span>"Call ID "</span><code>(id)</code></p>
                 <pre class="payload" role="region" tabindex="0" aria-label="Tool arguments">(arguments)</pre>
             </details>
             for result in rendered { (result) }
@@ -174,7 +174,7 @@ pub(super) fn result_view(
                 <span class="tool-label">(result_label(is_error))</span>
                 if let Some((name, id)) = standalone {
                     if let Some(name) = name { <code>(name)</code> }
-                    <span class="tool-id">"Call ID " <code>(id)</code></span>
+                    <span class="tool-id"><span>"Call ID "</span><code>(id)</code></span>
                 }
             </div>
             <div class="tool-result-body">

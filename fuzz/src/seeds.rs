@@ -1,7 +1,7 @@
 //! Deterministic starting cases. Each target also accepts arbitrary mutations.
 
 use crate::{
-    flags::{RequestFlags, SelectorFlags, TranslatorFlags},
+    flags::{SelectorFlags, TranslatorFlags},
     protocol_input::{
         CaseKind, FIXTURES, GENERATE_RESPONSES_ITEMS, RESPONSES_INTERLEAVED, STREAM_PREFIXES,
     },
@@ -63,12 +63,6 @@ pub fn catalog() -> Vec<Seed> {
             };
             let name = format!("{name}-{}", kind.label());
             seeds.push(seed(
-                "protocol_request",
-                &name,
-                &[mode, native, translator_flags, 0],
-                payload(fixture.request),
-            ));
-            seeds.push(seed(
                 "protocol_response",
                 &name,
                 &[mode, upstream, native, translator_flags],
@@ -96,17 +90,6 @@ pub fn catalog() -> Vec<Seed> {
                 text,
             ));
         }
-        seeds.push(seed(
-            "protocol_request",
-            format!("{name}-stream-replay-off"),
-            &[
-                FIXTURE,
-                selector(index, SelectorFlags::STREAM.bits()),
-                0,
-                RequestFlags::DISABLE_REPLAY.bits(),
-            ],
-            &[],
-        ));
         let translated = (SelectorFlags::STREAM | SelectorFlags::DISABLE_RESPONSE_REPLAY).bits();
         seeds.push(seed(
             "protocol_response",
@@ -220,7 +203,7 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
-    use crate::protocol_input::{RequestInput, ResponseInput, StreamInput};
+    use crate::protocol_input::{ResponseInput, StreamInput};
 
     #[test]
     fn every_target_has_unique_nonempty_seeds() {
@@ -235,7 +218,7 @@ mod tests {
                 .map(|(target, _)| *target)
                 .collect::<HashSet<_>>()
                 .len(),
-            10
+            9
         );
     }
 
@@ -249,10 +232,6 @@ mod tests {
                 continue;
             };
             let (kind, body, is_json) = match seed.target {
-                "protocol_request" => {
-                    let input = RequestInput::from_bytes(&seed.bytes);
-                    (input.kind, input.body, true)
-                }
                 "protocol_response" => {
                     let input = ResponseInput::from_bytes(&seed.bytes);
                     (input.kind, input.body, true)

@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     BlockDelta, ContentBlock, Error, EventStream, Extra, Message, ModelRequest, Protocol, Result,
-    StreamEvent, Tool, ToolArguments, ToolChoice,
+    StreamEvent, Tool, ToolArguments, ToolChoice, json::array,
 };
 
 /// Name a client-executed Responses tool search is offered under.
@@ -313,10 +313,8 @@ fn lift_item_tools(messages: &mut Vec<Message>) -> Vec<Tool> {
                 json,
             } if json.get("type").and_then(Value::as_str) == Some("additional_tools") => {
                 found.extend(
-                    json.get("tools")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
+                    array(json.get("tools"))
+                        .iter()
                         .cloned()
                         .map(super::adapter::decode_tool),
                 );
@@ -346,12 +344,7 @@ fn translate_choice(json: Value, tools: &mut Vec<Tool>, protocol: Protocol) -> R
             };
             let mut allowed = HashSet::new();
             let mut hosted = HashSet::new();
-            for tool in json
-                .get("tools")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
+            for tool in array(json.get("tools")) {
                 let kind = tool.get("type").and_then(Value::as_str).unwrap_or_default();
                 match (
                     tool.get("name").and_then(Value::as_str),

@@ -998,13 +998,17 @@ impl ResponsesStreamEncoder {
         } else {
             None
         };
-        let extra = block
-            .extra()
-            .filter(|extra| extra.protocol == Protocol::Responses)
-            .cloned();
-        let (call_id, name) = match block {
-            ContentBlock::ToolCall { id, name, .. } => (Some(id.clone()), Some(name.clone())),
-            _ => (None, None),
+        let (call_id, name, tool_extra) = match block {
+            ContentBlock::ToolCall {
+                id, name, extra, ..
+            } => (
+                Some(id.clone()),
+                Some(name.clone()),
+                extra
+                    .as_ref()
+                    .filter(|extra| extra.protocol == Protocol::Responses),
+            ),
+            _ => (None, None, None),
         };
         let (seal, redacted, foreign) = match block {
             ContentBlock::Reasoning {
@@ -1037,7 +1041,7 @@ impl ResponsesStreamEncoder {
             redacted,
             call_id,
             name,
-            extra: extra.clone(),
+            extra: tool_extra.cloned(),
             logprobs: Vec::new(),
             part_extra: if matches!(kind, ItemKind::Text | ItemKind::Refusal) {
                 adapter::extra_map(block.extra(), cx, "stream.content")?
@@ -1060,7 +1064,7 @@ impl ResponsesStreamEncoder {
                     adapter::tool_call_item(kind.tool_call_type(), id.as_str(), name, None);
                 item["id"] = json!(item_id);
                 item["status"] = json!("in_progress");
-                let item = adapter::with_extra(item, extra.as_ref(), cx, "stream.function_call")?;
+                let item = adapter::with_extra(item, tool_extra, cx, "stream.function_call")?;
                 frames.push(Self::event(
                     "response.output_item.added",
                     json!({"output_index":output_index,"item":item}),
@@ -1296,28 +1300,19 @@ impl ResponsesStreamEncoder {
                     frames.push(Self::event("response.reasoning_text.done", json!({"item_id":item_id,"output_index":output_index,"content_index":content_index,"text":item.text})));
                 }
                 let summary = if item.shown.is_empty() {
-                    Vec::new()
+                    &[]
                 } else {
-                    vec![json!({"type":"summary_text","text":item.shown})]
+                    std::slice::from_ref(&item.shown)
                 };
-                let mut value =
-                    json!({"id":item_id,"type":"reasoning","status":"completed","summary":summary});
-                if native_text {
-                    value["content"] = json!([{"type":"reasoning_text","text":item.text}]);
-                }
-                match &item.seal {
-                    Some(seal) if seal.protocol == Protocol::Responses => {
-                        value["encrypted_content"] = Value::String(seal.value.clone());
-                    }
-                    Some(seal) => {
-                        value["encrypted_content"] = Value::String(adapter::wrap_foreign_seal(
-                            seal,
-                            &item.text,
-                            item.redacted,
-                        ));
-                    }
-                    None => {}
-                }
+                let mut value = adapter::reasoning_output_item(
+                    summary,
+                    &item.text,
+                    !item.foreign,
+                    item.seal.as_ref(),
+                    item.redacted,
+                );
+                value["id"] = json!(item_id);
+                value["status"] = json!("completed");
                 value
             }
             ItemKind::Function | ItemKind::Custom | ItemKind::Search => {

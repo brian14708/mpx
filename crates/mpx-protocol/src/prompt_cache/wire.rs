@@ -587,7 +587,20 @@ pub(crate) fn preserve_parts(request: &ModelRequest, source: &CacheSource) -> bo
         || !source.opaque.is_empty()
 }
 
-pub(crate) fn validate(request: &ModelRequest, protocol: Protocol) -> Result<()> {
+pub(crate) fn validate(
+    request: &ModelRequest,
+    source: Protocol,
+    protocol: Protocol,
+    verified_origin: bool,
+) -> Result<()> {
+    if (!verified_origin || source != Protocol::GenerateContent || protocol != source)
+        && crate::gemini::has_cached_content(request)
+    {
+        return Err(Error::InvalidRequest {
+            protocol,
+            message: "cachedContent requires its origin generation route".into(),
+        });
+    }
     if let Some(cache) = &request.prompt_cache {
         let mut gaps = [BTreeSet::new(), BTreeSet::new()];
         for mark in &cache.breakpoints {

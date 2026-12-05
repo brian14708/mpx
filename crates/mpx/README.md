@@ -50,9 +50,16 @@ mpx trace export all --format parquet -o trace-parquet
 mpx trace export first-session,second-session > selected-sessions.jsonl
 ```
 
-Use `all` or a comma-separated list of session IDs with either format. ATIF is
-the default and writes JSONL to stdout. Use `--format parquet` to write a
-[directory of tables](../mpx-store/README.md#parquet-archive).
+Use `all` or a comma-separated list of session IDs with any format. ATIF is
+the default and writes JSONL to stdout, with one document per top-level branch.
+Resolved subagent branches are embedded in their parent trajectory. In the
+conversation transcript, **Download session ATIF** exports the same JSONL for
+that session. Captured images and audio use base64 `data:` URIs in `source.path`.
+Remote media keeps its original URL. Omitted media is counted by content type and
+reason in `extra.mpx.omitted_media`. Harbor's local media-file check treats `data:`
+URIs as paths, so validate these exports with the media-file check disabled.
+
+Use `--format parquet` to write a [directory of tables](../mpx-store/README.md#parquet-archive).
 
 ## Build the trace viewer
 

@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{self, IsTerminal as _, Seek as _, Write},
     os::unix::fs::OpenOptionsExt as _,
@@ -7,13 +7,21 @@ use std::{
 };
 
 use mpx_protocol::BoxError;
-use mpx_store::{Cursor, ReadLimits, RequestQuery, Sqlite, StoreBackend};
+use mpx_store::{
+    Conversation, ConversationKey, Cursor, HttpHeader, ReadLimits, RequestQuery, Sqlite,
+    StoreBackend, agents,
+};
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{ExportFormat, OWNER, TraceAction, create_private_dir, invalid};
 
 mod web;
+
+const ATIF_LIMITS: ReadLimits = ReadLimits {
+    rows: usize::MAX,
+    bytes: usize::MAX,
+};
 
 pub(crate) fn create(path: Option<PathBuf>) -> Result<(PathBuf, Sqlite), BoxError> {
     let path = path.map_or_else(default_path, Ok)?;
@@ -130,100 +138,145 @@ async fn export_atif(
     writer: &mut impl Write,
     sessions: &[&str],
 ) -> Result<(), BoxError> {
-    // Do not emit partial JSONL if projection of a later session fails.
-    let mut staged = io::BufWriter::with_capacity(256 * 1024, tempfile::tempfile()?);
-    let limits = ReadLimits {
-        rows: usize::MAX,
-        bytes: usize::MAX,
-    };
-    let mut selected = Vec::new();
+    // Publish the export only after all selected projections succeed.
+    let mut staged = atif_output()?;
     if sessions.is_empty() {
         let mut cursor = None;
         loop {
             let page = store.conversations(OWNER, cursor, 0).await?;
-            cursor = page.last().cloned();
-            if cursor.is_none() {
-                break;
-            }
-            selected.extend(page.into_iter().map(|entry| entry.key.conversation));
-        }
-    }
-    for session_id in sessions
-        .iter()
-        .copied()
-        .chain(selected.iter().map(String::as_str))
-    {
-        let key = store.session_conversation(OWNER, session_id).await?;
-        let conversation = match key {
-            Some(key) => Some(store.conversation(&key, limits).await?),
-            None => None,
-        };
-        let Some(conversation) = conversation.filter(|snapshot| !snapshot.calls.is_empty()) else {
-            if !sessions.is_empty() {
-                return Err(invalid(format!(
-                    "no captured conversation transcript for session {session_id}"
-                )));
-            }
-            continue;
-        };
-        let timestamps = atif_timestamps(store, &conversation).await?;
-        conversation.visit_atif_trajectories(limits, |mut trajectory| {
-            for step in trajectory["steps"].as_array_mut().into_iter().flatten() {
-                if let Some(timestamp) = step
-                    .pointer("/extra/mpx/call_id")
-                    .and_then(Value::as_str)
-                    .and_then(|id| timestamps.get(id))
-                    .and_then(Option::as_ref)
-                {
-                    step["timestamp"] = timestamp.clone();
+            let Some(last) = page.last() else { break };
+            cursor = Some(last.clone());
+            for entry in page {
+                if let Some(session) = AtifSession::load(store, &entry.key.conversation).await? {
+                    session.write_jsonl(&mut staged)?;
                 }
             }
-            serde_json::to_writer(&mut staged, &trajectory)?;
-            writeln!(staged)?;
-            Ok(())
-        })?;
+        }
+    } else {
+        for &id in sessions {
+            let session = AtifSession::load(store, id).await?.ok_or_else(|| {
+                invalid(format!(
+                    "no captured conversation transcript for session {id}"
+                ))
+            })?;
+            session.write_jsonl(&mut staged)?;
+        }
     }
-    let mut staged = staged
+    io::copy(&mut finish_atif_output(staged)?, writer)?;
+    Ok(())
+}
+
+fn atif_output() -> io::Result<io::BufWriter<fs::File>> {
+    Ok(io::BufWriter::with_capacity(
+        256 * 1024,
+        tempfile::tempfile()?,
+    ))
+}
+
+fn finish_atif_output(buffered: io::BufWriter<fs::File>) -> io::Result<fs::File> {
+    let mut file = buffered
         .into_inner()
         .map_err(io::IntoInnerError::into_error)?;
-    staged.rewind()?;
-    io::copy(&mut staged, writer)?;
-    Ok(())
+    file.rewind()?;
+    Ok(file)
+}
+
+struct AtifSession {
+    conversation: Conversation,
+    headers: BTreeMap<String, Vec<HttpHeader>>,
+    timestamps: HashMap<String, Value>,
+}
+
+impl AtifSession {
+    async fn load(store: &Sqlite, session_id: &str) -> mpx_store::Result<Option<Self>> {
+        let key = ConversationKey {
+            owner: OWNER.to_owned(),
+            conversation: session_id.to_owned(),
+        };
+        let conversation = store.conversation(&key, ATIF_LIMITS).await?;
+        if conversation.calls.is_empty() {
+            return Ok(None);
+        }
+        let (timestamps, headers) = tokio::try_join!(
+            atif_timestamps(store, &conversation),
+            store.conversation_request_headers(&key, agents::REQUEST_HEADERS),
+        )?;
+        Ok(Some(Self {
+            conversation,
+            headers,
+            timestamps,
+        }))
+    }
+
+    fn write_jsonl(&self, writer: &mut impl Write) -> mpx_store::Result<()> {
+        self.conversation.visit_atif_trajectories_with_headers(
+            ATIF_LIMITS,
+            &self.headers,
+            |mut trajectory| {
+                stamp_atif(&mut trajectory, &self.timestamps);
+                serde_json::to_writer(&mut *writer, &trajectory)?;
+                writeln!(writer)?;
+                Ok(())
+            },
+        )
+    }
+}
+
+fn stamp_atif(trajectory: &mut Value, timestamps: &HashMap<String, Value>) {
+    let mut pending = vec![trajectory];
+    while let Some(trajectory) = pending.pop() {
+        if let Some(failures) = trajectory
+            .pointer_mut("/extra/mpx/call_failures")
+            .and_then(Value::as_array_mut)
+        {
+            for failure in failures {
+                if let Some(timestamp) = failure["call_id"]
+                    .as_str()
+                    .and_then(|id| timestamps.get(id))
+                {
+                    failure["timestamp"] = timestamp.clone();
+                }
+            }
+        }
+        for step in trajectory["steps"].as_array_mut().into_iter().flatten() {
+            if let Some(timestamp) = step
+                .pointer("/extra/mpx/call_id")
+                .and_then(Value::as_str)
+                .and_then(|id| timestamps.get(id))
+            {
+                step["timestamp"] = timestamp.clone();
+            }
+        }
+        pending.extend(
+            trajectory
+                .get_mut("subagent_trajectories")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten(),
+        );
+    }
 }
 
 fn format_timestamp(nanos: u64) -> Result<String, time::Error> {
     Ok(OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos))?.format(&Rfc3339)?)
 }
 
-async fn atif_timestamps<'a>(
+async fn atif_timestamps(
     store: &Sqlite,
-    conversation: &'a mpx_store::Conversation,
-) -> Result<HashMap<&'a str, Option<Value>>, BoxError> {
-    let mut timestamps = HashMap::new();
-    let mut query = RequestQuery {
-        session_id: Some(conversation.key.conversation.clone()),
-        limit: 1_000,
-        ..RequestQuery::default()
-    };
-    while timestamps.len() < conversation.calls.len() {
-        let page = store.request_summaries(OWNER, query.clone()).await?;
-        let Some(last) = page.last() else { break };
-        for row in &page {
-            if let Some((id, _)) = conversation.calls.get_key_value(&row.request_id)
-                && let Entry::Vacant(entry) = timestamps.entry(id.as_str())
-            {
-                let timestamp = (row.observed_at != 0)
-                    .then(|| format_timestamp(row.observed_at).map(Value::String))
-                    .transpose()?;
-                entry.insert(timestamp);
-            }
-        }
-        query.cursor = Some(Cursor {
-            started_at: last.started_at,
-            request_id: last.request_id.clone(),
-        });
-    }
-    Ok(timestamps)
+    conversation: &Conversation,
+) -> mpx_store::Result<HashMap<String, Value>> {
+    store
+        .conversation_call_timestamps(&conversation.key)
+        .await?
+        .into_iter()
+        .filter(|(id, nanos)| *nanos != 0 && conversation.calls.contains_key(id))
+        .map(|(id, nanos)| {
+            Ok((
+                id,
+                Value::String(format_timestamp(nanos).map_err(io::Error::other)?),
+            ))
+        })
+        .collect()
 }
 
 async fn list_sessions(

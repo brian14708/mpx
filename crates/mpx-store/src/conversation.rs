@@ -34,6 +34,7 @@
 
 use std::{
     borrow::Cow,
+    cmp::Reverse,
     collections::{BTreeMap, HashMap, HashSet},
 };
 
@@ -251,6 +252,24 @@ impl ConversationGraph {
         })
     }
 
+    /// Select the eligible call with the most known input messages, including continuations.
+    /// Ties favor the earliest capture order, then the smallest call ID.
+    #[must_use]
+    pub fn longest_history_call(&self, eligible: impl Fn(&Call) -> bool) -> Option<&Call> {
+        let mut lengths = Vec::with_capacity(self.nodes.len());
+        let length = |parent: &Parent, lengths: &[usize]| match parent {
+            Parent::Message(id) => lengths[id.0],
+            Parent::Root | Parent::External(_) => 0,
+        };
+        // A message's parent is interned before the message itself.
+        for node in &self.nodes {
+            lengths.push(length(&node.parent, &lengths) + 1);
+        }
+        self.calls()
+            .filter(|call| eligible(call))
+            .max_by_key(|call| (length(&call.input, &lengths), Reverse(call.record.order())))
+    }
+
     /// Finds the nearest preceding call for a top-level tool result on its branch.
     /// Multiple calls with the same ID in that message leave the result ambiguous.
     #[must_use]
@@ -376,8 +395,8 @@ impl ConversationGraph {
 /// Resolve each call’s (previous response ID, complete output response ID) pair.
 /// Missing or duplicate response IDs and cyclic references remain unresolved.
 #[must_use]
-pub(crate) fn resolve_parents<'a>(
-    calls: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>,
+pub(crate) fn resolve_parents<Key: std::hash::Hash + Eq>(
+    calls: impl IntoIterator<Item = (Option<Key>, Option<Key>)>,
 ) -> Vec<Option<usize>> {
     let mut responses = HashMap::new();
     let previous: Vec<_> = calls
@@ -395,7 +414,7 @@ pub(crate) fn resolve_parents<'a>(
         .collect();
     let mut parents: Vec<_> = previous
         .into_iter()
-        .map(|id| responses.get(id?).copied().flatten())
+        .map(|id| responses.get(&id?).copied().flatten())
         .collect();
     remove_parent_cycles(&mut parents);
     parents

@@ -3,7 +3,7 @@ use std::time::Duration;
 use bon::Builder;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::Protocol;
 
@@ -152,7 +152,10 @@ impl ApiErrorKind {
         let error = error_object(body);
         let names =
             ["code", "type", "status"].map(|field| error.get(field).and_then(Value::as_str));
-        let status = numeric_status(error).and_then(|status| StatusCode::from_u16(status).ok());
+        let status = error
+            .as_object()
+            .and_then(numeric_status)
+            .and_then(|status| StatusCode::from_u16(status).ok());
         let numbered = status.map_or(fallback, Self::from_status);
         let by_name = names.into_iter().flatten().find_map(Self::from_name);
         let kind = match by_name {
@@ -229,7 +232,7 @@ fn error_object(body: &Value) -> &Value {
 ///
 /// A string code (`"429"`, a vendor's `"1113"`) is the vendor's own code, not
 /// an HTTP status.
-fn numeric_status(error: &Value) -> Option<u16> {
+pub(crate) fn numeric_status(error: &Map<String, Value>) -> Option<u16> {
     ["status", "code"]
         .into_iter()
         .filter_map(|field| error.get(field).and_then(Value::as_u64))
@@ -350,7 +353,7 @@ impl ApiError {
     pub fn with_details(mut self, body: &Value) -> Self {
         let error = error_object(body);
         if self.status.is_none() {
-            self.status = numeric_status(error);
+            self.status = error.as_object().and_then(numeric_status);
         }
         if self.request_id.is_none() {
             self.request_id = [body, error]

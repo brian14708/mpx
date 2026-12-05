@@ -71,7 +71,7 @@ pub(crate) fn media_type_of_url(url: &str) -> Option<&'static str> {
 
 /// Detects PNG, JPEG, GIF, WebP, and PDF from the leading bytes of base64 data.
 pub(crate) fn sniff_base64(data: &str) -> Option<&'static str> {
-    let head = data.trim_start();
+    let head = data.trim_start().as_bytes();
     let head = &head[..head.len().min(64)];
     let head = &head[..head.len() / 4 * 4];
     let bytes = base64::engine::general_purpose::STANDARD

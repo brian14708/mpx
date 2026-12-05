@@ -4,6 +4,7 @@
 //! SQLite file shared across processes on one host or an application-provided
 //! [`StoreBackend`].
 
+pub mod agents;
 mod atif;
 mod call;
 #[cfg(feature = "conformance")]
@@ -18,7 +19,7 @@ mod recorder;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
-pub use atif::{AtifMode, restore_atif};
+pub use atif::{AtifMode, read_atif, restore_atif};
 pub use call::{CallOutcome, CallRecord, CallTokens, agent_from_user_agent};
 pub use graph::{
     CallHeader, CompactCall, Conversation, MessageNode, StoredMessage, digest_counted,
@@ -27,7 +28,7 @@ pub use jsonl::{import_jsonl, write_bundle};
 pub use recorder::{Recorder, RecorderConfig, RecorderStats};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
-    BodyAvailability, CapturedAttemptRequest, HttpExchange, Sqlite, SqliteChangeReader,
+    BodyAvailability, BodyPart, CapturedAttemptRequest, HttpExchange, Sqlite, SqliteChangeReader,
 };
 
 use std::{collections::BTreeMap, io::Write};

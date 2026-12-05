@@ -4,7 +4,7 @@ use rusqlite::{Connection, Row, params};
 use sha2::{Digest as _, Sha256};
 use zstd::{DEFAULT_COMPRESSION_LEVEL, bulk::Compressor, zstd_safe};
 
-use super::REQUEST_ORDINAL;
+use super::{BodyPart, REQUEST_ORDINAL};
 use crate::{Error, Event, MAX_INGEST_BYTES, RawBody, RawExchange, Result};
 
 const UNCOMPRESSED: u8 = 0;
@@ -216,6 +216,31 @@ pub(super) fn read_exchange(
     let request = decode_request(db, key, ordinal, row, &mut remaining)?;
     let response = read_body(blob(row, 2)?, row.get(3)?, None, None, &mut remaining)?;
     Ok(Some(RawExchange { request, response }))
+}
+
+pub(super) fn read_exchange_body(
+    db: &Connection,
+    key: &[u8],
+    owner: &str,
+    ordinal: i64,
+    part: BodyPart,
+) -> Result<Option<RawBody>> {
+    let request = matches!(part, BodyPart::Request);
+    let mut statement = db.prepare_cached(
+        "SELECT CASE WHEN ?4 THEN e.request_frame ELSE e.response_frame END,
+                CASE WHEN ?4 THEN e.request_complete ELSE e.response_complete END
+         FROM raw_exchanges e JOIN requests r ON r.key = e.request_key
+         WHERE e.request_key = ?1 AND r.owner = ?2 AND e.ordinal = ?3",
+    )?;
+    let mut rows = statement.query(params![key, owner, ordinal, request])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let mut remaining = MAX_INGEST_BYTES;
+    match part {
+        BodyPart::Request => decode_request(db, key, ordinal, row, &mut remaining),
+        BodyPart::Response => read_body(blob(row, 0)?, row.get(1)?, None, None, &mut remaining),
+    }
 }
 
 pub(super) fn read_attempt_request(

@@ -8,6 +8,7 @@ use crate::{
     ModelResponse, OutputFormat, OutputFormatKind, Protocol, ProtocolAdapter, ReasoningParams,
     RequestUsageHints, Result, Role, SamplingParams, StopReason, Tool, ToolArguments, ToolCallId,
     ToolChoice, Usage,
+    error::numeric_status,
     json::{take_bool, take_object, take_str},
     media::{
         decode_data_url, effective_media_type, inline_text, media_type_of_filename,
@@ -2484,19 +2485,10 @@ fn fallback_error_message(status: StatusCode, body: &[u8]) -> String {
 pub(crate) fn stream_error(chunk: &ChunkWire) -> Option<ApiError> {
     let value = chunk.extra.get("error")?;
     let error: ErrorBodyWire = serde_json::from_value(value.clone()).ok()?;
-    let mut fallback = ApiErrorKind::Upstream;
-    let mut status = None;
-    for field in ["status", "code"] {
-        if let Some(code) = chunk.extra.get(field).and_then(Value::as_u64)
-            && let Ok(code) = u16::try_from(code)
-            && let Ok(code) = StatusCode::from_u16(code)
-            && (code.is_client_error() || code.is_server_error())
-        {
-            fallback = ApiErrorKind::from_status(code);
-            status = Some(code.as_u16());
-            break;
-        }
-    }
+    let status = numeric_status(&chunk.extra);
+    let fallback = status
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .map_or(ApiErrorKind::Upstream, ApiErrorKind::from_status);
     let mut api_error = ApiError::new(ApiErrorKind::classify(value, fallback), error.message)
         .with_code(error_code(error.code).or(error.kind))
         .with_details(value);

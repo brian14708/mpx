@@ -21,6 +21,7 @@ fn main() {
     let scripts = Path::new("src/trace/web");
     for (variable, filename) in [
         ("MPX_TIME_SCRIPT_URL", "time.js"),
+        ("MPX_REQUEST_SCRIPT_URL", "request.js"),
         ("MPX_TRANSCRIPT_SCRIPT_URL", "transcript.js"),
     ] {
         emit_asset_url(variable, filename, &scripts.join(filename));

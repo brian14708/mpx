@@ -1,6 +1,6 @@
 use hashlink::{LinkedHashMap, LinkedHashSet, linked_hash_map::Entry};
 use mpx_protocol::{Diagnostic, DiagnosticKind, DiagnosticSeverity, Protocol};
-use mpx_store::{AttemptLog, Event, RequestLog};
+use mpx_store::Event;
 use serde::Deserialize;
 use topcoat::{
     Result,
@@ -9,11 +9,11 @@ use topcoat::{
     view::{View, ViewExt, view},
 };
 
-use super::payload::download_link;
+use super::payload::{body_disclosures, download_link};
 use super::transcript::conversation_url;
 use super::{
-    Viewer, document, duration, identifier, number, outcome_badge, query, recorded_time,
-    token_percentage, url,
+    REQUEST_SCRIPT, Viewer, document, duration, identifier, number, outcome_badge, query,
+    recorded_time, token_percentage, url,
 };
 use crate::{OWNER, hex_bytes};
 
@@ -25,22 +25,32 @@ struct RequestId {
 #[page("/request")]
 pub(super) async fn request_page(cx: &Cx) -> Result<impl View> {
     let RequestId { id } = query(cx)?;
-    let (request, attempts) = request_metadata(cx, &id).await?;
+    identifier(&id)?;
     let store = &context::<Viewer>(cx).store;
-    let selected = if let Some(key) = &request.conversation {
-        store.select_conversation_call(key, Some(&id)).await?
+    let (metadata, bodies) = tokio::try_join!(
+        store.request_metadata(OWNER, &id),
+        store.request_bodies(OWNER, &id),
+    )?;
+    let (request, attempts) = metadata.ok_or_else(not_found)?;
+    let (session, conversation) = if let Some(key) = &request.conversation {
+        let session = url("/session", [("id", key.conversation.as_str())]);
+        let selected = store.select_conversation_call(key, Some(&id)).await?;
+        (
+            Some(session),
+            selected
+                .as_deref()
+                .map(|call| conversation_url(key, Some(call))),
+        )
     } else {
-        None
+        (None, None)
     };
-    let conversation = request
-        .conversation
-        .as_ref()
-        .zip(selected.as_deref())
-        .map(|(key, call)| conversation_url(key, Some(call)));
     Ok(document(
         cx,
         "Request",
-        None,
+        bodies
+            .values()
+            .any(|body| body.request || body.response)
+            .then_some(REQUEST_SCRIPT),
         view! {
             <header class="page-heading">
                 <div class="min-w-0">
@@ -48,11 +58,14 @@ pub(super) async fn request_page(cx: &Cx) -> Result<impl View> {
                     <h1 class="page-title">"Request"</h1>
                     <p class="page-identifier">(&id)</p>
                 </div>
-                if let Some(conversation) = conversation {
-                    <div class="heading-actions">
+                <div class="heading-actions">
+                    if let Some(session) = session {
+                        <a class="button" href=(session)>"View session"</a>
+                    }
+                    if let Some(conversation) = conversation {
                         <a class="button button-primary" href=(conversation)>"View conversation"</a>
-                    </div>
-                }
+                    }
+                </div>
             </header>
             (request_summary(cx, &request.event).boxed())
             (translation_diagnostics(cx, request.diagnostics).boxed())
@@ -63,6 +76,9 @@ pub(super) async fn request_page(cx: &Cx) -> Result<impl View> {
                 </header>
                 (http_details(cx, &request.event).boxed())
                 (event_fields(cx, &request.event, false).boxed())
+                if let Some(bodies) = bodies.get(&None).copied() {
+                    (body_disclosures(cx, &id, None, bodies).boxed())
+                }
                 if let Some(reason) = request.raw_omission {
                     <p class="notice">"Gateway bodies omitted (" (reason) ")."</p>
                 }
@@ -93,6 +109,9 @@ pub(super) async fn request_page(cx: &Cx) -> Result<impl View> {
                         (event_fields(cx, &attempt.event, true).boxed())
                         if let Some(estimate) = attempt.estimate {
                             (attempt_rates(cx, estimate).boxed())
+                        }
+                        if let Some(bodies) = bodies.get(&Some(attempt.ordinal)).copied() {
+                            (body_disclosures(cx, &id, Some(attempt.ordinal), bodies).boxed())
                         }
                         if let Some(reason) = attempt.raw_omission {
                             <p class="notice">"Upstream bodies omitted (" (reason) ")."</p>
@@ -193,11 +212,11 @@ fn primary_fields(event: &Event) -> [(&'static str, String); 3] {
 }
 
 fn http_details(cx: &Cx, event: &Event) -> impl View + use<> {
-    let http = event.http.clone();
+    let http = &event.http;
     let content_types = |types: &[String]| (!types.is_empty()).then(|| types.join(", "));
     let fields = [
-        ("Host", http.host),
-        ("HTTP version", http.version),
+        ("Host", http.host.clone()),
+        ("HTTP version", http.version.clone()),
         (
             "Request content type",
             content_types(&http.request_content_types),
@@ -206,18 +225,20 @@ fn http_details(cx: &Cx, event: &Event) -> impl View + use<> {
             "Response content type",
             content_types(&http.response_content_types),
         ),
-        ("User agent", http.user_agent),
+        ("User agent", http.user_agent.clone()),
     ];
+    let method = http.method.clone();
+    let url = http.url.clone();
     let cx = cx.clone();
     view! {
         <div class="http-details">
             <dl>
                 <dt class="field-label">"Request URL"</dt>
                 <dd class="http-request-line">
-                    if let Some(method) = http.method {
+                    if let Some(method) = method {
                         <span class="http-method">(method)</span>
                     }
-                    <code class="data-value wrap-anywhere">(http.url.as_deref().unwrap_or("—"))</code>
+                    <code class="data-value wrap-anywhere">(url.as_deref().unwrap_or("—"))</code>
                 </dd>
             </dl>
             <dl class="event-fields">
@@ -394,15 +415,6 @@ fn event_fields(cx: &Cx, event: &Event, show_primary: bool) -> impl View + use<>
             }
         </dl>
     }
-}
-
-async fn request_metadata(cx: &Cx, id: &str) -> Result<(RequestLog, Vec<AttemptLog>)> {
-    identifier(id)?;
-    Ok(context::<Viewer>(cx)
-        .store
-        .request_metadata(OWNER, id)
-        .await?
-        .ok_or_else(not_found)?)
 }
 
 pub(super) fn detail_heading(

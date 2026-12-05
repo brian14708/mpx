@@ -1,52 +1,14 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
-use mpx_protocol::{ContentBlock, Role};
-use mpx_store::{CallHeader, ConversationKey, HttpHeader, MessageNode, Sqlite, StoredMessage};
-use serde::Deserialize;
+use mpx_store::{
+    CallHeader, ConversationKey, HttpHeader, MessageNode, agents, conversation::ConversationGraph,
+};
 use topcoat::{
     context::Cx,
     view::{View, view},
 };
 
-use super::{TRANSCRIPT_LIMITS, conversation_url};
-
-mod codex;
-
-pub(super) use codex::request_headers as codex_request_headers;
-
-#[derive(Deserialize)]
-struct AgentArguments {
-    #[serde(alias = "Prompt")]
-    prompt: String,
-    #[serde(alias = "Role")]
-    description: Option<String>,
-}
-
-impl AgentArguments {
-    fn label(&self) -> String {
-        let label = self
-            .description
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or(&self.prompt)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        label.chars().take(100).collect()
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum LaunchTool {
-    Claude,
-    Antigravity,
-}
-
-struct Launch<'a> {
-    parent: &'a str,
-    id: &'a str,
-    label: String,
-}
+use super::conversation_url;
 
 pub(super) struct Entry {
     label: String,
@@ -59,83 +21,64 @@ pub(super) fn selection<'a>(
     calls: impl Iterator<Item = &'a CallHeader> + Clone,
     nodes: &'a BTreeMap<String, MessageNode>,
     headers: &BTreeMap<String, Vec<HttpHeader>>,
+    histories: &'a ConversationGraph,
     requested: Option<&'a CallHeader>,
-) -> Option<(&'a CallHeader, Vec<Entry>)> {
-    if let Some(selection) = codex::selection(key, calls.clone(), headers, requested) {
-        return Some(selection);
-    }
-    let latest_call = calls.clone().max_by_key(|call| (call.sequence, &call.id))?;
-    let mut roots = HashMap::new();
-    let mut latest = HashMap::<&str, &CallHeader>::new();
-    for call in calls {
-        let Some(tip) = call.tip.as_deref() else {
-            continue;
-        };
-        let root = root_for(tip, nodes, &mut roots);
-        let entry = latest.entry(root).or_insert(call);
-        if (call.sequence, &call.id) > (entry.sequence, &entry.id) {
-            *entry = call;
+) -> Option<(&'a str, Vec<Entry>)> {
+    let graph = agents::resolve(key, calls, nodes, headers);
+    let has_children = |id: &str| {
+        graph.agents().values().any(|agent| {
+            agent
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.agent_id == id)
+        })
+    };
+    let selected = requested.map(|call| call.id.as_str()).or_else(|| {
+        let main = graph.main();
+        if main.is_some_and(has_children) {
+            graph.default_call().map(|call| call.id.as_str())
+        } else {
+            histories
+                .longest_history_call(|call| {
+                    main.is_none_or(|id| graph.agent_for_call(&call.record.id) == Some(id))
+                })
+                .map(|call| call.record.id.as_str())
         }
-    }
-    let antigravity_roots = antigravity_main_roots(latest.keys().copied(), nodes);
-    let antigravity_main = antigravity_roots
-        .iter()
-        .copied()
-        .max_by_key(|root| (latest[root].sequence, &latest[root].id));
-    let main_root = |root| {
-        antigravity_main
-            .filter(|_| antigravity_roots.contains(root))
-            .unwrap_or(root)
-    };
-    let parents = launch_parents(nodes, &roots, &latest);
-    let children: Vec<_> = parents
-        .iter()
-        .filter_map(|(&root, launch)| {
-            Some((
-                main_root(top_parent(root, &parents)?),
-                root,
-                launch.as_ref()?,
-            ))
-        })
-        .collect();
-    let requested_root = requested
-        .and_then(|call| call.tip.as_deref())
-        .and_then(|tip| roots.get(tip).copied());
-    let main = requested_root
-        .and_then(|root| top_parent(root, &parents))
-        .map(main_root)
-        .filter(|root| children.iter().any(|&(main, _, _)| main == *root))
-        .or_else(|| {
-            children
-                .iter()
-                .map(|&(main, _, _)| main)
-                .max_by_key(|main| (latest[main].sequence, &latest[main].id))
-        });
+    })?;
+    let active = graph.agent_for_call(selected);
+    let main = requested
+        .and(active)
+        .and_then(|agent| graph.root_agent(agent))
+        .filter(|root| has_children(root))
+        .or_else(|| graph.main());
     let Some(main) = main else {
-        let fallback =
-            requested.unwrap_or_else(|| antigravity_main.map_or(latest_call, |root| latest[root]));
-        return Some((fallback, Vec::new()));
+        return Some((selected, Vec::new()));
     };
-
-    let selected = requested.unwrap_or_else(|| latest[main]);
-    let active_root = requested.map_or(Some(main), |_| requested_root.map(main_root));
-    let mut children: Vec<_> = children
-        .into_iter()
-        .filter_map(|(parent, root, launch)| {
-            (parent == main).then_some((root, launch.label.as_str()))
+    let mut children: Vec<_> = graph
+        .agents()
+        .iter()
+        .filter(|(id, _)| id.as_str() != main && graph.root_agent(id) == Some(main))
+        .map(|(id, agent)| {
+            (
+                id.as_str(),
+                agent.label.as_deref().unwrap_or("Subagent"),
+                agent.latest_call,
+            )
         })
         .collect();
-    children.sort_unstable_by_key(|&(root, label)| (label, root));
-    let agents = std::iter::once((main, "Main conversation"))
-        .chain(children)
-        .map(|(root, label)| (root, label, latest[root]));
-    Some((selected, entries(key, agents, selected, active_root)))
+    if children.is_empty() {
+        return Some((selected, Vec::new()));
+    }
+    children.sort_unstable_by_key(|&(id, label, _)| (label, id));
+    let agents = std::iter::once((main, "Main conversation", graph.agents()[main].latest_call))
+        .chain(children);
+    Some((selected, entries(key, agents, selected, active)))
 }
 
 fn entries<'a>(
     key: &ConversationKey,
     agents: impl Iterator<Item = (&'a str, &'a str, &'a CallHeader)> + Clone,
-    selected: &CallHeader,
+    selected: &str,
     active: Option<&str>,
 ) -> Vec<Entry> {
     let mut seen = HashSet::new();
@@ -146,7 +89,11 @@ fn entries<'a>(
     agents
         .map(|(root, label, latest)| {
             let current = active == Some(root);
-            let call = if current { selected } else { latest };
+            let call = if current {
+                selected
+            } else {
+                latest.id.as_str()
+            };
             let label = if duplicates.contains(label) {
                 let id: String = latest.id.chars().take(8).collect();
                 format!("{label} ({id})")
@@ -155,29 +102,11 @@ fn entries<'a>(
             };
             Entry {
                 label,
-                href: conversation_url(key, Some(&call.id)),
+                href: conversation_url(key, Some(call)),
                 current,
             }
         })
         .collect()
-}
-
-pub(in crate::trace::web) async fn session_links(
-    store: &Sqlite,
-    key: &ConversationKey,
-) -> mpx_store::Result<Vec<(String, String)>> {
-    let ((calls, nodes), headers) = tokio::try_join!(
-        store.conversation_messages(key, TRANSCRIPT_LIMITS),
-        codex_request_headers(store, key),
-    )?;
-    let Some((_, entries)) = selection(key, calls.iter(), &nodes, &headers, None) else {
-        return Ok(Vec::new());
-    };
-    Ok(entries
-        .into_iter()
-        .filter(|entry| !entry.current)
-        .map(|entry| (entry.href, entry.label))
-        .collect())
 }
 
 pub(super) fn active_label(entries: &[Entry]) -> &str {
@@ -217,204 +146,226 @@ pub(super) fn navigation(cx: &Cx, entries: Vec<Entry>) -> impl View {
     }
 }
 
-fn launch_parents<'a>(
-    nodes: &'a BTreeMap<String, MessageNode>,
-    roots: &HashMap<&'a str, &'a str>,
-    latest: &HashMap<&'a str, &CallHeader>,
-) -> HashMap<&'a str, Option<Launch<'a>>> {
-    let mut prompts = HashMap::new();
-    for (&root, call) in latest {
-        let root_prompts = root_text(&nodes[root].message).flat_map(|text| {
-            std::iter::once((LaunchTool::Claude, text))
-                .chain(antigravity_prompt(text).map(|prompt| (LaunchTool::Antigravity, prompt)))
-        });
-        for (tool, prompt) in root_prompts {
-            let prompt = prompt.trim();
-            if prompt.is_empty() {
-                continue;
-            }
-            // Claude Code submits the same prompt in short preparatory calls.
-            // Prefer the longest Claude history and leave ambiguous launches unresolved.
-            let length = match tool {
-                LaunchTool::Claude => call.length,
-                LaunchTool::Antigravity => 0,
-            };
-            let entry = prompts
-                .entry((tool, prompt))
-                .or_insert((length, Some(root)));
-            if length > entry.0 {
-                *entry = (length, Some(root));
-            } else if length == entry.0 && entry.1 != Some(root) {
-                entry.1 = None;
-            }
-        }
-    }
-    let blocks = nodes
-        .iter()
-        .filter_map(|(id, node)| {
-            let root = *roots.get(id.as_str())?;
-            if let StoredMessage::Extended { mpx } = &node.message {
-                Some(mpx.content.iter().map(move |block| (root, block)))
-            } else {
-                None
-            }
-        })
-        .flatten();
-    let results: HashSet<_> = blocks
-        .clone()
-        .filter_map(|(root, block)| match block {
-            ContentBlock::ToolResult {
-                call_id,
-                is_error: false,
-                ..
-            } => Some((root, call_id)),
-            _ => None,
-        })
-        .collect();
-    let mut parents = HashMap::<_, Option<Launch<'_>>>::new();
-    for (parent, block) in blocks {
-        let ContentBlock::ToolCall {
-            id,
-            name,
-            arguments,
-            ..
-        } = block
-        else {
-            continue;
-        };
-        let tool = match name.as_str() {
-            "Agent" => LaunchTool::Claude,
-            "invoke_subagent" => LaunchTool::Antigravity,
-            _ => continue,
-        };
-        if !results.contains(&(parent, id)) {
-            continue;
-        }
-        let Ok(args) = serde_json::from_str::<AgentArguments>(arguments.as_str()) else {
-            continue;
-        };
-        let Some((_, Some(child))) = prompts.get(&(tool, args.prompt.trim())).copied() else {
-            continue;
-        };
-        if child == parent {
-            continue;
-        }
-        parents
-            .entry(child)
-            .and_modify(|entry| {
-                if entry
-                    .as_ref()
-                    .is_some_and(|launch| launch.parent != parent || launch.id != id.as_str())
-                {
-                    *entry = None;
-                }
-            })
-            .or_insert_with(|| {
-                Some(Launch {
-                    parent,
-                    id: id.as_str(),
-                    label: args.label(),
-                })
-            });
-    }
-    parents
-}
-
-fn antigravity_main_roots<'a>(
-    roots: impl Iterator<Item = &'a str> + Clone,
-    nodes: &BTreeMap<String, MessageNode>,
-) -> HashSet<&'a str> {
-    let has_subagent = roots
-        .clone()
-        .any(|root| root_text(&nodes[root].message).any(|text| antigravity_prompt(text).is_some()));
-    if !has_subagent {
-        return HashSet::new();
-    }
-    // Antigravity can start a new submitted path for a user turn in the same main session.
-    roots
-        .filter(|root| {
-            root_text(&nodes[*root].message)
-                .any(|text| text.trim_start().starts_with("<USER_REQUEST>"))
-        })
-        .collect()
-}
-
-fn antigravity_prompt(text: &str) -> Option<&str> {
-    let text = text.trim();
-    let body = text
-        .strip_prefix("<SYSTEM_MESSAGE>")
-        .or_else(|| text.split_once("\n<SYSTEM_MESSAGE>").map(|(_, body)| body))?;
-    let (_, prompt) = body
-        .strip_suffix("</SYSTEM_MESSAGE>")?
-        .trim_start()
-        .strip_prefix("[Message] ")?
-        .split_once(" content=")?;
-    let prompt = prompt.trim();
-    (!prompt.is_empty()).then_some(prompt)
-}
-
-fn root_for<'a>(
-    id: &'a str,
-    nodes: &'a BTreeMap<String, MessageNode>,
-    roots: &mut HashMap<&'a str, &'a str>,
-) -> &'a str {
-    let mut cursor = id;
-    let mut path = Vec::new();
-    while !roots.contains_key(cursor) {
-        path.push(cursor);
-        let Some(parent) = nodes[cursor].parent.as_deref() else {
-            break;
-        };
-        cursor = parent;
-    }
-    let root = roots.get(cursor).copied().unwrap_or(cursor);
-    for node in path {
-        roots.insert(node, root);
-    }
-    root
-}
-
-fn root_text(message: &StoredMessage) -> impl Iterator<Item = &str> {
-    let (plain, blocks) = match message {
-        StoredMessage::Text { source, message } if source == "user" => {
-            (Some(message.as_str()), &[][..])
-        }
-        StoredMessage::Extended { mpx } if mpx.role == Role::User => (None, mpx.content.as_slice()),
-        _ => (None, &[][..]),
-    };
-    plain
-        .into_iter()
-        .chain(blocks.iter().filter_map(|block| match block {
-            ContentBlock::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        }))
-}
-
-fn top_parent<'a>(
-    mut root: &'a str,
-    parents: &HashMap<&str, Option<Launch<'a>>>,
-) -> Option<&'a str> {
-    let mut remaining = parents.len();
-    while let Some(Some(launch)) = parents.get(root) {
-        remaining = remaining.checked_sub(1)?;
-        root = launch.parent;
-    }
-    Some(root)
-}
-
 #[cfg(test)]
 mod tests {
-    use mpx_protocol::{Message, ModelRequest, ModelResponse};
-    use mpx_store::{Bundle, CallOutcome, CallRecord, StoreBackend as _};
+    use bytes::Bytes;
+    use http::{Request, StatusCode, header};
+    use mpx_protocol::{
+        ContentBlock, Continuation, MediaSource, Message, ModelRequest, ModelResponse, Role,
+    };
+    use mpx_store::{Bundle, CallOutcome, CallRecord, Sqlite, StoreBackend as _};
+    use serde_json::Value;
     use topcoat::router::{Body, Router, to_bytes};
 
     use super::*;
-    use crate::trace::web::{
-        Viewer,
-        browse::{session_page, tests::captured_prompt},
-        reuse::PromptCache,
-        transcript::conversation_page,
+    use crate::trace::{
+        export_atif,
+        web::{
+            Viewer,
+            browse::{session_page, tests::captured_prompt},
+            reuse::PromptCache,
+            transcript::{conversation_page, download_atif},
+            viewer_headers,
+        },
     };
+
+    #[tokio::test]
+    async fn conversation_download_matches_the_cli_session_export() {
+        let store = Sqlite::memory().unwrap();
+        let mut log_only = captured_prompt("log", 4, "prompt", 10, None);
+        log_only.request.conversation.as_mut().unwrap().conversation = "log-only".into();
+        store
+            .ingest(vec![
+                codex_call("main", 1, "session", "user", "/root", None),
+                atif_media_call(),
+                codex_call("other", 3, "other", "user", "/other", None),
+                log_only,
+            ])
+            .await
+            .unwrap();
+        let router = Router::builder()
+            .with(Viewer {
+                store: store.clone(),
+                prompt_cache: PromptCache::default(),
+            })
+            .layer(topcoat::router::LayerFn::new(None::<&str>, viewer_headers))
+            .page(conversation_page)
+            .route(download_atif)
+            .build();
+        let download = "/conversation/atif?id=session";
+        for path in [
+            "/conversation?id=session",
+            "/conversation?id=session&call=child",
+        ] {
+            let html = page(&router, path).await;
+            assert!(html.contains(&format!(
+                r#"href="{download}" download="session.atif.jsonl">Download session ATIF</a>"#
+            )));
+        }
+
+        let get = |path: &str| Request::get(path).body(Body::empty()).unwrap();
+        let body = download_matches_cli(&router, &store, download).await;
+        let documents: Vec<Value> = str::from_utf8(&body)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(documents.len(), 2);
+        assert_eq!(documents[0]["trajectory_id"], "other");
+        let main = &documents[1];
+        assert_eq!(main["trajectory_id"], "main");
+        assert_eq!(
+            main["steps"][1]["timestamp"],
+            "1970-01-01T00:00:00.000000002Z"
+        );
+        let child = &main["subagent_trajectories"][0];
+        assert_eq!(child["trajectory_id"], "child");
+        assert_eq!(
+            child["steps"][1]["timestamp"],
+            "1970-01-01T00:00:00.000000003Z"
+        );
+        assert!(main.pointer("/extra/mpx/manifest").is_none());
+        assert_eq!(
+            child["steps"][0]["message"][1]["source"]["path"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+
+        for (id, status) in [
+            ("", StatusCode::BAD_REQUEST),
+            ("missing", StatusCode::NOT_FOUND),
+            ("log-only", StatusCode::NOT_FOUND),
+        ] {
+            let path = format!("/conversation/atif?id={id}");
+            assert_eq!(router.handle(get(&path)).await.status(), status);
+        }
+    }
+
+    fn atif_media_call() -> Bundle {
+        let mut child = codex_call(
+            "child",
+            2,
+            "worker",
+            "subagent",
+            "/root/check",
+            Some("session"),
+        );
+        child.call.as_mut().unwrap().request.messages[0]
+            .content
+            .push(ContentBlock::Image {
+                source: MediaSource::Base64 {
+                    media_type: "image/png".into(),
+                    data: "iVBORw0KGgo=".into(),
+                },
+                detail: None,
+                extra: None,
+            });
+        child
+    }
+
+    async fn download_matches_cli(router: &Router, store: &Sqlite, path: &str) -> Bytes {
+        let response = router
+            .handle(Request::get(path).body(Body::empty()).unwrap())
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/jsonl"
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            r#"attachment; filename="session.atif.jsonl""#
+        );
+        let size = response.headers()[header::CONTENT_LENGTH]
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body.len(), size);
+        let mut cli = Vec::new();
+        export_atif(store, &mut cli, &["session"]).await.unwrap();
+        assert_eq!(body.as_ref(), cli);
+        body
+    }
+
+    #[tokio::test]
+    async fn longest_history_is_stable_after_shorter_and_tied_requests() {
+        let store = Sqlite::memory().unwrap();
+        let mut continuation = bundle(
+            "continued",
+            2,
+            vec![Message::text(Role::User, "Continue the main history")],
+        );
+        continuation.call.as_mut().unwrap().request.continuation = Some(
+            Continuation::builder()
+                .previous_response_id("start".into())
+                .build(),
+        );
+        store
+            .ingest(vec![
+                bundle(
+                    "start",
+                    1,
+                    vec![Message::text(Role::User, "Start the main history")],
+                ),
+                continuation,
+                bundle(
+                    "short",
+                    3,
+                    vec![Message::text(Role::User, "Short side request")],
+                ),
+            ])
+            .await
+            .unwrap();
+        let router = Router::builder()
+            .with(Viewer {
+                store: store.clone(),
+                prompt_cache: PromptCache::default(),
+            })
+            .page(conversation_page)
+            .build();
+        let url = "/conversation?id=session";
+        assert!(
+            page(&router, url)
+                .await
+                .contains("Continue the main history")
+        );
+
+        store
+            .ingest(vec![bundle(
+                "tie",
+                4,
+                vec![Message::text(Role::User, "Equal-length side history"); 3],
+            )])
+            .await
+            .unwrap();
+        let refreshed = page(&router, url).await;
+        assert!(refreshed.contains("Continue the main history"));
+        assert!(!refreshed.contains("Equal-length side history"));
+
+        store
+            .ingest(vec![bundle(
+                "longer",
+                5,
+                vec![Message::text(Role::User, "Longer new history"); 4],
+            )])
+            .await
+            .unwrap();
+        assert!(
+            page(&router, url)
+                .await
+                .contains(r#"data-fallback-call="longer""#)
+        );
+        let pinned = page(&router, "/conversation?id=session&call=continued").await;
+        assert!(pinned.contains("Continue the main history"));
+        assert!(!pinned.contains("data-fallback-call"));
+        assert!(
+            page(&router, "/conversation?id=session&call=short")
+                .await
+                .contains("Short side request")
+        );
+    }
 
     #[tokio::test]
     async fn antigravity_main_stays_selected_as_subagents_advance() {
@@ -510,8 +461,13 @@ mod tests {
         assert!(launch_parent.contains(">Main conversation</h1>"));
 
         let session = page(&router, "/session?id=session").await;
-        assert!(session.contains("1 subagent"));
-        assert!(session.contains("amp;call=child-later\""));
+        let (_, heading) = session
+            .split_once(r#"<header class="page-heading">"#)
+            .unwrap();
+        let (heading, _) = heading.split_once("</header>").unwrap();
+        assert!(heading.contains(r#"href="/conversation?id=session">Transcript</a>"#));
+        assert!(!session.contains("conversations-title"));
+        assert!(!session.contains("amp;call=child-later\""));
     }
 
     #[tokio::test]
@@ -561,7 +517,6 @@ mod tests {
                 prompt_cache: PromptCache::default(),
             })
             .page(conversation_page)
-            .page(session_page)
             .build();
 
         let html = page(&router, "/conversation?id=session").await;
@@ -592,10 +547,6 @@ mod tests {
         assert!(child.contains(">/root/check</h1>"));
         assert!(child.contains("amp;call=child\""));
         assert!(!child.contains("amp;call=child-later\""));
-        let session = page(&router, "/session?id=session").await;
-        assert!(session.contains("2 subagents"));
-        assert!(session.contains("amp;call=child-later\""));
-        assert!(session.contains("amp;call=nested\""));
     }
 
     fn codex_call(
@@ -653,9 +604,9 @@ mod tests {
 
     async fn page(router: &Router, path: &str) -> String {
         let response = router
-            .handle(http::Request::get(path).body(Body::empty()).unwrap())
+            .handle(Request::get(path).body(Body::empty()).unwrap())
             .await;
-        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
     }

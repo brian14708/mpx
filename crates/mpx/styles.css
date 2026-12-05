@@ -151,13 +151,17 @@
     .transcript-switcher-link[aria-current="page"]::before { @apply border-accent bg-accent; }
     .transcript-header { @apply rounded-t-lg border-b border-edge bg-surface px-4 py-3 sm:px-5; }
     .transcript-body { @apply space-y-3 rounded-b-lg bg-canvas p-2 sm:p-4; }
-    .message { @apply min-w-0 space-y-2 rounded-md border border-edge border-l-2 bg-surface px-3 py-3 sm:px-4; }
+    .message { @apply min-w-0 rounded-md border border-edge border-l-2 bg-surface px-3 py-3 sm:px-4; }
+    .message > :where(:not(:first-child)) { @apply mt-2; }
     .message[data-role="User"] { @apply border-l-user/60 bg-inset; --role-color: var(--color-user); }
     .message[data-role="Assistant"] { @apply border-l-accent/60; --role-color: var(--color-accent); }
     .message[data-context="true"] { @apply border-l-muted/60 bg-inset; }
     .message-header { @apply flex flex-wrap items-baseline gap-x-3 gap-y-1; }
-    .message-header h3 { @apply text-sm font-semibold; color: var(--role-color, var(--color-ink)); }
+    .message-role { @apply text-sm font-semibold; color: var(--role-color, var(--color-ink)); }
     .message-time { @apply ml-auto font-mono text-xs tabular-nums text-muted; }
+    summary.message-header { @apply -mx-3 -my-3 min-h-11 list-none items-center rounded-md px-3 py-2 hover:bg-raised focus-visible:-outline-offset-2 sm:-mx-4 sm:px-4; }
+    summary.message-header > .message-role { @apply mr-auto; }
+    summary.message-header::-webkit-details-marker { display: none; }
     .message-text [data-collapsed] { @apply line-clamp-3; }
     .message-text code { @apply rounded bg-raised px-1 font-mono text-[0.8125rem]; }
     .message-text-toggle { @apply mt-1 min-h-8 cursor-pointer text-sm font-medium text-accent underline-offset-4 hover:underline; }
@@ -167,8 +171,8 @@
 
     .tool-block { @apply min-w-0 rounded-md border border-edge bg-inset; }
     .tool-block[data-error="true"] { @apply border-failure/45; }
-    .tool-heading { @apply flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1.5 wrap-anywhere; }
-    .tool-heading code { @apply text-[0.8125rem]; }
+    .tool-heading { @apply flex flex-wrap items-baseline gap-x-2 gap-y-1 px-3 py-1.5 wrap-anywhere; }
+    .tool-heading > code { @apply text-[0.8125rem]; }
     .tool-label { @apply text-xs font-medium text-muted; }
     .tool-result[data-error="true"] .tool-label { @apply font-semibold text-failure; }
     .tool-block > .tool-result { @apply border-t border-edge; }
@@ -179,15 +183,18 @@
     .tool-argument-label { @apply ml-auto; }
     .tool-argument-preview { @apply min-w-0 truncate; }
     .tool-arguments[open] .tool-argument-preview { @apply hidden; }
-    .disclosure > summary::before, .tool-arguments > summary::before,
+    .disclosure > summary::before, summary.message-header::after, .tool-arguments > summary::before,
     .tool-output-toggle::before, .tool-output-collapse::before {
         content: "";
         @apply inline-block size-1.5 shrink-0 -translate-y-px rotate-45 border-r border-b border-current;
     }
-    .disclosure[open] > summary::before, .tool-arguments[open] > summary::before,
+    .disclosure[open] > summary::before, .message[open] > summary::after, .tool-arguments[open] > summary::before,
     .tool-output[open] > summary::before, .tool-output-collapse::before { @apply translate-y-px rotate-225; }
-    .tool-id { @apply text-xs wrap-anywhere text-muted; }
-    .tool-arguments > .tool-id { @apply px-3 pb-2; }
+    .tool-id { @apply flex min-w-0 items-baseline gap-1.5 text-xs text-muted; }
+    .tool-id > span { @apply shrink-0; }
+    .tool-id > code { @apply min-w-0 wrap-anywhere; }
+    .tool-arguments > :is(.tool-id, .payload) { @apply pl-6.5; }
+    .tool-arguments > .tool-id { @apply pr-3 pb-2; }
     .tool-result-body { @apply min-w-0 space-y-2 px-3 pb-3; }
     .tool-output-panel { @apply min-w-0 rounded-md border border-edge bg-inset; }
     .tool-output-toggle, .tool-output-collapse { @apply flex min-h-10 cursor-pointer items-center gap-2 px-3 py-2 text-left text-sm font-medium text-accent hover:bg-raised focus-visible:-outline-offset-2; }

@@ -27,26 +27,36 @@ pub(super) fn message_view(
 ) -> BoxView<'static> {
     let is_context = matches!(role, Role::System | Role::Developer);
     let role = role_name(role);
-    let (id, header_id) = if offset == 0 {
-        (
-            "conversation-reply".to_owned(),
-            "conversation-outcome".to_owned(),
-        )
-    } else {
-        (format!("input-{offset}"), format!("message-{}", index + 1))
+    let timing = {
+        let cx = cx.clone();
+        view! {
+            if let Some(elapsed) = elapsed {
+                <span class="message-time" title="Elapsed since the first timed request in this branch">(elapsed)</span>
+            }
+        }
+        .boxed()
     };
     let cx = cx.clone();
     view! {
-        <article id=(id) class="message scroll-mt-17 lg:scroll-mt-5" data-role=(role) tabindex="-1"
-            if is_context { data-context="true" }>
-            <header id=(header_id) class="message-header scroll-mt-17 lg:scroll-mt-5">
-                <h3>(role)</h3>
-                if let Some(elapsed) = elapsed {
-                    <span class="message-time" title="Elapsed since the first timed request in this branch">(elapsed)</span>
-                }
-            </header>
-            (content)
-        </article>
+        if offset == 0 {
+            <details id="conversation-reply" class="message scroll-mt-17 lg:scroll-mt-5"
+                data-role=(role) open="open" tabindex="-1">
+                <summary id="conversation-outcome" class="message-header scroll-mt-17 lg:scroll-mt-5">
+                    <span class="message-role">(role)</span>
+                    (timing)
+                </summary>
+                (content)
+            </details>
+        } else {
+            <article id=(format!("input-{offset}")) class="message scroll-mt-17 lg:scroll-mt-5" data-role=(role)
+                tabindex="-1" if is_context { data-context="true" }>
+                <header id=(format!("message-{}", index + 1)) class="message-header scroll-mt-17 lg:scroll-mt-5">
+                    <h3 class="message-role">(role)</h3>
+                    (timing)
+                </header>
+                (content)
+            </article>
+        }
     }
     .boxed()
 }

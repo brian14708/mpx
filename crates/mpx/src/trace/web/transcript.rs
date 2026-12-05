@@ -1,30 +1,37 @@
 use std::collections::HashMap;
 
+use futures_util::TryStreamExt as _;
+use http::header;
+use http_body_util::StreamBody;
+use hyper::body::Frame;
 use mpx_protocol::Role;
 use mpx_store::{
     CallOutcome, Conversation, ConversationKey, Error, ReadLimits, RequestQuery, RequestSummary,
-    StoreBackend as _,
+    StoreBackend as _, agents,
     conversation::{ConversationGraph, History, MessageId},
 };
 use serde::Deserialize;
+use tokio_util::io::ReaderStream;
 use topcoat::{
     Result,
     context::{Cx, context},
-    router::{error::not_found, page},
+    router::{Body, error::not_found, page, route},
     view::{BoxView, View, ViewExt, view},
 };
 
 use super::detail::detail_heading;
 use super::{TRANSCRIPT_SCRIPT, Viewer, compact_duration, document, identifier, query, url};
-use crate::OWNER;
+use crate::{
+    OWNER,
+    trace::{AtifSession, atif_output, finish_atif_output},
+};
 
 mod content;
 mod normalized;
 mod subagents;
 mod tools;
 
-pub(super) use subagents::session_links as session_subagent_links;
-
+const ATIF_FILENAME: &str = "session.atif.jsonl";
 const TRANSCRIPT_LIMITS: ReadLimits = ReadLimits {
     rows: usize::MAX,
     bytes: usize::MAX,
@@ -32,12 +39,6 @@ const TRANSCRIPT_LIMITS: ReadLimits = ReadLimits {
 
 #[derive(Debug, Deserialize)]
 struct TranscriptQuery {
-    id: String,
-    call: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ConversationQuery {
     id: String,
     call: Option<String>,
 }
@@ -100,7 +101,7 @@ pub(super) async fn transcript(cx: &Cx) -> Result<impl View> {
 
 #[page("/conversation")]
 pub(super) async fn conversation_page(cx: &Cx) -> Result<impl View> {
-    let ConversationQuery { id, call } = query(cx)?;
+    let TranscriptQuery { id, call } = query(cx)?;
     identifier(&id)?;
     let key = ConversationKey {
         owner: OWNER.to_owned(),
@@ -120,7 +121,7 @@ pub(super) async fn conversation_page(cx: &Cx) -> Result<impl View> {
                 ..RequestQuery::default()
             },
         ),
-        subagents::codex_request_headers(store, &key),
+        store.conversation_request_headers(&key, agents::REQUEST_HEADERS),
     )?;
     let requested = call
         .as_deref()
@@ -138,38 +139,78 @@ pub(super) async fn conversation_page(cx: &Cx) -> Result<impl View> {
         snapshot.calls.values().map(|call| &call.header),
         &snapshot.nodes,
         &headers,
+        &graph,
         requested,
     )
     .ok_or_else(not_found)?;
-    let selected = selected.id.as_str();
+    let selected = selected.to_owned();
     let title = subagents::active_label(&transcripts).to_owned();
+    let pin_fallback = requested.is_none() && transcripts.is_empty();
     let selected_timing = timings
         .iter()
         .find(|row| row.request_id == selected)
         .map(|row| (row.started_at, row.duration_ns));
     let details = transcript_view(
         cx,
-        selected,
+        &selected,
         Some(&graph),
         selected_timing,
         &timings,
         TranscriptPage::Conversation(transcripts),
     )?;
     let session = url("/session", [("id", key.conversation.as_str())]);
+    let atif = url("/conversation/atif", [("id", key.conversation.as_str())]);
     Ok(document(
         cx,
         "Conversation",
         Some(TRANSCRIPT_SCRIPT),
         view! {
-            <header class="page-heading">
+            <header class="page-heading" if pin_fallback { data-fallback-call=(&selected) }>
                 <div class="min-w-0">
                     <a href=(session) class="back-link">"← Session"</a>
                     <h1 class="page-title wrap-anywhere">(title)</h1>
                     <p class="page-identifier">(key.conversation)</p>
                 </div>
+                <div class="heading-actions">
+                    <a class="button" href=(atif) download=(ATIF_FILENAME)>"Download session ATIF"</a>
+                </div>
             </header>
             (details.boxed())
         },
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct AtifQuery {
+    id: String,
+}
+
+#[route(GET "/conversation/atif")]
+pub(super) async fn download_atif(cx: &Cx) -> Result<([(header::HeaderName, String); 3], Body)> {
+    let AtifQuery { id } = query(cx)?;
+    identifier(&id)?;
+    let session = AtifSession::load(&context::<Viewer>(cx).store, &id)
+        .await?
+        .ok_or_else(not_found)?;
+    let (file, size) = tokio::task::spawn_blocking(move || -> mpx_store::Result<_> {
+        let mut staged = atif_output()?;
+        session.write_jsonl(&mut staged)?;
+        let file = finish_atif_output(staged)?;
+        let size = file.metadata()?.len();
+        Ok((file, size))
+    })
+    .await??;
+    let chunks = ReaderStream::new(tokio::fs::File::from_std(file)).map_ok(Frame::data);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/jsonl".to_owned()),
+            (header::CONTENT_LENGTH, size.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{ATIF_FILENAME}\""),
+            ),
+        ],
+        Body::new(StreamBody::new(chunks)),
     ))
 }
 
@@ -418,7 +459,7 @@ mod tests {
     use crate::trace::web::{browse::tests::captured_prompt, reuse::PromptCache};
 
     #[tokio::test]
-    async fn conversation_reply_keeps_its_anchor_without_a_header_link() {
+    async fn conversation_reply_is_an_open_disclosure_without_a_header_link() {
         let store = Sqlite::memory().unwrap();
         let with_call = |id: &str, sequence, outcome| {
             let Bundle {
@@ -485,7 +526,16 @@ mod tests {
             let body = to_bytes(reply.into_body(), usize::MAX).await.unwrap();
             let html = str::from_utf8(&body).unwrap();
             assert!(!html.contains("href=\"#conversation-reply\""));
-            assert_eq!(html.contains(r#"id="conversation-reply""#), has_reply);
+            assert!(!html.contains("Latest response"));
+            let disclosure = html.split_once(r#"<details id="conversation-reply""#);
+            assert_eq!(disclosure.is_some(), has_reply);
+            if let Some((_, reply)) = disclosure {
+                let (attributes, content) = reply.split_once('>').unwrap();
+                assert!(attributes.contains(r#"open="open""#));
+                assert!(content.starts_with(r#"<summary id="conversation-outcome""#));
+                assert!(content.contains(r#"<span class="message-role">Assistant</span>"#));
+                assert!(content.contains("hello back"));
+            }
         }
     }
 }

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use http::StatusCode;
 use serde_json::{Map, Value, json};
 
-use crate::json::{insert_option, take_array, take_object};
+use crate::json::{array, insert_option, take_array, take_object};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, CacheWrite, ClientContext, ContentBlock, Continuation,
     Diagnostic, DiagnosticKind, DiagnosticSeverity, Endpoint, Error, Extra, MediaSource, Message,
@@ -1037,33 +1037,33 @@ fn encode_content_parts(blocks: &[ContentBlock], cx: &AdapterContext) -> Result<
     Ok(output)
 }
 
+fn encode_text_part(
+    text: &str,
+    extra: Option<&Extra>,
+    cx: &AdapterContext,
+    assistant: bool,
+) -> Result<Value> {
+    let kind = if assistant {
+        "output_text"
+    } else {
+        "input_text"
+    };
+    let mut part = with_extra(json!({"type":kind,"text":text}), extra, cx, "content.text")?;
+    drop_offsetless_citations(&mut part, cx)?;
+    Ok(part)
+}
+
 fn encode_content_part(
     block: &ContentBlock,
     cx: &AdapterContext,
     assistant: bool,
 ) -> Result<Option<Value>> {
     match block {
-        ContentBlock::Json { value, extra } => encode_content_part(
-            &ContentBlock::Text {
-                text: value.to_string(),
-                extra: extra.clone(),
-            },
-            cx,
-            assistant,
-        ),
+        ContentBlock::Json { value, extra } => {
+            encode_text_part(&value.to_string(), extra.as_ref(), cx, assistant).map(Some)
+        }
         ContentBlock::Text { text, extra } => {
-            let mut part = with_extra(
-                if assistant {
-                    json!({"type":"output_text","text":text})
-                } else {
-                    json!({"type":"input_text","text":text})
-                },
-                extra.as_ref(),
-                cx,
-                "content.text",
-            )?;
-            drop_offsetless_citations(&mut part, cx)?;
-            Ok(Some(part))
+            encode_text_part(text, extra.as_ref(), cx, assistant).map(Some)
         }
         ContentBlock::Refusal { text, extra } => Ok(Some(with_extra(
             json!({"type":"refusal","refusal":text}),
@@ -1245,6 +1245,27 @@ fn summary_parts(summary: &[String]) -> Vec<Value> {
         .collect()
 }
 
+pub(super) fn reasoning_output_item(
+    summary: &[String],
+    text: &str,
+    native: bool,
+    seal: Option<&ReasoningSeal>,
+    redacted: bool,
+) -> Value {
+    let mut value = json!({"type":"reasoning","summary":summary_parts(summary)});
+    if native && !text.is_empty() {
+        value["content"] = json!([{"type":"reasoning_text","text":text}]);
+    }
+    if let Some(seal) = seal {
+        value["encrypted_content"] = Value::String(if seal.protocol == Protocol::Responses {
+            seal.value.clone()
+        } else {
+            wrap_foreign_seal(seal, text, redacted)
+        });
+    }
+    value
+}
+
 fn encode_reasoning_item(
     block: &ContentBlock,
     cx: &AdapterContext,
@@ -1319,27 +1340,14 @@ fn encode_reasoning_item(
             "input.reasoning",
         )?));
     }
-    let mut value = if native {
-        let mut value = json!({"type":"reasoning","summary":summary_parts(summary)});
-        if !text.is_empty() {
-            value["content"] = json!([{"type":"reasoning_text","text":text}]);
-        }
-        value
+    // Another provider's thinking is shown as the item's summary, which
+    // is what a Responses client displays.
+    let summary = if native || text.is_empty() {
+        summary.as_slice()
     } else {
-        // Another provider's thinking is shown as the item's summary, which
-        // is what a Responses client displays.
-        let shown = if text.is_empty() {
-            summary.clone()
-        } else {
-            vec![text.clone()]
-        };
-        json!({"type":"reasoning","summary":summary_parts(&shown)})
+        std::slice::from_ref(text)
     };
-    if let Some(seal) = own_seal {
-        value["encrypted_content"] = Value::String(seal.value.clone());
-    } else if let Some(seal) = foreign_seal {
-        value["encrypted_content"] = Value::String(wrap_foreign_seal(seal, text, *redacted));
-    }
+    let value = reasoning_output_item(summary, text, native, seal.as_ref(), *redacted);
     Ok(Some(with_extra(
         value,
         extra.as_ref(),
@@ -1436,17 +1444,12 @@ pub(crate) fn open_foreign_seal(encrypted: &str) -> Option<ForeignSeal> {
 /// Describes the tools a client tool search found, for another protocol.
 fn search_found(tools: Option<&Value>) -> String {
     let mut names = Vec::new();
-    for tool in tools.and_then(Value::as_array).into_iter().flatten() {
+    for tool in array(tools) {
         let name = tool.get("name").and_then(Value::as_str);
         match tool.get("type").and_then(Value::as_str) {
             Some("function" | "custom") => names.extend(name.map(str::to_owned)),
             Some("namespace") => {
-                for member in tool
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
+                for member in array(tool.get("tools")) {
                     if let (Some(namespace), Some(member)) =
                         (name, member.get("name").and_then(Value::as_str))
                     {

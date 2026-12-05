@@ -62,16 +62,15 @@ const SESSION_MODEL: &str = "(SELECT coalesce(
       AND json_extract(a.payload, '$.event.model') IS NOT NULL))
   ORDER BY r.started DESC, r.id DESC LIMIT 1)";
 
-// A session is hidden only when every saved request is explicitly a title generation.
-const LISTED_SESSION: &str = "(
-    EXISTS (SELECT 1 FROM requests r WHERE r.scope = c.scope AND NOT EXISTS (
+const LISTED_SESSION: &str = "EXISTS (
+    SELECT 1 FROM requests r WHERE r.scope = c.scope AND r.operation = 'generate'
+      AND NOT EXISTS (
         SELECT 1 FROM json_each(r.payload, '$.event.http.request_headers') h
         WHERE h.value ->> '$.name' = 'x-codex-turn-metadata' COLLATE NOCASE
           AND CASE WHEN json_valid(h.value ->> '$.value')
                    THEN (h.value ->> '$.value') ->> '$.thread_source'
               END = 'thread_title'
-    ))
-    OR NOT EXISTS (SELECT 1 FROM requests r WHERE r.scope = c.scope)
+    )
 )";
 
 /// Metadata and captured bodies for one gateway or upstream HTTP exchange.
@@ -92,6 +91,15 @@ pub struct BodyAvailability {
     pub request: bool,
     /// A response body was captured.
     pub response: bool,
+}
+
+/// Selects one direction of a captured HTTP exchange.
+#[derive(Debug, Clone, Copy)]
+pub enum BodyPart {
+    /// Bytes sent in the request.
+    Request,
+    /// Bytes sent in the response.
+    Response,
 }
 
 /// A captured upstream request whose body can be loaded on demand during a session scan.
@@ -399,6 +407,28 @@ impl Sqlite {
         .await
     }
 
+    /// Read one captured body without loading exchange metadata or the opposite body.
+    ///
+    /// Pass no attempt ordinal to select the gateway exchange.
+    ///
+    /// # Errors
+    /// Returns an error if either identifier is invalid, the query fails, or the body cannot be decoded.
+    pub async fn exchange_body(
+        &self,
+        owner: &str,
+        id: &str,
+        attempt: Option<u32>,
+        part: BodyPart,
+    ) -> Result<Option<RawBody>> {
+        let (key, owner) = request_lookup(owner, id)?;
+        let ordinal = attempt.map_or(REQUEST_ORDINAL, i64::from);
+        run(&self.readers, move |db| {
+            let tx = db.transaction()?;
+            raw::read_exchange_body(&tx, &key, &owner, ordinal, part)
+        })
+        .await
+    }
+
     async fn request_logs(
         &self,
         owner: &str,
@@ -500,6 +530,31 @@ impl Sqlite {
         .await
     }
 
+    /// Read gateway observation times for calls in the given conversation.
+    ///
+    /// # Errors
+    /// Returns an error if the key is invalid or the query fails.
+    pub async fn conversation_call_timestamps(
+        &self,
+        key: &ConversationKey,
+    ) -> Result<Vec<(String, u64)>> {
+        key.validate()?;
+        let scope = digest_key(key)?;
+        let owner = key.owner.clone();
+        run(&self.readers, move |db| {
+            let mut statement = db.prepare_cached(
+                "SELECT r.id, r.observed FROM requests r
+                 JOIN calls c ON c.scope = r.scope AND c.id = r.id
+                 WHERE r.scope = ? AND r.owner = ?",
+            )?;
+            let rows = statement.query_map(params![scope, owner], |row| {
+                Ok((row.get(0)?, row.get::<_, i64>(1)?.cast_unsigned()))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
     /// Read the named gateway request headers for captured calls in a conversation.
     /// Header names are matched case insensitively and repeated values retain their order.
     ///
@@ -559,7 +614,7 @@ impl Sqlite {
     }
 
     /// Read a page of sessions ordered by their latest request start and then by ID.
-    /// Sessions consisting only of Codex title generation requests are omitted.
+    /// Each listed session contains a generation request other than title generation.
     ///
     /// The cursor contains the last visible session's start time and identifier.
     ///

@@ -123,25 +123,12 @@ pub struct CallRecord {
     pub tokens: Option<CallTokens>,
 }
 
-/// Infers the agent name and version from a recognized User-Agent product.
-/// A recognized product with an absent version reports `unknown`.
+/// Returns the name and version from the first User-Agent product in `name/version` form.
 #[must_use]
-pub fn agent_from_user_agent(user_agent: &str) -> Option<(&'static str, &str)> {
+pub fn agent_from_user_agent(user_agent: &str) -> Option<(&str, &str)> {
     let product = user_agent.split_ascii_whitespace().next()?;
-    let (name, version) = product.split_once('/').unwrap_or((product, "unknown"));
-    let agent = match name.to_ascii_lowercase().as_str() {
-        "claude-cli" | "claude-code" => "claude-code",
-        "codex_cli_rs" | "codex_vscode" | "codex" => "codex",
-        _ => return None,
-    };
-    Some((
-        agent,
-        if version.is_empty() {
-            "unknown"
-        } else {
-            version
-        },
-    ))
+    let (name, version) = product.split_once('/')?;
+    (!name.is_empty() && !version.is_empty()).then_some((name, version))
 }
 
 /// Rendered and sampled token IDs and their attribution within a recorded call.
@@ -169,5 +156,25 @@ impl CallRecord {
             .continuation
             .as_ref()
             .map(|state| &state.previous_response_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agent_from_user_agent;
+
+    #[test]
+    fn user_agent_preserves_the_first_versioned_product() {
+        assert_eq!(
+            agent_from_user_agent("Codex-TUI/0.174.0 (Linux)"),
+            Some(("Codex-TUI", "0.174.0")),
+        );
+        assert_eq!(
+            agent_from_user_agent("google-genai-sdk/1.80.0 runtime/2"),
+            Some(("google-genai-sdk", "1.80.0")),
+        );
+        for user_agent in ["", "agent", "agent/", "/1.0"] {
+            assert_eq!(agent_from_user_agent(user_agent), None, "{user_agent:?}");
+        }
     }
 }
