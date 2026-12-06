@@ -17,18 +17,23 @@ use http::{
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt as _;
+use mpx_graph::{CallKind, CallOutcome, CallRecord, classify_call};
+use mpx_protocol::json::encoded_size_within as measure;
 use mpx_protocol::{
-    ApiError, ApiErrorKind, BlockDelta, Body, ContentBlock, Diagnostics, Endpoint, ModelRequest,
-    ModelResponse, ModelResponseBody, NativeUsageObserver, Operation, Protocol, RequestContext,
+    ApiError, ApiErrorKind, BlockDelta, Body, ContentBlock, DecodedResponse, Diagnostics, Endpoint,
+    ModelRequest, ModelResponse, ModelResponseBody, Operation, Protocol, RequestContext,
     RequestUsageHints, ResponseAccumulator, StopReason, StreamEvent, Translator, Usage,
 };
 use mpx_store::{
-    AttemptLog, Bundle, CallOutcome, CallRecord, ConversationKey, Event, HttpHeader, HttpMetadata,
-    LogSource, Outcome, RawExchange, Recorder, RequestLog, TraceContext,
-    encoded_size_within as measure, key_part,
+    AttemptLog, Bundle, ConversationKey, Event, HttpHeader, HttpMetadata, LogSource, Outcome,
+    RawExchange, Recorder, RequestLog, StreamEnd, TraceContext, key_part,
 };
+use sync_wrapper::SyncWrapper;
+
+mod native;
 mod raw;
 
+use native::{CapturedResponse, NativeDecoding, NativeRequest};
 use raw::{Direction, RawCapture, RawObserver};
 
 /// Capture authorization set by the host on a raw ingress request.
@@ -55,6 +60,10 @@ impl CapturePath {
 /// Trusted provider label attached by the host's routing middleware.
 #[derive(Debug, Clone)]
 pub struct CaptureProvider(pub String);
+
+/// Provider protocol to use for session headers on native routes without a model request.
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureProtocol(pub Protocol);
 
 type Project = dyn Fn(&mut CallRecord) -> bool + Send + Sync;
 
@@ -157,7 +166,7 @@ impl StoreCapture {
         }
     }
 
-    pub(crate) fn begin(&self, parts: &mut Parts) -> Option<RequestGuard> {
+    pub(crate) fn begin(&self, parts: &mut Parts, translator: &Translator) -> Option<RequestGuard> {
         let scope = parts.extensions.get::<CaptureScope>()?.clone();
         if key_part(&scope.owner).is_err()
             || scope
@@ -176,6 +185,17 @@ impl StoreCapture {
                 .and_then(parse_traceparent)
         });
         let capture_path = parts.extensions.remove::<CapturePath>();
+        let native = parts
+            .extensions
+            .get::<Endpoint>()
+            .filter(|endpoint| endpoint.is_native())
+            .map(|_| {
+                let protocol = parts
+                    .extensions
+                    .get::<CaptureProtocol>()
+                    .map_or(Protocol::Passthrough, |hint| hint.0);
+                NativeRequest::new(parts, translator.clone(), protocol)
+            });
         let path = capture_path.as_ref().map(|path| path.0.as_str());
         let mut http = request_head(&parts.method, &parts.uri, &parts.headers, path);
         if parts.uri.scheme().is_none() {
@@ -195,6 +215,7 @@ impl StoreCapture {
             owner: scope.owner,
             request_id: uuid::Uuid::new_v4().to_string(),
             conversation: scope.conversation,
+            call_kind: None,
             event: new_event(trace, self.source.clone(), http),
             diagnostics: Vec::new(),
             transcript_omission: None,
@@ -207,14 +228,19 @@ impl StoreCapture {
             state: RequestState {
                 pending: Arc::new(Mutex::new(Pending {
                     log,
+                    session_id: None,
                     attempts: Vec::new(),
                     raw_limits: self.raw_limits.clone(),
+                    transcript_limits: self.limits.clone(),
                     attempt_reservations: Vec::new(),
                     recording: None,
+                    native_response: None,
                     awaiting_stream: false,
                 })),
             },
             raw: RawCapture::new(&self.raw_limits),
+            headers: parts.headers.clone(),
+            native,
             capture: self.clone(),
             sequence: self.sequence.fetch_add(1, Relaxed),
             finished: false,
@@ -225,19 +251,24 @@ impl StoreCapture {
 #[derive(Debug)]
 struct Pending {
     log: RequestLog,
+    session_id: Option<String>,
     attempts: Vec<AttemptLog>,
     raw_limits: CaptureLimits,
+    transcript_limits: CaptureLimits,
     attempt_reservations: Vec<Reservation>,
-    recording: Option<Transcript>,
+    recording: Option<PendingCall>,
+    /// Native response decoded as it streamed, with the index of the attempt that produced it.
+    native_response: Option<(usize, CapturedResponse)>,
     awaiting_stream: bool,
 }
 
 impl Pending {
     fn use_session(&mut self, session_id: Option<&str>) {
-        if self.log.conversation.is_none()
-            && let Some(session_id) = session_id
-        {
-            self.log.conversation = ConversationKey::from_session(&self.log.owner, session_id);
+        if let Some(session_id) = normalized_session(session_id) {
+            self.session_id.get_or_insert_with(|| session_id.to_owned());
+            if self.log.conversation.is_none() {
+                self.log.conversation = ConversationKey::from_session(&self.log.owner, session_id);
+            }
         }
     }
 
@@ -265,10 +296,10 @@ impl Default for CaptureLimits {
 }
 
 impl CaptureLimits {
-    fn reserve(&self, request: &ModelRequest) -> Result<Transcript, &'static str> {
+    fn reserve(&self, request: &ModelRequest) -> Result<PendingCall, &'static str> {
         let mut allocation = self.reservation();
         allocation.grow_for(request)?;
-        Ok(Transcript {
+        Ok(PendingCall {
             request: request.clone(),
             request_bytes: allocation.bytes,
             outcome: None,
@@ -285,7 +316,7 @@ impl CaptureLimits {
 }
 
 #[derive(Debug)]
-struct Transcript {
+struct PendingCall {
     request: ModelRequest,
     request_bytes: usize,
     outcome: Option<CallOutcome>,
@@ -436,15 +467,16 @@ impl RequestState {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct RequestGuard {
     started: Instant,
     diagnostics: Diagnostics,
     state: RequestState,
     raw: RawCapture,
+    headers: HeaderMap,
     capture: StoreCapture,
     sequence: u64,
     finished: bool,
+    native: Option<NativeRequest>,
 }
 
 impl RequestGuard {
@@ -468,8 +500,14 @@ impl RequestGuard {
         self.state.edit(|pending| {
             pending.log.event.model = label(&request.model);
             pending.log.event.streaming = request.stream;
-            pending.use_session(request.session_id.as_deref());
-            pending.use_session(self.capture.fallback_session.as_deref());
+            if self.native.is_none() {
+                pending.use_session(
+                    request
+                        .session_id
+                        .as_deref()
+                        .or(self.capture.fallback_session.as_deref()),
+                );
+            }
             if !matches!(endpoint.operation(), Operation::Generate) {
                 return;
             }
@@ -590,12 +628,39 @@ impl RequestGuard {
         });
     }
 
+    fn downstream_cancelled(&self) {
+        self.state.edit(|pending| {
+            let event = &mut pending.log.event;
+            if let Some(attempt) = pending
+                .attempts
+                .last_mut()
+                .filter(|attempt| attempt.event.streaming)
+            {
+                event.streaming = true;
+                if attempt.event.outcome == Outcome::Interrupted {
+                    attempt
+                        .event
+                        .stream_end
+                        .get_or_insert(StreamEnd::ClientCancelled);
+                }
+                if event.outcome == Outcome::Error {
+                    event.stream_end = event.stream_end.or(attempt.event.stream_end);
+                }
+            }
+            if event.streaming && event.outcome != Outcome::Error {
+                event.stream_end = Some(StreamEnd::ClientCancelled);
+            }
+        });
+    }
+
     fn finish(&mut self, completed: bool) {
         if std::mem::replace(&mut self.finished, true) {
             return;
         }
-        let (mut request, attempts, recording, mut reservations) = self.state.edit(|pending| {
-            pending.use_session(self.capture.fallback_session.as_deref());
+        let mut finished = self.state.edit(|pending| {
+            if self.native.is_none() {
+                pending.use_session(self.capture.fallback_session.as_deref());
+            }
             let event = &mut pending.log.event;
             if event.outcome != Outcome::Error {
                 event.outcome = if completed && !pending.awaiting_stream {
@@ -605,13 +670,29 @@ impl RequestGuard {
                 };
             }
             finish_time(event, self.started);
-            (
-                pending.log.clone(),
-                std::mem::take(&mut pending.attempts),
-                pending.recording.take(),
-                std::mem::take(&mut pending.attempt_reservations),
-            )
+            let attempts = std::mem::take(&mut pending.attempts);
+            // Only the final attempt's response reached the client.
+            let native_response = pending
+                .native_response
+                .take()
+                .and_then(|(index, response)| {
+                    (Some(index) == attempts.len().checked_sub(1)).then_some(response)
+                });
+            Finished {
+                bundle: Bundle {
+                    request: pending.log.clone(),
+                    attempts,
+                    call: None,
+                },
+                session_id: pending.session_id.take(),
+                recording: pending.recording.take(),
+                native_response,
+                reservations: std::mem::take(&mut pending.attempt_reservations),
+            }
         });
+        let Bundle {
+            request, attempts, ..
+        } = &mut finished.bundle;
         request.diagnostics = self.diagnostics.entries();
         if request.event.protocol.as_deref() == Some(Protocol::Passthrough.as_str())
             && let Some(attempt) = attempts.last()
@@ -626,45 +707,175 @@ impl RequestGuard {
             event.service_tier.clone_from(&attempt.event.service_tier);
             event.usage.clone_from(&attempt.event.usage);
             event.streaming = attempt.event.streaming;
-        }
-        let mut bundle = Bundle {
-            request,
-            attempts,
-            call: None,
-        };
-        if let Some(transcript) = recording {
-            let mut allocation = transcript.allocation;
-            let mut call = CallRecord::builder()
-                .id(bundle.request.request_id.clone())
-                .sequence(self.sequence)
-                .request(transcript.request)
-                .maybe_user_agent(bundle.request.event.http.user_agent.clone())
-                .outcome(transcript.outcome.unwrap_or(CallOutcome::Interrupted {
-                    partial: None,
-                    error: None,
-                }))
-                .build();
-            if self.capture.project.as_ref().is_some_and(|project| {
-                !project(&mut call)
-                    || call.id != bundle.request.request_id
-                    || call.sequence != self.sequence
-            }) {
-                bundle.request.transcript_omission = Some("projection".into());
-            } else if let Err(reason) = allocation.fit(&call) {
-                bundle.request.transcript_omission = Some(reason.into());
-            } else {
-                bundle.call = Some(call);
-                reservations.push(allocation);
-            }
+            event.stream_end = event.stream_end.or(attempt.event.stream_end);
+            event.time_to_first_token_ns = attempt.event.time_to_first_token_ns;
+            event.time_per_output_token_ns = attempt.event.time_per_output_token_ns;
         }
         finish_raw(
             &self.raw,
-            &mut bundle.request.raw,
-            &mut bundle.request.raw_omission,
-            &mut reservations,
+            &mut request.raw,
+            &mut request.raw_omission,
+            &mut finished.reservations,
         );
+        if self.native.is_some() || finished.recording.is_some() {
+            // Decoding, projection, and sizing a call can take milliseconds of CPU.
+            offload(|| self.record(finished));
+        } else {
+            self.record(finished);
+        }
+    }
+
+    /// Complete the bundle's native decoding and transcript, then deliver it to the sink.
+    fn record(&self, finished: Finished) {
+        let Finished {
+            mut bundle,
+            mut session_id,
+            recording,
+            native_response,
+            mut reservations,
+        } = finished;
+        let mut captured = recording.map(|recording| {
+            Ok((
+                recording.request,
+                recording.outcome.unwrap_or(CallOutcome::interrupted(None)),
+                recording.allocation,
+            ))
+        });
+        if let Some(native) = &self.native {
+            let request =
+                native.decode_request(&self.headers, &bundle, self.capture.limits.per_transcript);
+            let model = request
+                .as_ref()
+                .ok()
+                .and_then(|request| label(&request.model))
+                .or_else(|| native.model_from_endpoint(&self.headers));
+            if let Some(model) = model {
+                bundle.request.event.model = Some(model.clone());
+                if let Some(attempt) = bundle.attempts.last_mut() {
+                    attempt.event.model = Some(model);
+                }
+            }
+            let session = normalized_session(
+                match &request {
+                    Ok(request) => request.session_id.as_deref(),
+                    Err(error) => error.session.as_deref(),
+                }
+                .or(self.capture.fallback_session.as_deref()),
+            );
+            if bundle.request.conversation.is_none() {
+                bundle.request.conversation = session.and_then(|session| {
+                    ConversationKey::from_session(&bundle.request.owner, session)
+                });
+            }
+            session_id = session.map(str::to_owned);
+            if bundle.request.event.operation.as_deref() == Some(Operation::Generate.as_str()) {
+                captured = Some(
+                    request
+                        .map_err(|error| error.reason)
+                        .and_then(|mut request| {
+                            if request.model.is_empty()
+                                && let Some(model) = bundle
+                                    .request
+                                    .event
+                                    .model
+                                    .as_ref()
+                                    .filter(|model| valid_label(model))
+                            {
+                                request.model.clone_from(model);
+                            }
+                            let (outcome, mut allocation) =
+                                native.response(&bundle, native_response, &self.capture.limits)?;
+                            allocation.grow_for(&request)?;
+                            Ok((request, outcome, allocation))
+                        }),
+                );
+            }
+        }
+        if let Some(captured) = captured {
+            self.finish_call(
+                &mut bundle,
+                captured,
+                session_id.as_deref(),
+                &mut reservations,
+            );
+        } else {
+            let session =
+                observed_session(session_id.as_deref(), bundle.request.conversation.as_ref())
+                    .unwrap_or_default();
+            bundle.request.call_kind = classify_capture(session, &self.headers, None);
+        }
         (self.capture.sink)(bundle);
         drop(reservations);
+    }
+
+    fn finish_call(
+        &self,
+        bundle: &mut Bundle,
+        captured: Result<(ModelRequest, CallOutcome, Reservation), &'static str>,
+        session_id: Option<&str>,
+        reservations: &mut Vec<Reservation>,
+    ) {
+        let session =
+            observed_session(session_id, bundle.request.conversation.as_ref()).unwrap_or_default();
+        let captured = captured.and_then(|(request, outcome, mut allocation)| {
+            if bundle.request.conversation.is_none() {
+                return Err("conversation_missing");
+            }
+            let mut call = CallRecord::builder()
+                .id(bundle.request.request_id.clone())
+                .sequence(self.sequence)
+                .request(request)
+                .outcome(outcome)
+                .maybe_user_agent(bundle.request.event.http.user_agent.clone())
+                .build();
+            bundle.request.call_kind = classify_capture(session, &self.headers, Some(&mut call));
+            if let Some(project) = &self.capture.project
+                && (!project(&mut call)
+                    || call.id != bundle.request.request_id
+                    || call.sequence != self.sequence)
+            {
+                return Err("projection");
+            }
+            allocation.fit(&call)?;
+            Ok((call, allocation))
+        });
+        match captured {
+            Ok((call, allocation)) => {
+                bundle.request.call_kind = Some(call.kind);
+                bundle.call = Some(call);
+                reservations.push(allocation);
+            }
+            Err(reason) => {
+                if bundle.request.call_kind.is_none() {
+                    bundle.request.call_kind = classify_capture(session, &self.headers, None);
+                }
+                bundle.request.transcript_omission = Some(reason.into());
+            }
+        }
+    }
+}
+
+/// A request's captured state, collected when it finishes, awaiting its transcript.
+struct Finished {
+    bundle: Bundle,
+    session_id: Option<String>,
+    recording: Option<PendingCall>,
+    native_response: Option<CapturedResponse>,
+    reservations: Vec<Reservation>,
+}
+
+/// Run CPU-bound capture work without stalling other tasks scheduled on this runtime worker.
+///
+/// The work still completes before returning, so the sink sees each bundle by the time the
+/// response body finishes. Outside a multi-threaded runtime it runs inline.
+fn offload<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
     }
 }
 
@@ -672,6 +883,19 @@ impl Drop for RequestGuard {
     fn drop(&mut self) {
         self.finish(false);
     }
+}
+
+fn classify_capture(
+    session: &str,
+    headers: &HeaderMap,
+    call: Option<&mut CallRecord>,
+) -> Option<CallKind> {
+    let headers = headers
+        .iter()
+        .filter(|(_, value)| !value.is_sensitive())
+        .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
+        .collect::<Vec<_>>();
+    classify_call(session, &headers, call)
 }
 
 fn capture_outcome(
@@ -698,6 +922,15 @@ struct ObservedBody {
     // Body must drop first so the stream observer can finalize before the request.
     inner: Option<Body>,
     guard: RequestGuard,
+}
+
+impl Drop for ObservedBody {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            drop(inner);
+            self.guard.downstream_cancelled();
+        }
+    }
 }
 
 impl Unpin for ObservedBody {}
@@ -758,14 +991,14 @@ fn finish_raw(
 struct StreamCapture {
     state: RequestState,
     started: Instant,
-    transcript: Option<(Transcript, ResponseAccumulator)>,
+    transcript: Option<(PendingCall, ResponseAccumulator)>,
     omission: Option<&'static str>,
     metadata: StreamMetadata,
 }
 
 impl StreamCapture {
     fn observe(&mut self, event: &mpx_protocol::Result<StreamEvent>) {
-        self.metadata.observe(event, self.started);
+        self.metadata.observe_result(event, self.started);
         let (Ok(event), Some((recording, transcript))) = (event, &mut self.transcript) else {
             return;
         };
@@ -784,16 +1017,50 @@ impl Drop for StreamCapture {
         self.state.edit(|pending| {
             self.metadata.apply(&mut pending.log.event);
             if let Some((mut recording, transcript)) = self.transcript.take() {
-                recording.outcome = Some(CallOutcome::from_accumulator(
-                    transcript,
-                    self.metadata.error,
-                ));
+                recording.outcome = Some(outcome_from_accumulator(transcript, self.metadata.error));
                 pending.recording = Some(recording);
             } else if let Some(reason) = self.omission {
                 pending.omit_transcript(reason);
             }
             pending.awaiting_stream = !self.metadata.complete;
         });
+    }
+}
+
+/// Classifies an accumulated stream. `error` is a transport failure observed outside the
+/// stream's own error events.
+fn outcome_from_accumulator(
+    accumulator: ResponseAccumulator,
+    error: Option<ApiErrorKind>,
+) -> CallOutcome {
+    if accumulator.is_complete() && error.is_none() {
+        return CallOutcome::complete(accumulator.finish());
+    }
+    let error = accumulator
+        .error()
+        .cloned()
+        .or_else(|| error.map(|kind| ApiError::new(kind, kind.as_str())));
+    let mut response = accumulator.finish();
+    if response != ModelResponse::default() {
+        response.stop_reason = StopReason::Incomplete;
+        return CallOutcome::Interrupted {
+            partial: Some(response),
+            error,
+        };
+    }
+    match error {
+        Some(error)
+            if !matches!(
+                error.kind,
+                ApiErrorKind::BadResponse | ApiErrorKind::Interrupted
+            ) =>
+        {
+            CallOutcome::Error { error }
+        }
+        error => CallOutcome::Interrupted {
+            partial: None,
+            error,
+        },
     }
 }
 
@@ -817,21 +1084,48 @@ struct StreamMetadata {
     speed: Option<String>,
     usage: Usage,
     first_token_ns: Option<u64>,
+    end: Option<StreamEnd>,
 }
 
 impl StreamMetadata {
-    fn observe(&mut self, event: &mpx_protocol::Result<StreamEvent>, started: Instant) {
-        if self.first_token_ns.is_none() && event.as_ref().is_ok_and(has_generated_text) {
+    fn finish_native(&mut self, result: &mpx_protocol::Result<DecodedResponse>) {
+        let end = match result {
+            Ok(DecodedResponse::Complete(response)) => {
+                self.model = label(&response.model);
+                self.service_tier.clone_from(&response.service_tier);
+                self.speed = response.usage.reported_speed().and_then(label);
+                self.usage = response.usage.counters_only();
+                self.complete = true;
+                StreamEnd::Complete
+            }
+            Err(mpx_protocol::Error::Interrupted { .. }) => StreamEnd::UpstreamTruncated,
+            _ => StreamEnd::ObservationIncomplete,
+        };
+        self.end.get_or_insert(end);
+    }
+
+    fn observe_result(&mut self, event: &mpx_protocol::Result<StreamEvent>, started: Instant) {
+        match event {
+            Ok(event) => self.observe(event, started),
+            Err(error) => self.failed(error.to_api_error().kind),
+        }
+    }
+
+    fn observe(&mut self, event: &StreamEvent, started: Instant) {
+        if self.first_token_ns.is_none() && has_generated_text(event) {
             self.first_token_ns =
                 Some(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
         }
         match event {
-            Ok(StreamEvent::MessageStart { model, .. }) => self.model = label(model),
-            Ok(StreamEvent::ServiceTier { service_tier }) => {
+            StreamEvent::MessageStart { model, .. } => self.model = label(model),
+            StreamEvent::ServiceTier { service_tier } => {
                 self.service_tier.clone_from(service_tier);
             }
-            Ok(StreamEvent::MessageStop { .. }) => self.complete = true,
-            Ok(event @ (StreamEvent::Usage { usage } | StreamEvent::UsageUpdate { usage })) => {
+            StreamEvent::MessageStop { .. } => {
+                self.complete = true;
+                self.end = Some(StreamEnd::Complete);
+            }
+            StreamEvent::Usage { usage } | StreamEvent::UsageUpdate { usage } => {
                 if let Some(speed) = usage.reported_speed().and_then(label) {
                     self.speed = Some(speed);
                 }
@@ -841,10 +1135,18 @@ impl StreamMetadata {
                     self.usage.apply_counters(usage);
                 }
             }
-            Ok(StreamEvent::Error { error }) => self.error = Some(error.kind),
-            Err(error) => self.error = Some(error.to_api_error().kind),
+            StreamEvent::Error { error } => self.failed(error.kind),
             _ => {}
         }
+    }
+
+    const fn failed(&mut self, kind: ApiErrorKind) {
+        self.error = Some(kind);
+        self.end = Some(match kind {
+            ApiErrorKind::Interrupted => StreamEnd::UpstreamTruncated,
+            ApiErrorKind::BadResponse => StreamEnd::ObservationIncomplete,
+            _ => StreamEnd::ProviderError,
+        });
     }
 
     fn apply_accounting(&mut self, event: &mut Event) {
@@ -852,6 +1154,9 @@ impl StreamMetadata {
         event.service_tier = self.speed.take().or_else(|| self.service_tier.take());
         event.usage = std::mem::take(&mut self.usage);
         event.time_to_first_token_ns = self.first_token_ns.or(event.time_to_first_token_ns);
+        if event.streaming {
+            event.stream_end = self.end.or(event.stream_end);
+        }
     }
 
     fn apply(&mut self, event: &mut Event) {
@@ -965,10 +1270,8 @@ impl AttemptGuard {
         response: Response<ModelResponseBody>,
         translator: &Translator,
     ) -> Response<ModelResponseBody> {
-        let native = self
-            .native
-            .and_then(|protocol| translator.observe_native_usage(protocol, &response));
-        response.map(|body| match body {
+        let (head, body) = response.into_parts();
+        let body = match body {
             ModelResponseBody::Complete(response) => {
                 self.edit(|event| record_buffered_response(event, &response));
                 ModelResponseBody::Complete(response)
@@ -986,21 +1289,16 @@ impl AttemptGuard {
                 ModelResponseBody::Stream(stream.observe(move |event| {
                     observation
                         .metadata
-                        .observe(event, observation.guard.started);
+                        .observe_result(event, observation.guard.started);
                 }))
             }
             ModelResponseBody::Passthrough(body) if !body.is_end_stream() => {
-                if native.as_ref().is_some_and(NativeUsageObserver::is_stream) {
-                    self.edit(|event| event.streaming = true);
-                }
+                let native = self.native_capture(translator, &head);
                 ModelResponseBody::Passthrough(
                     UpstreamBody {
                         inner: body,
                         attempt: self,
-                        native: native.map(|observer| NativeCapture {
-                            observer: Some(observer),
-                            metadata: StreamMetadata::default(),
-                        }),
+                        native,
                     }
                     .boxed(),
                 )
@@ -1009,6 +1307,44 @@ impl AttemptGuard {
                 self.complete();
                 other
             }
+        };
+        Response::from_parts(head, body)
+    }
+
+    fn native_capture(
+        &self,
+        translator: &Translator,
+        head: &http::response::Parts,
+    ) -> Option<NativeCapture> {
+        if !head.status.is_success()
+            || head
+                .headers
+                .get(header::CONTENT_ENCODING)
+                .is_some_and(|value| value != "identity")
+        {
+            return None;
+        }
+        let mut response = Response::new(());
+        *response.status_mut() = head.status;
+        *response.version_mut() = head.version;
+        response.headers_mut().clone_from(&head.headers);
+        let decoder = translator
+            .response_decoder(self.native?, response.into_parts().0)
+            .ok()?;
+        if decoder.is_stream() {
+            self.edit(|event| event.streaming = true);
+        }
+        let limits = self
+            .attempt
+            .state
+            .edit(|pending| pending.transcript_limits.clone());
+        Some(NativeCapture {
+            decoding: Some(SyncWrapper::new(NativeDecoding::new(
+                decoder,
+                limits.reservation(),
+            ))),
+            metadata: StreamMetadata::default(),
+            response: None,
         })
     }
 }
@@ -1020,15 +1356,42 @@ struct UpstreamBody {
 }
 
 struct NativeCapture {
-    observer: Option<NativeUsageObserver>,
+    decoding: Option<SyncWrapper<NativeDecoding>>,
     metadata: StreamMetadata,
+    response: Option<CapturedResponse>,
+}
+
+impl NativeCapture {
+    fn push(&mut self, bytes: Bytes, started: Instant) -> bool {
+        self.decoding.as_mut().is_some_and(|decoding| {
+            decoding
+                .get_mut()
+                .push(bytes, |event| self.metadata.observe(event, started))
+        })
+    }
+
+    /// Finish once, recording final events in the transcript even after an early EOF.
+    fn finish(&mut self, complete: bool, eof: bool, started: Instant) {
+        let Some(decoding) = self.decoding.take() else {
+            return;
+        };
+        self.response = Some(decoding.into_inner().finish(
+            complete,
+            eof,
+            Some((&mut self.metadata, started)),
+        ));
+    }
 }
 
 impl Drop for UpstreamBody {
     fn drop(&mut self) {
         if let Some(native) = &mut self.native {
+            native.finish(false, false, self.attempt.started);
             let index = self.attempt.attempt.index;
             self.attempt.attempt.state.edit(|pending| {
+                if let Some(response) = native.response.take() {
+                    pending.native_response = Some((index, response));
+                }
                 if let Some(attempt) = pending.attempts.get_mut(index) {
                     attempt.usage_incomplete =
                         !native.metadata.complete || native.metadata.error.is_some();
@@ -1060,14 +1423,22 @@ impl HttpBody for UpstreamBody {
             || matches!(&result, Poll::Ready(Some(Ok(_)))) && self.inner.is_end_stream();
         let started = self.attempt.started;
         if let Some(native) = &mut self.native {
-            if let Some(observer) = &mut native.observer
-                && let Poll::Ready(Some(Ok(frame))) = &result
-                && let Some(data) = frame.data_ref()
+            let streaming = match &result {
+                Poll::Ready(Some(Ok(frame))) => frame
+                    .data_ref()
+                    .is_some_and(|data| native.push(data.clone(), started)),
+                _ => false,
+            };
+            if complete {
+                native.finish(true, true, started);
+            } else if let Poll::Ready(Some(Err(error))) = &result
+                && error.to_api_error().kind == ApiErrorKind::Interrupted
             {
-                observer.push(data, |event| native.metadata.observe(&Ok(event), started));
+                // Upstream EOF mid-stream: flush the decoder so final events are kept.
+                native.finish(false, true, started);
             }
-            if complete && let Some(observer) = native.observer.take() {
-                observer.finish(|event| native.metadata.observe(&Ok(event), started));
+            if streaming {
+                self.attempt.edit(|event| event.streaming = true);
             }
         }
         if let Poll::Ready(Some(Err(error))) = &result {
@@ -1145,6 +1516,7 @@ fn new_event(trace: Option<TraceContext>, source: Option<LogSource>, http: HttpM
         outcome: Outcome::Interrupted,
         error: None,
         streaming: false,
+        stream_end: None,
         usage: Usage::default(),
         cost: None,
         trace,
@@ -1263,12 +1635,18 @@ fn record_response_head<B>(event: &mut Event, response: &Response<B>) {
         event
             .error
             .get_or_insert_with(|| ApiErrorKind::from_status(status).as_str().into());
+        if event.streaming {
+            event.stream_end.get_or_insert(StreamEnd::ProviderError);
+        }
     }
 }
 
 fn record_failure(event: &mut Event, kind: ApiErrorKind) {
     event.error = Some(kind.as_str().into());
     event.outcome = Outcome::Error;
+    if event.streaming && kind == ApiErrorKind::Interrupted {
+        event.stream_end = Some(StreamEnd::UpstreamTruncated);
+    }
 }
 
 fn finish_time(event: &mut Event, started: Instant) {
@@ -1291,6 +1669,18 @@ fn unix_ns() -> u64 {
             .as_nanos(),
     )
     .unwrap_or(u64::MAX)
+}
+
+fn normalized_session(session_id: Option<&str>) -> Option<&str> {
+    session_id.map(str::trim).filter(|id| !id.is_empty())
+}
+
+/// The session used for agent observation: the explicit session id, else the conversation key's.
+fn observed_session<'a>(
+    session_id: Option<&'a str>,
+    conversation: Option<&'a ConversationKey>,
+) -> Option<&'a str> {
+    session_id.or_else(|| conversation.map(|key| key.conversation.as_str()))
 }
 
 fn label(value: &str) -> Option<String> {

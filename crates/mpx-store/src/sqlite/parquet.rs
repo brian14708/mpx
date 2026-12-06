@@ -1,36 +1,16 @@
 use std::path::{Path, PathBuf};
 
+use mpx_graph::snapshot::CallPath;
 use rusqlite::{Connection, Row, params_from_iter};
-use serde::Deserialize;
-use serde_json::value::RawValue;
 
 use super::{Sqlite, graph::TranscriptDecoder, read_logs, read_size, run, time};
-use crate::{
-    CallHeader, CallOutcome, CallTokens, ConversationKey, Error, MessageNode, Result, key_part,
-    parquet::ArchiveWriter,
-};
+use crate::{ConversationKey, Error, Result, key_part, parquet::ArchiveWriter};
 
 const SELECTED_SCOPES: &str = "SELECT scope FROM conversations WHERE owner = ?1 AND conversation IN (SELECT value FROM json_each(?2))";
 
 struct Selection {
     owner: String,
     sessions: String,
-}
-
-#[derive(Deserialize)]
-struct ExportCall<'a> {
-    header: CallHeader,
-    #[serde(borrow)]
-    envelope: ExportEnvelope<'a>,
-}
-
-#[derive(Deserialize)]
-struct ExportEnvelope<'a> {
-    user_agent: Option<String>,
-    #[serde(borrow)]
-    request: &'a RawValue,
-    outcome: CallOutcome,
-    tokens: Option<CallTokens>,
 }
 
 impl Sqlite {
@@ -183,18 +163,8 @@ fn export_transcripts(
     let mut rows = calls.query(parameters(selection))?;
     let mut decoder = TranscriptDecoder::default();
     while let Some(row) = rows.next()? {
-        let call: ExportCall<'_> = serde_json::from_slice(
-            decoder.payload(transcript_frame(row, 2)?, read_size(row, 3)?)?,
-        )?;
-        // Keep fields written by earlier versions, including fields the current model ignores.
-        archive.write_call_fields(
-            &key(row)?,
-            &call.header,
-            call.envelope.user_agent.as_deref(),
-            call.envelope.request.get().as_bytes().to_vec(),
-            &call.envelope.outcome,
-            call.envelope.tokens.as_ref(),
-        )?;
+        let call: CallPath = decoder.decode(transcript_frame(row, 2)?, read_size(row, 3)?)?;
+        archive.write_call(&key(row)?, &call.envelope, call.tip.as_deref(), call.length)?;
     }
 
     let mut messages = db.prepare(&format!(
@@ -210,12 +180,10 @@ fn export_transcripts(
     ))?;
     let mut rows = messages.query(parameters(selection))?;
     while let Some(row) = rows.next()? {
-        let node = MessageNode {
-            id: row.get(2)?,
-            parent: row.get(3)?,
-            message: decoder.decode(transcript_frame(row, 4)?, read_size(row, 5)?)?,
-        };
-        archive.write_message(&key(row)?, &node)?;
+        let id: String = row.get(2)?;
+        let parent: Option<String> = row.get(3)?;
+        let message = decoder.decode(transcript_frame(row, 4)?, read_size(row, 5)?)?;
+        archive.write_message(&key(row)?, &id, parent.as_deref(), &message)?;
     }
     Ok(())
 }

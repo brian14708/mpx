@@ -1,14 +1,20 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
 
 use serde_json::{Map, Value, json};
 
+#[cfg(feature = "http-body")]
+use crate::EventStream;
+
 use crate::{
-    BlockDelta, ContentBlock, Error, EventStream, Extra, Message, ModelRequest, Protocol, Result,
-    StreamEvent, Tool, ToolArguments, ToolChoice, json::array,
+    BlockDelta, ContentBlock, Error, Extra, Message, ModelRequest, Protocol, Result, StreamEvent,
+    Tool, ToolArguments, ToolChoice, json::array,
 };
+
+use super::additional_tools::{self, ADDITIONAL_TOOLS, TOOL_NAMESPACES};
 
 /// Name a client-executed Responses tool search is offered under.
 pub(crate) const TOOL_SEARCH: &str = "tool_search";
@@ -16,32 +22,140 @@ pub(crate) const TOOL_SEARCH: &str = "tool_search";
 /// Namespace Codex reads as no namespace at all.
 const PLAIN_NAMESPACE: &str = "functions";
 
-/// Responses-only tool shapes translated for another protocol's upstream.
-///
-/// Namespaced tools are offered flat, custom tools as functions taking one
-/// `input` string, and a client tool search as a function. [`Self::restore`]
-/// gives the upstream's calls their Responses shape back.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Namespaces {
-    aliases: HashMap<String, (String, String)>,
-    custom: HashSet<String>,
-    tool_search: bool,
+pub(super) fn qualify_name<'a>(namespace: Option<&str>, name: &'a str) -> Cow<'a, str> {
+    match namespace {
+        Some(namespace) if namespace != PLAIN_NAMESPACE => {
+            Cow::Owned(format!("{namespace}__{name}"))
+        }
+        _ => Cow::Borrowed(name),
+    }
 }
 
-impl Namespaces {
+pub(crate) fn call_namespace(extra: Option<&Extra>) -> Option<&str> {
+    Extra::field_for(extra, Protocol::Responses, "namespace")?.as_str()
+}
+
+pub(crate) fn flat_call_name<'a>(name: &'a str, extra: Option<&Extra>) -> Cow<'a, str> {
+    qualify_name(call_namespace(extra), name)
+}
+
+pub(super) fn remove_legacy_prefix(namespace: &str, name: &mut String) {
+    if namespace != PLAIN_NAMESPACE
+        && let Some(local) = name
+            .strip_prefix(namespace)
+            .and_then(|name| name.strip_prefix("__"))
+    {
+        name.drain(..name.len() - local.len());
+    }
+}
+
+pub(crate) fn upgrade_call_name(block: &mut ContentBlock) {
+    if let ContentBlock::ToolCall {
+        name,
+        extra: Some(extra),
+        ..
+    } = block
+        && extra.protocol == Protocol::Responses
+        && extra.nested.remove("flat_tool_name").is_some()
+        && let Some(namespace) = call_namespace(Some(extra))
+    {
+        remove_legacy_prefix(namespace, name);
+    }
+}
+
+pub(crate) fn upgrade_tool_choice(request: &mut ModelRequest) {
+    if let Some(fields) = additional_tools::take_label(&mut request.extra, "tool_choice")
+        && let Some(ToolChoice::Named(name)) = &request.tool_choice
+        && let Some(namespace) = fields.get("namespace").and_then(Value::as_str)
+        && let Some(local) = fields.get("name").and_then(Value::as_str)
+        && qualify_name(Some(namespace), local) == *name
+    {
+        request.tool_choice = Some(ToolChoice::Native {
+            protocol: Protocol::Responses,
+            json: Value::Object(fields),
+        });
+    }
+}
+
+/// Tools translated to function names on a particular upstream request.
+#[derive(Debug)]
+pub(crate) struct ToolAliases {
+    protocol: Protocol,
+    by_wire_name: HashMap<String, OfferedTool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolKind {
+    Function,
+    Custom,
+    Search,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct OfferedTool {
+    name: String,
+    namespace: Option<String>,
+    kind: ToolKind,
+}
+
+impl ToolAliases {
+    pub(crate) fn has_responses_tools(request: &ModelRequest) -> bool {
+        matches!(
+            &request.tool_choice,
+            Some(ToolChoice::Native {
+                protocol: Protocol::Responses,
+                ..
+            })
+        ) || request.extra.as_ref().is_some_and(|extra| {
+            extra.protocol == Protocol::Responses && extra.sub_object(ADDITIONAL_TOOLS).is_some()
+        }) || request.tools.iter().any(|tool| {
+            tool.namespace().is_some()
+                || matches!(tool, Tool::Hosted { protocol: Protocol::Responses, json, .. }
+                        if json["type"] == "namespace" || json["type"] == TOOL_SEARCH)
+        }) || request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| match block {
+                ContentBlock::ToolCall { extra, .. } => call_namespace(extra.as_ref()).is_some(),
+                ContentBlock::ToolResult {
+                    discovered_tools: Some(_),
+                    ..
+                } => true,
+                ContentBlock::Native {
+                    protocol: Protocol::Responses,
+                    json,
+                } => json["type"] == ADDITIONAL_TOOLS,
+                _ => false,
+            })
+    }
+
     pub(crate) fn translate(request: &mut ModelRequest, protocol: Protocol) -> Result<Self> {
-        let mut namespaces = Self::default();
-        let mut names = HashSet::new();
-        let found = lift_item_tools(&mut request.messages);
-        let sent = request.tools.len();
-        let mut tools = Vec::with_capacity(sent + found.len());
-        let declared = std::mem::take(&mut request.tools).into_iter().chain(found);
-        for (position, tool) in declared.enumerate() {
-            let searched = position >= sent;
+        let mut aliases = Self {
+            protocol,
+            by_wire_name: HashMap::new(),
+        };
+        let _ = additional_tools::take_label(&mut request.extra, ADDITIONAL_TOOLS);
+        let _ = additional_tools::take_label(&mut request.extra, TOOL_NAMESPACES);
+        let history_tools = lift_item_tools(&mut request.messages);
+        let declared_count = request.tools.len();
+        let mut tools = Vec::with_capacity(declared_count + history_tools.len());
+        let declared = std::mem::take(&mut request.tools)
+            .into_iter()
+            .chain(history_tools);
+        for (position, mut tool) in declared.enumerate() {
+            let (namespace, from_input) = additional_tools::take_tool_namespace(&mut tool);
+            let repeated = position >= declared_count || from_input;
             match tool {
+                tool if namespace.is_some()
+                    || matches!(tool, Tool::Function { .. } | Tool::Custom { .. }) =>
+                {
+                    tools.extend(aliases.offer_named(tool, namespace, repeated)?);
+                }
                 Tool::Hosted {
                     protocol: Protocol::Responses,
                     json,
+                    ..
                 } if json.get("type").and_then(Value::as_str) == Some("namespace") => {
                     let namespace = json
                         .get("name")
@@ -51,73 +165,50 @@ impl Namespaces {
                         invalid(protocol, "a tool namespace requires an array of tools")
                     })?;
                     for member in members {
-                        let mut tool = super::adapter::decode_tool(member.clone());
-                        let (Tool::Function { name, .. } | Tool::Custom { name, .. }) = &mut tool
-                        else {
-                            return Err(invalid(
-                                protocol,
-                                "only functions and custom tools can be translated from a namespace",
-                            ));
-                        };
-                        let alias = alias(namespace, name, protocol)?;
-                        if names.contains(&alias) && searched {
-                            continue;
-                        }
-                        if !names.insert(alias.clone()) {
-                            return Err(invalid(protocol, "translated tool names collide"));
-                        }
-                        if namespace != PLAIN_NAMESPACE {
-                            namespaces.aliases.insert(
-                                alias.clone(),
-                                (namespace.to_owned(), std::mem::replace(name, alias)),
-                            );
-                        }
-                        tools.push(namespaces.offer(tool));
+                        let tool = super::adapter::decode_tool(member.clone());
+                        tools.extend(aliases.offer_named(
+                            tool,
+                            Some(namespace.to_owned()),
+                            repeated,
+                        )?);
                     }
                 }
                 Tool::Hosted {
                     protocol: Protocol::Responses,
                     json,
+                    ..
                 } if json.get("type").and_then(Value::as_str) == Some(TOOL_SEARCH)
                     && json.get("execution").and_then(Value::as_str) == Some("client") =>
                 {
-                    if !names.insert(TOOL_SEARCH.to_owned()) {
-                        continue;
-                    }
-                    namespaces.tool_search = true;
-                    tools.push(Tool::Function {
-                        name: TOOL_SEARCH.to_owned(),
-                        description: json
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        parameters: json
-                            .get("parameters")
-                            .cloned()
-                            .unwrap_or_else(|| json!({"type":"object","properties":{}})),
-                        strict: None,
-                        defer_loading: None,
-                        extra: None,
-                    });
-                }
-                Tool::Function { ref name, .. } | Tool::Custom { ref name, .. } => {
-                    if !names.insert(name.clone()) {
-                        if searched {
-                            continue;
-                        }
-                        return Err(invalid(protocol, "translated tool names collide"));
-                    }
-                    tools.push(namespaces.offer(tool));
+                    tools.extend(aliases.offer_search(&json)?);
                 }
                 tool => tools.push(tool),
             }
         }
         request.tools = tools;
-        for block in request
-            .messages
-            .iter_mut()
-            .flat_map(|message| &mut message.content)
-        {
+        aliases.translate_history(&mut request.messages)?;
+        request.tool_choice = match request.tool_choice.take() {
+            Some(ToolChoice::Native {
+                protocol: Protocol::Responses,
+                json,
+            }) => Some(aliases.translate_choice(json, &mut request.tools)?),
+            Some(ToolChoice::Named(name)) => Some(ToolChoice::Named(
+                aliases.reference(None, &name)?.into_owned(),
+            )),
+            other => other,
+        };
+        // Gemini can rewrite even a plain name. Other adapters can return it as is.
+        if protocol != Protocol::GenerateContent {
+            aliases
+                .by_wire_name
+                .retain(|_, tool| tool.namespace.is_some() || tool.kind != ToolKind::Function);
+        }
+        Ok(aliases)
+    }
+
+    fn translate_history(&self, messages: &mut [Message]) -> Result<()> {
+        for block in messages.iter_mut().flat_map(|message| &mut message.content) {
+            let client_call = block.tool_executor() == Some(crate::ToolExecutor::Client);
             match block {
                 ContentBlock::ToolCall {
                     name,
@@ -125,21 +216,28 @@ impl Namespaces {
                     extra,
                     ..
                 } => {
+                    if client_call
+                        && let Cow::Owned(flat) =
+                            self.reference(call_namespace(extra.as_ref()), name)?
+                    {
+                        *name = flat;
+                    }
                     if let Some(extra) = extra
                         .as_mut()
                         .filter(|extra| extra.protocol == Protocol::Responses)
                     {
-                        if let Some(namespace) = extra.fields.remove("namespace")
-                            && let Some(namespace) = namespace.as_str()
-                        {
-                            *name = alias(namespace, name, protocol)?;
-                        }
                         if extra.fields.remove("type").as_ref().and_then(Value::as_str)
                             == Some("tool_search_call")
                         {
                             TOOL_SEARCH.clone_into(name);
                         }
-                        for field in ["id", "status", "execution", "encrypted_function_args"] {
+                        for field in [
+                            "namespace",
+                            "id",
+                            "status",
+                            "execution",
+                            "encrypted_function_args",
+                        ] {
                             extra.fields.remove(field);
                         }
                     }
@@ -162,47 +260,151 @@ impl Namespaces {
                     for field in ["type", "tools", "status", "execution", "id"] {
                         extra.fields.remove(field);
                     }
+                    extra.nested.remove(TOOL_NAMESPACES);
                 }
                 _ => {}
             }
         }
-        match request.tool_choice.take() {
-            Some(ToolChoice::Native {
-                protocol: Protocol::Responses,
-                json,
-            }) => {
-                request.tool_choice = Some(translate_choice(json, &mut request.tools, protocol)?);
-            }
-            other => request.tool_choice = other,
-        }
-        Ok(namespaces)
+        Ok(())
     }
 
-    /// Offers a tool to a model that knows only functions.
-    fn offer(&mut self, tool: Tool) -> Tool {
-        match tool {
-            Tool::Custom {
-                name,
-                description,
-                format,
-                ..
-            } => {
-                self.custom.insert(name.clone());
-                Tool::Function {
-                    name,
-                    description: Some(custom_description(description.as_deref(), format.as_ref())),
-                    parameters: json!({
-                        "type":"object",
-                        "properties":{"input":{"type":"string","description":"The tool's free-form input, the whole of it, exactly as it is to be run."}},
-                        "required":["input"],
-                        "additionalProperties":false
-                    }),
-                    strict: None,
-                    defer_loading: None,
-                    extra: None,
-                }
+    fn offer_named(
+        &mut self,
+        mut tool: Tool,
+        namespace: Option<String>,
+        repeated: bool,
+    ) -> Result<Option<Tool>> {
+        let (name, kind) = match &mut tool {
+            Tool::Function { name, .. } => (name, ToolKind::Function),
+            Tool::Custom { name, .. } => (name, ToolKind::Custom),
+            _ => {
+                return Err(invalid(
+                    self.protocol,
+                    "only functions and custom tools can be translated from a namespace",
+                ));
             }
-            tool => tool,
+        };
+        let flat = alias(namespace.as_deref(), name, self.protocol)?.into_owned();
+        let offered = OfferedTool {
+            name: std::mem::replace(name, flat),
+            namespace,
+            kind,
+        };
+        if !self.register(name, offered, repeated)? {
+            return Ok(None);
+        }
+        Ok(Some(tool.custom_as_function().unwrap_or(tool)))
+    }
+
+    fn offer_search(&mut self, json: &Value) -> Result<Option<Tool>> {
+        if !self.register(
+            TOOL_SEARCH,
+            OfferedTool {
+                name: TOOL_SEARCH.to_owned(),
+                namespace: None,
+                kind: ToolKind::Search,
+            },
+            true,
+        )? {
+            return Ok(None);
+        }
+        Ok(Some(Tool::Function {
+            name: TOOL_SEARCH.to_owned(),
+            description: json
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            parameters: json
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| json!({"type":"object","properties":{}})),
+            strict: None,
+            defer_loading: None,
+            extra: None,
+        }))
+    }
+
+    fn register(&mut self, flat: &str, tool: OfferedTool, repeated: bool) -> Result<bool> {
+        use std::collections::hash_map::Entry;
+
+        match self
+            .by_wire_name
+            .entry(wire_alias(flat, self.protocol).into_owned())
+        {
+            Entry::Vacant(entry) => {
+                entry.insert(tool);
+                Ok(true)
+            }
+            Entry::Occupied(entry) if repeated && entry.get() == &tool => Ok(false),
+            Entry::Occupied(_) => Err(invalid(self.protocol, "translated tool names collide")),
+        }
+    }
+
+    fn reference<'a>(&self, namespace: Option<&str>, name: &'a str) -> Result<Cow<'a, str>> {
+        let flat = alias(namespace, name, self.protocol)?;
+        if let Some(offered) = self
+            .by_wire_name
+            .get(wire_alias(&flat, self.protocol).as_ref())
+            && (offered.name != name
+                || offered.namespace.as_deref().unwrap_or(PLAIN_NAMESPACE)
+                    != namespace.unwrap_or(PLAIN_NAMESPACE))
+        {
+            return Err(invalid(self.protocol, "translated tool names collide"));
+        }
+        Ok(flat)
+    }
+
+    fn translate_choice(&self, json: Value, tools: &mut Vec<Tool>) -> Result<ToolChoice> {
+        match json.get("type").and_then(Value::as_str) {
+            Some("allowed_tools") => {
+                let required = match json.get("mode").and_then(Value::as_str) {
+                    Some("required") => true,
+                    Some("auto") | None => false,
+                    Some(_) => return Err(invalid(self.protocol, "invalid allowed_tools mode")),
+                };
+                let mut allowed = HashSet::new();
+                let mut hosted = HashSet::new();
+                for tool in array(json.get("tools")) {
+                    let kind = tool.get("type").and_then(Value::as_str).unwrap_or_default();
+                    match (
+                        tool.get("name").and_then(Value::as_str),
+                        tool.get("namespace").and_then(Value::as_str),
+                    ) {
+                        (Some(name), namespace) => {
+                            allowed.insert(self.reference(namespace, name)?.into_owned());
+                        }
+                        _ => {
+                            hosted.insert(kind.to_owned());
+                        }
+                    }
+                }
+                tools.retain(|tool| match tool {
+                    Tool::Function { name, .. } | Tool::Custom { name, .. } => {
+                        allowed.contains(name)
+                    }
+                    Tool::Hosted { json, .. } => json
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| hosted.contains(kind)),
+                });
+                Ok(if required {
+                    ToolChoice::Required
+                } else {
+                    ToolChoice::Auto
+                })
+            }
+            _ => match (
+                json.get("namespace").and_then(Value::as_str),
+                json.get("name").and_then(Value::as_str),
+            ) {
+                (Some(namespace), Some(name)) => Ok(ToolChoice::Named(
+                    self.reference(Some(namespace), name)?.into_owned(),
+                )),
+                _ => Ok(ToolChoice::Native {
+                    protocol: Protocol::Responses,
+                    json,
+                }),
+            },
         }
     }
 
@@ -210,49 +412,27 @@ impl Namespaces {
         self.restore_call(block, None);
     }
 
+    #[cfg(feature = "http-body")]
     pub(crate) fn restore_stream(self: &Arc<Self>, stream: EventStream) -> EventStream {
-        let namespaces = Arc::clone(self);
-        let mut inputs = HashMap::<u32, CustomInput>::new();
+        let mut restore = ToolCallRestorer::new(Arc::clone(self));
         EventStream::from_stream(async_stream::try_stream! {
             use futures_util::StreamExt as _;
 
             let mut stream = stream;
             while let Some(event) = stream.next().await {
-                let mut event = event?;
-                match &mut event {
-                    StreamEvent::BlockStart { index, block } => {
-                        let mut input = CustomInput::default();
-                        if namespaces.restore_call(block, Some(&mut input)) {
-                            inputs.insert(*index, input);
-                        }
-                    }
-                    StreamEvent::BlockDelta { index, delta: BlockDelta::ToolArguments(delta) } => {
-                        if let Some(input) = inputs.get_mut(index) {
-                            *delta = input.feed(delta);
-                            if delta.is_empty() {
-                                continue;
-                            }
-                        }
-                    }
-                    StreamEvent::BlockStop { index } => {
-                        if let Some(input) = inputs.remove(index) {
-                            let text = input.finish();
-                            if !text.is_empty() {
-                                yield StreamEvent::BlockDelta {
-                                    index: *index,
-                                    delta: BlockDelta::ToolArguments(text),
-                                };
-                            }
-                        }
-                    }
-                    _ => {}
+                let mut events = Vec::new();
+                restore.push(event?, &mut |event| events.push(event));
+                for event in events {
+                    yield event;
                 }
-                yield event;
             }
         })
     }
 
     fn restore_call(&self, block: &mut ContentBlock, input: Option<&mut CustomInput>) -> bool {
+        if block.tool_executor() != Some(crate::ToolExecutor::Client) {
+            return false;
+        }
         let ContentBlock::ToolCall {
             name,
             arguments,
@@ -262,16 +442,29 @@ impl Namespaces {
         else {
             return false;
         };
+        let offered = self.by_wire_name.get(name.as_str()).or_else(|| {
+            (self.protocol == Protocol::GenerateContent)
+                .then(|| crate::gemini::bare_function_name(name))
+                .and_then(|name| self.by_wire_name.get(name))
+        });
+        let Some(tool) = offered else {
+            if self.protocol == Protocol::GenerateContent {
+                let restored = crate::gemini::restore_function_name(name);
+                if restored != *name {
+                    *name = restored.into_owned();
+                }
+            }
+            return false;
+        };
+        name.clone_from(&tool.name);
         let mut fields = Map::new();
-        let custom = self.custom.contains(name.as_str());
-        let search = self.tool_search && name == TOOL_SEARCH;
-        if let Some((namespace, original)) = self.aliases.get(name.as_str()) {
+        let custom = tool.kind == ToolKind::Custom;
+        if let Some(namespace) = &tool.namespace {
             fields.insert("namespace".to_owned(), json!(namespace));
             if !custom {
                 // Codex reads a namespaced call without this list as sealed.
                 fields.insert("encrypted_function_args".to_owned(), json!([]));
             }
-            name.clone_from(original);
         }
         if custom {
             let text = if let Some(input) = input {
@@ -284,7 +477,7 @@ impl Namespaces {
                 whole_input(arguments.as_str()).unwrap_or_else(|| arguments.as_str().to_owned())
             };
             *arguments = ToolArguments::text(text);
-        } else if search {
+        } else if tool.kind == ToolKind::Search {
             fields.insert("type".to_owned(), json!("tool_search_call"));
             fields.insert("execution".to_owned(), json!("client"));
         }
@@ -295,15 +488,68 @@ impl Namespaces {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.aliases.is_empty() && self.custom.is_empty() && !self.tool_search
+        self.by_wire_name.is_empty()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ToolCallRestorer {
+    aliases: Arc<ToolAliases>,
+    inputs: HashMap<u32, CustomInput>,
+}
+
+impl ToolCallRestorer {
+    pub(crate) fn new(aliases: Arc<ToolAliases>) -> Self {
+        Self {
+            aliases,
+            inputs: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn complete(&self, response: &mut crate::ModelResponse) {
+        response.visit_blocks_mut(&mut |block| self.aliases.restore(block));
+    }
+
+    pub(crate) fn push(&mut self, mut event: StreamEvent, observe: &mut impl FnMut(StreamEvent)) {
+        match &mut event {
+            StreamEvent::BlockStart { index, block } => {
+                let mut input = CustomInput::default();
+                if self.aliases.restore_call(block, Some(&mut input)) {
+                    self.inputs.insert(*index, input);
+                }
+            }
+            StreamEvent::BlockDelta {
+                index,
+                delta: BlockDelta::ToolArguments(delta),
+            } => {
+                if let Some(input) = self.inputs.get_mut(index) {
+                    *delta = input.feed(delta);
+                    if delta.is_empty() {
+                        return;
+                    }
+                }
+            }
+            StreamEvent::BlockStop { index } => {
+                if let Some(input) = self.inputs.remove(index) {
+                    let text = input.finish();
+                    if !text.is_empty() {
+                        observe(StreamEvent::BlockDelta {
+                            index: *index,
+                            delta: BlockDelta::ToolArguments(text),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        observe(event);
     }
 }
 
 /// Moves tools carried by input items into the declared tools.
 ///
-/// Codex's Responses Lite sends its tools as an `additional_tools` item and
-/// a client tool search returns its tools in `tool_search_output`; only
-/// `OpenAI` reads either, so a translated request declares them instead.
+/// A translated request declares tools from later `additional_tools` items and
+/// from client tool search results, since other protocols do not read them.
 fn lift_item_tools(messages: &mut Vec<Message>) -> Vec<Tool> {
     let mut found = Vec::new();
     for message in messages.iter_mut() {
@@ -311,12 +557,13 @@ fn lift_item_tools(messages: &mut Vec<Message>) -> Vec<Tool> {
             ContentBlock::Native {
                 protocol: Protocol::Responses,
                 json,
-            } if json.get("type").and_then(Value::as_str) == Some("additional_tools") => {
+            } if json.get("type").and_then(Value::as_str) == Some(ADDITIONAL_TOOLS) => {
                 found.extend(
-                    array(json.get("tools"))
-                        .iter()
-                        .cloned()
-                        .map(super::adapter::decode_tool),
+                    additional_tools::decode_declarations(
+                        array(json.get("tools")).to_vec(),
+                        ADDITIONAL_TOOLS,
+                    )
+                    .0,
                 );
                 false
             }
@@ -332,90 +579,6 @@ fn lift_item_tools(messages: &mut Vec<Message>) -> Vec<Tool> {
     }
     messages.retain(|message| !message.content.is_empty());
     found
-}
-
-fn translate_choice(json: Value, tools: &mut Vec<Tool>, protocol: Protocol) -> Result<ToolChoice> {
-    match json.get("type").and_then(Value::as_str) {
-        Some("allowed_tools") => {
-            let required = match json.get("mode").and_then(Value::as_str) {
-                Some("required") => true,
-                Some("auto") | None => false,
-                Some(_) => return Err(invalid(protocol, "invalid allowed_tools mode")),
-            };
-            let mut allowed = HashSet::new();
-            let mut hosted = HashSet::new();
-            for tool in array(json.get("tools")) {
-                let kind = tool.get("type").and_then(Value::as_str).unwrap_or_default();
-                match (
-                    tool.get("name").and_then(Value::as_str),
-                    tool.get("namespace").and_then(Value::as_str),
-                ) {
-                    (Some(name), Some(namespace)) => {
-                        allowed.insert(alias(namespace, name, protocol)?);
-                    }
-                    (Some(name), None) => {
-                        allowed.insert(name.to_owned());
-                    }
-                    _ => {
-                        hosted.insert(kind.to_owned());
-                    }
-                }
-            }
-            tools.retain(|tool| match tool {
-                Tool::Function { name, .. } | Tool::Custom { name, .. } => allowed.contains(name),
-                Tool::Hosted { json, .. } => json
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| hosted.contains(kind)),
-            });
-            Ok(if required {
-                ToolChoice::Required
-            } else {
-                ToolChoice::Auto
-            })
-        }
-        _ => match (
-            json.get("namespace").and_then(Value::as_str),
-            json.get("name").and_then(Value::as_str),
-        ) {
-            (Some(namespace), Some(name)) => {
-                Ok(ToolChoice::Named(alias(namespace, name, protocol)?))
-            }
-            _ => Ok(ToolChoice::Native {
-                protocol: Protocol::Responses,
-                json,
-            }),
-        },
-    }
-}
-
-/// Returns a custom tool's description as a function's.
-fn custom_description(description: Option<&str>, format: Option<&Value>) -> String {
-    let mut text = description.unwrap_or_default().trim().to_owned();
-    if !text.is_empty() {
-        text.push_str("\n\n");
-    }
-    text.push_str(
-        "Put the tool's whole free-form input, as it is to be run, in the `input` string; it is passed on as written, so it is not itself JSON.",
-    );
-    if let Some(format) = format
-        && format.get("type").and_then(Value::as_str) == Some("grammar")
-        && let Some(definition) = format
-            .get("definition")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|definition| !definition.is_empty())
-    {
-        let syntax = format
-            .get("syntax")
-            .and_then(Value::as_str)
-            .unwrap_or("the");
-        text.push_str("\n\nThe input follows this ");
-        text.push_str(syntax);
-        text.push_str(" grammar:\n");
-        text.push_str(definition);
-    }
-    text
 }
 
 /// Returns a custom call's input from complete translated arguments.
@@ -437,24 +600,29 @@ fn invalid(protocol: Protocol, message: &str) -> Error {
     }
 }
 
-fn alias(namespace: &str, name: &str, protocol: Protocol) -> Result<String> {
-    if namespace == PLAIN_NAMESPACE {
-        return Ok(name.to_owned());
-    }
-    let alias = format!("{namespace}__{name}");
-    if !namespace.is_empty()
-        && !name.is_empty()
-        && alias.len() <= 64
-        && alias
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+fn alias<'a>(namespace: Option<&str>, name: &'a str, protocol: Protocol) -> Result<Cow<'a, str>> {
+    let flat = qualify_name(namespace, name);
+    if namespace.is_some_and(|namespace| namespace != PLAIN_NAMESPACE)
+        && (namespace == Some("")
+            || name.is_empty()
+            || flat.len() > 64
+            || !flat
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
     {
-        Ok(alias)
-    } else {
-        Err(invalid(
+        return Err(invalid(
             protocol,
             "namespaced tool name exceeds the target's name constraints",
-        ))
+        ));
+    }
+    Ok(flat)
+}
+
+fn wire_alias(name: &str, protocol: Protocol) -> Cow<'_, str> {
+    if protocol == Protocol::GenerateContent {
+        crate::gemini::wire_function_name(name).0
+    } else {
+        Cow::Borrowed(name)
     }
 }
 

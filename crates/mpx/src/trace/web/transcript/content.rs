@@ -1,8 +1,10 @@
-use mpx_protocol::{ContentBlock, ImageDetail, MediaSource, Role, SearchResult};
+use std::collections::HashSet;
+
+use mpx_protocol::{ContentBlock, ImageDetail, MediaSource, Message, Role, SearchResult, Tool};
 use topcoat::{
     Result,
     context::Cx,
-    view::{BoxView, ViewExt, view},
+    view::{BoxView, View, ViewExt, view},
 };
 
 use super::tools;
@@ -15,6 +17,87 @@ pub(super) const fn role_name(role: Role) -> &'static str {
         Role::Assistant => "Assistant",
         Role::Tool => "Tool",
         _ => "Message",
+    }
+}
+
+pub(super) fn message_role(message: &Message) -> Role {
+    let [ContentBlock::Native { json, .. }] = message.content.as_slice() else {
+        return message.role;
+    };
+    match json.get("role").and_then(serde_json::Value::as_str) {
+        Some("system") => Role::System,
+        Some("developer") => Role::Developer,
+        Some("user") => Role::User,
+        Some("assistant") => Role::Assistant,
+        Some("tool") => Role::Tool,
+        _ => message.role,
+    }
+}
+
+pub(super) fn tools_view(cx: &Cx, tools: &[Tool]) -> Result<Option<BoxView<'static>>> {
+    let mut views = Vec::new();
+    let mut seen = HashSet::new();
+    for tool in tools {
+        let tool = ToolView::new(tool)?;
+        if seen.insert(tool.payload.clone()) {
+            views.push(tool);
+        }
+    }
+    if views.is_empty() {
+        return Ok(None);
+    }
+    let cx = cx.clone();
+    Ok(Some(
+        view! {
+            <details class="disclosure">
+                <summary>"Tool definitions (" (views.len()) ")"</summary>
+                <div class="disclosure-body space-y-2">
+                    for tool in views { (tool.into_view(cx).boxed()) }
+                </div>
+            </details>
+        }
+        .boxed(),
+    ))
+}
+
+struct ToolView {
+    name: String,
+    description: Option<String>,
+    payload: String,
+}
+
+impl ToolView {
+    fn new(tool: &Tool) -> Result<Self> {
+        let value = serde_json::to_value(tool)?;
+        let name = tool
+            .name()
+            .or_else(|| value["type"].as_str())
+            .unwrap_or("Unnamed tool")
+            .to_owned();
+        Ok(Self {
+            name,
+            description: value
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            payload: serde_json::to_string_pretty(&value)?,
+        })
+    }
+
+    fn into_view(self, cx: &Cx) -> impl View + use<> {
+        let name = self.name;
+        let description = self.description;
+        let payload = self.payload;
+        let cx = cx.clone();
+        view! {
+            <details class="tool-arguments">
+                <summary><code class="tool-name">(name)</code><span class="tool-argument-label">"Definition"</span></summary>
+                if let Some(description) = description {
+                    <div class="disclosure-body">(text_view(cx, &description))</div>
+                }
+                <pre class="payload" role="region" tabindex="0" aria-label="Tool definition">(payload)</pre>
+            </details>
+        }
     }
 }
 
@@ -173,9 +256,15 @@ pub(super) fn block_view(cx: &Cx, block: &ContentBlock) -> Result<BoxView<'stati
             content,
             *is_error,
         ),
-        ContentBlock::Json { value, .. } => {
+        ContentBlock::Json { value, .. } | ContentBlock::Native { json: value, .. } => {
             let json = serde_json::to_string_pretty(value)?;
-            Ok(view! { <pre class="payload" role="region" tabindex="0" aria-label="JSON content">(json)</pre> }.boxed())
+            Ok(view! {
+                <details class="disclosure">
+                    <summary>"JSON"</summary>
+                    <pre class="payload" role="region" tabindex="0" aria-label="JSON content">(json)</pre>
+                </details>
+            }
+            .boxed())
         }
         ContentBlock::Reasoning { text, summary, .. } => {
             let text = (!text.trim().is_empty()).then(|| text_view(&cx, text));
@@ -215,20 +304,6 @@ pub(super) fn block_view(cx: &Cx, block: &ContentBlock) -> Result<BoxView<'stati
         ContentBlock::Audio { source, .. } => Ok(media_view(&cx, "Audio", source, None, None)),
         ContentBlock::WebSearchResult { query, results, .. } => {
             Ok(search_view(&cx, query.as_deref(), results))
-        }
-        ContentBlock::Native { protocol, json } => {
-            let kind = json
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-            let protocol = protocol.as_str();
-            Ok(view! {
-                <p class="notice wrap-anywhere">
-                    "Provider-specific content (" (protocol) ")"
-                    if let Some(kind) = kind { " · " (kind) }
-                </p>
-            }
-            .boxed())
         }
         _ => {
             let kind = block.kind();

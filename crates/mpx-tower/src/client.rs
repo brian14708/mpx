@@ -414,6 +414,21 @@ where
         }
     }
 
+    async fn resume_stream(&mut self) -> Result<EventStream, ApiError> {
+        let response = self.resume().await.map_err(|error| error.to_api_error())?;
+        match response.into_body() {
+            ModelResponseBody::Stream(events) => Ok(events),
+            ModelResponseBody::Complete(response) => {
+                Ok(EventStream::from_events(response.into_stream_events()))
+            }
+            ModelResponseBody::Error(error) => Err(error),
+            _ => Err(ApiError::new(
+                ApiErrorKind::BadResponse,
+                "expected a continuation response",
+            )),
+        }
+    }
+
     fn continue_stream(mut self, mut events: EventStream) -> EventStream {
         EventStream::from_stream(async_stream! {
             let mut next_index = 0;
@@ -431,21 +446,16 @@ where
                     .then(ResponseAccumulator::new);
                 let mut segment_usage = Usage::default();
                 loop {
-                    let Some(event) = events.next().await else {
-                        return;
-                    };
-                    let mut event = match event {
-                        Ok(event) => event,
-                        Err(error) => {
+                    let mut event = match events.next().await {
+                        Some(Ok(event)) => event,
+                        Some(Err(error)) => {
                             yield Err(error);
                             return;
                         }
+                        None => return,
                     };
-                    if let Some(segment) = &mut segment
-                        && (token_field.is_none() || matches!(event,
-                            StreamEvent::MessageStart { .. } | StreamEvent::ResponseMetadata { .. } | StreamEvent::ResponseId { .. } | StreamEvent::ServiceTier { .. } | StreamEvent::MessageStop { .. }))
-                    {
-                        segment.push_ref(&event);
+                    if let Some(segment) = &mut segment {
+                        accumulate_segment_event(segment, &event, token_field.is_some());
                     }
                     match &mut event {
                         StreamEvent::UsageUpdate { usage } => {
@@ -493,14 +503,9 @@ where
                             {
                                 break;
                             }
-                            if rewrite_metadata
-                                && let Some(current) = current
-                            {
-                                if use_final_id && !current.id.is_empty() && current.id != response_id {
-                                    yield Ok(StreamEvent::ResponseId { id: current.id });
-                                }
-                                if let Some(extra) = current.extra.filter(|extra| !extra.is_empty()) {
-                                    yield Ok(StreamEvent::ResponseMetadata { extra });
+                            if rewrite_metadata && let Some(current) = current {
+                                for event in final_segment_metadata(current, use_final_id, &response_id) {
+                                    yield Ok(event);
                                 }
                             }
                             yield Ok(StreamEvent::Usage { usage });
@@ -516,29 +521,50 @@ where
                     yield Ok(event);
                 }
                 drop(events);
-                let response = match self.resume().await {
-                    Ok(response) => response,
+                match self.resume_stream().await {
+                    Ok(next) => events = next,
                     Err(error) => {
-                        yield Ok(StreamEvent::Error { error: error.to_api_error() });
-                        return;
-                    }
-                };
-                events = match response.into_body() {
-                    ModelResponseBody::Stream(events) => events,
-                    ModelResponseBody::Complete(response) => EventStream::from_events(response.into_stream_events()),
-                    ModelResponseBody::Error(error) => {
                         yield Ok(StreamEvent::Error { error });
                         return;
                     }
-                    _ => {
-                        let error = ApiError::new(ApiErrorKind::BadResponse, "expected a continuation response");
-                        yield Ok(StreamEvent::Error { error });
-                        return;
-                    }
-                };
+                }
             }
         })
     }
+}
+
+// Token-based continuations only need response metadata, not buffered content.
+fn accumulate_segment_event(
+    segment: &mut ResponseAccumulator,
+    event: &StreamEvent,
+    metadata_only: bool,
+) {
+    if !metadata_only
+        || matches!(
+            event,
+            StreamEvent::MessageStart { .. }
+                | StreamEvent::ResponseMetadata { .. }
+                | StreamEvent::ResponseId { .. }
+                | StreamEvent::ServiceTier { .. }
+                | StreamEvent::MessageStop { .. }
+        )
+    {
+        segment.push_ref(event);
+    }
+}
+
+fn final_segment_metadata(
+    response: ModelResponse,
+    use_final_id: bool,
+    initial_id: &str,
+) -> impl Iterator<Item = StreamEvent> {
+    let id = (use_final_id && !response.id.is_empty() && response.id != initial_id)
+        .then_some(StreamEvent::ResponseId { id: response.id });
+    let metadata = response
+        .extra
+        .filter(|extra| !extra.is_empty())
+        .map(|extra| StreamEvent::ResponseMetadata { extra });
+    id.into_iter().chain(metadata)
 }
 
 #[derive(Default)]

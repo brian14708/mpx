@@ -211,9 +211,7 @@ mod tests {
     use topcoat::router::{Body, Router, to_bytes};
 
     use super::*;
-    use crate::trace::web::{
-        browse::tests::captured_prompt, detail::request_page, reuse::PromptCache,
-    };
+    use crate::trace::web::{browse::tests::captured_prompt, detail::request_page};
 
     #[tokio::test]
     async fn request_previews_load_captured_parts_on_demand() {
@@ -237,10 +235,7 @@ mod tests {
         });
         store.ingest(vec![bundle]).await.unwrap();
         let router = Router::builder()
-            .with(Viewer {
-                store,
-                prompt_cache: PromptCache::default(),
-            })
+            .with(Viewer::new(store))
             .page(request_page)
             .route(body_preview)
             .route(download_exchange)

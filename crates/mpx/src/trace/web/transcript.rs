@@ -1,15 +1,14 @@
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use futures_util::TryStreamExt as _;
 use http::header;
 use http_body_util::StreamBody;
 use hyper::body::Frame;
-use mpx_protocol::Role;
-use mpx_store::{
-    CallOutcome, Conversation, ConversationKey, Error, ReadLimits, RequestQuery, RequestSummary,
-    StoreBackend as _, agents,
-    conversation::{ConversationGraph, History, MessageId},
+use mpx_graph::{
+    CallOutcome, CallRecord, Compaction, Locator, Thread, ThreadCall, snapshot::Snapshot,
 };
+use mpx_protocol::{Message, Role};
+use mpx_store::{ConversationKey, Error, RequestQuery, RequestSummary};
 use serde::Deserialize;
 use tokio_util::io::ReaderStream;
 use topcoat::{
@@ -21,6 +20,7 @@ use topcoat::{
 
 use super::detail::detail_heading;
 use super::{TRANSCRIPT_SCRIPT, Viewer, compact_duration, document, identifier, query, url};
+use crate::trace::projection_offset;
 use crate::{
     OWNER,
     trace::{AtifSession, atif_output, finish_atif_output},
@@ -28,17 +28,23 @@ use crate::{
 
 mod content;
 mod normalized;
+mod selection;
 mod subagents;
+#[cfg(test)]
+mod tests;
 mod tools;
 
 const ATIF_FILENAME: &str = "session.atif.jsonl";
-const TRANSCRIPT_LIMITS: ReadLimits = ReadLimits {
-    rows: usize::MAX,
-    bytes: usize::MAX,
-};
 
 #[derive(Debug, Deserialize)]
 struct TranscriptQuery {
+    id: String,
+    call: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConversationQuery {
     id: String,
     call: Option<String>,
 }
@@ -54,25 +60,37 @@ pub(super) async fn transcript(cx: &Cx) -> Result<impl View> {
     let selected = call.unwrap_or_else(|| id.clone());
     identifier(&selected)?;
     identifier(&id)?;
-    let store = &context::<Viewer>(cx).store;
-    let request = store
+    let viewer = context::<Viewer>(cx);
+    let request = viewer
+        .store
         .gateway_request(OWNER, &id)
         .await?
         .ok_or_else(not_found)?;
-    let graph = if let Some(key) = &request.conversation {
-        let snapshot = store.conversation(key, TRANSCRIPT_LIMITS).await?;
+    let snapshot = if let Some(key) = &request.conversation {
+        let snapshot = viewer.conversation(key).await?;
         snapshot
-            .calls
-            .contains_key(&selected)
-            .then(|| expand(&snapshot))
-            .transpose()?
+            .transcript
+            .snapshot()
+            .call_path(&selected)
+            .is_some()
+            .then_some(snapshot)
     } else {
         None
     };
-    if graph.is_none() && selected != id {
+    if snapshot.is_none() && selected != id {
         return Err(not_found().into());
     }
-    let notice = graph.is_none().then(|| {
+    let thread = snapshot
+        .as_ref()
+        .map(|snapshot| -> mpx_store::Result<_> {
+            let thread = snapshot
+                .transcript
+                .thread(&selected)?
+                .ok_or(Error::Invalid("missing transcript call"))?;
+            Ok((snapshot.transcript.snapshot(), thread))
+        })
+        .transpose()?;
+    let notice = thread.is_none().then(|| {
         request.transcript_omission.map_or_else(
             || "No normalized transcript was captured.".to_owned(),
             |reason| format!("Transcript omitted ({reason})."),
@@ -83,7 +101,7 @@ pub(super) async fn transcript(cx: &Cx) -> Result<impl View> {
     let transcript = transcript_view(
         cx,
         &selected,
-        graph.as_ref(),
+        thread,
         selected_timing,
         &[],
         TranscriptPage::Normalized(notice),
@@ -101,18 +119,19 @@ pub(super) async fn transcript(cx: &Cx) -> Result<impl View> {
 
 #[page("/conversation")]
 pub(super) async fn conversation_page(cx: &Cx) -> Result<impl View> {
-    let TranscriptQuery { id, call } = query(cx)?;
+    let ConversationQuery { id, call } = query(cx)?;
     identifier(&id)?;
+    if let Some(call) = &call {
+        identifier(call)?;
+    }
     let key = ConversationKey {
         owner: OWNER.to_owned(),
         conversation: id,
     };
-    let store = &context::<Viewer>(cx).store;
-    if let Some(call) = &call {
-        identifier(call)?;
-    }
-    let (snapshot, timings, headers) = tokio::try_join!(
-        store.conversation(&key, TRANSCRIPT_LIMITS),
+    let viewer = context::<Viewer>(cx);
+    let store = &viewer.store;
+    let (snapshot, timings) = tokio::try_join!(
+        viewer.conversation(&key),
         store.request_summaries(
             OWNER,
             RequestQuery {
@@ -121,39 +140,24 @@ pub(super) async fn conversation_page(cx: &Cx) -> Result<impl View> {
                 ..RequestQuery::default()
             },
         ),
-        store.conversation_request_headers(&key, agents::REQUEST_HEADERS),
     )?;
-    let requested = call
-        .as_deref()
-        .map(|id| {
-            snapshot
-                .calls
-                .get(id)
-                .map(|call| &call.header)
-                .ok_or_else(not_found)
-        })
-        .transpose()?;
-    let graph = expand(&snapshot)?;
-    let (selected, transcripts) = subagents::selection(
-        &key,
-        snapshot.calls.values().map(|call| &call.header),
-        &snapshot.nodes,
-        &headers,
-        &graph,
-        requested,
-    )
-    .ok_or_else(not_found)?;
-    let selected = selected.to_owned();
+    let trajectory = &snapshot.transcript;
+    let primary = selection::primary(trajectory)?.ok_or_else(not_found)?;
+    let thread = match call {
+        Some(call) => trajectory.thread(&call)?.ok_or_else(not_found)?,
+        None => primary,
+    };
+    let selected = thread.tip();
+    let transcripts = subagents::entries(&key, trajectory, primary, thread)?;
     let title = subagents::active_label(&transcripts).to_owned();
-    let pin_fallback = requested.is_none() && transcripts.is_empty();
     let selected_timing = timings
         .iter()
         .find(|row| row.request_id == selected)
         .map(|row| (row.started_at, row.duration_ns));
     let details = transcript_view(
         cx,
-        &selected,
-        Some(&graph),
+        selected,
+        Some((trajectory.snapshot(), thread)),
         selected_timing,
         &timings,
         TranscriptPage::Conversation(transcripts),
@@ -162,10 +166,10 @@ pub(super) async fn conversation_page(cx: &Cx) -> Result<impl View> {
     let atif = url("/conversation/atif", [("id", key.conversation.as_str())]);
     Ok(document(
         cx,
-        "Conversation",
+        title.clone(),
         Some(TRANSCRIPT_SCRIPT),
         view! {
-            <header class="page-heading" if pin_fallback { data-fallback-call=(&selected) }>
+            <header class="page-heading">
                 <div class="min-w-0">
                     <a href=(session) class="back-link">"← Session"</a>
                     <h1 class="page-title wrap-anywhere">(title)</h1>
@@ -214,33 +218,29 @@ pub(super) async fn download_atif(cx: &Cx) -> Result<([(header::HeaderName, Stri
     ))
 }
 
-fn expand(snapshot: &Conversation) -> mpx_store::Result<ConversationGraph> {
-    let mut calls = Vec::with_capacity(snapshot.calls.len());
-    for id in snapshot.calls.keys() {
-        let call = snapshot
-            .call(id)?
-            .ok_or(Error::Invalid("missing compact call"))?;
-        calls.push(call);
-    }
-    ConversationGraph::from_records(calls).map_err(|error| Error::Backend(Box::new(error)))
+struct TranscriptMessage<'a> {
+    message: Cow<'a, Message>,
+    reply_from: Option<&'a str>,
+    compaction: Option<&'a Compaction>,
 }
 
 fn transcript_view(
     cx: &Cx,
     selected: &str,
-    graph: Option<&ConversationGraph>,
+    thread: Option<(&Snapshot, Thread<'_>)>,
     selected_timing: Option<(u64, u64)>,
     timings: &[RequestSummary],
     page: TranscriptPage,
 ) -> Result<impl View + use<>> {
-    let call = graph.and_then(|graph| graph.call(selected));
-    let history = graph.and_then(|graph| graph.history(selected));
-    let timing = branch_timing(graph.zip(history.as_ref()), timings, selected_timing);
-    let mut normalized = None;
-    let details = if let Some((call, history)) = call.zip(history.as_ref()) {
-        let record = &call.record;
-        let messages = &history.messages;
-        let response = display_response(&record.outcome);
+    let (details, normalized) = if let Some((snapshot, thread)) = thread {
+        let path = snapshot
+            .call_path(selected)
+            .ok_or(Error::Invalid("missing selected call"))?;
+        let call = &path.envelope;
+        let messages = transcript_messages(snapshot, thread.calls(), call)?;
+        let tools = content::tools_view(cx, &call.request.tools)?;
+        let timing = branch_timing(&messages, timings, selected_timing);
+        let response = display_response(&call.outcome);
         let response_model = response
             .map(|response| response.model.as_str())
             .filter(|model| !model.is_empty());
@@ -248,25 +248,17 @@ fn transcript_view(
             messages
                 .iter()
                 .enumerate()
-                .map(|(index, node)| (messages.len() - index, node.message.content.as_slice()))
-                .chain(response.map(|response| (0, response.content.as_slice()))),
+                .map(|(index, node)| {
+                    (
+                        messages.len() - index,
+                        node.message.content.as_slice(),
+                        node.compaction.is_some(),
+                    )
+                })
+                .chain(response.map(|response| (0, response.content.as_slice(), false))),
         );
-        let mut rendered = Vec::with_capacity(messages.len() + usize::from(response.is_some()));
-        for (index, node) in messages.iter().enumerate() {
-            let offset = messages.len() - index;
-            if pairs.message_moved(offset) {
-                continue;
-            }
-            let elapsed = timing.replies.get(&node.id).copied().map(elapsed_time);
-            rendered.push(content::message_view(
-                cx,
-                (index, offset),
-                node.message.role,
-                elapsed,
-                content::message_blocks(cx, &node.message.content, offset, &pairs)?,
-            ));
-        }
-        let external = history.external_parent.map(ToString::to_string);
+        let mut rendered = rendered_messages(cx, &messages, &pairs, &timing)?;
+        let external = thread.external_parent().map(str::to_owned);
         if let Some(response) = response {
             rendered.push(content::message_view(
                 cx,
@@ -276,22 +268,26 @@ fn transcript_view(
                 content::message_blocks(cx, &response.content, 0, &pairs)?,
             ));
         }
-        if matches!(page, TranscriptPage::Normalized(_)) {
-            normalized = Some(normalized::details(
+        let normalized = if matches!(page, TranscriptPage::Normalized(_)) {
+            Some(normalized::details(
                 cx,
-                record,
+                path,
                 timing.duration.map(compact_duration),
-            )?);
-        }
-        Some(message_list(
+            )?)
+        } else {
+            None
+        };
+        let details = message_list(
             cx,
             response_model,
             rendered,
             external,
             response.is_some(),
-        ))
+            tools,
+        );
+        (Some(details), normalized)
     } else {
-        None
+        (None, None)
     };
     Ok(conversation_layout(
         cx,
@@ -299,6 +295,152 @@ fn transcript_view(
         details.map(ViewExt::boxed),
         normalized.map(ViewExt::boxed),
     ))
+}
+
+fn transcript_messages<'a>(
+    snapshot: &'a Snapshot,
+    calls: Vec<ThreadCall<'a>>,
+    selected: &CallRecord,
+) -> mpx_store::Result<Vec<TranscriptMessage<'a>>> {
+    let mut messages = Vec::new();
+    if !selected.request.instructions.is_empty() {
+        messages.push(TranscriptMessage {
+            message: Cow::Owned(
+                Message::builder()
+                    .role(Role::System)
+                    .content(selected.request.instructions.clone())
+                    .build(),
+            ),
+            reply_from: None,
+            compaction: None,
+        });
+    }
+    for entry in calls {
+        messages.extend(
+            snapshot
+                .submitted(entry.id, projection_offset(&entry))?
+                .into_iter()
+                .enumerate()
+                .map(|(index, node)| TranscriptMessage {
+                    message: Cow::Borrowed(&node.message),
+                    reply_from: None,
+                    compaction: entry.compaction.filter(|_| index == 0),
+                }),
+        );
+        if entry.id != selected.id {
+            let call = snapshot
+                .call_path(entry.id)
+                .ok_or(Error::Invalid("missing branch call"))?;
+            if let Some(message) = call.envelope.outcome.reply() {
+                messages.push(TranscriptMessage {
+                    message,
+                    reply_from: Some(entry.id),
+                    compaction: None,
+                });
+            }
+        }
+    }
+    Ok(messages)
+}
+
+fn rendered_messages(
+    cx: &Cx,
+    messages: &[TranscriptMessage<'_>],
+    pairs: &tools::Pairs<'_>,
+    timing: &BranchTiming,
+) -> Result<Vec<BoxView<'static>>> {
+    let render = |index: usize, node: &TranscriptMessage<'_>| -> Result<_> {
+        let offset = messages.len() - index;
+        let elapsed = timing.replies.get(&index).copied().map(elapsed_time);
+        let blocks = content::message_blocks(cx, &node.message.content, offset, pairs)?;
+        Ok(content::message_view(
+            cx,
+            (index, offset),
+            content::message_role(&node.message),
+            elapsed,
+            blocks,
+        ))
+    };
+    let mut rendered = Vec::with_capacity(messages.len() + 1);
+    let mut next = 0;
+    for (index, node) in messages.iter().enumerate() {
+        if index < next {
+            continue;
+        }
+        if let Some(compaction) = node.compaction {
+            let Locator::Input { message, .. } = compaction.summary else {
+                return Err(Error::Invalid("compaction summary is not a submitted message").into());
+            };
+            let (Some(summary), Some(end)) = (
+                index.checked_add(message),
+                index.checked_add(compaction.context_end),
+            ) else {
+                return Err(Error::Invalid("compaction context out of range").into());
+            };
+            if summary > end || end >= messages.len() {
+                return Err(Error::Invalid("compaction context out of range").into());
+            }
+            let offset = messages.len() - summary;
+            let retained = (index..=end)
+                .filter(|&index| {
+                    index != summary
+                        && !pairs.message_moved(messages.len() - index)
+                        && !messages[index].message.content.is_empty()
+                })
+                .map(|index| render(index, &messages[index]))
+                .collect::<Result<Vec<_>>>()?;
+            rendered.push(compaction_view(
+                cx,
+                (summary, offset),
+                compaction,
+                content::message_blocks(cx, &messages[summary].message.content, offset, pairs)?,
+                retained,
+            ));
+            next = end + 1;
+        } else if !pairs.message_moved(messages.len() - index) && !node.message.content.is_empty() {
+            rendered.push(render(index, node)?);
+        }
+    }
+    Ok(rendered)
+}
+
+fn compaction_view(
+    cx: &Cx,
+    (index, offset): (usize, usize),
+    compaction: &Compaction,
+    summary: BoxView<'static>,
+    retained: Vec<BoxView<'static>>,
+) -> BoxView<'static> {
+    let resume = url("/request", [("id", compaction.summary.call_id())]);
+    let summarizer = compaction
+        .source
+        .as_ref()
+        .map(|source| url("/request", [("id", source.call_id())]));
+    let cx = cx.clone();
+    view! {
+        <details id=(format!("input-{offset}")) class="message scroll-mt-17 lg:scroll-mt-5" data-context="true" tabindex="-1">
+            <summary id=(format!("message-{}", index + 1)) class="message-header scroll-mt-17 lg:scroll-mt-5">
+                <span class="message-role">"Context compacted"</span>
+            </summary>
+            <div class="flex flex-wrap gap-x-4 gap-y-1 text-sm">
+                if let Some(summarizer) = summarizer {
+                    <a class="trace-link" href=(summarizer)>"Summarizer request"</a>
+                } else {
+                    <span class="text-muted">"Summary source unavailable"</span>
+                }
+                <a class="trace-link" href=(resume)>"First resumed request"</a>
+            </div>
+            (summary)
+            if !retained.is_empty() {
+                <details class="disclosure">
+                    <summary>"Retained context"</summary>
+                    <div class="disclosure-body space-y-2">
+                        for message in retained { (message) }
+                    </div>
+                </details>
+            }
+        </details>
+    }.boxed()
 }
 
 fn conversation_layout(
@@ -328,7 +470,7 @@ fn conversation_layout(
     };
     let cx = cx.clone();
     view! {
-        if !transcripts.is_empty() {
+        if transcripts.len() > 1 {
             <div class="conversation-layout">
                 <aside class="conversation-sidebar" aria-label="Conversation navigation">
                     (subagents::navigation(cx, transcripts).boxed())
@@ -349,6 +491,7 @@ fn message_list(
     messages: Vec<BoxView<'static>>,
     external: Option<String>,
     has_reply: bool,
+    tools: Option<BoxView<'static>>,
 ) -> impl View + use<> {
     let model = model.map(str::to_owned);
     let message_count = messages.len();
@@ -368,6 +511,7 @@ fn message_list(
                 if let Some(external) = external {
                     <p class="notice wrap-anywhere">"Earlier history is unavailable for response " <code>(external)</code>"."</p>
                 }
+                if let Some(tools) = tools { (tools) }
                 for message in messages { (message) }
             </div>
         </section>
@@ -383,43 +527,32 @@ const fn display_response(outcome: &CallOutcome) -> Option<&mpx_protocol::ModelR
 }
 
 struct BranchTiming {
-    replies: HashMap<MessageId, u64>,
+    replies: HashMap<usize, u64>,
     outcome: Option<u64>,
     duration: Option<u64>,
 }
 
 fn branch_timing(
-    branch: Option<(&ConversationGraph, &History<'_>)>,
+    messages: &[TranscriptMessage<'_>],
     timings: &[RequestSummary],
     selected: Option<(u64, u64)>,
 ) -> BranchTiming {
     let selected_start = selected.filter(|(started_at, _)| *started_at != 0);
     let mut origin = selected_start.map(|(started_at, _)| started_at);
     let mut replies = HashMap::new();
-    if let Some((graph, history)) = branch.filter(|_| !timings.is_empty()) {
+    if !timings.is_empty() {
         let requests: HashMap<_, _> = timings
             .iter()
             .map(|row| (row.request_id.as_str(), row))
             .collect();
-        let mut producers = HashMap::<_, Option<&str>>::new();
-        for call in graph.calls() {
-            if let Some(output) = call.output {
-                producers
-                    .entry(output)
-                    .and_modify(|id| *id = None)
-                    .or_insert(Some(&call.record.id));
-            }
-        }
-        for node in &history.messages {
-            let row = producers
-                .get(&node.id)
-                .copied()
-                .flatten()
+        for (index, message) in messages.iter().enumerate() {
+            if let Some(row) = message
+                .reply_from
                 .and_then(|id| requests.get(id))
-                .filter(|row| row.started_at != 0);
-            if let Some(row) = row {
+                .filter(|row| row.started_at != 0)
+            {
                 origin = Some(origin.map_or(row.started_at, |start| start.min(row.started_at)));
-                replies.insert(node.id, row.started_at.saturating_add(row.duration_ns));
+                replies.insert(index, row.started_at.saturating_add(row.duration_ns));
             }
         }
     }
@@ -445,97 +578,6 @@ fn elapsed_time(nanos: u64) -> String {
 pub(super) fn conversation_url(key: &ConversationKey, call: Option<&str>) -> String {
     url(
         "/conversation",
-        std::iter::once(("id", key.conversation.as_str())).chain(call.map(|call| ("call", call))),
+        std::iter::once(("id", key.conversation.as_str())).chain(call.map(|id| ("call", id))),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use mpx_protocol::{ContentBlock, Message, ModelRequest, ModelResponse};
-    use mpx_store::{Bundle, CallRecord, Sqlite};
-    use topcoat::router::{Body, Router, to_bytes};
-
-    use super::*;
-    use crate::trace::web::{browse::tests::captured_prompt, reuse::PromptCache};
-
-    #[tokio::test]
-    async fn conversation_reply_is_an_open_disclosure_without_a_header_link() {
-        let store = Sqlite::memory().unwrap();
-        let with_call = |id: &str, sequence, outcome| {
-            let Bundle {
-                request, attempts, ..
-            } = captured_prompt(id, sequence, "hello", 100, None);
-            Bundle {
-                request,
-                attempts,
-                call: Some(
-                    CallRecord::builder()
-                        .id(id)
-                        .sequence(sequence)
-                        .request(
-                            ModelRequest::builder()
-                                .model("test")
-                                .messages(vec![Message::text(Role::User, "hello")])
-                                .build(),
-                        )
-                        .outcome(outcome)
-                        .build(),
-                ),
-            }
-        };
-        store
-            .ingest(vec![
-                with_call(
-                    "complete",
-                    1,
-                    CallOutcome::complete(
-                        ModelResponse::builder()
-                            .id("reply")
-                            .model("test")
-                            .content(vec![ContentBlock::text("hello back")])
-                            .build(),
-                    ),
-                ),
-                with_call(
-                    "interrupted",
-                    2,
-                    CallOutcome::Interrupted {
-                        partial: None,
-                        error: None,
-                    },
-                ),
-            ])
-            .await
-            .unwrap();
-        let router = Router::builder()
-            .with(Viewer {
-                store,
-                prompt_cache: PromptCache::default(),
-            })
-            .page(conversation_page)
-            .build();
-        for (call, has_reply) in [("complete", true), ("interrupted", false)] {
-            let reply = router
-                .handle(
-                    http::Request::get(format!("/conversation?id=session&call={call}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await;
-            assert_eq!(reply.status(), http::StatusCode::OK);
-            let body = to_bytes(reply.into_body(), usize::MAX).await.unwrap();
-            let html = str::from_utf8(&body).unwrap();
-            assert!(!html.contains("href=\"#conversation-reply\""));
-            assert!(!html.contains("Latest response"));
-            let disclosure = html.split_once(r#"<details id="conversation-reply""#);
-            assert_eq!(disclosure.is_some(), has_reply);
-            if let Some((_, reply)) = disclosure {
-                let (attributes, content) = reply.split_once('>').unwrap();
-                assert!(attributes.contains(r#"open="open""#));
-                assert!(content.starts_with(r#"<summary id="conversation-outcome""#));
-                assert!(content.contains(r#"<span class="message-role">Assistant</span>"#));
-                assert!(content.contains("hello back"));
-            }
-        }
-    }
 }

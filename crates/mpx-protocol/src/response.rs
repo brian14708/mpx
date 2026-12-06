@@ -2,7 +2,7 @@ use bon::Builder;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::{ApiError, ContentBlock, Extra, Message, Role, StreamEvent, Usage};
+use crate::{ContentBlock, Extra, Message, Role, StreamEvent, Usage};
 
 /// The cause reported for a refusal stop.
 #[non_exhaustive]
@@ -17,7 +17,7 @@ pub enum RefusalCause {
 
 /// Why model generation stopped.
 #[non_exhaustive]
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
     /// The model completed its turn.
@@ -37,6 +37,54 @@ pub enum StopReason {
     Incomplete,
     /// A provider value not yet modeled explicitly.
     Other(String),
+}
+
+#[derive(Deserialize)]
+#[serde(
+    remote = "StopReason",
+    rename = "StopReason",
+    rename_all = "snake_case"
+)]
+enum CurrentStopReason {
+    EndTurn,
+    MaxTokens,
+    ToolUse,
+    PauseTurn,
+    StopSequence,
+    Refusal(RefusalCause),
+    Incomplete,
+    Other(String),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LegacyStopReason {
+    Refusal,
+    ContentFilter,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredStopReason {
+    Current(#[serde(with = "CurrentStopReason")] StopReason),
+    Legacy(LegacyStopReason),
+}
+
+impl<'de> Deserialize<'de> for StopReason {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if !deserializer.is_human_readable() {
+            return CurrentStopReason::deserialize(deserializer);
+        }
+        Ok(match StoredStopReason::deserialize(deserializer)? {
+            StoredStopReason::Current(reason) => reason,
+            StoredStopReason::Legacy(LegacyStopReason::Refusal) => {
+                Self::Refusal(RefusalCause::Unspecified)
+            }
+            StoredStopReason::Legacy(LegacyStopReason::ContentFilter) => {
+                Self::Refusal(RefusalCause::ContentFilter)
+            }
+        })
+    }
 }
 
 /// Whether `content` is an uncounted reply with nothing but reasoning.
@@ -297,6 +345,7 @@ pub(crate) fn into_stream_block(block: ContentBlock) -> (ContentBlock, Option<cr
 /// The body of a decoded upstream response.
 #[derive(Debug)]
 #[non_exhaustive]
+#[cfg(feature = "http-body")]
 pub enum ModelResponseBody {
     /// A complete JSON response.
     Complete(ModelResponse),
@@ -307,7 +356,7 @@ pub enum ModelResponseBody {
     /// Count of input tokens for the effective prompt.
     TokenCount(TokenCount),
     /// A non-success API response, preserved as data for retry middleware.
-    Error(ApiError),
+    Error(crate::ApiError),
 }
 
 /// An upstream token count or a local approximation of one.
@@ -325,6 +374,32 @@ impl TokenCount {
     pub const fn value(self) -> u64 {
         match self {
             Self::Exact(count) | Self::Estimated(count) => count,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RefusalCause, StopReason};
+
+    #[test]
+    fn legacy_refusals_round_trip_in_the_current_format() {
+        for (legacy, cause, current) in [
+            (
+                r#""refusal""#,
+                RefusalCause::Unspecified,
+                r#"{"refusal":"unspecified"}"#,
+            ),
+            (
+                r#""content_filter""#,
+                RefusalCause::ContentFilter,
+                r#"{"refusal":"content_filter"}"#,
+            ),
+        ] {
+            let reason: StopReason = serde_json::from_str(legacy).unwrap();
+            assert_eq!(reason, StopReason::Refusal(cause));
+            assert_eq!(serde_json::to_string(&reason).unwrap(), current);
+            assert_eq!(serde_json::from_str::<StopReason>(current).unwrap(), reason);
         }
     }
 }

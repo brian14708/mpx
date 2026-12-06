@@ -74,7 +74,7 @@ fn is_valid_name(name: &str) -> bool {
 /// escaped as `:HH`, so [`restore_function_name`] can invert the rewrite.
 /// Names that still exceed 64 bytes are truncated; the boolean is `false`
 /// when the rewrite cannot be inverted.
-pub(super) fn wire_function_name(name: &str) -> (Cow<'_, str>, bool) {
+pub(crate) fn wire_function_name(name: &str) -> (Cow<'_, str>, bool) {
     if is_valid_name(name) && !name.starts_with(NAME_PREFIX) {
         return (Cow::Borrowed(name), true);
     }
@@ -94,15 +94,17 @@ pub(super) fn wire_function_name(name: &str) -> (Cow<'_, str>, bool) {
     (Cow::Owned(rewritten), true)
 }
 
-/// Restores a function name rewritten by [`wire_function_name`].
-///
-/// Also removes Gemini's `default_api` namespace, which models sometimes
-/// prepend to client function names.
-pub(super) fn restore_function_name(name: &str) -> Cow<'_, str> {
-    let name = ["default_api:", "default_api."]
+/// Removes Gemini's `default_api` namespace from a reported name.
+pub(crate) fn bare_function_name(name: &str) -> &str {
+    ["default_api:", "default_api."]
         .iter()
         .find_map(|prefix| name.strip_prefix(prefix).filter(|rest| !rest.is_empty()))
-        .unwrap_or(name);
+        .unwrap_or(name)
+}
+
+/// Restores a function name rewritten by [`wire_function_name`].
+pub(crate) fn restore_function_name(name: &str) -> Cow<'_, str> {
+    let name = bare_function_name(name);
     let Some(escaped) = name.strip_prefix(NAME_PREFIX) else {
         return Cow::Borrowed(name);
     };
@@ -127,16 +129,36 @@ pub(super) fn restore_function_name(name: &str) -> Cow<'_, str> {
 pub(crate) fn model_reasoning_levels(model: &str) -> crate::ReasoningLevels {
     use crate::ReasoningLevels;
 
+    let model = model.rsplit_once('/').map_or(model, |(_, id)| id);
     let model = model.to_ascii_lowercase();
-    match (
-        model.contains("flash"),
-        generation(&model).is_some_and(|major| major >= 4),
-    ) {
-        (false, false) => ReasoningLevels::Gemini,
-        (false, true) => ReasoningLevels::GeminiExtended,
-        (true, false) => ReasoningLevels::GeminiFlash,
-        (true, true) => ReasoningLevels::GeminiFlashExtended,
-    }
+    let profiles: &[(&[&str], ReasoningLevels)] = &[
+        (
+            &["gemini-4-neon", "gemini-4-hydrogen"],
+            ReasoningLevels::GeminiExtended,
+        ),
+        (
+            &[
+                "gemini-4-carbon",
+                "gemini-4-argon",
+                "gemini-3.8-flash",
+                "gemini-3.1-pro-preview",
+            ],
+            ReasoningLevels::GeminiMedium,
+        ),
+        (
+            &[
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+                "gemini-3-flash-preview",
+            ],
+            ReasoningLevels::GeminiFlash,
+        ),
+    ];
+    profiles
+        .iter()
+        .find(|(names, _)| names.iter().any(|&name| model.contains(name)))
+        .map_or(ReasoningLevels::Gemini, |&(_, levels)| levels)
 }
 
 #[cfg(test)]

@@ -37,13 +37,6 @@
 //! Use [`UpstreamService`] for direct dispatch. Insert [`RedactionLayer`] between
 //! ingress and dispatch to mask normalized traffic.
 
-#![allow(
-    clippy::large_enum_variant,
-    clippy::missing_errors_doc,
-    clippy::option_if_let_else,
-    clippy::too_many_lines
-)]
-
 #[cfg(feature = "store")]
 mod capture;
 mod client;
@@ -54,7 +47,7 @@ mod service_error;
 mod upstream;
 
 #[cfg(feature = "store")]
-pub use capture::{CapturePath, CaptureProvider, CaptureScope, StoreCapture};
+pub use capture::{CapturePath, CaptureProtocol, CaptureProvider, CaptureScope, StoreCapture};
 pub use client::{Client, ClientConfig, ClientLayer};
 pub use ingress::{Ingress, IngressLayer};
 pub use redaction::{Redaction, RedactionLayer};

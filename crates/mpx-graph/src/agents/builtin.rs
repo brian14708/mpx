@@ -1,0 +1,378 @@
+use mpx_protocol::{ContentBlock, Message, Role};
+use serde_json::Value;
+
+use super::{antigravity, claude, codex};
+use crate::{CallKind, classifier::Classification};
+
+/// Built-in client syntax used by the request and history classifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Builtin {
+    Codex,
+    Claude,
+    Antigravity,
+}
+
+impl Builtin {
+    pub(crate) const fn namespace(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    fn matches_user_agent(self, product: &str) -> bool {
+        match self {
+            Self::Codex => codex::matches_user_agent(product),
+            Self::Claude => claude::matches_user_agent(product),
+            Self::Antigravity => antigravity::matches_user_agent(product),
+        }
+    }
+
+    fn headers(self, session: &str, headers: &[(&str, &str)]) -> Classification {
+        match self {
+            Self::Codex => codex::observe_headers(session, headers).unwrap_or_default(),
+            Self::Claude => claude::observe_headers(session, headers),
+            Self::Antigravity => Classification::default(),
+        }
+    }
+
+    pub(crate) fn is_summary_prompt(self, prompt: &str) -> bool {
+        match self {
+            Self::Codex => codex::is_summary_prompt(prompt),
+            Self::Claude => claude::is_summary_prompt(prompt),
+            Self::Antigravity => antigravity::is_summary_prompt(prompt),
+        }
+    }
+
+    pub(crate) fn replacement_summary(self, text: &str, message_index: usize) -> Option<&str> {
+        match self {
+            Self::Codex => codex::replacement_summary(text),
+            Self::Claude => claude::replacement_summary(text, message_index),
+            Self::Antigravity => antigravity::replacement_summary(text, message_index),
+        }
+    }
+
+    pub(crate) fn produced_summary(self, reply: &str) -> Option<&str> {
+        match self {
+            Self::Codex => Some(reply),
+            Self::Claude => claude::produced_summary(reply),
+            Self::Antigravity => antigravity::produced_summary(reply),
+        }
+    }
+
+    pub(crate) fn matches_summary(self, body: &str, summary: &str) -> bool {
+        match self {
+            Self::Codex => body == summary,
+            Self::Claude | Self::Antigravity => line_block_matches(body, summary),
+        }
+    }
+
+    pub(crate) fn client_launch(self, text: &str) -> Option<(String, Option<String>)> {
+        (self == Self::Claude).then_some(())?;
+        claude::client_launch(text)
+    }
+
+    pub(crate) fn wrapped_prompt(self, text: &str) -> Option<&str> {
+        (self == Self::Antigravity).then_some(())?;
+        antigravity::wrapped_prompt(text)
+    }
+
+    pub(crate) fn main_thread_hint(self, text: &str) -> bool {
+        self == Self::Antigravity && antigravity::main_thread_hint(text)
+    }
+
+    pub(crate) fn launch_prompt<'a>(self, tool: &str, arguments: &'a Value) -> Option<&'a str> {
+        (self == Self::Antigravity).then_some(())?;
+        antigravity::launch_prompt(tool, arguments)
+    }
+
+    pub(crate) fn context(self, message: &Message) -> Option<&str> {
+        (self == Self::Claude).then_some(())?;
+        claude::context(message)
+    }
+
+    pub(crate) fn replay_candidate(
+        self,
+        tool: &str,
+        arguments: &Value,
+        directory: &str,
+    ) -> Option<Value> {
+        (self == Self::Claude).then_some(())?;
+        claude::replay_candidate(tool, arguments, directory)
+    }
+    pub(crate) fn classify(
+        self,
+        session: &str,
+        headers: &[(&str, &str)],
+        last_message: Option<&Message>,
+    ) -> Classification {
+        Classification {
+            recognized: header(headers.iter().copied(), "user-agent")
+                .and_then(user_agent_product)
+                .is_some_and(|product| self.matches_user_agent(product)),
+            inferred_kind: last_message
+                .and_then(user_text)
+                .filter(|prompt| self.is_summary_prompt(prompt))
+                .map(|_| CallKind::Compaction),
+            ..self.headers(session, headers)
+        }
+    }
+
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        [Self::Codex, Self::Claude, Self::Antigravity].into_iter()
+    }
+
+    pub(crate) fn eligible(known: Option<&str>) -> impl Iterator<Item = Self> + '_ {
+        Self::all().filter(move |c| known.is_none_or(|id| id == c.namespace()))
+    }
+
+    pub(crate) fn named(namespace: &str) -> Option<Self> {
+        Self::all().find(|client| client.namespace() == namespace)
+    }
+
+    pub(crate) fn observed_client(thread: Option<&str>, ua: Option<&str>) -> Option<Self> {
+        if let Some(client) = thread
+            .and_then(|id| id.split_once(':'))
+            .and_then(|(id, _)| Self::named(id))
+        {
+            return Some(client);
+        }
+        let product = user_agent_product(ua?)?;
+        unique(Self::all().filter(|client| client.matches_user_agent(product)))
+    }
+}
+
+pub(crate) fn unique<T>(mut candidates: impl Iterator<Item = T>) -> Option<T> {
+    let candidate = candidates.next()?;
+    candidates.next().is_none().then_some(candidate)
+}
+
+pub(crate) fn user_text(message: &Message) -> Option<&str> {
+    let [ContentBlock::Text { text, .. }] = message.content.as_slice() else {
+        return None;
+    };
+    (message.role == Role::User).then(|| text.trim())
+}
+
+pub(super) fn line_block_matches(body: &str, text: &str) -> bool {
+    let body = body.trim();
+    let text = text.trim();
+    if body == text {
+        return true;
+    }
+    if text.is_empty() {
+        return false;
+    }
+    body.match_indices(text).any(|(start, _)| {
+        let starts_line = start == 0 || body.as_bytes()[start - 1] == b'\n';
+        let end = start + text.len();
+        let ends_line = end == body.len() || body.as_bytes()[end] == b'\n';
+        starts_line && ends_line
+    })
+}
+
+pub(super) fn header<'a>(
+    headers: impl Iterator<Item = (&'a str, &'a str)>,
+    name: &str,
+) -> Option<&'a str> {
+    let mut values = headers
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim());
+    let value = values.next().filter(|value| !value.is_empty())?;
+    values.all(|other| other == value).then_some(value)
+}
+
+pub(super) fn unwrapped<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    Some(text.strip_prefix(open)?.strip_suffix(close)?.trim())
+}
+
+/// Strip a client's fixed introduction from a replacement summary body.
+pub(super) fn summary_body<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    Some(text.strip_prefix(prefix)?.strip_prefix('\n')?.trim())
+}
+
+/// Returns the name of the first User-Agent product in `name/version` form.
+#[must_use]
+fn user_agent_product(user_agent: &str) -> Option<&str> {
+    let product = user_agent.split_ascii_whitespace().next()?;
+    let (name, version) = product.split_once('/')?;
+    (!name.is_empty() && !version.is_empty()).then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use mpx_protocol::ModelRequest;
+
+    use crate::{CallOutcome, CallRecord, ThreadMetadata, classify_call};
+
+    use super::*;
+
+    fn classify_request<'a>(
+        session: &str,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        request: Option<&ModelRequest>,
+    ) -> (CallRecord, Option<CallKind>) {
+        let request = request
+            .cloned()
+            .unwrap_or_else(|| ModelRequest::builder().model("fixture").build());
+        let mut call = CallRecord::builder()
+            .id("fixture")
+            .sequence(0)
+            .request(request)
+            .outcome(CallOutcome::interrupted(None))
+            .build();
+        let kind = classify_call(
+            session,
+            &headers.into_iter().collect::<Vec<_>>(),
+            Some(&mut call),
+        );
+        assert_eq!(call.kind, kind.unwrap_or_default());
+        (call, kind)
+    }
+
+    #[test]
+    fn codex_request_observes_thread_metadata_and_classifies_title_requests() {
+        let metadata = (
+            "X-Codex-Turn-Metadata",
+            r#"{"thread_id":"child","thread_source":"subagent","agent_name":"Reviewer"}"#,
+        );
+        let parent = ("x-codex-parent-thread-id", "session");
+        let (call, kind) = classify_request("session", [metadata, parent], None);
+        assert_eq!(kind, None);
+        assert_eq!(
+            call.thread.unwrap(),
+            ThreadMetadata {
+                id: "codex:child".into(),
+                parent_thread_id: Some("codex:session".into()),
+                label: Some("Reviewer".into()),
+                user_thread_matches_session: None,
+            }
+        );
+
+        let title = (metadata.0, r#"{"thread_source":"thread_title"}"#);
+        assert_eq!(
+            classify_call("session", &[title], None),
+            Some(CallKind::Auxiliary)
+        );
+        let (call, kind) = classify_request("session", [title, title], None);
+        assert_eq!(kind, Some(CallKind::Auxiliary));
+        assert!(call.thread.is_none());
+        let (call, kind) = classify_request("session", [metadata, title], None);
+        assert_eq!(kind, None);
+        assert!(call.thread.is_none());
+        let malformed = (metadata.0, "malformed thread_title metadata");
+        assert_eq!(classify_call("session", &[malformed], None), None);
+    }
+
+    #[test]
+    fn codex_reports_whether_a_user_thread_matches_the_session() {
+        let headers = [(
+            "x-codex-turn-metadata",
+            r#"{"thread_id":"user-thread","thread_source":"user"}"#,
+        )];
+        for (session, matches) in [("user-thread", true), ("another-session", false)] {
+            let (call, _) = classify_request(session, headers, None);
+            let thread = call.thread.unwrap();
+            assert_eq!(thread.user_thread_matches_session, Some(matches));
+            assert_eq!(thread.parent_thread_id, None);
+        }
+    }
+
+    #[test]
+    fn claude_request_observes_agent_only_within_its_declared_session() {
+        let headers = [
+            ("x-claude-code-session-id", "session"),
+            ("X-Claude-Code-Agent-Id", " reviewer "),
+        ];
+        let (call, kind) = classify_request("session", headers, None);
+        assert_eq!(kind, None);
+        assert_eq!(call.thread.unwrap().id, "claude:reviewer");
+        let (call, _) = classify_request("other-session", headers, None);
+        assert!(call.thread.is_none());
+    }
+
+    #[test]
+    fn explicit_purpose_precedes_prompt_markers() {
+        let request = ModelRequest::builder()
+            .model("fixture")
+            .messages(vec![Message::text(
+                Role::User,
+                "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a summary.",
+            )])
+            .build();
+        let key = "x-claude-code-request-class";
+        let (explicit, kind) = classify_request("session", [(key, "auxiliary")], Some(&request));
+        assert_eq!(kind, Some(CallKind::Auxiliary));
+        assert_eq!(explicit.agent.as_deref(), Some("claude"));
+
+        let (explicit, kind) = classify_request("session", [(key, "compaction")], None);
+        assert_eq!(kind, Some(CallKind::Compaction));
+        assert_eq!(explicit.agent.as_deref(), Some("claude"));
+
+        let (inferred, kind) = classify_request("session", [], Some(&request));
+        assert_eq!(kind, Some(CallKind::Compaction));
+        assert_eq!(inferred.agent.as_deref(), Some("codex"));
+        let (foreign, kind) = classify_request(
+            "session",
+            [("user-agent", "claude-cli/2.0")],
+            Some(&request),
+        );
+        assert_eq!(kind, None);
+        assert_eq!(foreign.agent.as_deref(), Some("claude"));
+    }
+
+    #[test]
+    fn conflicting_client_metadata_requires_a_client_match() {
+        let headers = [
+            ("x-claude-code-request-class", "compaction"),
+            (
+                "x-codex-turn-metadata",
+                r#"{"thread_source":"thread_title"}"#,
+            ),
+        ];
+        let (ambiguous, kind) = classify_request("session", headers, None);
+        assert_eq!(kind, None);
+        assert_eq!(ambiguous.agent, None);
+
+        let (selected, kind) = classify_request(
+            "session",
+            headers.into_iter().chain([("user-agent", "codex-cli/1.0")]),
+            None,
+        );
+        assert_eq!(kind, Some(CallKind::Auxiliary));
+        assert_eq!(selected.agent.as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn user_agent_preserves_the_first_versioned_product() {
+        assert_eq!(
+            user_agent_product("Codex-TUI/0.174.0 (Linux)"),
+            Some("Codex-TUI"),
+        );
+        assert_eq!(
+            user_agent_product("google-genai-sdk/1.80.0 runtime/2"),
+            Some("google-genai-sdk"),
+        );
+        for user_agent in ["", "agent", "agent/", "/1.0"] {
+            assert_eq!(user_agent_product(user_agent), None, "{user_agent:?}");
+        }
+    }
+
+    #[test]
+    fn thread_identity_precedes_user_agent_and_accepts_unknown_markers() {
+        assert_eq!(
+            Builtin::observed_client(Some("claude:worker"), Some("Codex-TUI/1.0"))
+                .unwrap()
+                .namespace(),
+            "claude"
+        );
+        assert_eq!(
+            Builtin::observed_client(None, Some("claude-cli/2.0"))
+                .unwrap()
+                .namespace(),
+            "claude"
+        );
+        assert!(Builtin::observed_client(None, Some("other-cli/1.0")).is_none());
+    }
+}

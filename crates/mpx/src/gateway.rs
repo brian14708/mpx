@@ -13,9 +13,10 @@ use mpx_protocol::{
     ModelResponseBody, Operation, Protocol, RequestExt, ResponseScope, ResponsesStore,
     TokenCountPolicy, Translator,
 };
-use mpx_store::{ConversationKey, Recorder, RequestLog};
+use mpx_store::Recorder;
 use mpx_tower::{
-    CapturePath, CaptureProvider, CaptureScope, ClientLayer, IngressLayer, StoreCapture,
+    CapturePath, CaptureProtocol, CaptureProvider, CaptureScope, ClientLayer, IngressLayer,
+    StoreCapture,
 };
 use serde_json::json;
 use subtle::ConstantTimeEq;
@@ -89,7 +90,7 @@ pub(crate) fn build(
             Ok::<_, mpx_tower::ServiceError>(response)
         }
     });
-    let capture = store_capture(protocol, translated, &session, recorder, pricing);
+    let capture = store_capture(&session, recorder, pricing);
     let mut ingress = IngressLayer::new(translator.clone())
         .stream_passthrough_requests()
         .with_store_capture(capture);
@@ -161,52 +162,16 @@ fn rewrite_native_redirect<B>(response: &mut Response<B>, session: &str) {
 }
 
 fn store_capture(
-    protocol: Protocol,
-    translated: bool,
     session: &Arc<str>,
     recorder: Recorder,
     pricing: watch::Receiver<crate::pricing::Pricing>,
 ) -> StoreCapture {
-    let native_gemini = !translated && protocol == Protocol::GenerateContent;
-    let fallback = Arc::clone(session);
-    let capture = StoreCapture::from_sink(move |mut bundle| {
-        let request = &mut bundle.request;
-        // Native Gemini streams the upload; resolve its body label after capture.
-        if native_gemini && request.conversation.is_none() {
-            request.conversation = gemini_conversation(request)
-                .or_else(|| ConversationKey::from_session(&request.owner, &fallback));
-        }
+    StoreCapture::from_sink(move |mut bundle| {
         pricing.borrow().price_bundle(&mut bundle);
         let _ = recorder.try_record(bundle);
     })
-    .with_gateway_scheme(Scheme::HTTP);
-    if native_gemini {
-        capture
-    } else {
-        capture.with_fallback_session(Arc::clone(session))
-    }
-}
-
-fn gemini_conversation(request: &RequestLog) -> Option<ConversationKey> {
-    #[derive(serde::Deserialize)]
-    struct GeminiRequest {
-        labels: Labels,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct Labels {
-        session_id: String,
-    }
-
-    // Passthrough streams the original upload. Read the label from its capture.
-    let body = request
-        .raw
-        .as_ref()?
-        .request
-        .as_ref()
-        .filter(|body| body.complete)?;
-    let request_body: GeminiRequest = serde_json::from_slice(&body.bytes).ok()?;
-    ConversationKey::from_session(&request.owner, &request_body.labels.session_id)
+    .with_gateway_scheme(Scheme::HTTP)
+    .with_fallback_session(Arc::clone(session))
 }
 
 fn prepare<B>(
@@ -260,18 +225,9 @@ fn prepare<B>(
     .map_err(|_| unsupported_route())?;
     parts.extensions.insert(capture_path);
 
-    let conversation = if catalog.is_none() {
-        translator
-            .session_id_from_headers(protocol, &parts.headers)
-            .ok()
-            .flatten()
-            .and_then(|session| ConversationKey::from_session(OWNER, &session))
-    } else {
-        None
-    };
     parts.extensions.insert(CaptureScope {
         owner: OWNER.to_owned(),
-        conversation,
+        conversation: None,
     });
     parts
         .extensions
@@ -308,6 +264,7 @@ fn prepare<B>(
         }
         parts.extensions.insert(endpoint);
     } else {
+        parts.extensions.insert(CaptureProtocol(protocol));
         parts
             .extensions
             .insert(Endpoint::from(Protocol::Passthrough));
@@ -407,7 +364,7 @@ mod tests {
     async fn native_redirects_and_capture_keep_the_client_path_separate_from_dispatch() {
         use http::StatusCode;
         use http_body_util::{BodyExt, Empty};
-        use mpx_store::{ReadLimits, RecorderConfig, RequestQuery, Sqlite, StoreBackend};
+        use mpx_store::{RecorderConfig, RequestQuery, Sqlite, StoreBackend};
         use mpx_tower::Upstream;
 
         let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -431,7 +388,7 @@ mod tests {
                 .unwrap();
         });
         let db_dir = tempfile::tempdir().unwrap();
-        let database = Arc::new(Sqlite::open(db_dir.path().join("traces.db")).unwrap());
+        let database = Sqlite::open(db_dir.path().join("traces.db")).unwrap();
         let recorder = Recorder::new(database.clone(), RecorderConfig::default()).unwrap();
         let (_pricing, prices) = watch::channel(crate::pricing::Pricing::default());
         let gateway = build(
@@ -489,7 +446,7 @@ mod tests {
         assert_eq!(recorder.shutdown().await.committed, 2);
 
         let bundles = database
-            .bundles(OWNER, RequestQuery::default(), ReadLimits::default())
+            .bundles(OWNER, RequestQuery::default())
             .await
             .unwrap();
         let redirect = bundles

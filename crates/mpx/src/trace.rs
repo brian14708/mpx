@@ -1,27 +1,30 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     fs,
     io::{self, IsTerminal as _, Seek as _, Write},
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
 };
 
+use mpx_graph::ThreadCall;
 use mpx_protocol::BoxError;
-use mpx_store::{
-    Conversation, ConversationKey, Cursor, HttpHeader, ReadLimits, RequestQuery, Sqlite,
-    StoreBackend, agents,
-};
+use mpx_store::{Conversation, ConversationKey, Cursor, RequestQuery, Sqlite, StoreBackend};
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::{ExportFormat, OWNER, TraceAction, create_private_dir, invalid};
+use crate::{ExportFormat, OWNER, TraceAction, create_private_dir, hex_bytes, invalid};
 
+mod atif;
 mod web;
 
-const ATIF_LIMITS: ReadLimits = ReadLimits {
-    rows: usize::MAX,
-    bytes: usize::MAX,
-};
+// Compacting calls render the full captured replacement context in the audit history.
+const fn projection_offset(call: &ThreadCall<'_>) -> usize {
+    if call.compaction.is_some() {
+        0
+    } else {
+        call.submitted_from
+    }
+}
 
 pub(crate) fn create(path: Option<PathBuf>) -> Result<(PathBuf, Sqlite), BoxError> {
     let path = path.map_or_else(default_path, Ok)?;
@@ -77,15 +80,15 @@ pub(crate) async fn inspect(action: TraceAction) -> Result<(), BoxError> {
                     }
                 }
             }
-            if matches!(format, ExportFormat::Atif) && output.is_some() {
-                return Err(invalid("--output requires --format parquet"));
-            }
             let store = open(path)?;
-            match format {
-                ExportFormat::Atif => {
+            match (format, output) {
+                (ExportFormat::Atif, Some(output)) => {
+                    return export_atif_files(&store, &output, &sessions).await;
+                }
+                (ExportFormat::Atif, None) => {
                     export_atif(&store, &mut writer, &sessions).await?;
                 }
-                ExportFormat::Parquet => {
+                (ExportFormat::Parquet, output) => {
                     let output = output.unwrap_or_else(|| PathBuf::from("trace-parquet"));
                     return export_parquet(&store, &output, &sessions).await;
                 }
@@ -104,6 +107,31 @@ fn open(path: Option<PathBuf>) -> Result<Sqlite, BoxError> {
 }
 
 async fn export_parquet(store: &Sqlite, output: &Path, sessions: &[&str]) -> Result<(), BoxError> {
+    let staged = stage_directory(output, ".mpx-parquet-")?;
+    if sessions.is_empty() {
+        store.export_parquet(staged.path()).await?;
+    } else {
+        store
+            .export_sessions_parquet(staged.path(), OWNER, sessions)
+            .await?;
+    }
+    publish_directory(&staged, output)
+}
+
+async fn export_atif_files(
+    store: &Sqlite,
+    output: &Path,
+    sessions: &[&str],
+) -> Result<(), BoxError> {
+    let staged = stage_directory(output, ".mpx-atif-")?;
+    visit_atif_sessions(store, sessions, |session| {
+        session.write_files(staged.path())
+    })
+    .await?;
+    publish_directory(&staged, output)
+}
+
+fn stage_directory(output: &Path, prefix: &str) -> Result<tempfile::TempDir, BoxError> {
     if output.try_exists()? {
         return Err(invalid(format!(
             "output already exists: {}",
@@ -114,17 +142,11 @@ async fn export_parquet(store: &Sqlite, output: &Path, sessions: &[&str]) -> Res
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let staged = tempfile::Builder::new()
-        .prefix(".mpx-parquet-")
-        .tempdir_in(parent)?;
-    if sessions.is_empty() {
-        store.export_parquet(staged.path()).await?;
-    } else {
-        store
-            .export_sessions_parquet(staged.path(), OWNER, sessions)
-            .await?;
-    }
-    // Claim the destination so concurrent exporters cannot replace one another's archive.
+    Ok(tempfile::Builder::new().prefix(prefix).tempdir_in(parent)?)
+}
+
+fn publish_directory(staged: &tempfile::TempDir, output: &Path) -> Result<(), BoxError> {
+    // Claim the destination so concurrent exporters cannot replace one another's files.
     fs::create_dir(output)?;
     if let Err(error) = fs::rename(staged.path(), output) {
         let _ = fs::remove_dir(output);
@@ -140,6 +162,16 @@ async fn export_atif(
 ) -> Result<(), BoxError> {
     // Publish the export only after all selected projections succeed.
     let mut staged = atif_output()?;
+    visit_atif_sessions(store, sessions, |session| session.write_jsonl(&mut staged)).await?;
+    io::copy(&mut finish_atif_output(staged)?, writer)?;
+    Ok(())
+}
+
+async fn visit_atif_sessions(
+    store: &Sqlite,
+    sessions: &[&str],
+    mut visit: impl FnMut(AtifSession) -> mpx_store::Result<()>,
+) -> Result<(), BoxError> {
     if sessions.is_empty() {
         let mut cursor = None;
         loop {
@@ -148,21 +180,18 @@ async fn export_atif(
             cursor = Some(last.clone());
             for entry in page {
                 if let Some(session) = AtifSession::load(store, &entry.key.conversation).await? {
-                    session.write_jsonl(&mut staged)?;
+                    visit(session)?;
                 }
             }
         }
     } else {
         for &id in sessions {
-            let session = AtifSession::load(store, id).await?.ok_or_else(|| {
-                invalid(format!(
-                    "no captured conversation transcript for session {id}"
-                ))
-            })?;
-            session.write_jsonl(&mut staged)?;
+            let session = AtifSession::load(store, id)
+                .await?
+                .ok_or_else(|| invalid(format!("no exportable trajectory for session {id}")))?;
+            visit(session)?;
         }
     }
-    io::copy(&mut finish_atif_output(staged)?, writer)?;
     Ok(())
 }
 
@@ -183,8 +212,7 @@ fn finish_atif_output(buffered: io::BufWriter<fs::File>) -> io::Result<fs::File>
 
 struct AtifSession {
     conversation: Conversation,
-    headers: BTreeMap<String, Vec<HttpHeader>>,
-    timestamps: HashMap<String, Value>,
+    timestamps: BTreeMap<String, String>,
 }
 
 impl AtifSession {
@@ -193,68 +221,56 @@ impl AtifSession {
             owner: OWNER.to_owned(),
             conversation: session_id.to_owned(),
         };
-        let conversation = store.conversation(&key, ATIF_LIMITS).await?;
-        if conversation.calls.is_empty() {
+        let conversation = store.conversation(&key).await?;
+        if conversation.transcript.tips()?.len() == 0 {
             return Ok(None);
         }
-        let (timestamps, headers) = tokio::try_join!(
-            atif_timestamps(store, &conversation),
-            store.conversation_request_headers(&key, agents::REQUEST_HEADERS),
-        )?;
+        let timestamps = atif_timestamps(store, &conversation).await?;
         Ok(Some(Self {
             conversation,
-            headers,
             timestamps,
         }))
     }
 
     fn write_jsonl(&self, writer: &mut impl Write) -> mpx_store::Result<()> {
-        self.conversation.visit_atif_trajectories_with_headers(
-            ATIF_LIMITS,
-            &self.headers,
-            |mut trajectory| {
-                stamp_atif(&mut trajectory, &self.timestamps);
-                serde_json::to_writer(&mut *writer, &trajectory)?;
-                writeln!(writer)?;
-                Ok(())
-            },
+        self.visit(|trajectory| write_atif(writer, trajectory))
+    }
+
+    fn write_files(&self, directory: &Path) -> mpx_store::Result<()> {
+        self.visit(|trajectory| {
+            let (digest, _) = mpx_protocol::json::digest_counted(&(
+                &trajectory["session_id"],
+                &trajectory["trajectory_id"],
+            ))?;
+            let path = directory.join(format!("{}.json", hex_bytes(&digest)));
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)?;
+            let mut writer = io::BufWriter::new(file);
+            write_atif(&mut writer, trajectory)?;
+            writer.flush()?;
+            Ok(())
+        })
+    }
+
+    fn visit(
+        &self,
+        mut visit: impl FnMut(&Value) -> mpx_store::Result<()>,
+    ) -> mpx_store::Result<()> {
+        atif::visit(
+            &self.conversation.transcript,
+            Some(&self.timestamps),
+            |trajectory| visit(&trajectory),
         )
     }
 }
 
-fn stamp_atif(trajectory: &mut Value, timestamps: &HashMap<String, Value>) {
-    let mut pending = vec![trajectory];
-    while let Some(trajectory) = pending.pop() {
-        if let Some(failures) = trajectory
-            .pointer_mut("/extra/mpx/call_failures")
-            .and_then(Value::as_array_mut)
-        {
-            for failure in failures {
-                if let Some(timestamp) = failure["call_id"]
-                    .as_str()
-                    .and_then(|id| timestamps.get(id))
-                {
-                    failure["timestamp"] = timestamp.clone();
-                }
-            }
-        }
-        for step in trajectory["steps"].as_array_mut().into_iter().flatten() {
-            if let Some(timestamp) = step
-                .pointer("/extra/mpx/call_id")
-                .and_then(Value::as_str)
-                .and_then(|id| timestamps.get(id))
-            {
-                step["timestamp"] = timestamp.clone();
-            }
-        }
-        pending.extend(
-            trajectory
-                .get_mut("subagent_trajectories")
-                .and_then(Value::as_array_mut)
-                .into_iter()
-                .flatten(),
-        );
-    }
+fn write_atif(writer: &mut impl Write, trajectory: &Value) -> mpx_store::Result<()> {
+    serde_json::to_writer(&mut *writer, trajectory)?;
+    writeln!(writer)?;
+    Ok(())
 }
 
 fn format_timestamp(nanos: u64) -> Result<String, time::Error> {
@@ -264,18 +280,15 @@ fn format_timestamp(nanos: u64) -> Result<String, time::Error> {
 async fn atif_timestamps(
     store: &Sqlite,
     conversation: &Conversation,
-) -> mpx_store::Result<HashMap<String, Value>> {
+) -> mpx_store::Result<BTreeMap<String, String>> {
     store
         .conversation_call_timestamps(&conversation.key)
         .await?
         .into_iter()
-        .filter(|(id, nanos)| *nanos != 0 && conversation.calls.contains_key(id))
-        .map(|(id, nanos)| {
-            Ok((
-                id,
-                Value::String(format_timestamp(nanos).map_err(io::Error::other)?),
-            ))
+        .filter(|(id, nanos)| {
+            *nanos != 0 && conversation.transcript.snapshot().call_path(id).is_some()
         })
+        .map(|(id, nanos)| Ok((id, format_timestamp(nanos).map_err(io::Error::other)?)))
         .collect()
 }
 

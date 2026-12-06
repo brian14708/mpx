@@ -1,12 +1,18 @@
 use std::{
+    borrow::Cow,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
+    sync::{Arc, Mutex, PoisonError},
 };
 
+use hashlink::LinkedHashMap;
 use http::{HeaderValue, header};
 use mpx_protocol::BoxError;
-use mpx_store::{CostSummary, Outcome, Sqlite};
+use mpx_store::{
+    Conversation, ConversationKey, CostSummary, Outcome, Sqlite, SqliteChangeReader,
+    StoreBackend as _,
+};
 use serde::de::DeserializeOwned;
 use tokio::{net::TcpListener, signal};
 use topcoat::{
@@ -37,7 +43,77 @@ const TRACE_CACHE: HeaderValue = HeaderValue::from_static("no-store");
 #[derive(Debug)]
 struct Viewer {
     store: Sqlite,
-    prompt_cache: reuse::PromptCache,
+    changes: Option<SqliteChangeReader>,
+    snapshots: Mutex<Snapshots>,
+}
+
+impl Viewer {
+    fn new(store: Sqlite) -> Self {
+        Self {
+            changes: store.change_reader().ok(),
+            store,
+            snapshots: Mutex::default(),
+        }
+    }
+
+    /// Load a conversation, reusing an unchanged snapshot between page views.
+    ///
+    /// The trace store is written by another process, so the cached snapshot is
+    /// keyed by SQLite's change counter and is dropped when that counter moves.
+    async fn conversation(&self, key: &ConversationKey) -> mpx_store::Result<Arc<Conversation>> {
+        let Some(changes) = &self.changes else {
+            return self.store.conversation(key).await.map(Arc::new);
+        };
+        let version = changes.data_version().await?;
+        let cached = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key, version);
+        if let Some(conversation) = cached {
+            return Ok(conversation);
+        }
+        let conversation = Arc::new(self.store.conversation(key).await?);
+        self.snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), version, Arc::clone(&conversation));
+        Ok(conversation)
+    }
+}
+
+const SNAPSHOT_CAPACITY: usize = 4;
+
+/// A bounded cache of loaded conversations, evicted least-recently-used first.
+#[derive(Debug, Default)]
+struct Snapshots {
+    entries: LinkedHashMap<ConversationKey, CachedSnapshot>,
+}
+
+#[derive(Debug)]
+struct CachedSnapshot {
+    version: i64,
+    conversation: Arc<Conversation>,
+}
+
+impl Snapshots {
+    fn get(&mut self, key: &ConversationKey, version: i64) -> Option<Arc<Conversation>> {
+        let entry = self.entries.to_back(key)?;
+        (entry.version == version).then(|| Arc::clone(&entry.conversation))
+    }
+
+    fn insert(&mut self, key: ConversationKey, version: i64, conversation: Arc<Conversation>) {
+        self.entries.insert(
+            key,
+            CachedSnapshot {
+                version,
+                conversation,
+            },
+        );
+        while self.entries.len() > SNAPSHOT_CAPACITY {
+            self.entries.pop_front();
+        }
+    }
 }
 
 pub(super) async fn serve(path: &Path, address: SocketAddr) -> std::result::Result<(), BoxError> {
@@ -47,10 +123,7 @@ pub(super) async fn serve(path: &Path, address: SocketAddr) -> std::result::Resu
     let address = listener.local_addr()?;
     let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
     let mut router = Router::builder()
-        .with(Viewer {
-            store,
-            prompt_cache: reuse::PromptCache::default(),
-        })
+        .with(Viewer::new(store))
         .layer(LayerFn::new(None::<&str>, viewer_headers))
         .page(browse::home)
         .page(browse::requests_page)
@@ -180,10 +253,11 @@ fn compact_duration(nanos: u64) -> String {
 
 fn document(
     cx: &Cx,
-    title: &'static str,
+    title: impl Into<Cow<'static, str>>,
     script: Option<&'static str>,
     body: impl View,
 ) -> impl View {
+    let title = title.into();
     let path = uri(cx).path();
     let requests = match path {
         "/" | "/requests" | "/history" => Some("page"),
@@ -257,6 +331,38 @@ fn number(value: Option<impl ToString>) -> String {
     value.map_or_else(|| "—".to_owned(), |number| number.to_string())
 }
 
+fn compact_count(cx: &Cx, count: Option<u128>) -> impl View + use<> {
+    let exact = number(count);
+    let cx = cx.clone();
+    view! {
+        <span title=(&exact)>
+            <span aria-hidden="true">(compact_number(count))</span>
+            <span class="sr-only">(&exact)</span>
+        </span>
+    }
+}
+
+fn compact_number(count: Option<u128>) -> String {
+    let Some(count) = count.filter(|&count| count >= 1_000) else {
+        return number(count);
+    };
+    // Promote values that would round to 1000 of the preceding unit.
+    let (unit, suffix) = match count {
+        999_995_000.. => (1_000_000_000, "B"),
+        999_995.. => (1_000_000, "M"),
+        _ => (1_000, "k"),
+    };
+    let hundredths = (count / unit) * 100 + ((count % unit) * 100 + unit / 2) / unit;
+    let whole = hundredths / 100;
+    let fraction = hundredths % 100;
+    if fraction == 0 {
+        format!("{whole}{suffix}")
+    } else {
+        let decimal = format!("{fraction:02}");
+        format!("{whole}.{}{suffix}", decimal.trim_end_matches('0'))
+    }
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn token_percentage(tokens: Option<u128>, prompt_tokens: Option<u128>) -> Option<String> {
     let prompt_tokens = prompt_tokens.filter(|&count| count > 0)?;
@@ -266,4 +372,64 @@ fn token_percentage(tokens: Option<u128>, prompt_tokens: Option<u128>) -> Option
 
 fn outcome_badge(cx: &Cx, outcome: Outcome) -> impl View {
     view! { <span class="outcome" data-outcome=(outcome.as_str())>(outcome.as_str())</span> }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Snapshots, compact_number};
+    use mpx_graph::{MessageGraph, snapshot::Snapshot};
+    use mpx_store::{Conversation, ConversationKey};
+    use std::sync::Arc;
+
+    fn conversation(name: &str) -> Arc<Conversation> {
+        Arc::new(Conversation {
+            key: ConversationKey {
+                owner: "owner".into(),
+                conversation: name.into(),
+            },
+            transcript: MessageGraph::from_snapshot(Snapshot::empty(name)),
+        })
+    }
+
+    fn key(name: &str) -> ConversationKey {
+        ConversationKey {
+            owner: "owner".into(),
+            conversation: name.into(),
+        }
+    }
+
+    #[test]
+    fn snapshots_serve_the_matching_version_and_reload_otherwise() {
+        let mut snapshots = Snapshots::default();
+        snapshots.insert(key("a"), 1, conversation("a"));
+        assert!(snapshots.get(&key("a"), 1).is_some());
+        assert!(snapshots.get(&key("a"), 2).is_none());
+        assert!(snapshots.get(&key("b"), 1).is_none());
+    }
+
+    #[test]
+    fn snapshots_evict_least_recently_used_entries() {
+        let mut snapshots = Snapshots::default();
+        for name in ["a", "b", "c", "d"] {
+            snapshots.insert(key(name), 1, conversation(name));
+        }
+        // Touch "a" so "b" becomes the least recently used entry.
+        assert!(snapshots.get(&key("a"), 1).is_some());
+        snapshots.insert(key("e"), 1, conversation("e"));
+        assert!(snapshots.get(&key("b"), 1).is_none());
+        assert!(snapshots.get(&key("a"), 1).is_some());
+    }
+
+    #[test]
+    fn compact_numbers_use_suffixes_and_promote_rounded_values() {
+        for (count, expected) in [
+            (42, "42"),
+            (1_500, "1.5k"),
+            (1_250_000, "1.25M"),
+            (999_995_000, "1B"),
+            (2_500_000_000, "2.5B"),
+        ] {
+            assert_eq!(compact_number(Some(count)), expected);
+        }
+    }
 }

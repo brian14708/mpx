@@ -13,11 +13,12 @@ use ::parquet::{
     },
     schema::types::{ColumnPath, Type},
 };
+use mpx_graph::{CallKind, CallRecord};
+use mpx_protocol::Message;
 use serde::Serialize;
 
 use crate::{
-    AttemptLog, CallHeader, CallOutcome, CallTokens, CompactCall, ConversationKey, Error, Event,
-    MessageNode, RawExchange, RequestLog, Result, SCHEMA_VERSION, StoredMessage,
+    AttemptLog, ConversationKey, Error, Event, RawExchange, RequestLog, Result, SCHEMA_VERSION,
 };
 
 const ROW_GROUP_BYTES: usize = 32 * 1024 * 1024;
@@ -33,13 +34,14 @@ const REQUEST_KEY: [Field; 3] = [
     required("request_id", Text),
 ];
 
-const REQUEST_FIELDS: [Field; 6] = [
+const REQUEST_FIELDS: [Field; 7] = [
     required("attempt_count", Unsigned),
     optional("final_upstream_provider", Text),
     optional("final_upstream_model", Text),
     optional("final_upstream_protocol", Text),
     optional("transcript_omission", Text),
     optional("diagnostics", Json),
+    optional("call_kind", Text),
 ];
 
 const ATTEMPT_FIELDS: [Field; 2] = [
@@ -81,7 +83,7 @@ const BODY_FIELDS: [Field; 5] = [
     optional("response_complete", Boolean),
 ];
 
-const CALL_FIELDS: [Field; 10] = [
+const CALL_FIELDS: [Field; 12] = [
     required("call_id", Text),
     required("sequence", Unsigned),
     optional("input_tip_id", Text),
@@ -91,7 +93,9 @@ const CALL_FIELDS: [Field; 10] = [
     optional("user_agent", Text),
     required("normalized_request", Json),
     required("normalized_outcome", Json),
-    optional("normalized_tokens", Json),
+    required("call_kind", Text),
+    optional("agent", Text),
+    optional("thread", Json),
 ];
 
 const MESSAGE_FIELDS: [Field; 3] = [
@@ -101,7 +105,7 @@ const MESSAGE_FIELDS: [Field; 3] = [
 ];
 
 /// Streaming writer for a standalone MPX trace archive.
-pub struct ArchiveWriter {
+pub(crate) struct ArchiveWriter {
     requests: TableWriter,
     attempts: TableWriter,
     sessions: TableWriter,
@@ -119,7 +123,7 @@ impl ArchiveWriter {
     /// Start an archive in an existing directory. Each table file is created exclusively.
     /// # Errors
     /// Returns an error if a table file already exists or cannot be initialized.
-    pub fn new(directory: impl AsRef<Path>) -> Result<Self> {
+    pub(crate) fn new(directory: impl AsRef<Path>) -> Result<Self> {
         let directory = directory.as_ref();
         Ok(Self {
             requests: TableWriter::new(
@@ -163,7 +167,11 @@ impl ArchiveWriter {
     /// Write a gateway request and its upstream attempts in dispatch order.
     /// # Errors
     /// Returns an error if an event or body cannot be written.
-    pub fn write_request(&mut self, request: RequestLog, attempts: Vec<AttemptLog>) -> Result<()> {
+    pub(crate) fn write_request(
+        &mut self,
+        request: RequestLog,
+        attempts: Vec<AttemptLog>,
+    ) -> Result<()> {
         let key = || {
             [
                 Cell::text(&request.owner),
@@ -191,6 +199,7 @@ impl ArchiveWriter {
                     Cell::optional_json(
                         (!request.diagnostics.is_empty()).then_some(&request.diagnostics),
                     )?,
+                    Cell::optional_text(request.call_kind.map(CallKind::as_str)),
                 ])
                 .chain(event_cells(
                     &request.event,
@@ -219,7 +228,7 @@ impl ArchiveWriter {
     /// Write a session and its most recent request time, if available.
     /// # Errors
     /// Returns an error if the row cannot be written.
-    pub fn write_session(
+    pub(crate) fn write_session(
         &mut self,
         key: &ConversationKey,
         last_request_started_at_ns: Option<u64>,
@@ -234,66 +243,58 @@ impl ArchiveWriter {
     /// Write a normalized call whose submitted input path is stored in the messages table.
     /// # Errors
     /// Returns an error if the row cannot be written.
-    pub fn write_call(&mut self, key: &ConversationKey, call: &CompactCall) -> Result<()> {
-        let record = &call.envelope;
-        self.write_call_fields(
-            key,
-            &call.header,
-            record.user_agent.as_deref(),
-            serde_json::to_vec(&record.request)?,
-            &record.outcome,
-            record.tokens.as_ref(),
-        )
-    }
-
-    pub(crate) fn write_call_fields(
+    pub(crate) fn write_call(
         &mut self,
         key: &ConversationKey,
-        header: &CallHeader,
-        user_agent: Option<&str>,
-        request_json: Vec<u8>,
-        outcome: &CallOutcome,
-        tokens: Option<&CallTokens>,
+        record: &CallRecord,
+        tip: Option<&str>,
+        length: usize,
     ) -> Result<()> {
         self.calls.write_row([
             Cell::text(&key.owner),
             Cell::text(&key.conversation),
-            Cell::text(&header.id),
-            Cell::Unsigned(header.sequence),
-            Cell::optional_text(header.tip.as_deref()),
-            Cell::Unsigned(
-                u64::try_from(header.length).map_err(|_| Error::Limit("call input messages"))?,
+            Cell::text(&record.id),
+            Cell::Unsigned(record.sequence),
+            Cell::optional_text(tip),
+            Cell::Unsigned(u64::try_from(length).map_err(|_| Error::Limit("call input messages"))?),
+            Cell::optional_text(
+                record
+                    .previous_response()
+                    .map(mpx_protocol::ResponseId::as_str),
             ),
-            Cell::optional_text(header.previous_response_id.as_deref()),
-            Cell::optional_text(header.response_id.as_deref()),
-            Cell::optional_text(user_agent),
-            Cell::Bytes(request_json.into()),
-            Cell::json(outcome)?,
-            Cell::optional_json(tokens)?,
+            Cell::optional_text(record.outcome.response_id()),
+            Cell::optional_text(record.user_agent.as_deref()),
+            Cell::json(&record.request)?,
+            Cell::json(&record.outcome)?,
+            Cell::text(record.kind.as_str()),
+            Cell::optional_text(record.agent.as_deref()),
+            Cell::optional_json(record.thread.as_ref())?,
         ])
     }
 
     /// Write a normalized message and its position in a session's input history.
     /// # Errors
     /// Returns an error if the message cannot be decoded or written.
-    pub fn write_message(&mut self, key: &ConversationKey, node: &MessageNode) -> Result<()> {
-        let message = match &node.message {
-            StoredMessage::Extended { mpx } => Cell::json(mpx)?,
-            text @ StoredMessage::Text { .. } => Cell::json(&text.message()?)?,
-        };
+    pub(crate) fn write_message(
+        &mut self,
+        key: &ConversationKey,
+        id: &str,
+        parent: Option<&str>,
+        message: &Message,
+    ) -> Result<()> {
         self.messages.write_row([
             Cell::text(&key.owner),
             Cell::text(&key.conversation),
-            Cell::text(&node.id),
-            Cell::optional_text(node.parent.as_deref()),
-            message,
+            Cell::text(id),
+            Cell::optional_text(parent),
+            Cell::json(message)?,
         ])
     }
 
     /// Flush outstanding rows and finalize all table files.
     /// # Errors
     /// Returns an error if any table cannot be finalized.
-    pub fn finish(self) -> Result<()> {
+    pub(crate) fn finish(self) -> Result<()> {
         for table in [
             self.requests,
             self.attempts,

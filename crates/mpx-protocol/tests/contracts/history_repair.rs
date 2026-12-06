@@ -55,19 +55,18 @@ async fn results_after_other_messages_move_into_place_in_call_order() {
         Protocol::Messages,
     );
     let messages = body["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 3, "{body}");
+    assert_eq!(messages.len(), 4, "{body}");
     let content = messages[2]["content"].as_array().unwrap();
     assert_eq!(content[0]["tool_use_id"], "a");
     assert_eq!(content[1]["tool_use_id"], "b");
-    let rest = content[2..]
-        .iter()
-        .map(|block| block["text"].as_str().unwrap_or_default())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        rest,
-        ["<system-reminder>\nnote\n</system-reminder>", "steer"]
-    );
+    assert_eq!(content[2]["text"], "steer");
+    assert_eq!(messages[3]["role"], "system");
+    assert_eq!(messages[3]["content"][0]["text"], "note");
     assert!(has(&diagnostics, "moved after the results"));
+    assert!(has(
+        &diagnostics,
+        "system updates moved after the user turn"
+    ));
 }
 
 #[tokio::test]

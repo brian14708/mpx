@@ -7,7 +7,7 @@ use http::{Response, header};
 use http_body::Frame;
 use http_body_util::{BodyDataStream, StreamBody};
 use mpx_protocol::{
-    ClientContext, DiagnosticKind, Endpoint, Protocol, RequestExt as _, Translator,
+    ClientContext, DecodedResponse, DiagnosticKind, Endpoint, Protocol, RequestExt as _, Translator,
 };
 use serde_json::{Value, json};
 
@@ -189,6 +189,83 @@ fn interleaved_tools() -> String {
     }
     stream.push_str("data: {\"id\":\"chat_1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n");
     stream
+}
+
+#[tokio::test]
+async fn gemini_chat_tool_calls_keep_identity_without_indexes() {
+    let delta = |call: Value| {
+        json!({"id":"chat_gemini","model":"gemini","choices":[{"index":0,
+            "delta":{"tool_calls":[call]}}]})
+    };
+    let frames = [
+        delta(
+            json!({"id":"call_weather","type":"function","function":{"name":"weather","arguments":"{\"city\":"}}),
+        ),
+        delta(json!({"id":"call_weather","function":{"arguments":"\"Paris\"}"}})),
+        delta(
+            json!({"id":"","type":"function","function":{"name":"weather","arguments":"{\"city\":"}}),
+        ),
+        delta(json!({"function":{"arguments":"\"Lyon\"}"}})),
+        delta(
+            json!({"type":"function","function":{"name":"weather","arguments":"{\"city\":\"Nice\"}"}}),
+        ),
+        json!({"id":"chat_gemini","model":"gemini","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+    ];
+    let fixture = format!("{}data: [DONE]\n\n", sse_frames(&frames));
+    let translator = Translator::default();
+    for (protocol, calls, id, name, arguments) in [
+        (
+            Protocol::ChatCompletions,
+            "/choices/0/message/tool_calls",
+            "/id",
+            "/function/name",
+            "/function/arguments",
+        ),
+        (
+            Protocol::Responses,
+            "/output",
+            "/call_id",
+            "/name",
+            "/arguments",
+        ),
+        (Protocol::Messages, "/content", "/id", "/name", "/input"),
+    ] {
+        let bytes = transcode_sse(
+            &translator,
+            Protocol::ChatCompletions,
+            protocol,
+            fixture.clone(),
+            false,
+        )
+        .await;
+        let response: Value = serde_json::from_slice(&bytes).unwrap();
+        let calls = response
+            .pointer(calls)
+            .and_then(Value::as_array)
+            .expect("tool calls");
+        assert_eq!(calls.len(), 3, "{protocol}");
+        let ids: Vec<_> = calls
+            .iter()
+            .map(|call| {
+                call.pointer(id)
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(ids[0], "call_weather", "{protocol}");
+        assert_ne!(ids[1], ids[2], "{protocol}");
+        for (call, city) in calls.iter().zip(["Paris", "Lyon", "Nice"]) {
+            assert_eq!(call.pointer(name).unwrap(), "weather");
+            let expected = json!({"city":city});
+            match call.pointer(arguments).unwrap() {
+                Value::String(text) => {
+                    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), expected);
+                }
+                actual => assert_eq!(actual, &expected),
+            }
+        }
+    }
 }
 
 // Magpie's interleaved tool cases check identity and exact deltas before and after buffering.
@@ -411,4 +488,128 @@ async fn namespaced_tools_round_trip_through_chat_streams() {
             .to_string()
             .contains("collide")
     );
+}
+
+#[test]
+fn translated_tools_deduplicate_only_repeated_identities() {
+    let translator = Translator::default();
+    let namespaced = json!({"type":"namespace","name":"clock","tools":[
+        {"type":"function","name":"lookup","parameters":{"type":"object"}}
+    ]});
+    let mut input = json!({"model":"m","tools":[namespaced],"input":[
+        {"type":"additional_tools","tools":[namespaced]},
+        {"role":"user","content":"hi"}
+    ],"tool_choice":{"type":"function","namespace":"clock","name":"lookup"}});
+    let prepare = |input: &Value| {
+        let decoded = translator
+            .decode_request(request("/v1/responses", input))
+            .unwrap();
+        translator.encode_request(&decoded, Protocol::ChatCompletions)
+    };
+    let wire: Value = serde_json::from_slice(prepare(&input).unwrap().wire.body()).unwrap();
+    assert_eq!(wire["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(wire["tool_choice"]["function"]["name"], "clock__lookup");
+
+    input["tools"][0] = json!({"type":"function","name":"clock__lookup"});
+    assert!(prepare(&input).unwrap_err().to_string().contains("collide"));
+    input["input"].as_array_mut().unwrap().swap(0, 1);
+    assert!(prepare(&input).unwrap_err().to_string().contains("collide"));
+}
+
+#[tokio::test]
+async fn namespaced_replies_use_the_same_flat_name_when_streamed() {
+    let translator = Translator::default();
+    let complete = json!({"id":"resp_1","model":"m","status":"completed","output":[
+        {"type":"function_call","id":"fc_1","call_id":"c","name":"lookup","namespace":"clock","arguments":"{}"}
+    ]});
+    for (protocol, item_path) in [
+        (Protocol::Messages, "/content_block/name"),
+        (
+            Protocol::GenerateContent,
+            "/candidates/0/content/parts/0/functionCall/name",
+        ),
+    ] {
+        for stream in [false, true] {
+            let upstream = Response::new(body(complete.to_string()));
+            let decoded = translator
+                .decode_response(upstream, Protocol::Responses)
+                .await
+                .unwrap();
+            let client = ClientContext::new(Endpoint::from(protocol).with_stream(stream));
+            let reply = translator.encode_response(decoded, &client).await.unwrap();
+            let bytes = collect_body(reply.into_body()).await;
+            let frames = if stream {
+                sse_json(&bytes).await
+            } else {
+                vec![serde_json::from_slice(&bytes).unwrap()]
+            };
+            let path = if !stream && protocol == Protocol::Messages {
+                "/content/0/name"
+            } else {
+                item_path
+            };
+            let name = frames.iter().find_map(|frame| frame.pointer(path)).unwrap();
+            assert_eq!(name, "clock__lookup", "{protocol} stream={stream}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn gemini_restores_the_name_it_actually_received() {
+    let local = "r".repeat(55);
+    let mut input = json!({"model":"m","input":"hi","tools":[
+        {"type":"namespace","name":"_x_test","tools":[
+            {"type":"function","name":local,"parameters":{"type":"object"}}
+        ]}
+    ]});
+    let translator = Translator::default();
+    let prepare = |input: &Value| {
+        let decoded = translator
+            .decode_request(request("/v1/responses", input))
+            .unwrap();
+        translator.encode_request(&decoded, Protocol::GenerateContent)
+    };
+    let prepared = prepare(&input).unwrap();
+    let outbound: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+    let wire_name = outbound["tools"][0]["functionDeclarations"][0]["name"]
+        .as_str()
+        .unwrap();
+    assert_eq!(wire_name.len(), 64);
+    let reply = json!({"candidates":[{"content":{"role":"model","parts":[
+        {"functionCall":{"name":wire_name,"args":{}}}
+    ]},"finishReason":"STOP"}]});
+
+    for upstream in [
+        Response::new(body(reply.to_string())),
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(body(sse_frames(std::slice::from_ref(&reply))))
+            .unwrap(),
+    ] {
+        let translated = prepared.reply.translate(upstream).await.unwrap();
+        let translated: Value =
+            serde_json::from_slice(&collect_body(translated.into_body()).await).unwrap();
+        let item = &translated["output"][0];
+        assert_eq!(item["name"], local);
+        assert_eq!(item["namespace"], "_x_test");
+    }
+
+    let (head, ()) = Response::new(()).into_parts();
+    let mut decoder = prepared.reply.response_decoder(head).unwrap();
+    decoder.push(reply.to_string().into(), |_| {}).unwrap();
+    let DecodedResponse::Complete(response) = decoder.finish(true, |_| {}).unwrap() else {
+        panic!("expected a complete response");
+    };
+    assert_eq!(
+        response.content[0].native_tool_call_name(),
+        Some(("_x_test", local.as_str()))
+    );
+
+    input["tools"][0]["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "type":"function","name":format!("{}z", "r".repeat(54))
+        }));
+    assert!(prepare(&input).unwrap_err().to_string().contains("collide"));
 }

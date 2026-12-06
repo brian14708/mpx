@@ -14,7 +14,7 @@ pub(crate) use adapter::{INCLUDE_USAGE, detect};
 #[derive(Debug, Clone)]
 pub(crate) struct ChatCompletionsAdapter;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http-body"))]
 mod conformance_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "http-body"))]
 mod tests;

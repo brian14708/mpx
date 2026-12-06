@@ -30,10 +30,15 @@ pub(super) struct Pairs<'a> {
 }
 
 impl<'a> Pairs<'a> {
-    pub(super) fn new(messages: impl IntoIterator<Item = (usize, &'a [ContentBlock])>) -> Self {
+    pub(super) fn new(
+        messages: impl IntoIterator<Item = (usize, &'a [ContentBlock], bool)>,
+    ) -> Self {
         let mut pairs = Self::default();
         let mut recent = HashMap::<_, CallLocation>::new();
-        for (message, blocks) in messages {
+        for (message, blocks, compacted) in messages {
+            if compacted {
+                recent.clear();
+            }
             let mut paired = 0;
             for (index, block) in blocks.iter().enumerate() {
                 let position = (message, index);
@@ -106,8 +111,8 @@ pub(super) fn call_view(
     pairs: &Pairs<'_>,
 ) -> Result<BoxView<'static>> {
     let ContentBlock::ToolCall {
-        name,
         id,
+        name,
         arguments,
         executor,
         ..

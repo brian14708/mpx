@@ -456,44 +456,50 @@ async fn tool_use_stops_without_tool_calls_become_end_turn() {
 #[tokio::test]
 async fn internal_stream_snapshots_are_opt_in() {
     const CHAT_RESPONSE: &[u8] = br#"{"id":"c","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
-    for enabled in [false, true] {
-        let translator = Translator::builder()
-            .internal_stream_snapshots(enabled)
-            .build();
+    const SNAPSHOT_PREFIX: &[u8] = b": mpx-buffered-response-v1 ";
+    let protocol = Protocol::ChatCompletions;
+    let default = Translator::default();
+    let trusted = Translator::builder()
+        .internal_stream_snapshots(true)
+        .build();
+    let stream_reply = async |translator: &Translator| {
+        let upstream = Response::new(body(Bytes::from_static(CHAT_RESPONSE)));
         let decoded = translator
-            .decode_response(
-                Response::new(body(Bytes::from_static(CHAT_RESPONSE))),
-                Protocol::ChatCompletions,
-            )
+            .decode_response(upstream, protocol)
             .await
             .unwrap();
-        let client =
-            ClientContext::new(Endpoint::from(Protocol::ChatCompletions).with_stream(true));
+        let client = ClientContext::new(Endpoint::from(protocol).with_stream(true));
         let streamed = translator.encode_response(decoded, &client).await.unwrap();
-        let bytes = collect_body(streamed.into_body()).await;
-        let has_comment = bytes.starts_with(b": mpx-buffered-response-v1 ");
-        assert_eq!(has_comment, enabled);
-        if !enabled {
-            continue;
-        }
-        // A downstream hop replays the snapshot even when the events have a different ID.
-        let frames = std::str::from_utf8(&bytes).unwrap();
-        let frames = frames.replace(r#""id":"c""#, r#""id":"stream-id""#);
-        assert_ne!(frames.as_bytes(), bytes.as_ref());
+        collect_body(streamed.into_body()).await
+    };
+
+    assert!(!stream_reply(&default).await.starts_with(SNAPSHOT_PREFIX));
+    let streamed = stream_reply(&trusted).await;
+    assert!(streamed.starts_with(SNAPSHOT_PREFIX));
+    // Give the events a different ID so the two replay paths are distinguishable.
+    let with_stream_id = std::str::from_utf8(&streamed)
+        .unwrap()
+        .replace(r#""id":"c""#, r#""id":"stream-id""#);
+    for (translator, expected_id) in [(&default, "stream-id"), (&trusted, "c")] {
         let upstream = Response::builder()
             .header(header::CONTENT_TYPE, "text/event-stream")
-            .body(body(frames))
+            .body(body(with_stream_id.clone()))
             .unwrap();
-        let translator = Translator::default();
         let decoded = translator
-            .decode_response(upstream, Protocol::ChatCompletions)
+            .decode_response(upstream, protocol)
             .await
             .unwrap();
         let buffered = translator
-            .encode_response(decoded, &ClientContext::new(Protocol::ChatCompletions))
+            .encode_response(decoded, &ClientContext::new(protocol))
             .await
             .unwrap();
-        assert_eq!(collect_body(buffered.into_body()).await, CHAT_RESPONSE);
+        let bytes = collect_body(buffered.into_body()).await;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["id"], expected_id);
+        assert_eq!(value["choices"][0]["message"]["content"], "ok");
+        if expected_id == "c" {
+            assert_eq!(bytes, CHAT_RESPONSE);
+        }
     }
 }
 

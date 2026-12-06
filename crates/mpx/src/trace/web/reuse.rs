@@ -1,18 +1,12 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, PoisonError},
-};
-
-use hashlink::LinkedHashMap;
-use mpx_protocol::{Operation, Protocol};
-use mpx_store::{CapturedAttemptRequest, Event, Outcome, RequestSummary, Sqlite, digest_counted};
+use mpx_protocol::json::digest_counted;
+use mpx_protocol::{Operation, Protocol, WirePrompt, WirePromptSection as Section};
+use mpx_store::{Event, Outcome, RequestSummary, Sqlite};
 use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
 use crate::OWNER;
 
-const MAX_CACHED_ATTEMPTS: usize = 8_192;
-const MAX_CACHED_BLOCKS: usize = 524_288;
 const MAX_BLOCK_ENCODINGS_PER_SCAN: usize = 32_768;
 
 pub(super) type AttemptRows = HashMap<String, Vec<AttemptHit>>;
@@ -34,7 +28,6 @@ pub(super) struct AttemptHit {
 
 pub(super) async fn load(
     store: &Sqlite,
-    cache: &PromptCache,
     session: &str,
     rows: &[RequestSummary],
 ) -> mpx_store::Result<PrefixReuse> {
@@ -48,11 +41,11 @@ pub(super) async fn load(
             ..PrefixReuse::default()
         },
     };
-    let cache = cache.clone();
-    let mut block_encodings = HashMap::new();
+    let mut block_encodings = BlockEncodings::new();
     let mut state = store
         .fold_session_attempt_requests(OWNER, session, state, move |state, capture| {
-            if let Some(prompt) = cache.prompt(&capture, &mut block_encodings)? {
+            let (event, body) = capture.read()?;
+            if let Some(prompt) = parse_prompt(&event, &body.bytes, &mut block_encodings) {
                 state.observe(capture.request_id, capture.ordinal, &prompt);
             }
             Ok(())
@@ -66,71 +59,6 @@ pub(super) async fn load(
 
 type PrefixDigest = [u8; 32];
 type BlockEncodings = HashMap<(Protocol, Section, [u8; 32]), ([u8; 32], usize)>;
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Section {
-    Tools,
-    Settings,
-    Instructions,
-    Messages,
-}
-
-const CACHE_MARKERS: [&str; 2] = ["cache_control", "prompt_cache_breakpoint"];
-
-const fn has_cache_annotations(protocol: Protocol) -> bool {
-    matches!(
-        protocol,
-        Protocol::Messages | Protocol::ChatCompletions | Protocol::Responses
-    )
-}
-
-#[derive(Debug, Clone, Default)]
-pub(super) struct PromptCache(Arc<Mutex<CachedPrompts>>);
-
-#[derive(Debug, Default)]
-struct CachedPrompts {
-    attempts: LinkedHashMap<([u8; 32], u32), Option<Arc<Prompt>>>,
-    blocks: usize,
-}
-
-impl PromptCache {
-    fn prompt(
-        &self,
-        capture: &CapturedAttemptRequest<'_>,
-        block_encodings: &mut BlockEncodings,
-    ) -> mpx_store::Result<Option<Arc<Prompt>>> {
-        // The bundle digest covers attempt metadata and captured bodies, including retries.
-        let key = (capture.bundle_digest, capture.ordinal);
-        if let Some(prompt) = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .attempts
-            .to_back(&key)
-        {
-            return Ok(prompt.clone());
-        }
-        let (event, body) = capture.read()?;
-        let prompt = parse_prompt(&event, &body.bytes, block_encodings).map(Arc::new);
-        let blocks = block_count(prompt.as_deref());
-        if blocks <= MAX_CACHED_BLOCKS {
-            let mut cache = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            let previous = cache.attempts.insert(key, prompt.clone()).flatten();
-            cache.blocks -= block_count(previous.as_deref());
-            cache.blocks += blocks;
-            while cache.attempts.len() > MAX_CACHED_ATTEMPTS || cache.blocks > MAX_CACHED_BLOCKS {
-                let (_, evicted) = cache.attempts.pop_front().expect("cache exceeds capacity");
-                cache.blocks -= block_count(evicted.as_deref());
-            }
-            drop(cache);
-        }
-        Ok(prompt)
-    }
-}
-
-fn block_count(prompt: Option<&Prompt>) -> usize {
-    prompt.map_or(0, |prompt| prompt.blocks.len())
-}
 
 #[derive(Debug)]
 struct Prompt {
@@ -232,14 +160,6 @@ fn parse_prompt(
         return None;
     }
     let protocol = event.protocol.as_deref()?.parse().ok()?;
-    let (instruction_fields, message_field): (&[&str], &str) = match protocol {
-        Protocol::Messages => (&["system"], "messages"),
-        Protocol::ChatCompletions => (&[], "messages"),
-        Protocol::Responses => (&["instructions"], "input"),
-        Protocol::GenerateContent => (&["systemInstruction", "system_instruction"], "contents"),
-        Protocol::Interactions => (&["system_instruction"], "input"),
-        _ => return None,
-    };
     let url = event.http.url.as_deref()?;
     let endpoint = if url.starts_with('/') {
         let host = event.http.host.as_deref()?;
@@ -248,67 +168,10 @@ fn parse_prompt(
     } else {
         url.to_owned()
     };
-    let mut fields: BTreeMap<String, &RawValue> = serde_json::from_slice(body).ok()?;
-    let key = fields
-        .remove("prompt_cache_key")
-        .map(|value| serde_json::from_str::<Option<String>>(value.get()))
-        .transpose()
-        .ok()?
-        .flatten();
-    let model = fields
-        .get("model")
-        .or_else(|| fields.get("agent"))
-        .and_then(|value| serde_json::from_str::<String>(value.get()).ok());
-    let model = model.as_deref().or(event.model.as_deref())?;
-    let (scope, _) = digest_counted(&(endpoint, protocol, model, key)).ok()?;
-    let tools = fields.remove("tools");
-    let instructions = instruction_fields
-        .iter()
-        .find_map(|name| fields.remove(*name));
-    let messages = fields.remove(message_field);
-    // Keep provider-specific prompt settings and omit request metadata and transport controls.
-    for name in [
-        "model",
-        "agent",
-        "stream",
-        "stream_options",
-        "metadata",
-        "user_metadata",
-        "user",
-        "session_id",
-        "safety_identifier",
-        "service_tier",
-        "prompt_cache_retention",
-        "store",
-        "background",
-        "include",
-        "webhook_config",
-    ] {
-        fields.remove(name);
-    }
-    if protocol == Protocol::Responses {
-        fields.remove("client_metadata");
-        fields.remove("max_output_tokens");
-    }
-    if has_cache_annotations(protocol) {
-        for name in [
-            "cache_control",
-            "prompt_cache_options",
-            "prompt_cache_breakpoint",
-        ] {
-            fields.remove(name);
-        }
-    }
-    let settings = if fields.is_empty() {
-        None
-    } else {
-        Some(serde_json::value::to_raw_value(&fields).ok()?)
-    };
-    let blocks = fingerprint_prefixes(
-        protocol,
-        [tools, settings.as_deref(), instructions, messages],
-        block_encodings,
-    )?;
+    let wire = WirePrompt::parse(protocol, body)?;
+    let model = wire.model.as_deref().or(event.model.as_deref())?;
+    let (scope, _) = digest_counted(&(endpoint, protocol, model, &wire.cache_key)).ok()?;
+    let blocks = fingerprint_prefixes(protocol, wire.sections(), block_encodings)?;
     Some(Prompt {
         scope,
         blocks,
@@ -326,19 +189,13 @@ fn parse_prompt(
 
 fn fingerprint_prefixes(
     protocol: Protocol,
-    sections: [Option<&RawValue>; 4],
+    sections: [(Section, Option<&RawValue>); 4],
     block_encodings: &mut BlockEncodings,
 ) -> Option<Box<[(PrefixDigest, usize)]>> {
     let mut blocks = Vec::new();
     let mut prefix = PrefixDigest::default();
     let mut prefix_bytes = 0;
-    let kinds = [
-        Section::Tools,
-        Section::Settings,
-        Section::Instructions,
-        Section::Messages,
-    ];
-    for (kind, section) in kinds.into_iter().zip(sections) {
+    for (kind, section) in sections {
         let Some(section) = section.filter(|value| value.get() != "null") else {
             continue;
         };
@@ -375,69 +232,12 @@ fn block_encoding(
         return Some(encoding);
     }
     let mut value = serde_json::from_str::<Value>(value.get()).ok()?;
-    strip_cache_annotations(protocol, section, &mut value);
+    section.strip_cache_annotations(protocol, &mut value);
     let encoding = digest_counted(&value).ok()?;
     if encodings.len() < MAX_BLOCK_ENCODINGS_PER_SCAN {
         encodings.insert(key, encoding);
     }
     Some(encoding)
-}
-
-fn strip_cache_annotations(protocol: Protocol, section: Section, block: &mut Value) {
-    if !has_cache_annotations(protocol) {
-        return;
-    }
-    // Follow the wire envelope: tool definitions, Messages system blocks, and message
-    // objects and their immediate parts. Never descend into schemas or content payloads.
-    match section {
-        Section::Tools => strip_cache_markers(block),
-        Section::Instructions if protocol == Protocol::Messages => strip_cache_markers(block),
-        Section::Messages if protocol == Protocol::Responses => match block["type"].as_str() {
-            None | Some("message") => {
-                strip_cache_markers(block);
-                strip_part_markers(block, "content", |_| true);
-            }
-            Some("function_call_output" | "custom_tool_call_output") => {
-                // Only wire content parts in a result array have an annotation envelope.
-                strip_part_markers(block, "output", |part| {
-                    matches!(
-                        part["type"].as_str(),
-                        Some(
-                            "input_text"
-                                | "text"
-                                | "input_image"
-                                | "image_url"
-                                | "input_file"
-                                | "file"
-                                | "input_audio"
-                        )
-                    )
-                });
-            }
-            Some(_) => {}
-        },
-        Section::Messages => {
-            strip_cache_markers(block);
-            strip_part_markers(block, "content", |_| true);
-        }
-        Section::Settings | Section::Instructions => {}
-    }
-}
-
-fn strip_part_markers(block: &mut Value, field: &str, is_annotation_site: impl Fn(&Value) -> bool) {
-    if let Some(parts) = block.get_mut(field).and_then(Value::as_array_mut) {
-        for part in parts.iter_mut().filter(|part| is_annotation_site(part)) {
-            strip_cache_markers(part);
-        }
-    }
-}
-
-fn strip_cache_markers(block: &mut Value) {
-    if let Some(fields) = block.as_object_mut() {
-        for key in CACHE_MARKERS {
-            fields.remove(key);
-        }
-    }
 }
 
 #[cfg(test)]

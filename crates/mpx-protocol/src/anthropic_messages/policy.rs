@@ -7,6 +7,12 @@ use crate::{ApiErrorKind, tool::unique_tool_call_id};
 /// Model families whose versions select Anthropic request rules.
 const FAMILIES: [&str; 5] = ["opus", "sonnet", "haiku", "fable", "mythos"];
 
+/// First Opus model version that accepts instruction turns inside `messages`.
+///
+/// Message encoding assumes this capability for every model. This threshold is
+/// exposed through [`crate::ModelCapabilities`] for routing and diagnostics.
+const MID_CONVERSATION_SYSTEM_MESSAGES_SINCE: (u32, u32) = (4, 8);
+
 /// Description given to tools declared only because history calls them.
 pub(super) const STUB_TOOL_DESCRIPTION: &str =
     "Called earlier in this conversation; not available now.";
@@ -78,6 +84,8 @@ pub(crate) fn configure_model(profile: &mut crate::ModelCapabilities, model: &st
         "fable" | "mythos" => 32_000,
         _ => profile.default_max_output_tokens,
     };
+    profile.mid_conversation_system_messages =
+        family == "opus" && (major, minor) >= MID_CONVERSATION_SYSTEM_MESSAGES_SINCE;
     profile.sampling = !match family {
         "fable" | "mythos" => major == 5,
         "opus" => (major == 4 && minor >= 7) || (major == 5 && (minor == 0 || minor == 5)),

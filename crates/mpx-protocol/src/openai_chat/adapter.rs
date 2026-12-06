@@ -519,9 +519,20 @@ fn encode_chat_request(
 
     let mut system = req.instructions.clone();
     if !same_protocol {
-        for message in history.iter() {
+        let mut saw_turn = false;
+        for (index, message) in history.iter().enumerate() {
             if message.role.is_instruction() {
+                if saw_turn {
+                    cx.diagnose(
+                        DiagnosticKind::Approximated,
+                        Protocol::ChatCompletions,
+                        format!("messages[{index}].role"),
+                        "a mid-conversation instruction was moved to the leading system message",
+                    )?;
+                }
                 system.extend(message.content.iter().cloned());
+            } else {
+                saw_turn = true;
             }
         }
     }
@@ -1511,6 +1522,7 @@ fn encode_regular_message(
             } => {
                 let mut call_extra = same_extra(extra.as_ref(), cx, &block_path)?;
                 strip_thought_signature(&mut call_extra);
+                let name = crate::openai_responses::flat_call_name(name, extra.as_ref());
                 if seal.is_some() {
                     cx.diagnose(
                         DiagnosticKind::Dropped,
@@ -1520,13 +1532,13 @@ fn encode_regular_message(
                     )?;
                 }
                 let (kind, function) = if arguments.is_text() {
-                    put_custom_call(&mut call_extra, Some(name), Some(arguments.as_str()));
+                    put_custom_call(&mut call_extra, Some(&name), Some(arguments.as_str()));
                     (ToolCallKind::Custom, FunctionCallWire::default())
                 } else {
                     (
                         ToolCallKind::Function,
                         FunctionCallWire {
-                            name: Some(name.clone()),
+                            name: Some(name.into_owned()),
                             arguments: Some(arguments.as_str().to_owned()),
                             extra: Map::new(),
                         },
@@ -1967,6 +1979,7 @@ fn decode_tool(value: Value, cx: &AdapterContext, path: &str) -> Result<Tool> {
         return Ok(Tool::Hosted {
             protocol: Protocol::ChatCompletions,
             json: value,
+            extra: None,
         });
     };
     match object.get("type").and_then(Value::as_str) {
@@ -2049,6 +2062,7 @@ fn decode_tool(value: Value, cx: &AdapterContext, path: &str) -> Result<Tool> {
             Ok(Tool::Hosted {
                 protocol: Protocol::ChatCompletions,
                 json: value,
+                extra: None,
             })
         }
     }
@@ -2103,7 +2117,7 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext, path: &str) -> Result<Option<Va
             }
             Ok(Some(json!({"type": "custom", "custom": custom})))
         }
-        Tool::Hosted { protocol, json } if *protocol == Protocol::ChatCompletions => Ok(Some(
+        Tool::Hosted { protocol, json, .. } if *protocol == Protocol::ChatCompletions => Ok(Some(
             reshape_function_tool(json).unwrap_or_else(|| json.clone()),
         )),
         Tool::Hosted { json, .. } => {

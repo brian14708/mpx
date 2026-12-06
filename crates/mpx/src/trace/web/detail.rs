@@ -1,6 +1,7 @@
 use hashlink::{LinkedHashMap, LinkedHashSet, linked_hash_map::Entry};
+use mpx_graph::CallKind;
 use mpx_protocol::{Diagnostic, DiagnosticKind, DiagnosticSeverity, Protocol};
-use mpx_store::Event;
+use mpx_store::{Event, StreamEnd};
 use serde::Deserialize;
 use topcoat::{
     Result,
@@ -32,18 +33,7 @@ pub(super) async fn request_page(cx: &Cx) -> Result<impl View> {
         store.request_bodies(OWNER, &id),
     )?;
     let (request, attempts) = metadata.ok_or_else(not_found)?;
-    let (session, conversation) = if let Some(key) = &request.conversation {
-        let session = url("/session", [("id", key.conversation.as_str())]);
-        let selected = store.select_conversation_call(key, Some(&id)).await?;
-        (
-            Some(session),
-            selected
-                .as_deref()
-                .map(|call| conversation_url(key, Some(call))),
-        )
-    } else {
-        (None, None)
-    };
+    let (session, conversation, transcript) = request_links(store, &id, &request).await?;
     Ok(document(
         cx,
         "Request",
@@ -65,6 +55,9 @@ pub(super) async fn request_page(cx: &Cx) -> Result<impl View> {
                     if let Some(conversation) = conversation {
                         <a class="button button-primary" href=(conversation)>"View conversation"</a>
                     }
+                    if let Some(transcript) = transcript {
+                        <a class="button button-primary" href=(transcript)>"View transcript"</a>
+                    }
                 </div>
             </header>
             (request_summary(cx, &request.event).boxed())
@@ -75,7 +68,7 @@ pub(super) async fn request_page(cx: &Cx) -> Result<impl View> {
                     (download_link(cx, &id, None).boxed())
                 </header>
                 (http_details(cx, &request.event).boxed())
-                (event_fields(cx, &request.event, false).boxed())
+                (event_fields(cx, &request.event, false, request.call_kind).boxed())
                 if let Some(bodies) = bodies.get(&None).copied() {
                     (body_disclosures(cx, &id, None, bodies).boxed())
                 }
@@ -106,7 +99,7 @@ pub(super) async fn request_page(cx: &Cx) -> Result<impl View> {
                             </div>
                         </header>
                         (http_details(cx, &attempt.event).boxed())
-                        (event_fields(cx, &attempt.event, true).boxed())
+                        (event_fields(cx, &attempt.event, true, None).boxed())
                         if let Some(estimate) = attempt.estimate {
                             (attempt_rates(cx, estimate).boxed())
                         }
@@ -121,6 +114,28 @@ pub(super) async fn request_page(cx: &Cx) -> Result<impl View> {
             </section>
         },
     ))
+}
+
+async fn request_links(
+    store: &mpx_store::Sqlite,
+    request_id: &str,
+    request: &mpx_store::RequestLog,
+) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    let Some(key) = &request.conversation else {
+        return Ok((None, None, None));
+    };
+    let session = url("/session", [("id", key.conversation.as_str())]);
+    let side_request = request.call_kind == Some(CallKind::Auxiliary);
+    let conversation = if side_request {
+        None
+    } else {
+        store
+            .session_conversation(OWNER, &key.conversation)
+            .await?
+            .map(|key| conversation_url(&key, None))
+    };
+    let transcript = side_request.then(|| url("/transcript", [("id", request_id)]));
+    Ok((Some(session), conversation, transcript))
 }
 
 type DiagnosticGroups = LinkedHashMap<(DiagnosticKind, Protocol, String), LinkedHashSet<String>>;
@@ -321,12 +336,11 @@ fn token_fields(usage: &mpx_protocol::Usage) -> [(&'static str, String); 7] {
     ]
 }
 
-fn event_fields(cx: &Cx, event: &Event, show_primary: bool) -> impl View + use<> {
-    let times = [
-        ("Started", event.started_at),
-        ("Completed", event.observed_at),
-    ];
-    let fields = [
+fn model_fields(
+    event: &Event,
+    call_kind: Option<CallKind>,
+) -> impl Iterator<Item = (&'static str, String)> + use<> {
+    [
         ("Protocol", number(event.protocol.as_deref())),
         ("Operation", number(event.operation.as_deref())),
         ("Provider", number(event.provider.as_deref())),
@@ -342,6 +356,35 @@ fn event_fields(cx: &Cx, event: &Event, show_primary: bool) -> impl View + use<>
             .to_owned(),
         ),
         ("Estimated cost", super::cost_label(event.cost.as_ref())),
+    ]
+    .into_iter()
+    .chain(call_kind.map(|kind| ("Call kind", kind.as_str().to_owned())))
+    .chain(
+        event
+            .stream_end
+            .map(|end| ("Stream end", stream_end_label(end).to_owned())),
+    )
+}
+
+const fn stream_end_label(end: StreamEnd) -> &'static str {
+    match end {
+        StreamEnd::Complete => "Terminal event received",
+        StreamEnd::ClientCancelled => "Client stopped reading",
+        StreamEnd::UpstreamTruncated => "Upstream stream truncated",
+        StreamEnd::ProviderError => "Provider error",
+        StreamEnd::ObservationIncomplete => "Observation incomplete",
+    }
+}
+
+fn event_fields(
+    cx: &Cx,
+    event: &Event,
+    show_primary: bool,
+    call_kind: Option<CallKind>,
+) -> impl View + use<> {
+    let times = [
+        ("Started", event.started_at),
+        ("Completed", event.observed_at),
     ];
     let timings = [
         (
@@ -357,7 +400,7 @@ fn event_fields(cx: &Cx, event: &Event, show_primary: bool) -> impl View + use<>
         .then(|| primary_fields(event))
         .into_iter()
         .flatten()
-        .chain(fields)
+        .chain(model_fields(event, call_kind))
         .chain(token_fields(&event.usage))
         .chain(timings);
     let cache_writes = event.usage.cache_writes.clone();
@@ -439,7 +482,7 @@ pub(super) fn detail_heading(
 
 #[cfg(test)]
 mod tests {
-    use std::{convert::Infallible, sync::Arc};
+    use std::convert::Infallible;
 
     use bytes::Bytes;
     use http::{Request, Response, StatusCode, header};
@@ -451,7 +494,6 @@ mod tests {
     use tower::{Layer, ServiceExt as _, service_fn};
 
     use super::*;
-    use crate::trace::web::reuse::PromptCache;
 
     #[tokio::test]
     async fn request_page_displays_ingress_and_stream_translation_warnings() {
@@ -469,7 +511,7 @@ mod tests {
             "\n\ndata: [DONE]\n\n",
         );
         let store = Sqlite::memory().unwrap();
-        let recorder = Recorder::new(Arc::new(store.clone()), RecorderConfig::default()).unwrap();
+        let recorder = Recorder::new(store.clone(), RecorderConfig::default()).unwrap();
         let transport = service_fn(|_: Request<Body>| async {
             Ok::<_, Infallible>(
                 Response::builder()
@@ -501,10 +543,7 @@ mod tests {
 
         let warned_id = add_warning_fixtures(&store).await;
         let router = Router::builder()
-            .with(Viewer {
-                store,
-                prompt_cache: PromptCache::default(),
-            })
+            .with(Viewer::new(store))
             .page(request_page)
             .build();
         for (id, has_warnings) in [

@@ -205,5 +205,5 @@ fn invalid(message: impl Into<String>) -> Error {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http-body"))]
 mod tests;

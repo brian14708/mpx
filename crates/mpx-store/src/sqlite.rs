@@ -11,7 +11,6 @@ use std::{
 };
 
 use async_channel::{Receiver, Sender};
-use async_trait::async_trait;
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior, params,
     params_from_iter, types::Value,
@@ -19,18 +18,17 @@ use rusqlite::{
 use sha2::{Digest as _, Sha256};
 
 use self::graph::{
-    collect, exact_call, prune, read_branch, read_conversation, restore, update_scope, write_call,
-    write_node,
+    collect, exact_call, prune, read_conversation, restore, update_scope, write_transcript,
 };
 use self::raw::StoredExchange;
 use crate::{
-    AttemptLog, Bundle, CallRecord, Conversation, ConversationEntry, ConversationKey, CostSummary,
-    Error, Event, HttpHeader, MAX_INGEST_BUNDLES, MAX_INGEST_BYTES, RawBody, RawExchange,
-    ReadLimits, RequestLog, RequestQuery, RequestSummary, Result, SCHEMA_VERSION, SessionSummary,
-    StorageStats, StoreBackend, UsageSummary,
-    graph::{MessageInterner, digest_counted},
-    key_part,
+    AttemptLog, Bundle, Conversation, ConversationEntry, ConversationKey, CostSummary, Error,
+    Event, MAX_INGEST_BUNDLES, MAX_INGEST_BYTES, RawBody, RawExchange, RequestLog, RequestQuery,
+    RequestSummary, Result, SCHEMA_VERSION, SessionSummary, StorageStats, StoreBackend,
+    UsageSummary, key_part,
 };
+use mpx_graph::{CallKind, CallRecord, snapshot::Snapshot};
+use mpx_protocol::json::digest_counted;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_ORDINAL: i64 = -1;
@@ -62,16 +60,35 @@ const SESSION_MODEL: &str = "(SELECT coalesce(
       AND json_extract(a.payload, '$.event.model') IS NOT NULL))
   ORDER BY r.started DESC, r.id DESC LIMIT 1)";
 
+const SESSION_USER_AGENT: &str = "(SELECT json_extract(r.payload, '$.event.http.user_agent')
+  FROM requests r
+  WHERE r.scope = c.scope
+    AND json_extract(r.payload, '$.event.http.user_agent') IS NOT NULL
+  ORDER BY r.started DESC, r.id DESC LIMIT 1)";
+
 const LISTED_SESSION: &str = "EXISTS (
-    SELECT 1 FROM requests r WHERE r.scope = c.scope AND r.operation = 'generate'
-      AND NOT EXISTS (
-        SELECT 1 FROM json_each(r.payload, '$.event.http.request_headers') h
-        WHERE h.value ->> '$.name' = 'x-codex-turn-metadata' COLLATE NOCASE
-          AND CASE WHEN json_valid(h.value ->> '$.value')
-                   THEN (h.value ->> '$.value') ->> '$.thread_source'
-              END = 'thread_title'
-    )
+    SELECT 1 FROM requests r
+    WHERE r.scope = c.scope AND r.operation = 'generate' AND r.call_kind IS NOT 'auxiliary'
 )";
+
+/// The projected columns shared by single-session and paged session queries.
+fn session_columns() -> String {
+    format!(
+        "conversation, started, (
+             SELECT count(*) FROM requests r WHERE r.scope = c.scope AND r.owner = ?1
+         ), {SESSION_MODEL}, {SESSION_USER_AGENT}"
+    )
+}
+
+fn session_summary_row(row: &Row<'_>) -> rusqlite::Result<SessionSummary> {
+    Ok(SessionSummary {
+        id: row.get(0)?,
+        started_at: time(row.get(1)?),
+        requests: row.get::<_, i64>(2)?.cast_unsigned(),
+        model: row.get(3)?,
+        user_agent: row.get(4)?,
+    })
+}
 
 /// Metadata and captured bodies for one gateway or upstream HTTP exchange.
 #[derive(Debug)]
@@ -109,8 +126,6 @@ pub struct CapturedAttemptRequest<'a> {
     pub request_id: &'a str,
     /// Dispatch order within the gateway request.
     pub ordinal: u32,
-    /// Digest of the immutable request bundle containing this attempt.
-    pub bundle_digest: [u8; 32],
     db: &'a Connection,
     request_key: &'a [u8],
 }
@@ -445,91 +460,6 @@ impl Sqlite {
         .await
     }
 
-    /// Find the most recent request with a transcript for the supplied session ID.
-    ///
-    /// # Errors
-    /// Returns an error if either identifier is invalid or the query fails.
-    pub async fn latest_session_call(
-        &self,
-        owner: &str,
-        session_id: &str,
-    ) -> Result<Option<(ConversationKey, String)>> {
-        key_part(owner)?;
-        key_part(session_id)?;
-        let owner = owner.to_owned();
-        let session_id = session_id.to_owned();
-        run(&self.readers, move |db| {
-            Ok(db
-                .prepare_cached(
-                    "SELECT r.id FROM conversations c
-                     JOIN requests r ON r.scope = c.scope
-                     WHERE c.owner = ? AND c.conversation = ? AND r.has_call = 1
-                     ORDER BY r.started DESC, r.id DESC LIMIT 1",
-                )?
-                .query_row(params![owner, session_id], |row| row.get::<_, String>(0))
-                .optional()?
-                .map(|id| {
-                    (
-                        ConversationKey {
-                            owner,
-                            conversation: session_id,
-                        },
-                        id,
-                    )
-                }))
-        })
-        .await
-    }
-
-    /// Find a preferred captured or restored call, falling back to the latest in the conversation.
-    ///
-    /// # Errors
-    /// Returns an error if the key is invalid or the query fails.
-    pub async fn select_conversation_call(
-        &self,
-        key: &ConversationKey,
-        preferred: Option<&str>,
-    ) -> Result<Option<String>> {
-        key.validate()?;
-        if let Some(id) = preferred {
-            key_part(id)?;
-        }
-        let scope = digest_key(key)?;
-        let preferred = preferred.map(str::to_owned);
-        run(&self.readers, move |db| {
-            // Compare the decimal strings so SQLite preserves the full unsigned sequence.
-            Ok(db
-                .prepare_cached(
-                    "SELECT coalesce(
-                         (SELECT id FROM calls WHERE scope = ?1 AND id = ?2),
-                         (SELECT id FROM calls WHERE scope = ?1
-                          ORDER BY length(header -> '$.sequence') DESC,
-                                   (header -> '$.sequence') DESC, id DESC
-                          LIMIT 1)
-                     )",
-                )?
-                .query_row(params![scope, preferred], |row| row.get(0))?)
-        })
-        .await
-    }
-
-    /// Read call headers and their shared message nodes without decoding call envelopes.
-    ///
-    /// # Errors
-    /// Returns an error if the key is invalid, the read limits are exceeded, or the query fails.
-    pub async fn conversation_messages(
-        &self,
-        key: &ConversationKey,
-        limits: ReadLimits,
-    ) -> Result<(Vec<crate::CallHeader>, BTreeMap<String, crate::MessageNode>)> {
-        key.validate()?;
-        let key = key.clone();
-        run(&self.readers, move |db| {
-            graph::read_messages(db, key, limits)
-        })
-        .await
-    }
-
     /// Read gateway observation times for calls in the given conversation.
     ///
     /// # Errors
@@ -555,41 +485,7 @@ impl Sqlite {
         .await
     }
 
-    /// Read the named gateway request headers for captured calls in a conversation.
-    /// Header names are matched case insensitively and repeated values retain their order.
-    ///
-    /// # Errors
-    /// Returns an error if the key is invalid or the query fails.
-    pub async fn conversation_request_headers(
-        &self,
-        key: &ConversationKey,
-        names: &[&str],
-    ) -> Result<BTreeMap<String, Vec<HttpHeader>>> {
-        key.validate()?;
-        let scope = digest_key(key)?;
-        let names = serde_json::to_string(names)?;
-        run(&self.readers, move |db| {
-            let mut statement = db.prepare_cached(
-                "SELECT r.id, h.value ->> '$.name', h.value ->> '$.value'
-                 FROM requests r, json_each(r.payload, '$.event.http.request_headers') h
-                 WHERE r.scope = ?1 AND r.has_call = 1
-                   AND h.value ->> '$.name' COLLATE NOCASE IN (SELECT value FROM json_each(?2))
-                 ORDER BY r.id, h.key",
-            )?;
-            let mut rows = statement.query(params![scope, names])?;
-            let mut headers = BTreeMap::<_, Vec<_>>::new();
-            while let Some(row) = rows.next()? {
-                headers.entry(row.get(0)?).or_default().push(HttpHeader {
-                    name: row.get(1)?,
-                    value: row.get(2)?,
-                });
-            }
-            Ok(headers)
-        })
-        .await
-    }
-
-    /// Find the conversation if the supplied session has a captured transcript.
+    /// Find the conversation if the supplied session has a captured non-side-request transcript.
     ///
     /// # Errors
     /// Returns an error if either identifier is invalid or the query fails.
@@ -606,15 +502,49 @@ impl Sqlite {
         let scope = digest_key(&key)?;
         run(&self.readers, move |db| {
             let exists: bool = db
-                .prepare_cached("SELECT EXISTS (SELECT 1 FROM calls WHERE scope = ?)")?
-                .query_row([scope], |row| row.get(0))?;
+                .prepare_cached(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM calls c
+                         JOIN requests r ON r.scope = c.scope AND r.id = c.id
+                         WHERE c.scope = ? AND r.owner = ? AND r.call_kind IS NOT 'auxiliary'
+                     )",
+                )?
+                .query_row(params![scope, key.owner.as_str()], |row| row.get(0))?;
             Ok(exists.then_some(key))
         })
         .await
     }
 
+    /// Read one listed session by identifier.
+    ///
+    /// # Errors
+    /// Returns an error if an identifier is invalid or the query fails.
+    pub async fn session_summary(
+        &self,
+        owner: &str,
+        session_id: &str,
+    ) -> Result<Option<SessionSummary>> {
+        key_part(owner)?;
+        key_part(session_id)?;
+        let owner = owner.to_owned();
+        let session_id = session_id.to_owned();
+        run(&self.readers, move |db| {
+            let mut statement = db.prepare_cached(&format!(
+                "SELECT {} FROM conversations c
+                 WHERE c.owner = ?1 AND c.conversation = ?2
+                   AND c.started IS NOT NULL AND {LISTED_SESSION}",
+                session_columns()
+            ))?;
+            statement
+                .query_row(params![owner, session_id], session_summary_row)
+                .optional()
+                .map_err(Into::into)
+        })
+        .await
+    }
+
     /// Read a page of sessions ordered by their latest request start and then by ID.
-    /// Each listed session contains a generation request other than title generation.
+    /// Each listed session contains a non-auxiliary generation request.
     ///
     /// The cursor contains the last visible session's start time and identifier.
     ///
@@ -675,19 +605,10 @@ impl Sqlite {
                        AND {LISTED_SESSION}
                      ORDER BY started {order}, conversation {order} LIMIT ?2
                  )
-                 SELECT conversation, started, (
-                     SELECT count(*) FROM requests r WHERE r.scope = c.scope AND r.owner = ?1
-                 ), {SESSION_MODEL}
-                 FROM page c ORDER BY started {order}, conversation {order}",
+                 SELECT {} FROM page c ORDER BY started {order}, conversation {order}",
+                session_columns(),
             ))?;
-            let entries = statement.query_map(params_from_iter(args), |row| {
-                Ok(SessionSummary {
-                    id: row.get(0)?,
-                    started_at: time(row.get(1)?),
-                    requests: row.get::<_, i64>(2)?.cast_unsigned(),
-                    model: row.get(3)?,
-                })
-            })?;
+            let entries = statement.query_map(params_from_iter(args), session_summary_row)?;
             Ok(entries.collect::<rusqlite::Result<_>>()?)
         })
         .await
@@ -759,7 +680,7 @@ impl Sqlite {
         let session_id = session_id.to_owned();
         run(&self.readers, move |db| {
             let mut statement = db.prepare_cached(
-                "SELECT r.id, a.request_key, a.ordinal, r.bundle_digest
+                "SELECT r.id, a.request_key, a.ordinal
                  FROM conversations c JOIN requests r ON r.scope = c.scope
                  JOIN attempts a ON a.request_key = r.key
                  JOIN raw_exchanges e ON e.request_key = a.request_key AND e.ordinal = a.ordinal
@@ -775,7 +696,6 @@ impl Sqlite {
                         request_id: row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?,
                         request_key: row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?,
                         ordinal: row.get(2)?,
-                        bundle_digest: row.get(3)?,
                         db,
                     },
                 )?;
@@ -824,24 +744,21 @@ impl Sqlite {
     /// # Errors
     /// Returns an error if maintenance fails or another connection prevents truncation.
     pub async fn checkpoint(&self) -> Result<()> {
+        run(self.writer()?, checkpoint_database).await
+    }
+
+    /// Reclaim free pages, truncate the write-ahead log, and refresh SQLite query statistics.
+    ///
+    /// This is an offline maintenance operation. It can return `SQLITE_BUSY` while another
+    /// connection has an active read transaction.
+    ///
+    /// # Errors
+    /// Returns an error if maintenance fails or another connection prevents compaction.
+    pub async fn compact(&self) -> Result<()> {
         run(self.writer()?, |db| {
-            loop {
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let cleaned = collect(&tx)?;
-                tx.commit()?;
-                if !cleaned {
-                    break;
-                }
-            }
-            let busy: bool =
-                db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
-            if busy {
-                return Err(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                    Some("SQLite WAL checkpoint is busy".into()),
-                )
-                .into());
-            }
+            checkpoint_database(db)?;
+            db.execute_batch("VACUUM; PRAGMA optimize;")?;
+            checkpoint_database(db)?;
             Ok(())
         })
         .await
@@ -852,6 +769,26 @@ impl From<rusqlite::Error> for Error {
     fn from(error: rusqlite::Error) -> Self {
         Self::Backend(Box::new(error))
     }
+}
+
+fn checkpoint_database(db: &mut Connection) -> Result<()> {
+    loop {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cleaned = collect(&tx)?;
+        tx.commit()?;
+        if !cleaned {
+            break;
+        }
+    }
+    let busy: bool = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    if busy {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("SQLite WAL checkpoint is busy".into()),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn file_size(path: Option<&Path>) -> Result<u64> {
@@ -884,9 +821,10 @@ fn initialize(db: &mut Connection) -> Result<()> {
         tx.execute_batch(include_str!("sqlite/schema.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     } else {
-        check_schema_version(version)?;
+        check_schema(version)?;
     }
     tx.commit()?;
+    db.execute_batch("PRAGMA optimize;")?;
     Ok(())
 }
 
@@ -894,7 +832,7 @@ fn schema_version(db: &Connection) -> Result<i32> {
     Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
 
-const fn check_schema_version(version: i32) -> Result<()> {
+const fn check_schema(version: i32) -> Result<()> {
     if version != SCHEMA_VERSION {
         return Err(Error::Invalid(
             "SQLite schema version mismatch, open a fresh database",
@@ -944,7 +882,7 @@ fn open_reader(path: &Path, flags: OpenFlags) -> Result<Connection> {
     let reader = Connection::open_with_flags(path, flags)?;
     reader.busy_timeout(BUSY_TIMEOUT)?;
     reader.pragma_update(None, "query_only", true)?;
-    check_schema_version(schema_version(&reader)?)?;
+    check_schema(schema_version(&reader)?)?;
     Ok(reader)
 }
 
@@ -980,7 +918,7 @@ fn request_lookup(owner: &str, id: &str) -> Result<(Vec<u8>, String)> {
 }
 
 fn digest_key(value: &impl serde::Serialize) -> Result<Vec<u8>> {
-    digest_counted(value).map(|(digest, _)| digest.to_vec())
+    Ok(digest_counted(value)?.0.to_vec())
 }
 
 fn page_limit(limit: usize) -> i64 {
@@ -1009,7 +947,6 @@ fn read_size(row: &Row<'_>, column: usize) -> rusqlite::Result<usize> {
     usize::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
 }
 
-#[async_trait]
 impl StoreBackend for Sqlite {
     async fn ingest(&self, bundles: Vec<Bundle>) -> Result<()> {
         run(self.writer()?, move |db| ingest(db, bundles)).await
@@ -1081,66 +1018,36 @@ impl StoreBackend for Sqlite {
         self.request_logs(owner, id, true).await
     }
 
-    async fn bundles(
-        &self,
-        owner: &str,
-        query: RequestQuery,
-        limits: ReadLimits,
-    ) -> Result<Vec<Bundle>> {
+    async fn bundles(&self, owner: &str, query: RequestQuery) -> Result<Vec<Bundle>> {
         let (filter, args) = request_filter(owner, query, Some(PageOrder::Descending))?;
         run(&self.readers, move |db| {
             let tx = db.transaction()?;
-            read_bundles(&tx, &filter, &args, limits)
+            read_bundles(&tx, &filter, &args)
         })
         .await
     }
 
-    async fn restore(&self, conversation: Conversation, limits: ReadLimits) -> Result<()> {
-        run(self.writer()?, move |db| restore(db, &conversation, limits)).await
+    async fn restore(&self, conversation: Conversation) -> Result<()> {
+        run(self.writer()?, move |db| restore(db, &conversation)).await
     }
 
-    async fn conversation(
-        &self,
-        key: &ConversationKey,
-        limits: ReadLimits,
-    ) -> Result<Conversation> {
+    async fn conversation(&self, key: &ConversationKey) -> Result<Conversation> {
         key.validate()?;
         let key = key.clone();
         run(&self.readers, move |db| {
             let tx = db.transaction()?;
-            read_conversation(&tx, key, limits)
+            read_conversation(&tx, key)
         })
         .await
     }
 
-    async fn branch(
-        &self,
-        key: &ConversationKey,
-        id: &str,
-        limits: ReadLimits,
-    ) -> Result<Conversation> {
+    async fn call(&self, key: &ConversationKey, id: &str) -> Result<Option<CallRecord>> {
         key.validate()?;
         key_part(id)?;
         let (key, id) = (key.clone(), id.to_owned());
         run(&self.readers, move |db| {
             let tx = db.transaction()?;
-            read_branch(&tx, key, &id, limits)
-        })
-        .await
-    }
-
-    async fn call(
-        &self,
-        key: &ConversationKey,
-        id: &str,
-        limits: ReadLimits,
-    ) -> Result<Option<CallRecord>> {
-        key.validate()?;
-        key_part(id)?;
-        let (key, id) = (key.clone(), id.to_owned());
-        run(&self.readers, move |db| {
-            let tx = db.transaction()?;
-            exact_call(&tx, &key, &id, limits)
+            exact_call(&tx, &key, &id)
         })
         .await
     }
@@ -1215,10 +1122,12 @@ fn request_filter(
     let mut args = vec![Value::Text(owner.to_owned())];
     if let Some(session_id) = query.session_id {
         key_part(&session_id)?;
-        sql.push_str(
-            " AND scope IN (SELECT scope FROM conversations WHERE owner = ? AND conversation = ?)",
-        );
-        args.extend([Value::Text(owner.to_owned()), Value::Text(session_id)]);
+        let session = ConversationKey {
+            owner: owner.to_owned(),
+            conversation: session_id,
+        };
+        sql.push_str(" AND scope = ?");
+        args.push(Value::Blob(digest_key(&session)?));
     }
     for (filter, value) in [
         (" AND started >= ?", query.since.map(|v| ordered(v).into())),
@@ -1321,6 +1230,9 @@ fn prepare_bundles(bundles: Vec<Bundle>) -> Result<Vec<PreparedBundle>> {
     let mut raw_encoder = raw::BodyEncoder::new()?;
     for mut bundle in bundles {
         bundle.validate()?;
+        if let Some(call) = &bundle.call {
+            bundle.request.call_kind = Some(call.kind);
+        }
         let gateway_raw = bundle.request.raw.take();
         let captured_attempts: Vec<_> = bundle
             .attempts
@@ -1379,7 +1291,7 @@ fn ingest(db: &mut Connection, bundles: Vec<Bundle>) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     {
         let mut known = tx.prepare_cached("SELECT bundle_digest FROM requests WHERE key = ?")?;
-        let mut interners = BTreeMap::<Vec<u8>, MessageInterner>::new();
+        let mut snapshots = BTreeMap::<_, Snapshot>::new();
         for PreparedBundle {
             bundle,
             key,
@@ -1416,15 +1328,17 @@ fn ingest(db: &mut Connection, bundles: Vec<Bundle>) -> Result<()> {
             for (attempt, raw) in bundle.attempts.iter().zip(&attempt_raw) {
                 write_attempt(&tx, &key, attempt, raw.as_ref())?;
             }
-            if let (Some(scope), Some(call)) = (scope, bundle.call) {
-                let compact = interners.entry(scope.clone()).or_default().split(call)?;
-                write_call(&tx, &scope, &compact)?;
+            if let (Some(scope), Some(conversation), Some(call)) =
+                (scope, bundle.request.conversation, bundle.call)
+            {
+                snapshots
+                    .entry(scope)
+                    .or_insert_with(|| Snapshot::empty(conversation.conversation))
+                    .push(call)?;
             }
         }
-        for (scope, messages) in interners {
-            for node in messages.nodes() {
-                write_node(&tx, &scope, &node)?;
-            }
+        for (scope, snapshot) in snapshots {
+            write_transcript(&tx, &scope, &snapshot)?;
         }
     }
     tx.commit()?;
@@ -1446,11 +1360,11 @@ fn write_request(
     db.prepare_cached(
         "INSERT INTO requests (
             key, owner, id, scope, started, observed, duration_ns, protocol, operation, model,
-            status, outcome, trace, service_tier, has_call, diagnostic_count, input_tokens, output_tokens,
+            status, outcome, call_kind, trace, service_tier, has_call, diagnostic_count, input_tokens, output_tokens,
             cache_read_tokens, cache_write_tokens, reasoning_tokens, cache_writes,
             cost_summary, ttft_ns, tpot_ns, bundle_digest, payload, bytes
          ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, jsonb(?), ?, ?, ?, ?, jsonb(?), ?
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, jsonb(?), ?, ?, ?, ?, jsonb(?), ?
          )",
     )?
     .execute(params![
@@ -1466,6 +1380,7 @@ fn write_request(
         event.model,
         event.http.status,
         event.outcome.as_str(),
+        request.call_kind.map(CallKind::as_str),
         event.trace.map(|trace| trace.trace_id.to_vec()),
         event.service_tier,
         bundle.call.is_some(),
@@ -1544,33 +1459,11 @@ fn read_logs(
     Ok((request, attempts))
 }
 
-fn read_bundles(
-    db: &Connection,
-    filter: &str,
-    args: &[Value],
-    limits: ReadLimits,
-) -> Result<Vec<Bundle>> {
-    let totals = format!(
-        "WITH page AS (SELECT key, bytes {filter})
-         SELECT count(*), coalesce(sum(bytes + coalesce(
-           (SELECT sum(bytes) FROM attempts WHERE request_key = page.key), 0
-         )), 0) FROM page"
-    );
-    let (rows, bytes): (usize, usize) = db.query_row(&totals, params_from_iter(args), |row| {
-        Ok((read_size(row, 0)?, read_size(row, 1)?))
-    })?;
-    if rows > limits.rows {
-        return Err(Error::Limit("export rows"));
-    }
-    if bytes > limits.bytes {
-        return Err(Error::Limit("export bytes"));
-    }
-
+fn read_bundles(db: &Connection, filter: &str, args: &[Value]) -> Result<Vec<Bundle>> {
     let sql = format!("SELECT key, has_call, json(payload) {filter}");
     let mut statement = db.prepare_cached(&sql)?;
     let mut rows = statement.query(params_from_iter(args))?;
     let mut bundles = Vec::new();
-    let mut remaining = limits.bytes;
     while let Some(row) = rows.next()? {
         let key = row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
         let payload = row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?;
@@ -1580,27 +1473,15 @@ fn read_bundles(
                 .conversation
                 .as_ref()
                 .ok_or(Error::Invalid("missing conversation for call"))?;
-            exact_call(
-                db,
-                scope,
-                &request.request_id,
-                ReadLimits {
-                    bytes: remaining,
-                    ..limits
-                },
-            )?
+            exact_call(db, scope, &request.request_id)?
         } else {
             None
         };
-        let mut bundle = Bundle {
+        bundles.push(Bundle {
             request,
             attempts,
             call,
-        };
-        remaining = remaining
-            .checked_sub(bundle.json_size()?)
-            .ok_or(Error::Limit("export bytes"))?;
-        bundles.push(bundle);
+        });
     }
     Ok(bundles)
 }

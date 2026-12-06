@@ -562,6 +562,7 @@ async fn tools_in_other_shapes_become_functions() {
         .tools(vec![crate::Tool::Hosted {
             protocol: Protocol::Messages,
             json: json!({"name":"lookup","input_schema":{"type":"object"}}),
+            extra: None,
         }])
         .build();
     let request = http::Request::builder()
@@ -753,17 +754,23 @@ fn interleaved_tool_call_fragments_stay_whole() {
 }
 
 #[test]
-fn tool_call_deltas_require_an_explicit_index() {
-    let cx = AdapterContext::default();
-    let mut decoder = ChatStreamDecoder::new();
-    let result = decoder.decode(
-        sse(&chunk(&json!({"tool_calls":[
-            {"id":"call_a","type":"function","function":{"name":"a","arguments":"{}"}}
-        ]}))
-        .to_string()),
-        &cx,
+fn tool_call_fragment_with_late_index_reuses_its_id() {
+    let events = decode_stream(&[
+        chunk(
+            &json!({"tool_calls":[{"id":"call_a","type":"function","function":{"name":"a","arguments":"{\"x\":"}}]}),
+        ),
+        chunk(&json!({"tool_calls":[{"index":0,"id":"call_a","function":{"arguments":"1,"}}]})),
+        chunk(&json!({"tool_calls":[{"index":0,"function":{"arguments":"2}"}}]})),
+        finish("tool_calls"),
+    ]);
+    assert_eq!(
+        tool_calls(&events),
+        [(
+            "call_a".to_owned(),
+            "a".to_owned(),
+            "{\"x\":1,2}".to_owned()
+        )]
     );
-    assert!(result.unwrap_err().to_string().contains("index"));
 }
 
 // 15. Nameless calls and their results are dropped.

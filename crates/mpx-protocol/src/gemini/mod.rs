@@ -1,7 +1,9 @@
 //! Gemini `generateContent` and `streamGenerateContent` protocol support.
 
 mod compat;
-pub(crate) use compat::model_reasoning_levels;
+pub(crate) use compat::{
+    bare_function_name, model_reasoning_levels, restore_function_name, wire_function_name,
+};
 mod conversion;
 mod stream;
 mod wire;
@@ -55,6 +57,15 @@ pub(crate) struct GenerateContentAdapter;
 impl ProtocolAdapter for GenerateContentAdapter {
     fn protocol(&self) -> Protocol {
         Protocol::GenerateContent
+    }
+
+    fn body_session_hint(&self, bytes: &[u8]) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct SessionLabels {
+            labels: serde_json::Map<String, Value>,
+        }
+        let metadata: SessionLabels = serde_json::from_slice(bytes).ok()?;
+        crate::request::session_id_field(&metadata.labels)
     }
 
     fn decode_request(
@@ -216,7 +227,7 @@ pub(crate) fn count_tokens_request(
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http-body"))]
 mod tests;
 
 /// Rejects a request whose model cannot form the Gemini request path.
@@ -243,7 +254,7 @@ fn generate_content_request(req: &ModelRequest, body: Bytes) -> Result<http::Req
     crate::translator::json_request(&uri, req.stream, body)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http-body"))]
 mod regression_tests {
     use bytes::Bytes;
     use serde_json::{Value, json};

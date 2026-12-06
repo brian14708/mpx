@@ -150,7 +150,7 @@ pub(crate) fn repair_history(
     cx: &AdapterContext,
 ) -> Result<bool> {
     let recorded = cx.diagnostics.emissions();
-    let merged = merge_split_assistant_messages(request);
+    let merged = merge_split_assistant_messages(request, target, cx)?;
 
     let mut call_names = HashMap::<ToolCallId, String>::new();
     let mut seen = HashSet::<ToolCallId>::new();
@@ -433,7 +433,11 @@ fn unique_id(id: &ToolCallId, seen: &HashSet<ToolCallId>) -> ToolCallId {
 }
 
 /// Joins consecutive assistant messages; returns whether any were joined.
-fn merge_split_assistant_messages(request: &mut ModelRequest) -> bool {
+fn merge_split_assistant_messages(
+    request: &mut ModelRequest,
+    target: Protocol,
+    cx: &AdapterContext,
+) -> Result<bool> {
     let prefill = prefill_index(request);
     if !request
         .messages
@@ -441,7 +445,7 @@ fn merge_split_assistant_messages(request: &mut ModelRequest) -> bool {
         .enumerate()
         .any(|(index, pair)| can_merge_assistant(prefill, index + 1, &pair[0], &pair[1]))
     {
-        return false;
+        return Ok(false);
     }
 
     let mut merged: Vec<Message> = Vec::with_capacity(request.messages.len());
@@ -452,11 +456,22 @@ fn merge_split_assistant_messages(request: &mut ModelRequest) -> bool {
             previous.content.extend(message.content);
             if previous.extra.is_none() {
                 previous.extra = message.extra;
+            } else if message
+                .extra
+                .as_ref()
+                .is_some_and(|extra| !extra.is_empty())
+            {
+                cx.diagnose(
+                    DiagnosticKind::Dropped,
+                    target,
+                    "messages.extra",
+                    "extension fields of a merged assistant message were dropped",
+                )?;
             }
             continue;
         }
         merged.push(message);
     }
     request.messages = merged;
-    true
+    Ok(true)
 }

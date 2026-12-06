@@ -1060,8 +1060,8 @@ async fn gemini_usage_counts_thoughts_as_output() {
     );
 }
 
-#[tokio::test]
-async fn gemini_thinking_levels_follow_model_capabilities() {
+#[test]
+fn gemini_thinking_levels_follow_model_capabilities() {
     let chat = |model: &str, effort: &str| {
         json!({"model": model, "reasoning_effort": effort,
             "messages":[{"role":"user","content":"hi"}]})
@@ -1069,21 +1069,31 @@ async fn gemini_thinking_levels_follow_model_capabilities() {
     let config = |wire: &Value| wire["generationConfig"]["thinkingConfig"].clone();
     for (model, effort, expected) in [
         (
-            "gemini-3-pro-preview",
+            "unknown-model",
             "xhigh",
             json!({"thinkingLevel":"high","includeThoughts":true}),
         ),
         (
-            "gemini-3-flash-preview",
+            "gemini-3.6-flash",
             "minimal",
             json!({"thinkingLevel":"minimal","includeThoughts":true}),
         ),
         (
-            "gemini-4-argon",
+            "relay/custom_GEMINI-4-HYDROGEN-snapshot",
             "xhigh",
             json!({"thinkingLevel":"xhigh","includeThoughts":true}),
         ),
-        ("gemini-4-argon", "none", json!({"thinkingLevel":"low"})),
+        (
+            "gemini-4-carbon",
+            "xhigh",
+            json!({"thinkingLevel":"high","includeThoughts":true}),
+        ),
+        ("gemini-3.8-flash", "none", json!({"thinkingLevel":"low"})),
+        (
+            "gemini-3.8-flash-latest",
+            "medium",
+            json!({"thinkingLevel":"medium","includeThoughts":true}),
+        ),
     ] {
         let wire = encode_to_gemini("/v1/chat/completions", &chat(model, effort));
         assert_eq!(config(&wire), expected, "{model} {effort}");

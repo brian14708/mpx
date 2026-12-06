@@ -1,3 +1,4 @@
+use crate::trace::atif::agent_from_user_agent;
 use mpx_store::{Cursor, Outcome, RequestQuery, RequestSummary, UsageSummary};
 use serde::Deserialize;
 use topcoat::{
@@ -10,8 +11,8 @@ use topcoat::{
 use self::pagination::{Boundary, Direction, PAGE_SIZE, PageQuery, Pagination, Position, page_url};
 use super::transcript::conversation_url;
 use super::{
-    Viewer, compact_duration, document, duration, identifier, number, query, recorded_time, reuse,
-    token_percentage, url,
+    Viewer, compact_duration, compact_number, document, duration, identifier, number, query,
+    recorded_time, reuse, token_percentage, url,
 };
 use crate::OWNER;
 
@@ -184,18 +185,28 @@ pub(super) async fn sessions_page(cx: &Cx) -> Result<impl View> {
                     <table class="request-table session-table" role="table" aria-label="Sessions">
                         <thead role="rowgroup"><tr role="row">
                             <th role="columnheader" scope="col">"Session"</th>
+                            <th role="columnheader" scope="col">"Agent"</th>
+                            <th role="columnheader" scope="col">"Model"</th>
                             <th role="columnheader" scope="col" class="text-right">"Requests"</th>
                             <th role="columnheader" scope="col">"Last request started"</th>
                         </tr></thead>
                         <tbody role="rowgroup">
                             if sessions.is_empty() {
-                                <tr role="row"><td role="cell" colspan="3"><p class="table-empty">"No sessions captured."</p></td></tr>
+                                <tr role="row"><td role="cell" colspan="5"><p class="table-empty">"No sessions captured."</p></td></tr>
                             }
                             for session in sessions {
                                 <tr role="row">
                                     <td role="cell">
                                         <a class="trace-link table-id" title=(&session.id)
                                             href=(url("/session", [("id", session.id.as_str())]))>(&session.id)</a>
+                                    </td>
+                                    <td role="cell" class="cell-stack">
+                                        <span class="table-cell-label" aria-hidden="true">"Agent"</span>
+                                        <span class="cell-model">(agent_label(session.user_agent.as_deref().unwrap_or("—")))</span>
+                                    </td>
+                                    <td role="cell" class="cell-stack">
+                                        <span class="table-cell-label" aria-hidden="true">"Model"</span>
+                                        <span class="cell-model">(session.model.as_deref().unwrap_or("—"))</span>
                                     </td>
                                     <td role="cell" class="md:text-right">
                                         <span class="table-cell-label" aria-hidden="true">"Requests"</span>
@@ -237,7 +248,8 @@ async fn request_listing(cx: &Cx, path: &'static str, filters: Filters) -> Resul
         |cursor| format!("{}#request-list", filters.list_url(path, cursor)),
     );
     let session = if let Some(id) = filters.id.as_deref().filter(|_| path == "/session") {
-        let (conversation, usage, reuse) = tokio::try_join!(
+        let (summary, conversation, usage, reuse) = tokio::try_join!(
+            store.session_summary(OWNER, id),
             store.session_conversation(OWNER, id),
             store.usage_summary(
                 OWNER,
@@ -246,9 +258,13 @@ async fn request_listing(cx: &Cx, path: &'static str, filters: Filters) -> Resul
                     ..RequestQuery::default()
                 },
             ),
-            reuse::load(store, &viewer.prompt_cache, id, &rows),
+            reuse::load(store, id, &rows),
         )?;
+        let (agent, model) =
+            summary.map_or((None, None), |summary| (summary.user_agent, summary.model));
         Some(SessionOverview {
+            agent,
+            model,
             transcript: conversation.map(|key| conversation_url(&key, None)),
             usage,
             reuse,
@@ -270,9 +286,18 @@ async fn request_listing(cx: &Cx, path: &'static str, filters: Filters) -> Resul
 }
 
 struct SessionOverview {
+    agent: Option<String>,
+    model: Option<String>,
     transcript: Option<String>,
     usage: UsageSummary,
     reuse: reuse::PrefixReuse,
+}
+
+fn agent_label(user_agent: &str) -> String {
+    agent_from_user_agent(user_agent).map_or_else(
+        || user_agent.to_owned(),
+        |(name, version)| format!("{name}/{version}"),
+    )
 }
 
 fn listing(
@@ -288,6 +313,14 @@ fn listing(
     let estimates = session
         .as_mut()
         .map(|session| std::mem::take(&mut session.reuse.rows));
+    let agent = session
+        .as_ref()
+        .and_then(|session| session.agent.as_deref())
+        .map_or_else(|| "—".to_owned(), agent_label);
+    let model = session
+        .as_ref()
+        .and_then(|session| session.model.as_deref())
+        .map_or_else(|| "—".to_owned(), str::to_owned);
     view! {
         <header class="page-heading">
             <div class="w-full min-w-0">
@@ -302,6 +335,16 @@ fn listing(
                 </div>
                 if !request_page && let Some(id) = &filters.id {
                     <p class="page-identifier">(id)</p>
+                    <dl class="mt-3 flex flex-wrap gap-x-6 gap-y-3">
+                        <div>
+                            <dt class="field-label">"Agent"</dt>
+                            <dd class="data-value wrap-anywhere">(agent)</dd>
+                        </div>
+                        <div>
+                            <dt class="field-label">"Model"</dt>
+                            <dd class="data-value wrap-anywhere">(model)</dd>
+                        </div>
+                    </dl>
                 }
             </div>
         </header>
@@ -476,11 +519,11 @@ fn request_rows(
                         <span class="table-cell-label" aria-hidden="true">"Tokens"</span>
                         <span class="cell-secondary">
                             <span class="inline-block" title=(format!("Input tokens · {}", number(prompt)))>
-                                "In " <span class="data-value">(usage::compact_tokens(prompt))</span>
+                                "In " <span class="data-value">(compact_number(prompt))</span>
                             </span>
                             " · "
                             <span class="inline-block" title=(format!("Output tokens · {}", number(output)))>
-                                "Out " <span class="data-value">(usage::compact_tokens(output))</span>
+                                "Out " <span class="data-value">(compact_number(output))</span>
                             </span>
                         </span>
                         if estimates.is_empty() {
@@ -585,10 +628,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         let router = Router::builder()
-            .with(Viewer {
-                store,
-                prompt_cache: reuse::PromptCache::default(),
-            })
+            .with(Viewer::new(store))
             .page(requests_page)
             .build();
         let response = router
@@ -628,10 +668,7 @@ pub(super) mod tests {
         let latest_id = latest.request.request_id.clone();
         store.ingest(bundles).await.unwrap();
         let router = Router::builder()
-            .with(Viewer {
-                store,
-                prompt_cache: reuse::PromptCache::default(),
-            })
+            .with(Viewer::new(store))
             .page(session_page)
             .page(super::super::detail::request_page)
             .build();
@@ -652,6 +689,30 @@ pub(super) mod tests {
         assert_eq!(detail.status(), http::StatusCode::OK);
         let body = to_bytes(detail.into_body(), usize::MAX).await.unwrap();
         assert!(str::from_utf8(&body).unwrap().contains(r#"id="attempt-1""#));
+    }
+
+    #[tokio::test]
+    async fn session_page_shows_agent_and_model() {
+        let store = Sqlite::memory().unwrap();
+        let mut bundle = captured_prompt("request", 1, "abc", 10, None);
+        bundle.request.event.http.user_agent = Some("Codex-TUI/0.174.0 (Linux)".into());
+        store.ingest(vec![bundle]).await.unwrap();
+        let router = Router::builder()
+            .with(Viewer::new(store))
+            .page(session_page)
+            .build();
+        let response = router
+            .handle(
+                http::Request::get("/session?id=session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let html = str::from_utf8(&body).unwrap();
+        assert!(html.contains(">Codex-TUI/0.174.0<"));
+        assert!(html.contains(">test<"));
     }
 
     #[tokio::test]
@@ -681,10 +742,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         let router = Router::builder()
-            .with(Viewer {
-                store,
-                prompt_cache: reuse::PromptCache::default(),
-            })
+            .with(Viewer::new(store))
             .page(session_page)
             .build();
         let response = router
@@ -738,14 +796,13 @@ pub(super) mod tests {
             .request_summaries(OWNER, RequestQuery::default())
             .await
             .unwrap();
-        let cache = reuse::PromptCache::default();
-        let reuse = reuse::load(&store, &cache, "session", &rows).await.unwrap();
+        let reuse = reuse::load(&store, "session", &rows).await.unwrap();
         assert_eq!(reuse.reusable, 25);
         store
             .ingest(vec![captured_prompt("longer", 14, "abcde", 100, Some(0))])
             .await
             .unwrap();
-        let reuse = reuse::load(&store, &cache, "session", &rows).await.unwrap();
+        let reuse = reuse::load(&store, "session", &rows).await.unwrap();
         assert_eq!(reuse.reusable, 105);
 
         let mut late = captured_prompt("late", 5, "abcd", 101, Some(0));
@@ -759,11 +816,11 @@ pub(super) mod tests {
         let body: serde_json::Value = serde_json::from_slice(&raw.bytes).unwrap();
         raw.bytes = serde_json::to_vec_pretty(&body).unwrap();
         store.ingest(vec![late]).await.unwrap();
-        let reuse = reuse::load(&store, &cache, "session", &rows).await.unwrap();
+        let reuse = reuse::load(&store, "session", &rows).await.unwrap();
         assert_eq!(reuse.reusable, 206);
 
         store.prune(OWNER, 7, 10).await.unwrap();
-        let reuse = reuse::load(&store, &cache, "session", &rows).await.unwrap();
+        let reuse = reuse::load(&store, "session", &rows).await.unwrap();
         assert_eq!(reuse.reusable, 105);
     }
 
@@ -794,6 +851,7 @@ pub(super) mod tests {
             outcome: Outcome::Complete,
             error: None,
             streaming: false,
+            stream_end: None,
             usage: Usage::builder()
                 .input_tokens(input_tokens)
                 .maybe_cached_input_tokens(cache_reads)
@@ -816,6 +874,7 @@ pub(super) mod tests {
         };
         Bundle {
             request: RequestLog {
+                call_kind: None,
                 owner: OWNER.into(),
                 request_id: id.into(),
                 conversation: ConversationKey::from_session(OWNER, "session"),

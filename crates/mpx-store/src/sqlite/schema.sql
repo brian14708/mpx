@@ -12,6 +12,7 @@ CREATE TABLE requests (
     started INTEGER NOT NULL,
     observed INTEGER NOT NULL, duration_ns INTEGER NOT NULL,
     protocol TEXT, operation TEXT, model TEXT, status INTEGER, outcome TEXT NOT NULL,
+    call_kind TEXT CHECK (call_kind IN ('turn', 'auxiliary', 'compaction')),
     trace BLOB, service_tier TEXT, has_call INTEGER NOT NULL CHECK (has_call IN (0, 1)),
     diagnostic_count INTEGER NOT NULL CHECK (diagnostic_count >= 0),
     input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
@@ -47,8 +48,7 @@ CREATE TABLE raw_exchanges (
 CREATE TABLE calls (
     scope BLOB NOT NULL REFERENCES conversations(scope) ON DELETE CASCADE,
     id TEXT NOT NULL, tip TEXT, payload BLOB NOT NULL,
-    header BLOB NOT NULL, bytes INTEGER NOT NULL CHECK (bytes >= 0),
-    header_bytes INTEGER NOT NULL CHECK (header_bytes >= 0),
+    bytes INTEGER NOT NULL CHECK (bytes >= 0),
     PRIMARY KEY (scope, id)
 ) WITHOUT ROWID, STRICT;
 CREATE INDEX calls_scope_tip ON calls(scope, tip);

@@ -185,7 +185,7 @@ where
         let capture = layer
             .capture
             .as_ref()
-            .and_then(|capture| capture.begin(&mut parts));
+            .and_then(|capture| capture.begin(&mut parts, &layer.translator));
         Box::pin(async move {
             let response = serve_http(
                 &layer,
@@ -308,7 +308,7 @@ where
     let bytes = if native {
         bytes
     } else {
-        decode_content_encoding(&mut parts.headers, bytes)?
+        decode_content_encoding(&mut parts.headers, bytes, None)?
     };
     let mut decoded = translator
         .decode_request(http::Request::from_parts(parts, bytes))
@@ -387,7 +387,11 @@ fn api_error(error: &BoxError) -> ApiError {
 }
 
 /// Decodes a `gzip`, `deflate`, or `zstd` request body before JSON decoding.
-fn decode_content_encoding(headers: &mut http::HeaderMap, bytes: Bytes) -> Result<Bytes, ApiError> {
+pub(crate) fn decode_content_encoding(
+    headers: &mut http::HeaderMap,
+    bytes: Bytes,
+    limit: Option<usize>,
+) -> Result<Bytes, ApiError> {
     use std::io::Read;
 
     let codings = headers
@@ -416,7 +420,20 @@ fn decode_content_encoding(headers: &mut http::HeaderMap, bytes: Bytes) -> Resul
         };
         let decode = |reader: &mut dyn Read| -> Result<Vec<u8>, ApiError> {
             let mut output = Vec::new();
-            reader.read_to_end(&mut output).map_err(invalid_encoding)?;
+            if let Some(limit) = limit {
+                reader
+                    .take((limit as u64).saturating_add(1))
+                    .read_to_end(&mut output)
+                    .map_err(invalid_encoding)?;
+                if output.len() > limit {
+                    return Err(ApiError::new(
+                        ApiErrorKind::BodyTooLarge,
+                        "decoded body exceeds capture limit",
+                    ));
+                }
+            } else {
+                reader.read_to_end(&mut output).map_err(invalid_encoding)?;
+            }
             Ok(output)
         };
         let decoded = match coding.as_str() {

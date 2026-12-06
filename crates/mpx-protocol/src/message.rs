@@ -378,7 +378,7 @@ impl ToolExecutor {
 /// A content block shared by model requests, model responses, and streams.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
     /// Visible text.
     Text {
@@ -437,7 +437,7 @@ pub enum ContentBlock {
     ToolCall {
         /// Identifier used by the subsequent result.
         id: ToolCallId,
-        /// Tool name.
+        /// Tool name within its namespace, when present.
         name: String,
         /// Exact function arguments or free-form input.
         arguments: ToolArguments,
@@ -490,7 +490,65 @@ pub enum ContentBlock {
     },
 }
 
+impl Serialize for ContentBlock {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ContentBlock {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut block = Self::deserialize(deserializer)?;
+        crate::openai_responses::upgrade_call_name(&mut block);
+        Ok(block)
+    }
+}
+
 impl ContentBlock {
+    /// Remove stream bookkeeping that is not part of a replayed conversation item.
+    pub fn strip_replay_bookkeeping(&mut self) {
+        crate::openai_responses::strip_block_bookkeeping(self);
+        if matches!(self, Self::Reasoning { .. })
+            && let Some(fields) = self
+                .extra_mut()
+                .filter(|extra| extra.protocol == Protocol::Responses)
+                .map(|extra| &mut extra.fields)
+        {
+            fields.retain(|key, value| key != "id" || !value.is_string());
+        }
+        if self.extra().is_some_and(Extra::is_empty)
+            && let Some(extra) = self.extra_slot_mut()
+        {
+            extra.take();
+        }
+    }
+
+    /// A provider-native context-compaction item, with its content when exposed.
+    #[must_use]
+    pub fn native_compaction(&self) -> Option<NativeCompaction<'_>> {
+        let Self::Native { protocol, json } = self else {
+            return None;
+        };
+        if !matches!(protocol, Protocol::Responses | Protocol::Messages)
+            || json.get("type").and_then(serde_json::Value::as_str) != Some("compaction")
+        {
+            return None;
+        }
+        let id = json
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty());
+        let summary = (*protocol == Protocol::Messages)
+            .then(|| json.get("content").and_then(serde_json::Value::as_str))
+            .flatten()
+            .filter(|text| !text.trim().is_empty());
+        Some(NativeCompaction {
+            protocol: *protocol,
+            id,
+            summary,
+        })
+    }
+
     /// Returns the original provider fields attached to this block, if present.
     #[must_use]
     pub const fn extra(&self) -> Option<&Extra> {
@@ -584,6 +642,18 @@ impl ContentBlock {
         }
     }
 
+    /// Returns the namespace and local name when the original call carried both.
+    #[must_use]
+    pub fn native_tool_call_name(&self) -> Option<(&str, &str)> {
+        let Self::ToolCall { name, extra, .. } = self else {
+            return None;
+        };
+        Some((
+            crate::openai_responses::call_namespace(extra.as_ref())?,
+            name,
+        ))
+    }
+
     /// Returns the executor of a tool call.
     #[must_use]
     pub fn tool_executor(&self) -> Option<ToolExecutor> {
@@ -623,6 +693,17 @@ impl ContentBlock {
             Self::Native { .. } => "native",
         }
     }
+}
+
+/// The observable fields of a native context-compaction item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeCompaction<'a> {
+    /// The provider protocol that owns the item.
+    pub protocol: Protocol,
+    /// Provider-assigned item identity, when supplied.
+    pub id: Option<&'a str>,
+    /// Readable context summary, when the provider exposes it.
+    pub summary: Option<&'a str>,
 }
 
 /// One conversation message.

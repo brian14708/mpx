@@ -565,7 +565,8 @@ pub(crate) struct DeltaWire {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct DeltaToolCallWire {
-    pub(crate) index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) index: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) id: Option<String>,
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]

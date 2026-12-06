@@ -253,6 +253,7 @@ pub(super) fn encode_step(block: &ContentBlock, cx: &AdapterContext) -> Result<O
             if !arguments.is_object() {
                 return Err(invalid("function call arguments must be a JSON object"));
             }
+            let name = crate::openai_responses::flat_call_name(name, extra.as_ref());
             (
                 json!({"type": "function_call", "id": id, "name": name, "arguments": arguments}),
                 extra,

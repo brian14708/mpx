@@ -5,7 +5,7 @@ use topcoat::{
 };
 
 use super::super::{
-    number,
+    compact_count, number,
     reuse::{AttemptHit, PrefixReuse},
     token_percentage,
 };
@@ -58,9 +58,9 @@ pub(super) fn session_metrics(
                 </div>
                 <div class="panel metric">
                     <dt class="field-label">"Total tokens"</dt>
-                    <dd class="metric-value">(token_count(cx, total).boxed())</dd>
+                    <dd class="metric-value">(compact_count(cx, total).boxed())</dd>
                     <dd class="section-meta">
-                        (token_count(cx, prompt).boxed()) " input · " (token_count(cx, output).boxed()) " output"
+                        (compact_count(cx, prompt).boxed()) " input · " (compact_count(cx, output).boxed()) " output"
                     </dd>
                 </div>
                 <div class="panel metric">
@@ -99,37 +99,5 @@ pub(super) fn attempt_hit_rate(
             }
             <span title="Observed cache hit rate">"Hit " <span class="data-value">(observed)</span></span>
         </span>
-    }
-}
-
-fn token_count(cx: &Cx, count: Option<u128>) -> impl View + use<> {
-    let exact = number(count);
-    let cx = cx.clone();
-    view! {
-        <span title=(&exact)>
-            <span aria-hidden="true">(compact_tokens(count))</span>
-            <span class="sr-only">(&exact)</span>
-        </span>
-    }
-}
-
-pub(super) fn compact_tokens(count: Option<u128>) -> String {
-    let Some(count) = count.filter(|&count| count >= 1_000) else {
-        return number(count);
-    };
-    // Promote values that would round to 1000k.
-    let (unit, suffix) = if count >= 999_995 {
-        (1_000_000, "M")
-    } else {
-        (1_000, "k")
-    };
-    let hundredths = (count / unit) * 100 + ((count % unit) * 100 + unit / 2) / unit;
-    let whole = hundredths / 100;
-    let fraction = hundredths % 100;
-    if fraction == 0 {
-        format!("{whole}{suffix}")
-    } else {
-        let decimal = format!("{fraction:02}");
-        format!("{whole}.{}{suffix}", decimal.trim_end_matches('0'))
     }
 }

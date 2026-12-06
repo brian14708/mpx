@@ -152,8 +152,7 @@ impl ResponsesSocket {
         async_stream::try_stream! {
             let (parts, body) = response.into_parts();
             if parts.status == StatusCode::OK {
-                let snapshot = crate::sse::StreamSnapshot::new(Protocol::Responses);
-                let mut events = std::pin::pin!(crate::sse::decode_sse(body, &snapshot, limit, limit));
+                let mut events = std::pin::pin!(crate::sse::decode_sse(body, limit));
                 while let Some(event) = events.next().await {
                     let event = event.map_err(|error| Error::Body { message: error.to_string() })?;
                     if !event.data.is_empty() {

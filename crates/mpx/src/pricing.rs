@@ -1,6 +1,6 @@
 use std::{cmp::Ordering, collections::BTreeMap};
 
-use http::StatusCode;
+use http::{StatusCode, Uri};
 use mpx_protocol::{BoxError, Operation, Protocol};
 use mpx_store::{AppliedRate, AttemptCost, AttemptLog, Bundle, CostSummary, Outcome};
 use sha2::{Digest as _, Sha256};
@@ -41,6 +41,7 @@ impl RateBucket {
 pub(crate) struct Pricing {
     source: String,
     providers: BTreeMap<String, BTreeMap<String, ModelRates>>,
+    openrouter: BTreeMap<String, ModelRates>,
 }
 
 struct ModelRates {
@@ -143,6 +144,19 @@ impl Pricing {
     fn estimate(&self, attempt: &AttemptLog) -> Option<AttemptCost> {
         let event = &attempt.event;
         let provider = event.provider.as_deref()?;
+        let provider = if event
+            .http
+            .url
+            .as_deref()
+            .and_then(|url| url.parse::<Uri>().ok())
+            .is_some_and(|uri| {
+                uri.host()
+                    .is_some_and(|host| host.eq_ignore_ascii_case("openrouter.ai"))
+            }) {
+            "openrouter"
+        } else {
+            provider
+        };
         let protocol = event.protocol.as_deref()?.parse().ok()?;
         let model = event.response_model.as_deref().or(event.model.as_deref())?;
         let resolved = self.resolve(provider, model)?;
@@ -211,6 +225,14 @@ impl Pricing {
     }
 
     fn resolve(&self, provider: &str, model: &str) -> Option<ResolvedRate<'_>> {
+        if provider == "openrouter" || model.starts_with("openrouter/") {
+            return self.resolve_openrouter(model);
+        }
+        self.resolve_provider(provider, model)
+            .or_else(|| self.resolve_openrouter(model))
+    }
+
+    fn resolve_provider(&self, provider: &str, model: &str) -> Option<ResolvedRate<'_>> {
         let name = model.rsplit('/').next().unwrap_or(model);
         let prefix = model.split_once('/').map_or("", |(prefix, _)| prefix);
         let maker = match prefix {
@@ -237,36 +259,65 @@ impl Pricing {
                 }
             }
         }
-        let mut best = None;
-        let mut tied = false;
-        for (maker, models) in &self.providers {
-            if scoped.is_some_and(|scope| scope != maker) {
-                continue;
-            }
-            for (id, tariffs) in models {
-                if !name.contains(id) {
-                    continue;
-                }
-                let rank = (maker == provider, id.len());
-                match best.as_ref().map(|(best_rank, _)| rank.cmp(best_rank)) {
-                    None | Some(Ordering::Greater) => {
-                        best = Some((
-                            rank,
+        unique_max(
+            self.providers
+                .iter()
+                .filter(|(maker, _)| scoped.is_none_or(|scope| scope == *maker))
+                .flat_map(|(maker, models)| {
+                    models.iter().filter_map(move |(id, tariffs)| {
+                        name.contains(id).then_some((
+                            (maker == provider, id.len()),
                             ResolvedRate {
                                 model: id,
                                 maker,
                                 tariffs,
                             },
-                        ));
-                        tied = false;
-                    }
-                    Some(Ordering::Equal) => tied = true,
-                    Some(Ordering::Less) => {}
-                }
-            }
-        }
-        best.filter(|_| !tied).map(|(_, rate)| rate)
+                        ))
+                    })
+                }),
+        )
     }
+
+    fn resolve_openrouter(&self, model: &str) -> Option<ResolvedRate<'_>> {
+        let exact = self.openrouter.get_key_value(model);
+        let model = model.strip_prefix("openrouter/").unwrap_or(model);
+        let (qualifier, name) = model
+            .rsplit_once('/')
+            .map_or((None, model), |(qualifier, name)| (Some(qualifier), name));
+        let exact = exact
+            .or_else(|| self.openrouter.get_key_value(model))
+            .or_else(|| self.openrouter.get_key_value(snapshot_base(model)?));
+        let (id, tariffs) = exact.or_else(|| {
+            unique_max(self.openrouter.iter().filter_map(|entry| {
+                let (maker, catalog_name) = entry.0.rsplit_once('/')?;
+                (qualifier.is_none_or(|qualifier| qualifier == maker)
+                    && name.contains(catalog_name))
+                .then_some((catalog_name.len(), entry))
+            }))
+        })?;
+        Some(ResolvedRate {
+            model: id,
+            maker: "openrouter",
+            tariffs,
+        })
+    }
+}
+
+/// Returns the highest-ranked candidate only if no other candidate shares its rank.
+fn unique_max<K: Ord, T>(mut candidates: impl Iterator<Item = (K, T)>) -> Option<T> {
+    let (mut best_rank, first) = candidates.next()?;
+    let mut winner = Some(first);
+    for (rank, candidate) in candidates {
+        match rank.cmp(&best_rank) {
+            Ordering::Greater => {
+                best_rank = rank;
+                winner = Some(candidate);
+            }
+            Ordering::Equal => winner = None,
+            Ordering::Less => {}
+        }
+    }
+    winner
 }
 
 fn cache_write_rate(rates: &Rates, lifetime: Option<u64>) -> Option<(&RateBucket, &u64)> {
@@ -451,6 +502,13 @@ mod tests {
         "google": {"models": {
             "gemini": {"cost": {"input": 1, "output": 2}},
             "free": {"cost": {"input": 0, "output": 0}}
+        }},
+        "openrouter": {"models": {
+            "deepseek/deepseek-v4.1-flash": {"cost": {"input": 0.0503, "output": 0.48, "cache_read": 0.018}},
+            "deepseek/deepseek-v4.1-flash:free": {"cost": {"input": 0, "output": 0}},
+            "openrouter/free": {"cost": {"input": 0, "output": 0}},
+            "other/free": {"cost": {"input": 0.1, "output": 0.2}},
+            "openai/gpt-6.2-sol": {"cost": {"input": 1, "output": 9, "cache_read": 0.05}}
         }}
     }"#;
 
@@ -478,6 +536,7 @@ mod tests {
                 outcome: Outcome::Complete,
                 error: None,
                 streaming: false,
+                stream_end: None,
                 usage: usage.clone(),
                 cost: None,
                 trace: None,
@@ -490,6 +549,15 @@ mod tests {
             raw: None,
             raw_omission: None,
         }
+    }
+
+    #[test]
+    fn ranking_rejects_only_ties_at_the_highest_rank() {
+        assert_eq!(
+            unique_max([(1, "a"), (1, "b"), (2, "c")].into_iter()),
+            Some("c")
+        );
+        assert_eq!(unique_max([(2, "a"), (2, "b"), (1, "c")].into_iter()), None);
     }
 
     #[test]
@@ -752,6 +820,49 @@ mod tests {
     }
 
     #[test]
+    fn prices_openrouter_models_and_preserves_direct_provider_rates() -> Result<(), BoxError> {
+        let pricing = cache::parse(CATALOG)?;
+        let usage = Usage::builder()
+            .input_tokens(1)
+            .output_tokens(1)
+            .cached_input_tokens(1)
+            .build();
+        let mut attempt = input(&usage, "deepseek-v4.1-flash");
+        attempt.event.protocol = Some(Protocol::ChatCompletions.as_str().into());
+        for model in [
+            "deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash",
+            "openrouter/deepseek/deepseek-v4.1-flash",
+        ] {
+            attempt.event.response_model = Some(model.into());
+            let cost = pricing.estimate(&attempt).unwrap();
+            assert_eq!(cost.model, "deepseek/deepseek-v4.1-flash");
+            assert_eq!((cost.units, cost.partial), (548, false));
+        }
+
+        attempt.event.response_model = Some("other/deepseek-v4.1-flash".into());
+        assert!(pricing.estimate(&attempt).is_none());
+        assert_eq!(
+            pricing.resolve("openai", "openrouter/free").unwrap().model,
+            "openrouter/free"
+        );
+        attempt.event.response_model = Some("openai/gpt-6.2-sol".into());
+        let direct = pricing.estimate(&attempt).unwrap();
+        assert_eq!(
+            (direct.model.as_str(), direct.units),
+            ("gpt-6.2-sol", 12_100)
+        );
+
+        attempt.event.http.url = Some("https://openrouter.ai/api/v1/chat/completions".into());
+        let routed = pricing.estimate(&attempt).unwrap();
+        assert_eq!(
+            (routed.model.as_str(), routed.units),
+            ("openai/gpt-6.2-sol", 10_050)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn prices_each_attempt_and_rolls_up_coverage() -> Result<(), BoxError> {
         let pricing = cache::parse(CATALOG)?;
         let usage = Usage::builder().input_tokens(1).output_tokens(1).build();
@@ -767,6 +878,7 @@ mod tests {
         non_generation.event.operation = Some(Operation::CountTokens.as_str().into());
         let mut bundle = Bundle {
             request: mpx_store::RequestLog {
+                call_kind: None,
                 owner: "owner".into(),
                 request_id: "request".into(),
                 conversation: None,

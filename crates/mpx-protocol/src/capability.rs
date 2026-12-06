@@ -14,6 +14,8 @@ pub enum ReasoningLevels {
     ClaudeMax,
     /// Gemini accepts low and high.
     Gemini,
+    /// Gemini accepts low, medium, and high.
+    GeminiMedium,
     /// Gemini also accepts medium and xhigh.
     GeminiExtended,
     /// Gemini Flash also accepts minimal and medium.
@@ -36,6 +38,11 @@ pub struct ModelCapabilities {
     pub reasoning_levels: ReasoningLevels,
     /// Whether the destination accepts sampling controls.
     pub sampling: bool,
+    /// Whether Messages accepts system or developer turns inside `messages`.
+    ///
+    /// The built-in Messages model policy sets this for the Anthropic model
+    /// versions that accept mid-conversation instruction turns.
+    pub mid_conversation_system_messages: bool,
     /// Default output limit when a Messages request omits its required limit.
     pub default_max_output_tokens: u32,
 }
@@ -48,6 +55,7 @@ impl ModelCapabilities {
             protocol,
             reasoning_levels: ReasoningLevels::default(),
             sampling: true,
+            mid_conversation_system_messages: false,
             default_max_output_tokens: 8192,
         };
         match protocol {
@@ -74,7 +82,7 @@ impl ReasoningLevels {
         match effort.as_bytes() {
             b"none" | b"minimal" if flash => "minimal",
             b"none" | b"minimal" | b"low" => "low",
-            b"medium" if flash || extended => "medium",
+            b"medium" if flash || extended || matches!(self, Self::GeminiMedium) => "medium",
             b"xhigh" | b"max" if extended => "xhigh",
             _ => "high",
         }

@@ -204,6 +204,7 @@ fn build_request(input: &Input, secret: &str) -> ModelRequest {
             Place::HostedTool => request.tools.push(Tool::Hosted {
                 protocol: Protocol::Responses,
                 json: value.clone(),
+                extra: None,
             }),
             Place::OutputSchema => {
                 request.output_format = Some(

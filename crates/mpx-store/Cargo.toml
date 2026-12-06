@@ -8,35 +8,35 @@ publish.workspace = true
 [features]
 default = ["sqlite"]
 sqlite = ["dep:rusqlite", "dep:futures-channel", "dep:zstd"]
-parquet = ["dep:parquet", "serde_json/raw_value"]
+parquet = ["sqlite", "dep:parquet"]
 conformance = []
 
 [dependencies]
-async-channel = "2.5"
-async-trait = "0.1"
+async-channel = { workspace = true }
 base64.workspace = true
-bon.workspace = true
 futures-channel = { workspace = true, optional = true }
+mpx-graph.workspace = true
 mpx-protocol.workspace = true
-parquet = { version = "60.2", default-features = false, features = ["zstd"], optional = true }
-rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+parquet = { workspace = true, features = ["zstd"], optional = true }
+rusqlite = { workspace = true, features = ["bundled"], optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "rt"] }
+tokio = { workspace = true, features = ["rt"] }
 zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
-futures-util.workspace = true
-http-body.workspace = true
 bytes.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
 http.workspace = true
+http-body.workspace = true
 http-body-util.workspace = true
-mpx-tower = { path = "../mpx-tower", features = ["store"] }
+mpx-tower = { workspace = true, features = ["store"] }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
 tower = { workspace = true, features = ["util"] }
-tempfile = "3"
 
 [lints]
 workspace = true

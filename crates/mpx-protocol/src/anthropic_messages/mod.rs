@@ -9,7 +9,7 @@ pub(crate) use adapter::{
     prepare_continuation, take_cache_writes,
 };
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http-body"))]
 mod tests;
 
 pub(crate) use policy::configure_model;

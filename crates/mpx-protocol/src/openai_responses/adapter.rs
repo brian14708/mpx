@@ -8,7 +8,7 @@ use bytes::Bytes;
 use http::StatusCode;
 use serde_json::{Map, Value, json};
 
-use crate::json::{array, insert_option, take_array, take_object};
+use crate::json::{insert_option, take_array, take_object};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, CacheWrite, ClientContext, ContentBlock, Continuation,
     Diagnostic, DiagnosticKind, DiagnosticSeverity, Endpoint, Error, Extra, MediaSource, Message,
@@ -17,7 +17,7 @@ use crate::{
     Role, SamplingParams, SearchResult, StopReason, StreamDecoder, StreamEncoder, Tool,
     ToolArguments, ToolCallId, ToolChoice, UpstreamScope, Usage,
     openai_responses::{
-        ResponseEcho,
+        ResponseEcho, additional_tools,
         stream::{ResponsesStreamDecoder, ResponsesStreamEncoder},
         wire::{self, ResponsesRequest, ResponsesUsage},
     },
@@ -120,28 +120,6 @@ impl ProtocolAdapter for ResponsesAdapter {
             Some(value) => decode_instruction_content(value),
             None => Vec::new(),
         };
-        let messages = match wire.input {
-            Value::String(text) => vec![Message::text(Role::User, text)],
-            Value::Array(items) => decode_input_items(items),
-            Value::Null => Vec::new(),
-            value => vec![Message {
-                role: Role::User,
-                content: vec![ContentBlock::Native {
-                    protocol: Protocol::Responses,
-                    json: value,
-                }],
-                extra: None,
-            }],
-        };
-        // Leading `system` input items stay messages: encoders place system
-        // messages natively, and folding them into `instructions` cannot be
-        // undone when the request is re-encoded for Responses.
-        let tools = wire
-            .tools
-            .unwrap_or_default()
-            .into_iter()
-            .map(decode_tool)
-            .collect();
         let reasoning = wire.reasoning.and_then(decode_reasoning);
         let (output_format, text_extra) = wire.text.map_or_else(|| (None, Map::new()), decode_text);
         let mut extra = wire.extra;
@@ -175,6 +153,25 @@ impl ProtocolAdapter for ResponsesAdapter {
                 .and_then(Value::as_object)
                 .and_then(session_id_field)
         });
+        let mut extra = wire::extra_fields(extra);
+        let mut tools = additional_tools::decode_tools(wire.tools.unwrap_or_default(), &mut extra);
+        let tool_choice = wire.tool_choice.map(decode_tool_choice);
+        let messages = match wire.input {
+            Value::String(text) => vec![Message::text(Role::User, text)],
+            Value::Array(mut items) => {
+                additional_tools::lift(&mut items, &mut tools, &mut extra);
+                decode_input_items(items)
+            }
+            Value::Null => Vec::new(),
+            value => vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Native {
+                    protocol: Protocol::Responses,
+                    json: value,
+                }],
+                extra: None,
+            }],
+        };
         Ok(ModelRequest {
             model: wire.model,
             session_id,
@@ -182,7 +179,7 @@ impl ProtocolAdapter for ResponsesAdapter {
             messages,
             assistant_prefill: None,
             tools,
-            tool_choice: wire.tool_choice.map(decode_tool_choice),
+            tool_choice,
             sampling: SamplingParams {
                 max_output_tokens: wire.max_output_tokens,
                 temperature: wire.temperature,
@@ -200,7 +197,7 @@ impl ProtocolAdapter for ResponsesAdapter {
                 previous_response_id: ResponseId::new(id),
                 store: wire.store,
             }),
-            extra: wire::extra_fields(extra),
+            extra,
             ..shared
         })
     }
@@ -446,14 +443,12 @@ fn encode_responses_request(
     };
     let mut input = encode_instructions(&instructions, instructions_in_input, &mut object, cx)?;
     input.extend(encode_input(&messages, cx)?);
+    let (tools, additional_tools) = additional_tools::encode(req, cx)?;
+    if let Some(item) = additional_tools {
+        input.insert(0, item);
+    }
     object.insert("input".to_owned(), Value::Array(input));
-    if !req.tools.is_empty() {
-        let mut tools = Vec::new();
-        for tool in &req.tools {
-            if let Some(tool) = encode_tool(tool, cx)? {
-                tools.push(tool);
-            }
-        }
+    if let Some(tools) = tools {
         object.insert("tools".to_owned(), Value::Array(tools));
     }
     if let Some(choice) = &req.tool_choice {
@@ -508,6 +503,7 @@ fn encode_responses_request(
 }
 
 fn decode_input_items(items: Vec<Value>) -> Vec<Message> {
+    // Keep system items as messages so Responses can restore their position in input.
     let mut messages: Vec<Message> = Vec::new();
     for item in items {
         let DecodedItem(role, blocks, extra) = decode_item(item);
@@ -575,16 +571,16 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
             } else {
                 ToolArguments::new(wire::take_string(&mut map, "arguments").unwrap_or_default())
             };
-            let mut extra = map;
+            let name = wire::take_string(&mut map, "name").unwrap_or_default();
             DecodedItem(
                 Role::Assistant,
                 vec![ContentBlock::ToolCall {
                     executor: crate::ToolExecutor::Client,
                     id: ToolCallId::new(call_id),
-                    name: wire::take_string(&mut extra, "name").unwrap_or_default(),
+                    name,
                     arguments,
                     seal: None,
-                    extra: wire::extra_fields(extra),
+                    extra: wire::extra_fields(map),
                 }],
                 None,
             )
@@ -617,9 +613,8 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
             let call_id = wire::take_string(&mut map, "call_id")
                 .filter(|id| !id.is_empty())
                 .unwrap_or_else(|| synthesized_tool_call_id(0));
-            let text = search_found(map.get("tools"));
-            let discovered_tools = match map.remove("tools") {
-                Some(Value::Array(tools)) => Some(tools.into_iter().map(decode_tool).collect()),
+            let declarations = match map.remove("tools") {
+                Some(Value::Array(tools)) => Some(tools),
                 Some(other) => {
                     map.insert("tools".to_owned(), other);
                     None
@@ -627,6 +622,10 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                 None => None,
             };
             map.insert("type".to_owned(), Value::String(kind));
+            let mut extra = wire::extra_fields(map);
+            let discovered_tools =
+                declarations.map(|tools| additional_tools::decode_tools(tools, &mut extra));
+            let text = search_found(discovered_tools.as_deref().unwrap_or_default());
             DecodedItem(
                 Role::Tool,
                 vec![ContentBlock::ToolResult {
@@ -635,7 +634,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                     content: vec![ContentBlock::text(text)],
                     discovered_tools,
                     is_error: false,
-                    extra: wire::extra_fields(map),
+                    extra,
                 }],
                 None,
             )
@@ -746,8 +745,15 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
         }
         _ => {
             map.insert("type".to_owned(), Value::String(kind));
+            let role = match map.get("role").and_then(Value::as_str) {
+                Some("system") => Role::System,
+                Some("developer") => Role::Developer,
+                Some("assistant") => Role::Assistant,
+                Some("tool") => Role::Tool,
+                _ => Role::Assistant,
+            };
             DecodedItem(
-                Role::Assistant,
+                role,
                 vec![ContentBlock::Native {
                     protocol: Protocol::Responses,
                     json: Value::Object(map),
@@ -982,12 +988,12 @@ fn encode_message_items_with_scores(
                 let value = if kind == Some("tool_search_output") || discovered_tools.is_some() {
                     let mut value = json!({"type":"tool_search_output","call_id":call_id.as_str()});
                     if let Some(tools) = discovered_tools {
-                        let mut encoded = Vec::with_capacity(tools.len());
-                        for tool in tools {
-                            if let Some(tool) = encode_tool(tool, cx)? {
-                                encoded.push(tool);
-                            }
-                        }
+                        let encoded = additional_tools::encode_declarations(
+                            tools,
+                            extra.as_ref(),
+                            additional_tools::TOOL_NAMESPACES,
+                            cx,
+                        )?;
                         value["tools"] = Value::Array(encoded);
                     }
                     value
@@ -1442,28 +1448,16 @@ pub(crate) fn open_foreign_seal(encrypted: &str) -> Option<ForeignSeal> {
 }
 
 /// Describes the tools a client tool search found, for another protocol.
-fn search_found(tools: Option<&Value>) -> String {
-    let mut names = Vec::new();
-    for tool in array(tools) {
-        let name = tool.get("name").and_then(Value::as_str);
-        match tool.get("type").and_then(Value::as_str) {
-            Some("function" | "custom") => names.extend(name.map(str::to_owned)),
-            Some("namespace") => {
-                for member in array(tool.get("tools")) {
-                    if let (Some(namespace), Some(member)) =
-                        (name, member.get("name").and_then(Value::as_str))
-                    {
-                        names.push(if namespace == "functions" {
-                            member.to_owned()
-                        } else {
-                            format!("{namespace}__{member}")
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+fn search_found(tools: &[Tool]) -> String {
+    let names: Vec<_> = tools
+        .iter()
+        .filter_map(|tool| {
+            Some(super::namespace::qualify_name(
+                tool.namespace(),
+                tool.name()?,
+            ))
+        })
+        .collect();
     if names.is_empty() {
         "No tools matched the search.".to_owned()
     } else {
@@ -1479,6 +1473,7 @@ pub(super) fn decode_tool(value: Value) -> Tool {
         return Tool::Hosted {
             protocol: Protocol::Responses,
             json: value,
+            extra: None,
         };
     };
     match map.get("type").and_then(Value::as_str) {
@@ -1505,11 +1500,12 @@ pub(super) fn decode_tool(value: Value) -> Tool {
         _ => Tool::Hosted {
             protocol: Protocol::Responses,
             json: Value::Object(map),
+            extra: None,
         },
     }
 }
 
-fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
+pub(super) fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
     match tool {
         Tool::Function {
             name,
@@ -1551,7 +1547,7 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
             }
             Ok(Some(with_extra(value, extra.as_ref(), cx, "tools.custom")?))
         }
-        Tool::Hosted { protocol, json } if *protocol == Protocol::Responses => {
+        Tool::Hosted { protocol, json, .. } if *protocol == Protocol::Responses => {
             Ok(Some(json.clone()))
         }
         Tool::Hosted { .. } => {
@@ -1567,32 +1563,22 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
 }
 
 fn decode_tool_choice(value: Value) -> ToolChoice {
-    if value.get("namespace").is_some() {
-        return ToolChoice::Native {
-            protocol: Protocol::Responses,
-            json: value,
-        };
-    }
-    match value {
-        Value::String(choice) => match choice.as_str() {
+    if let Value::String(choice) = value {
+        return match choice.as_str() {
             "none" => ToolChoice::None,
             "required" => ToolChoice::Required,
             _ => ToolChoice::Auto,
-        },
-        Value::Object(map) => {
-            if let Some(name) = map.get("name").and_then(Value::as_str) {
-                ToolChoice::Named(name.to_owned())
-            } else {
-                ToolChoice::Native {
-                    protocol: Protocol::Responses,
-                    json: Value::Object(map),
-                }
-            }
-        }
-        other => ToolChoice::Native {
-            protocol: Protocol::Responses,
-            json: other,
-        },
+        };
+    }
+    if let Value::Object(fields) = &value
+        && !fields.contains_key("namespace")
+        && let Some(name) = fields.get("name").and_then(Value::as_str)
+    {
+        return ToolChoice::Named(name.to_owned());
+    }
+    ToolChoice::Native {
+        protocol: Protocol::Responses,
+        json: value,
     }
 }
 

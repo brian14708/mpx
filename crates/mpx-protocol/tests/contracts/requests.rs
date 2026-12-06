@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use http::header;
 use mpx_protocol::{
-    ContentBlock, Endpoint, Error, LossPolicy, Message, Protocol, Role, Route, RouteCapabilities,
-    Translator, prelude::*,
+    ContentBlock, DiagnosticKind, Endpoint, Error, LossPolicy, Message, Protocol, Role, Route,
+    RouteCapabilities, Translator, prelude::*,
 };
 use serde_json::{Value, json};
 
@@ -401,6 +401,44 @@ async fn responses_developer_role_merges_into_chat_system() {
     let wire = serde_json::from_slice::<Value>(encoded.wire.body()).unwrap();
     assert_eq!(wire["messages"][0]["role"], "system");
     assert_eq!(wire["messages"][0]["content"], "instruction");
+}
+
+#[test]
+fn chat_translation_reports_relocated_instructions() {
+    let payload = json!({
+        "model":"m", "max_tokens":64, "messages":[
+            {"role":"user", "content":"First"},
+            {"role":"assistant", "content":"Answer"},
+            {"role":"system", "content":"Use different instructions now"},
+            {"role":"user", "content":"Second"}
+        ]
+    });
+    let translate = |policy| {
+        let translator = Translator::builder().loss_policy(policy).build();
+        let decoded = translator.decode_request(request("/v1/messages", &payload))?;
+        translator.encode_request(&decoded, Protocol::ChatCompletions)
+    };
+
+    let encoded = translate(LossPolicy::Warn).expect("warn allows relocation");
+    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    assert_eq!(wire["messages"][0]["role"], "system");
+    assert_eq!(
+        wire["messages"][0]["content"],
+        "Use different instructions now"
+    );
+    let diagnostics = encoded.reply.diagnostics();
+    assert!(
+        diagnostics.entries().iter().any(|diagnostic| {
+            diagnostic.kind == DiagnosticKind::Approximated && diagnostic.path == "messages[2].role"
+        }),
+        "{diagnostics:?}"
+    );
+
+    let error = translate(LossPolicy::Reject).unwrap_err();
+    assert!(
+        matches!(&error, Error::LossPolicy { message } if message.contains("messages[2].role")),
+        "{error}"
+    );
 }
 
 #[test]

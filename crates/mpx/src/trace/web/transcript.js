@@ -1,11 +1,4 @@
 (() => {
-    const fallbackCall = document.querySelector("[data-fallback-call]")?.dataset.fallbackCall;
-    if (fallbackCall) {
-        const url = new URL(window.location.href);
-        url.searchParams.set("call", fallbackCall);
-        window.history.replaceState(window.history.state, "", url);
-    }
-
     for (const toggle of document.querySelectorAll(".message-text-toggle")) {
         const text = document.getElementById(toggle.getAttribute("aria-controls"));
         if (!text) continue;

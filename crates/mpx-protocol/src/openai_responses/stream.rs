@@ -20,30 +20,27 @@ pub(super) const MESSAGE_DONE: &str = "_mpx_message_done";
 
 /// Removes wire bookkeeping used only to replay a Responses stream.
 pub(crate) fn strip_block_bookkeeping(block: &mut ContentBlock) {
-    match block {
-        ContentBlock::Text {
-            extra: Some(extra), ..
-        }
-        | ContentBlock::Refusal {
-            extra: Some(extra), ..
-        } if extra.protocol == Protocol::Responses => {
-            extra.fields.retain(|key, value| {
-                key != MESSAGE_PART
-                    && !(matches!(key.as_str(), "annotations" | "logprobs")
-                        && value.as_array().is_some_and(Vec::is_empty))
-            });
-        }
-        ContentBlock::ToolCall {
-            extra: Some(extra), ..
-        } if extra.protocol == Protocol::Responses => {
-            // The actual call ID is modeled separately. Block events carry the normal lifecycle.
-            extra.fields.retain(|key, value| match key.as_str() {
-                "id" => !value.is_string(),
-                "status" => !matches!(value.as_str(), Some("in_progress" | "completed")),
-                _ => true,
-            });
-        }
-        _ => {}
+    let tool_call = matches!(block, ContentBlock::ToolCall { .. });
+    let Some(extra) = block.extra_mut() else {
+        return;
+    };
+    if extra.protocol != Protocol::Responses {
+        return;
+    }
+    extra.fields.retain(|key, value| match key.as_str() {
+        "internal_chat_message_metadata_passthrough" | MESSAGE_PART => false,
+        "metadata" => !value
+            .as_object()
+            .is_some_and(|metadata| metadata.len() == 1 && metadata.contains_key("turn_id")),
+        "annotations" | "logprobs" => !value.as_array().is_some_and(Vec::is_empty),
+        "status" => !tool_call || !matches!(value.as_str(), Some("in_progress" | "completed")),
+        _ => true,
+    });
+    // The actual call ID is modeled separately. Block events may carry it too.
+    if tool_call {
+        extra
+            .fields
+            .retain(|key, value| key != "id" || !value.is_string());
     }
 }
 

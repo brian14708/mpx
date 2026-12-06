@@ -1414,6 +1414,7 @@ pub(super) fn encode_tool_use(
     cx: &AdapterContext,
 ) -> Result<Value> {
     let id = encode_call_id(id, seal, cx)?;
+    let name = crate::openai_responses::flat_call_name(name, extra);
     let kind = if executor == crate::ToolExecutor::Provider {
         "server_tool_use"
     } else {
@@ -1530,31 +1531,15 @@ fn encode_messages(
                 ..
             } = block
             {
-                seals.insert(id.clone(), seal.clone());
+                seals.insert(id, seal);
             }
         }
     }
     let mut messages: Vec<WireMessage> = Vec::new();
     for message in history {
-        // A Messages-native mid-conversation system message (such as Claude
-        // Code's effort-only `output_config` message) stays a system message.
-        let native_system = message.role.is_instruction()
-            && message
-                .extra
-                .as_ref()
-                .is_some_and(|extra| extra.protocol == Protocol::Messages && !extra.is_empty());
         let role = match message.role {
             Role::Assistant => wire::WireRole::Assistant,
-            Role::System | Role::Developer if native_system => wire::WireRole::System,
-            Role::System | Role::Developer => {
-                cx.diagnose(
-                    DiagnosticKind::Approximated,
-                    Protocol::Messages,
-                    "messages.role",
-                    "in-conversation system/developer content was encoded as a user message",
-                )?;
-                wire::WireRole::User
-            }
+            Role::System | Role::Developer => wire::WireRole::System,
             Role::User | Role::Tool => wire::WireRole::User,
         };
         let mut content = Vec::new();
@@ -1574,20 +1559,7 @@ fn encode_messages(
                     result_content,
                     *is_error,
                     extra.as_ref(),
-                    seals.get(call_id),
-                    cx,
-                )?);
-            } else if translated
-                && !native_system
-                && message.role.is_instruction()
-                && let ContentBlock::Text { text, extra } = block
-            {
-                content.extend(encode_blocks(
-                    &ContentBlock::Text {
-                        text: format!("<system-reminder>\n{text}\n</system-reminder>"),
-                        extra: extra.clone(),
-                    },
-                    Target::Request,
+                    seals.get(call_id).copied(),
                     cx,
                 )?);
             } else {
@@ -1607,14 +1579,32 @@ fn encode_messages(
             }
             None => Map::new(),
         };
-        // Anthropic rejects messages without content.
-        if content.is_empty() && !native_system {
+        // Anthropic rejects messages without content. Empty system turns
+        // remain available for provider-native message metadata.
+        if content.is_empty() && role != wire::WireRole::System {
             continue;
         }
-        // Anthropic requires alternating roles, so adjacent same-role
-        // messages, such as parallel tool results, share one message.
+        let insert_at = if translated && role == wire::WireRole::User {
+            // A system update must precede an assistant turn or end the history.
+            let position = messages
+                .iter()
+                .rposition(|message| message.role != wire::WireRole::System)
+                .map_or(0, |position| position + 1);
+            if position < messages.len() {
+                cx.diagnose(
+                    DiagnosticKind::Approximated,
+                    Protocol::Messages,
+                    "messages",
+                    "system updates moved after the user turn to satisfy Anthropic message order",
+                )?;
+            }
+            position
+        } else {
+            messages.len()
+        };
+        // Adjacent same-role messages can share one wire message.
         if role != wire::WireRole::System
-            && let Some(last) = messages.last_mut()
+            && let Some(last) = messages[..insert_at].last_mut()
             && last.role == role
         {
             if let Some(array) = last.content.as_array_mut() {
@@ -1623,11 +1613,14 @@ fn encode_messages(
             crate::json::merge_missing(&mut last.extra, extra);
             continue;
         }
-        messages.push(WireMessage {
-            role,
-            content: Value::Array(content),
-            extra,
-        });
+        messages.insert(
+            insert_at,
+            WireMessage {
+                role,
+                content: Value::Array(content),
+                extra,
+            },
+        );
     }
     order_tool_results(&mut messages);
     messages
@@ -1682,6 +1675,7 @@ fn decode_tool(value: Value) -> Tool {
         return Tool::Hosted {
             protocol: Protocol::Messages,
             json: value,
+            extra: None,
         };
     };
     let kind = wire::take_string(&mut map, "type");
@@ -1703,6 +1697,7 @@ fn decode_tool(value: Value) -> Tool {
         Tool::Hosted {
             protocol: Protocol::Messages,
             json: Value::Object(map),
+            extra: None,
         }
     }
 }
@@ -1751,7 +1746,7 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
                 json!({"type":"custom","name":name,"description":description,"input_schema":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}),
             ))
         }
-        Tool::Hosted { protocol, json } if *protocol == Protocol::Messages => {
+        Tool::Hosted { protocol, json, .. } if *protocol == Protocol::Messages => {
             Ok(Some(json.clone()))
         }
         Tool::Hosted { json, .. } if is_foreign_web_search(json) => {

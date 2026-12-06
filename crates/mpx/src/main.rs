@@ -89,7 +89,7 @@ enum TraceAction {
         /// SQLite file to inspect. Defaults to the shared trace database.
         path: Option<PathBuf>,
     },
-    /// Export sessions or the full trace as ATIF JSONL or Parquet.
+    /// Export sessions or the full trace as ATIF or Parquet.
     Export {
         /// all or a comma-separated list of session IDs.
         scope: String,
@@ -98,7 +98,7 @@ enum TraceAction {
         /// Output format.
         #[arg(long, value_enum, default_value = "atif")]
         format: ExportFormat,
-        /// New directory for --format parquet. Defaults to trace-parquet.
+        /// New directory for individual ATIF files or a Parquet archive.
         #[arg(short, long, value_name = "DIR")]
         output: Option<PathBuf>,
     },

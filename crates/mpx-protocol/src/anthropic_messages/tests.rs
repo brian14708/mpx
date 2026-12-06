@@ -3,9 +3,9 @@ mod conformance {
 
     use crate::{
         AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Extra,
-        Message, ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, Protocol,
-        ProtocolAdapter, ReasoningParams, ReasoningSeal, RefusalCause, Role, SearchResult,
-        SseEvent, StopReason, StreamEvent, Tool, ToolCallId, ToolChoice, Usage,
+        Message, ModelCapabilities, ModelRequest, ModelResponse, OutputFormat, OutputFormatKind,
+        Protocol, ProtocolAdapter, ReasoningParams, ReasoningSeal, RefusalCause, Role,
+        SearchResult, SseEvent, StopReason, StreamEvent, Tool, ToolCallId, ToolChoice, Usage,
         anthropic_messages::{MessagesAdapter, adapter::decode_block, wire},
         prelude::*,
         tool::requested_effort,
@@ -638,10 +638,12 @@ mod conformance {
             Tool::Hosted {
                 protocol: Protocol::Responses,
                 json: json!({"type":"web_search_preview"}),
+                extra: None,
             },
             Tool::Hosted {
                 protocol: Protocol::GenerateContent,
                 json: json!({"googleSearch":{}}),
+                extra: None,
             },
         ];
         assert_eq!(
@@ -727,7 +729,7 @@ mod conformance {
     #[test]
     fn in_message_output_config_effort_is_decoded() {
         let req = decode(&json!({
-            "model":"claude-opus-4-7","max_tokens":10,
+            "model":"claude-opus-4-8","max_tokens":10,
             "thinking":{"type":"adaptive"},
             "messages":[
                 {"role":"user","content":"hi"},
@@ -744,6 +746,52 @@ mod conformance {
         assert!(body.get("output_config").is_none());
         assert_eq!(body["messages"][1]["role"], "system");
         assert_eq!(body["messages"][1]["output_config"]["effort"], "low");
+    }
+
+    #[test]
+    fn mid_conversation_system_messages_follow_anthropic_model_support() {
+        for (model, supported) in [
+            ("claude-opus-4-7", false),
+            ("claude-opus-4-8", true),
+            ("claude-opus-5", true),
+        ] {
+            assert_eq!(
+                ModelCapabilities::for_model(Protocol::Messages, model)
+                    .mid_conversation_system_messages,
+                supported,
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn mid_conversation_system_role_keeps_its_position() {
+        let history = json!([
+            {"role":"user","content":"before"},
+            {"role":"system","content":"update"},
+            {"role":"assistant","content":"ack"},
+            {"role":"user","content":"after"}
+        ]);
+        let req = decode(&json!({
+            "model":"claude-opus-5-5",
+            "max_tokens":10,
+            "messages":history,
+        }));
+        let translated = translated(
+            "/v1/responses",
+            &json!({"model":"claude-opus-5-5", "input":history}),
+            Protocol::Messages,
+        );
+        for body in [encode(&req), translated] {
+            let roles: Vec<_> = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|message| message["role"].as_str().unwrap())
+                .collect();
+            assert_eq!(roles, ["user", "system", "assistant", "user"]);
+            assert_eq!(body["messages"][1]["content"][0]["text"], "update");
+        }
     }
 
     #[test]
@@ -813,11 +861,13 @@ mod conformance {
         let second = translated("/v1/responses", &body, Protocol::Messages);
         assert_eq!(second["system"], first["system"]);
         assert_eq!(second["messages"][2]["role"], "user");
+        assert_eq!(second["messages"][2]["content"][0]["text"], "follow-up");
+        assert_eq!(second["messages"][2]["content"][0]["cache_control"], mark);
+        assert_eq!(second["messages"][3]["role"], "system");
         assert_eq!(
-            second["messages"][2]["content"][0]["text"],
-            "<system-reminder>\nupdated workspace\n</system-reminder>"
+            second["messages"][3]["content"][0]["text"],
+            "updated workspace"
         );
-        assert_eq!(second["messages"][2]["content"][1]["cache_control"], mark);
     }
 
     #[test]

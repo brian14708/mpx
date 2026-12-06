@@ -5,25 +5,79 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "http-body")]
 use async_stream::{stream as async_stream, try_stream};
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use bytes::{Buf, Bytes, BytesMut};
+#[cfg(feature = "http-body")]
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use http::{HeaderMap, header};
+#[cfg(feature = "http-body")]
 use http_body::{Body as HttpBody, Frame};
+#[cfg(feature = "http-body")]
 use http_body_util::{BodyDataStream, BodyExt, BodyStream, StreamBody};
+#[cfg(feature = "http-body")]
 use sync_wrapper::SyncStream;
 
 use crate::{
-    AdapterContext, ApiError, Body, BoxError, Error, EventStream, Protocol, Result, StreamEvent,
-    translator::{box_body_error, classify_context_overflow},
+    AdapterContext, Error, Protocol, Result, StreamEvent, translator::classify_context_overflow,
 };
+
+#[cfg(feature = "http-body")]
+use crate::{ApiError, Body, BoxError, EventStream, translator::box_body_error};
 
 pub(crate) fn is_event_stream(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.trim_start().starts_with("text/event-stream"))
+}
+
+/// Classifies a buffered response by inspecting complete lines as bytes arrive.
+#[derive(Debug, Default)]
+pub(crate) struct StreamProbe {
+    scanned: usize,
+    line_start: usize,
+}
+
+pub(crate) enum ProbeResult {
+    Pending,
+    Stream,
+    Buffered,
+}
+
+impl StreamProbe {
+    pub(crate) fn scan(&mut self, bytes: &[u8]) -> ProbeResult {
+        while let Some(newline) = memchr::memchr2(b'\r', b'\n', &bytes[self.scanned..]) {
+            let end = self.scanned + newline;
+            let mut line = &bytes[self.line_start..end];
+            if self.line_start == 0 {
+                line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+            }
+            self.scanned = end + 1;
+            self.line_start = self.scanned;
+            let line = line.trim_ascii_start();
+            if line.is_empty() || line.starts_with(b":") {
+                continue;
+            }
+            if line.starts_with(b"data:") {
+                return ProbeResult::Stream;
+            }
+            if ![b"event:".as_slice(), b"id:", b"retry:"]
+                .iter()
+                .any(|field| line.starts_with(field))
+            {
+                return ProbeResult::Buffered;
+            }
+        }
+        self.scanned = bytes.len();
+        ProbeResult::Pending
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn looks_like_event_stream(bytes: &[u8]) -> bool {
+    matches!(StreamProbe::default().scan(bytes), ProbeResult::Stream)
 }
 
 /// One server-sent event.
@@ -37,6 +91,16 @@ pub struct SseEvent {
     pub id: String,
     /// The reconnection time this event's `retry` field set.
     pub retry: Option<Duration>,
+}
+
+impl SseEvent {
+    /// Encode this event as a complete SSE frame.
+    #[must_use]
+    pub fn encode(&self) -> Bytes {
+        let mut output = String::with_capacity(self.data.len() + 32);
+        encode_sse_into(&mut output, self);
+        Bytes::from(output)
+    }
 }
 
 /// Incremental decoder for one protocol's SSE events.
@@ -114,13 +178,14 @@ pub(crate) fn event_name(event: &SseEvent) -> Option<&str> {
     (!matches!(name, "" | "message")).then_some(name)
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct StreamSnapshot {
     pub(crate) protocol: Protocol,
     body: Arc<OnceLock<Bytes>>,
 }
 
 impl StreamSnapshot {
+    #[cfg(feature = "http-body")]
     pub(crate) fn new(protocol: Protocol) -> Self {
         Self {
             protocol,
@@ -128,6 +193,7 @@ impl StreamSnapshot {
         }
     }
 
+    #[cfg(feature = "http-body")]
     pub(crate) fn replay_body(&self) -> Option<&Bytes> {
         self.body.get()
     }
@@ -135,6 +201,7 @@ impl StreamSnapshot {
 
 const BUFFERED_RESPONSE_COMMENT: &str = ": mpx-buffered-response-v1 ";
 
+#[cfg(feature = "http-body")]
 pub(crate) fn serialized_size(value: &impl serde::Serialize) -> Result<usize> {
     #[derive(Default)]
     struct Count(usize);
@@ -154,71 +221,147 @@ pub(crate) fn serialized_size(value: &impl serde::Serialize) -> Result<usize> {
     Ok(count.0)
 }
 
-pub(crate) fn decode_event_stream<B>(
-    body: B,
-    mut decoder: Box<dyn StreamDecoder>,
+#[cfg(feature = "http-body")]
+pub(crate) fn decode_event_stream(
+    body: impl Stream<Item = Result<Bytes>> + Send + 'static,
+    decoder: Box<dyn StreamDecoder>,
     cx: AdapterContext,
-    snapshot: StreamSnapshot,
-) -> EventStream
-where
-    B: HttpBody<Data = Bytes> + Send + 'static,
-    B::Error: Into<BoxError>,
-{
+    protocol: Protocol,
+    snapshot: Option<StreamSnapshot>,
+) -> EventStream {
     EventStream::from_stream(async_stream! {
-        let mut source = std::pin::pin!(decode_sse(
-            body,
-            &snapshot,
-            cx.options.max_sse_event_bytes,
-            cx.options.max_response_bytes,
-        ));
-        let mut response_bytes = 0_usize;
-        loop {
-            let next = source.next().await;
-            let eof = next.is_none();
-            let events = match next {
-                Some(Ok(event)) => {
-                    response_bytes = response_bytes.saturating_add(event.data.len())
-                        .saturating_add(event.event.len()).saturating_add(event.id.len());
-                    if response_bytes > cx.options.max_response_bytes {
-                        Err(Error::Body { message: format!("upstream SSE response exceeds the {}-byte limit", cx.options.max_response_bytes) })
-                    } else {
-                        decoder.decode(event, &cx)
-                    }
-                }
-                Some(Err(SseError::Transport(error @ Error::Interrupted { .. }))) => Err(error),
-                Some(Err(error)) => Err(Error::Body { message: error.to_string() }),
-                None => decoder.finish(&cx),
-            };
-            match events {
-                Ok(events) => {
-                    let mut finished = eof;
-                    for mut event in events {
-                        finished |= event.is_terminal();
-                        if let StreamEvent::Error { error } = &mut event {
-                            classify_context_overflow(error, None);
-                        }
-                        yield Ok(event);
-                    }
-                    if finished {
-                        break;
-                    }
-                }
+        let mut body = std::pin::pin!(body);
+        let mut decoder = ResponseEventDecoder::new(decoder, cx, snapshot);
+        while let Some(frame) = body.next().await {
+            let mut events = Vec::new();
+            let result = frame
+                .and_then(|bytes| decoder.push(bytes, |event| events.push(event)));
+            for event in events {
+                yield Ok(event);
+            }
+            match result {
+                Ok(true) => return,
+                Ok(false) => {}
                 Err(error) => {
-                    let kind = if matches!(error, Error::Interrupted { .. }) {
-                        crate::ApiErrorKind::Interrupted
-                    } else {
-                        crate::ApiErrorKind::BadResponse
-                    };
-                    yield Ok(StreamEvent::Error {
-                        error: ApiError::new(kind, format!("{}: {error}", snapshot.protocol)),
-                    });
-                    break;
+                    yield Ok(stream_error(protocol, &error));
+                    return;
                 }
             }
+        }
+        let mut events = Vec::new();
+        let result = decoder.finish(|event| events.push(event));
+        for event in events {
+            yield Ok(event);
+        }
+        if let Err(error) = result {
+            yield Ok(stream_error(protocol, &error));
         }
     })
 }
 
+#[cfg(feature = "http-body")]
+pub(crate) fn stream_error(protocol: Protocol, error: &Error) -> StreamEvent {
+    let kind = if matches!(error, Error::Interrupted { .. }) {
+        crate::ApiErrorKind::Interrupted
+    } else {
+        crate::ApiErrorKind::BadResponse
+    };
+    StreamEvent::Error {
+        error: ApiError::new(kind, format!("{protocol}: {error}")),
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ResponseEventDecoder {
+    cx: AdapterContext,
+    framing: SseFramer,
+    decoder: Box<dyn StreamDecoder>,
+    remaining: usize,
+}
+
+impl ResponseEventDecoder {
+    pub(crate) fn new(
+        decoder: Box<dyn StreamDecoder>,
+        cx: AdapterContext,
+        snapshot: Option<StreamSnapshot>,
+    ) -> Self {
+        let framing = SseFramer::new(
+            snapshot.map(|snapshot| (snapshot, cx.options.max_response_bytes)),
+            cx.options.max_sse_event_bytes,
+        );
+        let remaining = cx.options.max_response_bytes;
+        Self {
+            cx,
+            framing,
+            decoder,
+            remaining,
+        }
+    }
+
+    pub(crate) fn push(&mut self, data: Bytes, observe: impl FnMut(StreamEvent)) -> Result<bool> {
+        let Self {
+            cx,
+            framing,
+            decoder,
+            remaining,
+        } = self;
+        Ok(framing.push(data, decode_frame(cx, decoder.as_mut(), remaining, observe))?)
+    }
+
+    pub(crate) fn finish(self, mut observe: impl FnMut(StreamEvent)) -> Result<()> {
+        let Self {
+            cx,
+            framing,
+            mut decoder,
+            mut remaining,
+        } = self;
+        if !framing.finish(decode_frame(
+            &cx,
+            decoder.as_mut(),
+            &mut remaining,
+            &mut observe,
+        ))? {
+            emit_events(decoder.finish(&cx)?, observe);
+        }
+        Ok(())
+    }
+}
+
+fn decode_frame<'a>(
+    cx: &'a AdapterContext,
+    decoder: &'a mut dyn StreamDecoder,
+    remaining: &'a mut usize,
+    mut observe: impl FnMut(StreamEvent) + 'a,
+) -> impl FnMut(SseEvent) -> Result<bool> + 'a {
+    move |event| {
+        let size = event
+            .data
+            .len()
+            .saturating_add(event.event.len())
+            .saturating_add(event.id.len());
+        *remaining = remaining.checked_sub(size).ok_or_else(|| Error::Body {
+            message: format!(
+                "upstream SSE response exceeds the {}-byte limit",
+                cx.options.max_response_bytes
+            ),
+        })?;
+        Ok(emit_events(decoder.decode(event, cx)?, &mut observe))
+    }
+}
+
+fn emit_events(events: Vec<StreamEvent>, mut observe: impl FnMut(StreamEvent)) -> bool {
+    let mut terminal = false;
+    for mut event in events {
+        terminal |= event.is_terminal();
+        if let StreamEvent::Error { error } = &mut event {
+            classify_context_overflow(error, None);
+        }
+        observe(event);
+    }
+    terminal
+}
+
+#[cfg(feature = "http-body")]
 pub(crate) fn encode_event_body(
     mut events: EventStream,
     mut encoder: Box<dyn StreamEncoder>,
@@ -227,17 +370,18 @@ pub(crate) fn encode_event_body(
     let frames = try_stream! {
         while let Some(event) = events.try_next().await? {
             for frame in encoder.encode(event, &cx)? {
-                yield Frame::data(encode_sse(&frame));
+                yield Frame::data(frame.encode());
             }
         }
         for frame in encoder.finish(&cx)? {
-            yield Frame::data(encode_sse(&frame));
+            yield Frame::data(frame.encode());
         }
     };
 
     BodyExt::boxed(StreamBody::new(SyncStream::new(frames)))
 }
 
+#[cfg(feature = "http-body")]
 /// Encodes known events up front so encoding failures surface before a response starts.
 pub(crate) fn encode_events(
     events: Vec<StreamEvent>,
@@ -256,6 +400,7 @@ pub(crate) fn encode_events(
     Ok(Bytes::from(output))
 }
 
+#[cfg(feature = "http-body")]
 /// Prepends the complete response as an internal SSE comment.
 ///
 /// The comment lets a downstream mpx hop replay the original JSON to a
@@ -271,112 +416,181 @@ pub(crate) fn prepend_buffered_response(body: Body, protocol: Protocol, bytes: &
     BodyExt::boxed(StreamBody::new(leading.chain(BodyStream::new(body))))
 }
 
-// A JSON value written on a line of its own, with no `data:` field, is how
-// several vendors report an error inside an event stream; SSE would ignore
-// it, so an error value becomes a data event that reaches the decoder.
+#[cfg(feature = "http-body")]
 pub(crate) fn decode_sse<B>(
     body: B,
-    snapshot: &StreamSnapshot,
     event_limit: usize,
-    body_limit: usize,
-) -> impl Stream<Item = std::result::Result<SseEvent, SseError>>
+) -> impl Stream<Item = std::result::Result<SseEvent, SseError>> + use<B>
 where
     B: HttpBody<Data = Bytes>,
     B::Error: Into<BoxError>,
 {
-    async_stream! {
-        const BOM: &[u8] = b"\xef\xbb\xbf";
-        let mut body = std::pin::pin!(BodyDataStream::new(body));
-        let mut parser = SseParser::default();
-        let mut prefix = Some(BytesMut::new());
-        let mut bom_checked = false;
-        let mut comment_scanned = 0_usize;
-        let mut event_size = EventSizeGuard::new(event_limit);
-        let mut bare = BareJsonLines::new(event_limit);
-        let comment_limit = body_limit.saturating_mul(2).saturating_add(BUFFERED_RESPONSE_COMMENT.len() + 32);
-        let failure = loop {
-            let data = match body.try_next().await {
-                Ok(Some(data)) => data,
-                Ok(None) => break None,
-                Err(error) => break Some(box_body_error(error)),
-            };
-            if data.is_empty() {
-                continue;
-            }
-            // An ordinary first chunk rules out both prefixes without a copy.
-            let data = if let Some(mut first) = prefix.take()
-                && (!first.is_empty() || matches!(data[0], b'\xef' | b':'))
-            {
-                first.extend_from_slice(&data);
-                if !bom_checked {
-                    if first.len() < BOM.len() && BOM.starts_with(&first) {
-                        prefix = Some(first);
-                        continue;
-                    }
-                    bom_checked = true;
-                    if first.starts_with(BOM) {
-                        first.advance(BOM.len());
-                    }
-                }
-                match take_buffered_comment(&mut first, &mut comment_scanned, snapshot.protocol, &snapshot.body, comment_limit) {
-                    Ok(true) => first.freeze(),
-                    Ok(false) => {
-                        prefix = Some(first);
-                        continue;
-                    }
-                    Err(error) => break Some(error),
-                }
-            } else {
-                data
-            };
-            let data = bare.rewrite(data);
-            // On overflow, the events completed before the oversized one still go out.
-            let (events, overflow) = event_size.feed(&mut parser, &data);
+    let mut framing = SseFramer::new(None, event_limit);
+    try_stream! {
+        let mut body = std::pin::pin!(BodyDataStream::new(body).map_err(box_body_error));
+        while let Some(data) = body.next().await {
+            let mut events = Vec::new();
+            let result = framing.push(data.map_err(SseError::Transport)?, |event| {
+                events.push(event);
+                Ok(false)
+            });
             for event in events {
-                yield Ok(event);
+                yield event;
             }
-            if overflow {
-                break Some(Error::Body { message: format!("upstream SSE event exceeds the {event_limit}-byte limit") });
-            }
-        };
-        if let Some(error) = failure {
-            yield Err(SseError::Transport(error));
-        } else {
-            // A first line still held as a possible buffered-response comment
-            // is parsed now; a CR ending it stays open, as it always has.
-            let held = prefix.filter(|prefix| !prefix.is_empty());
-            let end_line = held.is_none();
-            let tail = held.map_or_else(Bytes::new, |held| bare.rewrite(held.freeze()));
-            for data in [tail, bare.finish()] {
-                for event in parser.feed(&data) {
-                    yield Ok(event);
-                }
-            }
-            if end_line && let Some(event) = parser.end_final_line() {
-                yield Ok(event);
-            }
+            result?;
         }
-        if let Some(error) = parser.utf8_error() {
-            yield Err(SseError::Utf8(error));
+        let mut events = Vec::new();
+        let result = framing.finish(|event| {
+            events.push(event);
+            Ok(false)
+        });
+        for event in events {
+            yield event;
+        }
+        result?;
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SseError {
+    #[error("Transport error: {0}")]
+    Transport(Error),
+    #[error("UTF8 error: {0}")]
+    Utf8(std::string::FromUtf8Error),
+    #[error(transparent)]
+    Decode(Error),
+}
+
+impl From<SseError> for Error {
+    fn from(error: SseError) -> Self {
+        match error {
+            SseError::Transport(error @ Self::Interrupted { .. }) | SseError::Decode(error) => {
+                error
+            }
+            other => Self::Body {
+                message: other.to_string(),
+            },
         }
     }
 }
 
-/// Why an upstream event stream could not be decoded.
 #[derive(Debug)]
-pub(crate) enum SseError {
-    /// The body failed, broke a limit, or carried a malformed buffered response.
-    Transport(Error),
-    /// The body ended inside, or stopped at, invalid UTF-8.
-    Utf8(std::string::FromUtf8Error),
+struct SseFramer {
+    /// Trusted buffered-response snapshot and the decoded body limit it must obey.
+    snapshot: Option<(StreamSnapshot, usize)>,
+    parser: SseParser,
+    prefix: Option<BytesMut>,
+    bom_checked: bool,
+    comment_scanned: usize,
+    event_size: EventSizeGuard,
+    bare: BareJsonLines,
 }
 
-impl fmt::Display for SseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Transport(error) => write!(f, "Transport error: {error}"),
-            Self::Utf8(error) => write!(f, "UTF8 error: {error}"),
+impl SseFramer {
+    fn new(snapshot: Option<(StreamSnapshot, usize)>, event_limit: usize) -> Self {
+        Self {
+            snapshot,
+            parser: SseParser::default(),
+            prefix: Some(BytesMut::new()),
+            bom_checked: false,
+            comment_scanned: 0,
+            event_size: EventSizeGuard::new(event_limit),
+            bare: BareJsonLines::new(event_limit),
         }
+    }
+
+    fn push(
+        &mut self,
+        data: Bytes,
+        emit: impl FnMut(SseEvent) -> Result<bool>,
+    ) -> std::result::Result<bool, SseError> {
+        const BOM: &[u8] = b"\xef\xbb\xbf";
+        if data.is_empty() {
+            return Ok(false);
+        }
+        // An ordinary first chunk rules out both prefixes without a copy.
+        let data = if let Some(mut first) = self.prefix.take()
+            && (!first.is_empty()
+                || data[0] == b'\xef'
+                || (data[0] == b':' && self.snapshot.is_some()))
+        {
+            first.extend_from_slice(&data);
+            if !self.bom_checked {
+                if first.len() < BOM.len() && BOM.starts_with(&first) {
+                    self.prefix = Some(first);
+                    return Ok(false);
+                }
+                self.bom_checked = true;
+                if first.starts_with(BOM) {
+                    first.advance(BOM.len());
+                }
+            }
+            if let Some((snapshot, body_limit)) = &self.snapshot
+                && !take_buffered_comment(
+                    &mut first,
+                    &mut self.comment_scanned,
+                    snapshot,
+                    *body_limit,
+                )
+                .map_err(SseError::Transport)?
+            {
+                self.prefix = Some(first);
+                return Ok(false);
+            }
+            first.freeze()
+        } else {
+            data
+        };
+        let data = self.bare.rewrite(data);
+        self.feed(&data, emit)
+    }
+
+    fn feed(
+        &mut self,
+        data: &[u8],
+        mut emit: impl FnMut(SseEvent) -> Result<bool>,
+    ) -> std::result::Result<bool, SseError> {
+        let (events, overflow) = self.event_size.feed(&mut self.parser, data);
+        for event in events {
+            if emit(event).map_err(SseError::Decode)? {
+                return Ok(true);
+            }
+        }
+        if overflow {
+            return Err(SseError::Transport(Error::Body {
+                message: format!(
+                    "upstream SSE event exceeds the {}-byte limit",
+                    self.event_size.limit
+                ),
+            }));
+        }
+        Ok(false)
+    }
+
+    fn finish(
+        mut self,
+        mut emit: impl FnMut(SseEvent) -> Result<bool>,
+    ) -> std::result::Result<bool, SseError> {
+        // A first line still held as a possible buffered-response comment is parsed now.
+        // A CR ending that held line stays open.
+        let held = self.prefix.take().filter(|prefix| !prefix.is_empty());
+        let end_line = held.is_none();
+        let tail = held.map_or_else(Bytes::new, |held| self.bare.rewrite(held.freeze()));
+        for data in [tail, self.bare.finish()] {
+            if self.feed(&data, &mut emit)? {
+                return Ok(true);
+            }
+        }
+        if end_line
+            && let Some(event) = self.parser.end_final_line()
+            && emit(event).map_err(SseError::Decode)?
+        {
+            return Ok(true);
+        }
+        if let Some(error) = self.parser.utf8_error() {
+            return Err(SseError::Utf8(error));
+        }
+        Ok(false)
     }
 }
 
@@ -387,8 +601,8 @@ impl fmt::Display for SseError {
 /// invalid UTF-8 sequence, reported once the body ends; `retry` takes any
 /// value `u64` parses (so a leading `+`) and is reported only on the event it
 /// precedes; an event still open when the body ends is dropped.
-#[derive(Default)]
-pub(crate) struct SseParser {
+#[derive(Debug, Default)]
+struct SseParser {
     /// An incomplete UTF-8 sequence, or the first bytes of an invalid one.
     utf8_carry: Vec<u8>,
     line: String,
@@ -555,7 +769,8 @@ impl SseParser {
 }
 
 /// Limits the bytes of each event, counting a CRLF pair as one line break.
-pub(crate) struct EventSizeGuard {
+#[derive(Debug)]
+struct EventSizeGuard {
     limit: usize,
     event_bytes: usize,
     line_has_content: bool,
@@ -631,9 +846,8 @@ impl EventSizeGuard {
 fn take_buffered_comment(
     first: &mut BytesMut,
     scanned: &mut usize,
-    protocol: Protocol,
-    buffered: &OnceLock<Bytes>,
-    limit: usize,
+    snapshot: &StreamSnapshot,
+    body_limit: usize,
 ) -> Result<bool> {
     let prefix = BUFFERED_RESPONSE_COMMENT.as_bytes();
     if prefix.starts_with(first) {
@@ -644,29 +858,30 @@ fn take_buffered_comment(
     }
     let end = memchr::memchr(b'\n', &first[*scanned..]).map(|end| *scanned + end);
     *scanned = first.len();
-    if end.unwrap_or(first.len()) > limit {
-        return Err(Error::Body {
-            message: "upstream buffered SSE response exceeds its limit".to_owned(),
-        });
-    }
-    let Some(end) = end else {
-        return Ok(false);
-    };
-    let line = first.split_to(end + 1);
-    let value = &line[prefix.len()..end];
-    if let Some(separator) = value.iter().position(|byte| *byte == b' ')
-        && &value[..separator] == protocol.as_str().as_bytes()
-        && let Ok(body) = STANDARD_NO_PAD.decode(&value[separator + 1..])
+    let value = &first[prefix.len()..end.unwrap_or(first.len())];
+    let protocol = snapshot.protocol.as_str().as_bytes();
+    if let Some(payload) = value
+        .strip_prefix(protocol)
+        .and_then(|rest| rest.strip_prefix(b" "))
     {
-        let _ = buffered.set(Bytes::from(body));
+        // Unpadded base64 decodes to at most floor(3 * len / 4) bytes.
+        if payload.len() - payload.len().div_ceil(4) > body_limit {
+            return Err(Error::BodyTooLarge { limit: body_limit });
+        }
+        if end.is_some()
+            && let Ok(body) = STANDARD_NO_PAD.decode(payload)
+        {
+            let _ = snapshot.body.set(Bytes::from(body));
+        }
+    } else if end.is_some() || !protocol.starts_with(value) {
+        return Ok(true);
     }
-    Ok(true)
-}
-
-fn encode_sse(frame: &SseEvent) -> Bytes {
-    let mut output = String::with_capacity(frame.data.len() + 32);
-    encode_sse_into(&mut output, frame);
-    Bytes::from(output)
+    if let Some(end) = end {
+        first.advance(end + 1);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 fn encode_sse_into(output: &mut String, frame: &SseEvent) {
@@ -711,6 +926,7 @@ fn encode_field(output: &mut String, field: &str, value: &str) {
 /// A line that starts with `{` or `[` cannot be an SSE field. When it holds
 /// a provider error object (or a one-element array of one), it becomes a
 /// complete data event; any other bare line is dropped, as SSE would.
+#[derive(Debug)]
 struct BareJsonLines {
     limit: usize,
     at_line_start: bool,
@@ -818,12 +1034,13 @@ fn bare_error(line: &[u8]) -> Option<String> {
     is_error.then(|| raw.to_owned())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http-body"))]
 mod tests {
+    #[cfg(feature = "http-body")]
     use futures_util::TryStreamExt as _;
 
     use super::{SseEvent, StreamEncoder, comment, decode_sse, encode_event_body};
-    use crate::{AdapterContext, EventStream, Protocol, Result, StreamEvent, sse::StreamSnapshot};
+    use crate::{AdapterContext, EventStream, Protocol, Result, StreamEvent};
 
     #[derive(Debug)]
     struct Keepalive;
@@ -862,7 +1079,9 @@ mod tests {
             .header(http::header::CONTENT_TYPE, "text/event-stream")
             .body(body)
             .unwrap();
-        let decoded = crate::Translator::default()
+        let decoded = crate::Translator::builder()
+            .internal_stream_snapshots(true)
+            .build()
             .decode_response(response, Protocol::ChatCompletions)
             .await
             .unwrap();
@@ -873,6 +1092,49 @@ mod tests {
         let mut edited = events.map(std::convert::identity);
         assert!(edited.snapshot().is_none());
         assert!(edited.try_next().await.unwrap().is_some());
+    }
+
+    #[test]
+    fn trusted_snapshot_obeys_the_decoded_body_limit() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+        use bytes::Bytes;
+
+        let protocol = Protocol::ChatCompletions;
+        let payload = br#"{"id":"response"}"#;
+        let comment = Bytes::from(format!(
+            "{}{protocol} {}\n",
+            super::BUFFERED_RESPONSE_COMMENT,
+            STANDARD_NO_PAD.encode(payload)
+        ));
+        let push_at_split = |limit, split| {
+            let snapshot = super::StreamSnapshot::new(protocol);
+            let mut framer = super::SseFramer::new(Some((snapshot.clone(), limit)), 1024);
+            let result = framer
+                .push(comment.slice(..split), |_| Ok(false))
+                .and_then(|_| framer.push(comment.slice(split..), |_| Ok(false)));
+            (result, snapshot.replay_body().cloned())
+        };
+
+        for split in 0..=comment.len() {
+            let (result, replay) = push_at_split(payload.len(), split);
+            result.unwrap_or_else(|error| panic!("split at {split}: {error}"));
+            assert_eq!(
+                replay.as_deref(),
+                Some(payload.as_slice()),
+                "split at {split}"
+            );
+
+            let limit = payload.len() - 1;
+            let (result, replay) = push_at_split(limit, split);
+            assert!(
+                matches!(
+                    result,
+                    Err(super::SseError::Transport(crate::Error::BodyTooLarge { limit: actual })) if actual == limit
+                ),
+                "split at {split}: {result:?}"
+            );
+            assert_eq!(replay, None, "split at {split}");
+        }
     }
 
     #[tokio::test]
@@ -899,6 +1161,18 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn bare_json_errors_obey_the_event_limit_at_eof() {
+        let input = format!(r#"{{"error":{{"message":"{}"}}}}"#, "x".repeat(36));
+        for suffix in ["", "\n"] {
+            let body = http_body_util::Full::new(bytes::Bytes::from(format!("{input}{suffix}")));
+            let result = futures_util::StreamExt::collect::<Vec<_>>(decode_sse(body, 64)).await;
+            assert!(
+                matches!(result.as_slice(), [Err(error)] if error.to_string().contains("64-byte limit"))
+            );
+        }
+    }
+
     async fn outcomes(chunks: &[&[u8]]) -> Vec<std::result::Result<SseEvent, String>> {
         let frames = chunks.iter().map(|chunk| {
             Ok::<_, std::convert::Infallible>(http_body::Frame::data(
@@ -906,9 +1180,8 @@ mod tests {
             ))
         });
         let body = http_body_util::StreamBody::new(futures_util::stream::iter(frames));
-        let snapshot = StreamSnapshot::new(Protocol::ChatCompletions);
         futures_util::StreamExt::collect::<Vec<_>>(
-            decode_sse(body, &snapshot, 1 << 20, 1 << 20).map_err(|error| error.to_string()),
+            decode_sse(body, 1 << 20).map_err(|error| error.to_string()),
         )
         .await
     }
@@ -941,11 +1214,9 @@ mod tests {
         assert_eq!(outcomes(&[b"data: a\r\n\rdata: b\r\r"]).await, expected);
         // An event the body ends inside is dropped.
         assert_eq!(outcomes(&[b"data: a\n\ndata: b\n"]).await, vec![data("a")]);
-        // A final CR on a first line still held as a possible buffered
-        // response comment stays open, as it did under eventsource-stream.
         assert_eq!(
             outcomes(&[b": mpx-buffered-response-v1 x\rdata: y\r\r"]).await,
-            vec![]
+            vec![data("y")]
         );
     }
 

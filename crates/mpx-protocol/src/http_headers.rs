@@ -23,6 +23,7 @@ pub(crate) fn connection_headers(headers: &HeaderMap) -> Vec<HeaderName> {
         .collect()
 }
 
+#[cfg(feature = "http-body")]
 pub(crate) fn strip_connection_headers(headers: &mut HeaderMap) {
     for name in connection_headers(headers) {
         headers.remove(name);

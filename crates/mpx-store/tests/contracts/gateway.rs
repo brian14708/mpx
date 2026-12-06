@@ -11,20 +11,20 @@ use std::{
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header, uri::PathAndQuery};
 use http_body_util::{BodyExt as _, Full};
+use mpx_graph::{CallKind, CallOutcome};
 use mpx_protocol::{
     ApiErrorKind, Body, CacheWrite, CacheWriteHint, ContentBlock, Endpoint, EventStream, Message,
     ModelRequest, ModelResponse, ModelResponseBody, Protocol, Role, Route, StopReason, StreamEvent,
     Translator,
 };
 use mpx_store::{
-    AttemptLog, Bundle, CallOutcome, ConversationKey, Outcome, ReadLimits, Recorder,
-    RecorderConfig, RequestLog, RequestQuery, Sqlite, StoreBackend,
+    AttemptLog, ConversationKey, Outcome, Recorder, RecorderConfig, RequestLog, RequestQuery,
+    Sqlite, StoreBackend, StreamEnd,
 };
-use mpx_tower::{
-    CaptureProvider, CaptureScope, ClientLayer, IngressLayer, StoreCapture, Upstream,
-    UpstreamService,
-};
+use mpx_tower::{CaptureScope, ClientLayer, IngressLayer, StoreCapture, Upstream, UpstreamService};
 use tower::{Layer, ServiceExt as _, service_fn};
+
+mod native;
 
 const REQUEST: &[u8] =
     br#"{"model":"example","messages":[{"role":"user","content":"private-prompt"}]}"#;
@@ -53,7 +53,7 @@ data: {"type":"message_stop"}
 
 "#;
     let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let transport = service_fn(|_: Request<Body>| async {
         Response::builder()
             .header(header::CONTENT_TYPE, "text/event-stream")
@@ -74,9 +74,7 @@ data: {"type":"message_stop"}
     assert_eq!(recorder.shutdown().await.committed, 1);
 
     let query = RequestQuery::default();
-    let bundles = db
-        .bundles("owner", query.clone(), ReadLimits::default())
-        .await?;
+    let bundles = db.bundles("owner", query.clone()).await?;
     let bundle = &bundles[0];
     let client_body = bundle
         .request
@@ -118,95 +116,6 @@ data: {"type":"message_stop"}
         Some(11)
     );
 
-    assert_jsonl_round_trip(&bundles).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn bundle_sink_receives_native_responses_options() -> Result<(), mpx_protocol::BoxError> {
-    const REPLY: &[u8] = br#"{"id":"resp_1","model":"served","status":"completed","output":[],"usage":{"input_tokens":8500,"output_tokens":200,"input_tokens_details":{"cached_tokens":500,"cache_write_tokens":7000}}}"#;
-    let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
-    let transport = service_fn(|request: Request<Body>| async {
-        request.into_body().collect().await?;
-        Ok::<_, mpx_protocol::BoxError>(
-            Response::builder()
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from_static(REPLY)))?,
-        )
-    });
-    let client = ClientLayer::new()
-        .default_upstream(Upstream::new(
-            Protocol::Passthrough,
-            "https://api.openai.com".parse()?,
-        ))
-        .layer(transport);
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let evidence = Arc::clone(&captured);
-    let sink_recorder = recorder.clone();
-    let gateway = IngressLayer::new(Translator::default())
-        .stream_passthrough_requests()
-        .with_store_capture(StoreCapture::from_sink(move |bundle| {
-            let [attempt] = bundle.attempts.as_slice() else {
-                panic!("expected one attempt")
-            };
-            let event = &attempt.event;
-            assert_eq!(
-                event.protocol.as_deref(),
-                Some(Protocol::Responses.as_str())
-            );
-            assert_eq!(event.provider.as_deref(), Some("openai"));
-            assert_eq!(event.model.as_deref(), Some("gpt-6.2-sol"));
-            assert_eq!(event.response_model.as_deref(), Some("served"));
-            assert_eq!(attempt.sent_tier.as_deref(), Some("priority"));
-            assert_eq!(event.service_tier, None);
-            assert_eq!(event.usage.input_tokens, Some(1_000));
-            assert_eq!(event.usage.cache_writes, [CacheWrite::new(7_000, None)]);
-            let gateway_body = bundle
-                .request
-                .raw
-                .as_ref()
-                .unwrap()
-                .request
-                .as_ref()
-                .unwrap();
-            let upstream_body = attempt.raw.as_ref().unwrap().request.as_ref().unwrap();
-            assert!(gateway_body.complete);
-            assert_eq!(gateway_body, upstream_body);
-            evidence.lock().unwrap().push(attempt.cache_write_hint);
-            assert!(sink_recorder.try_record(bundle));
-        }))
-        .layer(client);
-    for body in [
-        br#"{"model":"gpt-6.2-sol","input":"hello","service_tier":"priority","prompt_cache_options":{"ttl":"12h"}}"#.as_slice(),
-        br#"{"model":"gpt-6.2-sol","service_tier":"priority","prompt_cache_options":{"ttl":"12h"},"input":[{"role":"user","content":[{"type":"input_text","text":"hello","prompt_cache_breakpoint":{"mode":"explicit","ttl":"30m"}}]}]}"#,
-    ] {
-        let request = native_request("/v1/responses", "openai")?.map(|_| Full::new(Bytes::from_static(body)));
-        let response = gateway.clone().oneshot(request).await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.into_body().collect().await?.to_bytes(), REPLY);
-    }
-    assert_eq!(recorder.shutdown().await.committed, 2);
-    assert_eq!(
-        *captured.lock().unwrap(),
-        [
-            CacheWriteHint::Uniform { seconds: 43200 },
-            CacheWriteHint::Mixed
-        ]
-    );
-    let bundles = db
-        .bundles("owner", RequestQuery::default(), ReadLimits::default())
-        .await?;
-    for hint in [
-        CacheWriteHint::Uniform { seconds: 43200 },
-        CacheWriteHint::Mixed,
-    ] {
-        assert!(bundles.iter().any(|bundle| {
-            let attempt = &bundle.attempts[0];
-            attempt.cache_write_hint == hint && attempt.sent_tier.as_deref() == Some("priority")
-        }));
-    }
-    assert_jsonl_round_trip(&bundles).await?;
     Ok(())
 }
 
@@ -219,7 +128,7 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}
 "#;
     const SECOND: &[u8] = br#"{"id":"second","model":"served","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2,"cache_creation_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":0}}}"#;
     let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let dispatches = Arc::new(AtomicUsize::new(0));
     let transport = service_fn(move |_: Request<Body>| {
         let first = dispatches.fetch_add(1, Relaxed) == 0;
@@ -248,9 +157,7 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}
     assert_eq!(response.status(), StatusCode::OK);
     response.into_body().collect().await?;
     assert_eq!(recorder.shutdown().await.committed, 1);
-    let bundles = db
-        .bundles("owner", RequestQuery::default(), ReadLimits::default())
-        .await?;
+    let bundles = db.bundles("owner", RequestQuery::default()).await?;
     let [bundle] = bundles.as_slice() else {
         panic!("expected one request")
     };
@@ -281,7 +188,7 @@ async fn captures_outbound_cache_lifetimes_without_raw_bodies() -> Result<(), mp
 {
     const REPLY: &[u8] = br#"{"id":"msg_1","type":"message","role":"assistant","model":"served","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":20,"cache_creation_input_tokens":24806}}"#;
     let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let transport = service_fn(|_: Request<Body>| async {
         Response::builder()
             .header(header::CONTENT_TYPE, "application/json")
@@ -331,9 +238,7 @@ async fn captures_outbound_cache_lifetimes_without_raw_bodies() -> Result<(), mp
         response.into_body().collect().await?;
     }
     assert_eq!(recorder.shutdown().await.committed, 3);
-    let bundles = db
-        .bundles("owner", RequestQuery::default(), ReadLimits::default())
-        .await?;
+    let bundles = db.bundles("owner", RequestQuery::default()).await?;
     for (model, _, _, hint) in cases {
         let bundle = bundles
             .iter()
@@ -347,21 +252,6 @@ async fn captures_outbound_cache_lifetimes_without_raw_bodies() -> Result<(), mp
         assert_eq!(bundle.attempts[0].cache_write_hint, hint, "{model}");
         assert!(bundle.attempts[0].raw.is_none(), "{model}");
     }
-    Ok(())
-}
-
-async fn assert_jsonl_round_trip(bundles: &[Bundle]) -> mpx_store::Result<()> {
-    let mut jsonl = Vec::new();
-    for bundle in bundles {
-        mpx_store::write_bundle(&mut jsonl, bundle)?;
-    }
-    let copy = Sqlite::memory()?;
-    mpx_store::import_jsonl(&copy, "owner", &mut jsonl.as_slice()).await?;
-    assert_eq!(
-        copy.bundles("owner", RequestQuery::default(), ReadLimits::default())
-            .await?,
-        bundles
-    );
     Ok(())
 }
 
@@ -391,7 +281,7 @@ fn request(raw: &'static [u8]) -> Request<Full<Bytes>> {
 #[tokio::test]
 async fn session_ids_group_captured_requests() -> Result<(), mpx_protocol::BoxError> {
     let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let gateway = IngressLayer::new(Translator::default())
         .with_store_capture(StoreCapture::new(recorder.clone()).with_fallback_session("launch"))
         .layer(service_fn(|_: Request<ModelRequest>| async {
@@ -452,9 +342,7 @@ async fn session_ids_group_captured_requests() -> Result<(), mpx_protocol::BoxEr
     }
     assert_eq!(recorder.shutdown().await.committed, 6);
 
-    let bundles = db
-        .bundles("owner", RequestQuery::default(), ReadLimits::default())
-        .await?;
+    let bundles = db.bundles("owner", RequestQuery::default()).await?;
     let mut session_calls = 0;
     let mut fallback_calls = 0;
     for bundle in bundles {
@@ -490,7 +378,7 @@ async fn retried_requests_preserve_capture_metadata_and_round_trip()
 -> Result<(), mpx_protocol::BoxError> {
     const RETRY_REPLY: &[u8] = b"{ \"error\": { \"message\": \"provider-private\" } }\n";
     let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let dispatches = Arc::new(Mutex::new(Vec::new()));
     let reported_dispatches = Arc::clone(&dispatches);
     let transport = service_fn(move |upstream: Request<Body>| {
@@ -537,9 +425,7 @@ async fn retried_requests_preserve_capture_metadata_and_round_trip()
     assert_eq!(recorder.shutdown().await.committed, 1);
 
     let query = RequestQuery::default();
-    let bundles = db
-        .bundles("owner", query.clone(), ReadLimits::default())
-        .await?;
+    let bundles = db.bundles("owner", query.clone()).await?;
     let [bundle] = bundles.as_slice() else {
         panic!("expected one captured request");
     };
@@ -580,13 +466,8 @@ async fn retried_requests_preserve_capture_metadata_and_round_trip()
         [Message::text(Role::User, "private-prompt")]
     );
 
-    assert_eq!(
-        db.call(&scope(), &request.request_id, ReadLimits::default())
-            .await?,
-        bundle.call
-    );
+    assert_eq!(db.call(&scope(), &request.request_id).await?, bundle.call);
 
-    assert_jsonl_round_trip(&bundles).await?;
     Ok(())
 }
 
@@ -614,7 +495,7 @@ fn assert_retry_metadata(request: &RequestLog, attempts: &[AttemptLog]) {
 #[tokio::test]
 async fn rejected_requests_capture_http_bodies() -> Result<(), mpx_protocol::BoxError> {
     let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let gateway = IngressLayer::new(Translator::default())
         .with_store_capture(StoreCapture::new(recorder.clone()))
         .layer(service_fn(|_: Request<ModelRequest>| async {
@@ -661,7 +542,7 @@ async fn buffered_upstream_preserves_client_streaming_and_explicit_zero_usage()
     }"#;
 
     let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let transport = service_fn(|_: Request<Body>| async {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(OUTPUT))))
     });
@@ -695,7 +576,7 @@ async fn buffered_upstream_preserves_client_streaming_and_explicit_zero_usage()
 async fn buffered_encoding_failure_keeps_partial_response_and_error()
 -> Result<(), mpx_protocol::BoxError> {
     let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let service = service_fn(|_: Request<ModelRequest>| async {
         let reply = ModelResponse::builder()
             .id("large")
@@ -718,10 +599,7 @@ async fn buffered_encoding_failure_keeps_partial_response_and_error()
     let body: serde_json::Value = serde_json::from_slice(&body)?;
     assert_eq!(recorder.shutdown().await.committed, 1);
     let log = &db.requests("owner", RequestQuery::default()).await?[0];
-    let call = db
-        .call(&scope(), &log.request_id, ReadLimits::default())
-        .await?
-        .unwrap();
+    let call = db.call(&scope(), &log.request_id).await?.unwrap();
     let CallOutcome::Interrupted {
         partial: Some(response),
         error: Some(error),
@@ -743,7 +621,7 @@ async fn buffered_encoding_failure_keeps_partial_response_and_error()
 async fn stream_completion_interruption_and_unpolled_drop_finalize_once()
 -> Result<(), mpx_protocol::BoxError> {
     let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let dispatches = Arc::new(AtomicUsize::new(0));
     let transport = service_fn(move |_: Request<Body>| {
         let index = dispatches.fetch_add(1, Relaxed);
@@ -777,12 +655,20 @@ async fn stream_completion_interruption_and_unpolled_drop_finalize_once()
 
     assert_eq!(recorder.shutdown().await.committed, 3);
     let committed = db.requests("owner", RequestQuery::default()).await?;
-    assert_eq!(committed[0].event.outcome, Outcome::Interrupted);
-    assert_eq!(committed[1].event.error.as_deref(), Some("interrupted"));
-    assert_eq!(committed[2].event.outcome, Outcome::Complete);
-    assert_eq!(committed[0].event.time_to_first_token_ns, None);
-    assert_eq!(committed[1].event.time_per_output_token_ns, None);
-    let complete = &committed[2];
+    let [cancelled, interrupted, complete] = committed.as_slice() else {
+        panic!("expected three recorded streams");
+    };
+    assert_eq!(cancelled.event.outcome, Outcome::Interrupted);
+    assert_eq!(interrupted.event.error.as_deref(), Some("interrupted"));
+    assert_eq!(complete.event.outcome, Outcome::Complete);
+    assert_eq!(cancelled.event.stream_end, Some(StreamEnd::ClientCancelled));
+    assert_eq!(
+        interrupted.event.stream_end,
+        Some(StreamEnd::UpstreamTruncated)
+    );
+    assert_eq!(complete.event.stream_end, Some(StreamEnd::Complete));
+    assert_eq!(cancelled.event.time_to_first_token_ns, None);
+    assert_eq!(interrupted.event.time_per_output_token_ns, None);
     let (_, attempts) = db.request("owner", &complete.request_id).await?.unwrap();
     for event in [&complete.event, &attempts[0].event] {
         let token = event
@@ -793,31 +679,26 @@ async fn stream_completion_interruption_and_unpolled_drop_finalize_once()
         let expected = (event.duration_ns - token) / 2;
         assert_eq!(event.time_per_output_token_ns, Some(expected));
     }
-    let snapshot = db.conversation(&scope(), ReadLimits::default()).await?;
-    assert_eq!(snapshot.nodes.len(), 1);
-    let outcomes: Vec<_> = committed
-        .iter()
-        .map(|log| snapshot.call(&log.request_id).unwrap().unwrap().outcome)
-        .collect();
+    let conversation = db.conversation(&scope()).await?;
+    let snapshot = conversation.transcript.snapshot();
+    assert_eq!(snapshot.nodes().count(), 1);
+    let outcome = |log: &RequestLog| snapshot.call(&log.request_id).unwrap().unwrap().outcome;
     assert!(matches!(
-        &outcomes[0],
+        outcome(cancelled),
         CallOutcome::Interrupted {
             partial: None,
             error: None
         }
     ));
-    assert!(matches!(&outcomes[1],
+    assert!(matches!(outcome(interrupted),
         CallOutcome::Interrupted { partial: Some(response), error: Some(error) }
             if error.kind == ApiErrorKind::Interrupted
                 && response.stop_reason == StopReason::Incomplete
                 && response.content.iter().any(|block| matches!(block,
                     ContentBlock::Text { text, .. } if text == "ok"))
     ));
-    assert!(matches!(&outcomes[2], CallOutcome::Complete { .. }));
-    let (_, partial_attempts) = db
-        .request("owner", &committed[1].request_id)
-        .await?
-        .unwrap();
+    assert!(matches!(outcome(complete), CallOutcome::Complete { .. }));
+    let (_, partial_attempts) = db.request("owner", &interrupted.request_id).await?.unwrap();
     let upstream_prefix = &STREAM[..STREAM.iter().position(|&byte| byte == b'\n').unwrap() + 2];
     let upstream_body = partial_attempts
         .last()
@@ -829,13 +710,10 @@ async fn stream_completion_interruption_and_unpolled_drop_finalize_once()
         .as_ref()
         .unwrap();
     assert_eq!(upstream_body.bytes, upstream_prefix);
-    let (unpolled, _) = db
-        .request("owner", &committed[0].request_id)
-        .await?
-        .unwrap();
+    let (unpolled, _) = db.request("owner", &cancelled.request_id).await?.unwrap();
     let unpolled = unpolled.raw.unwrap().response.unwrap();
     assert!(!unpolled.complete);
-    assert_eq!(unpolled.bytes, [] as [u8; 0]);
+    assert_eq!(unpolled.bytes.as_slice(), b"");
     Ok(())
 }
 
@@ -844,7 +722,7 @@ async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_pr
     const CONTENT_TYPE: &str = "multipart/mixed; boundary=\"mpx-test\"";
     const MULTIPART: &[u8] = b"--mpx-test\r\nContent-Type: text/plain\r\n\r\nhello\r\n--mpx-test\r\nContent-Type: application/octet-stream\r\n\r\n\0\xff\r\n--mpx-test--\r\n";
     let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let translator = Translator::builder()
         .routes(vec![Route::new(|parts| {
             (parts.method == Method::POST && parts.uri.path() == "/files").then(|| {
@@ -885,9 +763,7 @@ async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_pr
         MULTIPART
     );
     assert_eq!(recorder.shutdown().await.committed, 1);
-    let bundles = db
-        .bundles("owner", RequestQuery::default(), ReadLimits::default())
-        .await?;
+    let bundles = db.bundles("owner", RequestQuery::default()).await?;
     let bundle = &bundles[0];
     let attempt = &bundle.attempts[0];
     for (event, raw) in [
@@ -905,7 +781,7 @@ async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_pr
 #[tokio::test]
 async fn concurrent_exchanges_share_the_capture_budget() -> Result<(), mpx_protocol::BoxError> {
     let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let transport = service_fn(|_: Request<Body>| async {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(REPLY))))
     });
@@ -929,9 +805,7 @@ async fn concurrent_exchanges_share_the_capture_budget() -> Result<(), mpx_proto
         response.into_body().collect().await?;
     }
     assert_eq!(recorder.shutdown().await.committed, 2);
-    let bundles = db
-        .bundles("owner", RequestQuery::default(), ReadLimits::default())
-        .await?;
+    let bundles = db.bundles("owner", RequestQuery::default()).await?;
     assert_eq!(bundles.len(), 2);
     for bundle in bundles {
         assert!(bundle.call.is_some());
@@ -958,7 +832,7 @@ async fn concurrent_exchanges_share_the_capture_budget() -> Result<(), mpx_proto
 async fn raw_size_limit_keeps_attempt_metadata_and_normalized_call()
 -> Result<(), mpx_protocol::BoxError> {
     let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let transport = service_fn(|_: Request<Body>| async {
         let mut response = vec![b' '; 4096];
         response.extend_from_slice(REPLY);
@@ -979,9 +853,7 @@ async fn raw_size_limit_keeps_attempt_metadata_and_normalized_call()
     let body = reply.into_body().collect().await?.to_bytes();
     assert_eq!(&body[4096..], REPLY);
     assert_eq!(recorder.shutdown().await.committed, 1);
-    let bundles = db
-        .bundles("owner", RequestQuery::default(), ReadLimits::default())
-        .await?;
+    let bundles = db.bundles("owner", RequestQuery::default()).await?;
     let bundle = &bundles[0];
     assert!(bundle.call.is_some());
     assert!(bundle.request.raw.is_none());
@@ -997,7 +869,7 @@ async fn raw_size_limit_keeps_attempt_metadata_and_normalized_call()
 async fn stream_transcript_limit_keeps_response_and_metadata() -> Result<(), mpx_protocol::BoxError>
 {
     let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let service = service_fn(|_: Request<ModelRequest>| async {
         let reply = ModelResponse::builder()
             .id("large")
@@ -1019,9 +891,7 @@ async fn stream_transcript_limit_keeps_response_and_metadata() -> Result<(), mpx
             .any(|chunk| chunk.iter().all(|&byte| byte == b'x'))
     );
     assert_eq!(recorder.shutdown().await.committed, 1);
-    let bundles = db
-        .bundles("owner", RequestQuery::default(), ReadLimits::default())
-        .await?;
+    let bundles = db.bundles("owner", RequestQuery::default()).await?;
     let bundle = &bundles[0];
     assert_eq!(bundle.request.event.outcome, Outcome::Complete);
     assert_eq!(
@@ -1033,9 +903,57 @@ async fn stream_transcript_limit_keeps_response_and_metadata() -> Result<(), mpx
 }
 
 #[tokio::test]
+async fn translated_compaction_is_tagged_before_projection() -> Result<(), mpx_protocol::BoxError> {
+    const COMPACT: &[u8] = br#"{"model":"example","messages":[{"role":"user","content":"You are performing a CONTEXT CHECKPOINT COMPACTION. Create a summary."}]}"#;
+    let db = Sqlite::memory()?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
+    let service = service_fn(|_: Request<ModelRequest>| async {
+        let response = ModelResponse::builder()
+            .id("summary")
+            .model("example")
+            .content(vec![ContentBlock::text("Progress")])
+            .build();
+        Ok::<_, Infallible>(Response::new(ModelResponseBody::Complete(response)))
+    });
+    let projected = Arc::new(AtomicUsize::new(0));
+    let capture = StoreCapture::new(recorder.clone()).with_projection({
+        let projected = Arc::clone(&projected);
+        move |call| {
+            assert_eq!(call.kind, CallKind::Compaction);
+            assert_eq!(call.agent.as_deref(), Some("codex"));
+            projected.fetch_add(1, Relaxed) == 0
+        }
+    });
+    let gateway = IngressLayer::new(Translator::default())
+        .with_store_capture(capture)
+        .layer(service);
+
+    for _ in 0..2 {
+        let response = gateway.clone().oneshot(request(COMPACT)).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body().collect().await?;
+    }
+    assert_eq!(recorder.shutdown().await.committed, 2);
+    let bundles = db.bundles("owner", RequestQuery::default()).await?;
+    let captured = bundles.iter().find(|bundle| bundle.call.is_some()).unwrap();
+    assert_eq!(captured.call.as_ref().unwrap().kind, CallKind::Compaction);
+    assert_eq!(
+        db.call(&scope(), &captured.request.request_id).await?,
+        captured.call
+    );
+    let omitted = bundles.iter().find(|bundle| bundle.call.is_none()).unwrap();
+    assert_eq!(
+        omitted.request.transcript_omission.as_deref(),
+        Some("projection")
+    );
+    assert_eq!(omitted.request.call_kind, Some(CallKind::Compaction));
+    Ok(())
+}
+
+#[tokio::test]
 async fn empty_stream_blocks_do_not_record_first_token() -> Result<(), mpx_protocol::BoxError> {
     let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let service = service_fn(|_: Request<ModelRequest>| async {
         let events = EventStream::from_events(vec![
             StreamEvent::MessageStart {
@@ -1065,202 +983,4 @@ async fn empty_stream_blocks_do_not_record_first_token() -> Result<(), mpx_proto
     assert_eq!(logs[0].event.time_to_first_token_ns, None);
     assert_eq!(logs[0].event.time_per_output_token_ns, None);
     Ok(())
-}
-
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn native_usage_forwards_original_frames() -> Result<(), mpx_protocol::BoxError> {
-    use http_body::Frame;
-    use http_body_util::StreamBody;
-
-    const MESSAGES: &[u8] = br#"{"id":"msg_1","type":"message","role":"assistant","model":"served","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":0}}"#;
-    const RESPONSES: &[u8] = br#"data: {"type":"response.created","response":{"id":"resp_1","model":"served","output":[]}}
-
-data: {"type":"response.completed","response":{"id":"resp_1","model":"served","status":"completed","output":[],"usage":{"input_tokens":4,"output_tokens":5}}}
-
-"#;
-    const PARTIAL: &[u8] = br#"data: {"type":"message_start","message":{"id":"msg_1","model":"served","usage":{"input_tokens":3,"output_tokens":0}}}
-
-data: {invalid}
-
-"#;
-    const FAILED: &[u8] = br#"data: {"type":"message_start","message":{"id":"msg_1","model":"served","usage":{"input_tokens":3,"output_tokens":0}}}
-
-event: error
-data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}
-
-"#;
-    let oversized = [
-        PARTIAL.split(|byte| *byte == b'\n').next().unwrap(),
-        b"\n\n: ",
-        &[b'x'; 512],
-        b"\n\n",
-    ]
-    .concat();
-    for (provider, reply, content_type, expected, partial, cancel, error) in [
-        (
-            "anthropic",
-            MESSAGES,
-            "application/json",
-            (3, 0),
-            false,
-            false,
-            None,
-        ),
-        (
-            "openai",
-            RESPONSES,
-            "text/event-stream",
-            (4, 5),
-            false,
-            false,
-            None,
-        ),
-        (
-            "anthropic",
-            PARTIAL,
-            "text/event-stream",
-            (3, 0),
-            true,
-            false,
-            None,
-        ),
-        (
-            "anthropic",
-            PARTIAL,
-            "text/event-stream",
-            (3, 0),
-            true,
-            true,
-            None,
-        ),
-        (
-            "anthropic",
-            FAILED,
-            "text/event-stream",
-            (3, 0),
-            true,
-            false,
-            Some(ApiErrorKind::Overloaded),
-        ),
-        (
-            "anthropic",
-            oversized.as_slice(),
-            "text/event-stream",
-            (3, 0),
-            true,
-            false,
-            None,
-        ),
-    ] {
-        let reply = Bytes::copy_from_slice(reply);
-        let route = if provider == "openai" {
-            "/v1/responses"
-        } else {
-            "/v1/messages"
-        };
-        let db = Sqlite::memory()?;
-        let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
-        let transport = service_fn({
-            let reply = reply.clone();
-            move |_: Request<Body>| {
-                let reply = reply.clone();
-                async move {
-                    let frames = futures_util::stream::iter((0..reply.len()).step_by(7).map(
-                        move |offset| {
-                            Ok::<_, Infallible>(Frame::data(
-                                reply.slice(offset..(offset + 7).min(reply.len())),
-                            ))
-                        },
-                    ));
-                    Response::builder()
-                        .header(header::CONTENT_TYPE, content_type)
-                        .body(StreamBody::new(frames))
-                }
-            }
-        });
-        let translator = Translator::builder().max_sse_event_bytes(256).build();
-        let client = ClientLayer::new()
-            .with_translator(translator.clone())
-            .default_upstream(Upstream::new(
-                Protocol::Passthrough,
-                "https://example.test".parse()?,
-            ))
-            .layer(transport);
-        let gateway = IngressLayer::new(translator)
-            .with_store_capture(StoreCapture::new(recorder.clone()).with_limits(1, 1))
-            .layer(client);
-        let request = native_request(route, provider)?;
-        let response = gateway.oneshot(request).await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        let actual = read_native_reply(response.into_body(), cancel).await?;
-        if cancel {
-            assert!(reply.starts_with(&actual));
-        } else {
-            assert_eq!(actual, reply);
-        }
-        assert_eq!(recorder.shutdown().await.committed, 1);
-        let bundles = db
-            .bundles("owner", RequestQuery::default(), ReadLimits::default())
-            .await?;
-        let request = &bundles[0].request.event;
-        let attempt = &bundles[0].attempts[0];
-        assert!(attempt.raw.is_none());
-        assert_eq!(attempt.event.http.status, Some(200));
-        assert_eq!(
-            attempt.event.error.as_deref(),
-            error.map(ApiErrorKind::as_str)
-        );
-        assert_eq!(
-            attempt.event.outcome,
-            if error.is_some() {
-                Outcome::Error
-            } else if cancel {
-                Outcome::Interrupted
-            } else {
-                Outcome::Complete
-            }
-        );
-        assert_eq!(request.http.status, Some(200));
-        assert_eq!(request.error, attempt.event.error);
-        assert_eq!(request.outcome, attempt.event.outcome);
-        assert_eq!(attempt.event.model.as_deref(), Some("submitted"));
-        assert_eq!(attempt.event.response_model.as_deref(), Some("served"));
-        assert_eq!(attempt.event.usage.input_tokens, Some(expected.0));
-        assert_eq!(attempt.event.usage.output_tokens, Some(expected.1));
-        assert_eq!(attempt.usage_incomplete, partial);
-    }
-    Ok(())
-}
-
-fn native_request(route: &str, provider: &str) -> Result<Request<Full<Bytes>>, http::Error> {
-    let mut request =
-        Request::post(route).body(Full::new(Bytes::from_static(br#"{"model":"submitted"}"#)))?;
-    request
-        .extensions_mut()
-        .insert(Endpoint::from(Protocol::Passthrough));
-    request
-        .extensions_mut()
-        .insert(CaptureProvider(provider.into()));
-    request.extensions_mut().insert(CaptureScope {
-        owner: "owner".into(),
-        conversation: Some(scope()),
-    });
-    Ok(request)
-}
-
-async fn read_native_reply(mut body: Body, cancel: bool) -> mpx_protocol::Result<Bytes> {
-    if !cancel {
-        return Ok(body.collect().await?.to_bytes());
-    }
-    let mut captured = bytes::BytesMut::new();
-    while let Some(frame) = body.frame().await {
-        if let Ok(data) = frame?.into_data() {
-            captured.extend_from_slice(&data);
-            if captured.windows(2).any(|bytes| bytes == b"\n\n") {
-                break;
-            }
-        }
-    }
-    Ok(captured.freeze())
 }

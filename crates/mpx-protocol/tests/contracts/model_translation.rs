@@ -212,7 +212,12 @@ async fn free_form_tool_input_keeps_its_type_and_spelling_across_reply_modes() {
 #[test]
 fn discovery_stays_with_the_result_that_introduced_the_tools() {
     let translator = Translator::default();
-    let found = json!([{"type":"function","name":"one","parameters":{},"strict":false},{"type":"function","name":"two","parameters":{},"strict":true}]);
+    let found = json!([
+        {"type":"function","name":"one","parameters":{},"strict":false},
+        {"type":"namespace","name":"clock","tools":[
+            {"type":"function","name":"two","parameters":{},"strict":true}
+        ]}
+    ]);
     let mut decoded = translator.decode_request(request("/v1/responses", &json!({
         "model":"m", "input":[
             {"type":"tool_search_call","call_id":"search","execution":"client","arguments":{}},
@@ -220,9 +225,9 @@ fn discovery_stays_with_the_result_that_introduced_the_tools() {
             {"role":"user","content":"use it"}
         ]
     }))).unwrap();
-    assert!(
-        matches!(&decoded.body().messages[1].content[0], mpx_protocol::ContentBlock::ToolResult { discovered_tools: Some(tools), .. } if tools.len() == 2)
-    );
+    assert!(matches!(&decoded.body().messages[1].content[0],
+            mpx_protocol::ContentBlock::ToolResult { discovered_tools: Some(tools), .. }
+            if matches!(&tools[..], [_, mpx_protocol::Tool::Function { name, .. }] if name == "two" && tools[1].namespace() == Some("clock"))));
     decoded.context_mut().disable_replay();
     let wire = translator
         .encode_request(&decoded, Protocol::Responses)

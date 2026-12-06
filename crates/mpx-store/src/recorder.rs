@@ -76,7 +76,7 @@ impl Recorder {
     ///
     /// # Errors
     /// Returns an error for invalid limits or failed worker startup.
-    pub fn new(store: Arc<dyn StoreBackend>, config: RecorderConfig) -> Result<Self> {
+    pub fn new(store: impl StoreBackend + 'static, config: RecorderConfig) -> Result<Self> {
         if config.queue_bundles == 0
             || config.batch_bundles == 0
             || config.batch_bundles > MAX_INGEST_BUNDLES
@@ -248,7 +248,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{Counters, Instant, Item, RecorderConfig, Relaxed, mpsc, worker};
-    use crate::{Bundle, Event, HttpMetadata, Outcome, RequestLog, Result, encoded_size};
+    use mpx_protocol::json::encoded_size;
+
+    use crate::{Bundle, Event, HttpMetadata, Outcome, RequestLog, Result};
 
     #[test]
     fn expired_backlog_still_fills_batches() -> Result<()> {
@@ -262,6 +264,7 @@ mod tests {
         for id in ["first", "second", "third"] {
             let bundle = Bundle {
                 request: RequestLog {
+                    call_kind: None,
                     owner: "owner".into(),
                     request_id: id.into(),
                     conversation: None,
@@ -284,6 +287,7 @@ mod tests {
                         outcome: Outcome::Complete,
                         error: None,
                         streaming: false,
+                        stream_end: None,
                         usage: mpx_protocol::Usage::default(),
                         cost: None,
                         trace: None,

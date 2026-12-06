@@ -3,17 +3,16 @@
 use std::{
     path::PathBuf,
     process::{Command, Stdio},
-    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
+use mpx_graph::{CallKind, CallOutcome, CallRecord, ThreadMetadata, snapshot::Snapshot};
 use mpx_protocol::{ContentBlock, Message, ModelRequest, ModelResponse, Role, TokenLogprob};
 use mpx_store::{
-    AtifMode, AttemptLog, Bundle, CallOutcome, CallRecord, CompactCall, ConversationKey, Cursor,
-    Error, Event, HttpHeader, HttpMetadata, Outcome, RawBody, RawExchange, ReadLimits, Recorder,
-    RecorderConfig, RequestLog, RequestQuery, Sqlite, StoreBackend, TraceContext, UsageSummary,
-    import_jsonl, restore_atif, write_bundle,
+    AttemptLog, Bundle, ConversationKey, Cursor, Error, Event, HttpMetadata, Outcome, RawBody,
+    RawExchange, Recorder, RecorderConfig, RequestLog, RequestQuery, Sqlite, StoreBackend,
+    TraceContext, UsageSummary,
 };
 #[cfg(feature = "parquet")]
 use parquet::{
@@ -21,7 +20,6 @@ use parquet::{
     record::{Row, RowAccessor as _},
 };
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncWriteExt as _, BufReader, duplex};
 
 fn key(owner: &str) -> ConversationKey {
     ConversationKey {
@@ -50,6 +48,7 @@ fn bundle(scope: &ConversationKey, id: &str, sequence: u64, messages: Vec<Messag
         outcome: Outcome::Complete,
         error: None,
         streaming: false,
+        stream_end: None,
         usage: mpx_protocol::Usage::default(),
         cost: None,
         trace: None,
@@ -75,6 +74,7 @@ fn bundle(scope: &ConversationKey, id: &str, sequence: u64, messages: Vec<Messag
         .build();
     Bundle {
         request: RequestLog {
+            call_kind: Some(CallKind::Turn),
             owner: scope.owner.clone(),
             request_id: id.to_owned(),
             conversation: Some(scope.clone()),
@@ -127,45 +127,40 @@ async fn conversation_call_timestamps_include_only_matching_calls() -> mpx_store
 #[tokio::test]
 async fn session_pages_require_a_non_title_generation_request() -> mpx_store::Result<()> {
     let db = Sqlite::memory()?;
-    let request = |session: &str, id: &str, sequence, metadata: Option<&str>| {
-        let scope = ConversationKey {
-            conversation: session.to_owned(),
-            ..key("owner")
-        };
-        let mut record = bundle(&scope, id, sequence, vec![]);
-        record.request.event.http.request_headers = metadata.map(|value| {
-            vec![HttpHeader {
-                name: "x-codex-turn-metadata".into(),
-                value: value.to_owned(),
-            }]
-        });
+    let scope = |session: &str| ConversationKey {
+        conversation: session.to_owned(),
+        ..key("owner")
+    };
+    let request = |session, id, sequence| bundle(&scope(session), id, sequence, vec![]);
+    let title = |session, id, sequence| {
+        let mut record = request(session, id, sequence);
+        record.call.as_mut().unwrap().kind = CallKind::Auxiliary;
         record
     };
     let non_generation = |session, id, sequence, operation: &str| {
-        let mut record = request(session, id, sequence, None);
+        let mut record = request(session, id, sequence);
         record.request.event.operation = Some(operation.into());
         record.request.event.model = None;
         record.call = None;
         record.attempts.clear();
         record
     };
-    let title = Some(r#"{"thread_source":"thread_title"}"#);
-    let mut failed_generation = request(
-        "normal",
-        "normal",
-        1,
-        Some("malformed thread_title metadata"),
-    );
+    let mut failed_generation = request("normal", "normal", 1);
     failed_generation.request.event.outcome = Outcome::Error;
     failed_generation.request.event.http.status = Some(400);
     failed_generation.call = None;
     failed_generation.attempts.clear();
+    let mut omitted_title = title("title-only", "omitted-title", 9);
+    omitted_title.call = None;
+    omitted_title.request.call_kind = Some(CallKind::Auxiliary);
+    omitted_title.request.transcript_omission = Some("size_limit".into());
     db.ingest(vec![
         failed_generation,
-        request("mixed", "mixed-main", 2, None),
-        request("mixed", "mixed-title", 3, title),
+        omitted_title,
+        request("mixed", "mixed-main", 2),
+        title("mixed", "mixed-title", 3),
         non_generation("mixed", "mixed-list", 4, "list_models"),
-        request("title-only", "title-only", 5, title),
+        title("title-only", "title-only", 5),
         non_generation("discovery-only", "list-only", 6, "list_models"),
         non_generation("discovery-only", "get-only", 7, "get_model"),
         non_generation("count-only", "count-only", 8, "count_tokens"),
@@ -186,11 +181,52 @@ async fn session_pages_require_a_non_title_generation_request() -> mpx_store::Re
     assert_eq!(newer, first);
     assert_eq!(db.conversations("owner", None, 10).await?.len(), 5);
     assert!(db.request("owner", "list-only").await?.is_some());
+    let scope = scope("mixed");
+    assert_eq!(
+        db.session_conversation("owner", "mixed").await?.as_ref(),
+        Some(&scope)
+    );
+    assert_eq!(db.session_conversation("owner", "title-only").await?, None);
+
+    let snapshot = db.conversation(&scope).await?;
+    assert_eq!(
+        snapshot
+            .transcript
+            .snapshot()
+            .call_path("mixed-title")
+            .unwrap()
+            .envelope
+            .kind,
+        CallKind::Auxiliary
+    );
+    let restored = Sqlite::memory()?;
+    restored.restore(snapshot.clone()).await?;
+    assert_eq!(
+        restored.conversation(&scope).await?.transcript,
+        snapshot.transcript
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn scored_transcripts_round_trip_through_store_and_jsonl() -> mpx_store::Result<()> {
+async fn compact_truncates_the_wal_after_vacuum() -> mpx_store::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Sqlite::open(tmp.path().join("compact.sqlite3"))?;
+    let scope = key("owner");
+    db.ingest(vec![bundle(
+        &scope,
+        "large",
+        1,
+        vec![Message::text(Role::User, "x".repeat(64 * 1024))],
+    )])
+    .await?;
+    db.compact().await?;
+    assert_eq!(db.storage_stats().await?.wal_bytes, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scored_transcripts_round_trip_through_store() -> mpx_store::Result<()> {
     let db = Sqlite::memory()?;
     let scope = key("owner");
     let mut complete = bundle(&scope, "complete", 1, vec![]);
@@ -210,66 +246,21 @@ async fn scored_transcripts_round_trip_through_store_and_jsonl() -> mpx_store::R
     };
     db.ingest(vec![complete.clone(), interrupted.clone()])
         .await?;
-    let limits = ReadLimits::default();
-    assert_eq!(db.call(&scope, "complete", limits).await?, complete.call);
-    assert_eq!(
-        db.conversation(&scope, limits).await?.call("interrupted")?,
-        interrupted.call
-    );
-
-    let bundles = db.bundles("owner", RequestQuery::default(), limits).await?;
-    assert_eq!(bundles, vec![interrupted, complete]);
-    let mut jsonl = Vec::new();
-    for bundle in &bundles {
-        write_bundle(&mut jsonl, bundle)?;
-    }
-    let imported = Sqlite::memory()?;
-    let (mut writer, reader) = duplex(64);
-    let mut reader = BufReader::new(reader);
-    let ((), count) = tokio::try_join!(
-        async move { writer.write_all(&jsonl).await.map_err(Error::from) },
-        import_jsonl(&imported, "owner", &mut reader)
+    assert_eq!(db.call(&scope, "complete").await?, complete.call);
+    let snapshot = Snapshot::from_calls(
+        &scope.conversation,
+        [
+            complete.call.clone().unwrap(),
+            interrupted.call.clone().unwrap(),
+        ],
     )?;
-    assert_eq!(count, 2);
     assert_eq!(
-        imported
-            .bundles("owner", RequestQuery::default(), limits)
-            .await?,
-        bundles
+        db.conversation(&scope).await?.transcript.snapshot(),
+        &snapshot
     );
-    Ok(())
-}
 
-#[tokio::test]
-async fn branch_budget_includes_headers_call_and_nodes() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
-    let scope = key("owner");
-    let selected = bundle(&scope, "one", 1, vec![Message::text(Role::User, "hi")]);
-    let other = bundle(&scope, "two", 2, vec![]);
-    let (call, nodes) = CompactCall::split(selected.call.clone().unwrap())?;
-    let (other_call, _) = CompactCall::split(other.call.clone().unwrap())?;
-    let bytes = serde_json::to_vec(&call.header)?.len()
-        + serde_json::to_vec(&other_call.header)?.len()
-        + serde_json::to_vec(&call)?.len()
-        + serde_json::to_vec(&nodes[0].message)?.len();
-    db.ingest(vec![selected.clone(), other]).await?;
-    let limits = ReadLimits { rows: 2, bytes };
-    assert_eq!(
-        db.branch(&scope, "one", limits).await?.call("one")?,
-        selected.call
-    );
-    assert!(matches!(
-        db.branch(
-            &scope,
-            "one",
-            ReadLimits {
-                bytes: bytes - 1,
-                ..limits
-            }
-        )
-        .await,
-        Err(Error::Limit(_))
-    ));
+    let bundles = db.bundles("owner", RequestQuery::default()).await?;
+    assert_eq!(bundles, vec![interrupted, complete]);
     Ok(())
 }
 
@@ -363,19 +354,12 @@ async fn bundle_export_pages_through_one_owners_trace() -> mpx_store::Result<()>
         limit: 1,
         ..RequestQuery::default()
     };
-    assert_eq!(
-        db.bundles("owner", query.clone(), ReadLimits::default())
-            .await?,
-        vec![first]
-    );
+    assert_eq!(db.bundles("owner", query.clone()).await?, vec![first]);
     query.cursor = Some(Cursor {
         started_at: 2,
         request_id: "b".to_owned(),
     });
-    assert_eq!(
-        db.bundles("owner", query, ReadLimits::default()).await?,
-        vec![second]
-    );
+    assert_eq!(db.bundles("owner", query).await?, vec![second]);
     Ok(())
 }
 
@@ -419,8 +403,7 @@ async fn usage_summary_counts_requests_once_and_preserves_missing_usage() -> mpx
 }
 
 #[tokio::test]
-async fn jsonl_round_trip_checks_export_and_import_limits() -> mpx_store::Result<()> {
-    const MAX_LINE_BYTES: usize = 64 * 1024 * 1024 + b"{\"version\":1,\"bundle\":}\r\n".len();
+async fn bundle_reads_preserve_raw_exchanges() -> mpx_store::Result<()> {
     let db = Sqlite::memory()?;
     let mut record = bundle(&key("owner"), "id", 1, vec![]);
     record.call = None;
@@ -438,7 +421,6 @@ async fn jsonl_round_trip_checks_export_and_import_limits() -> mpx_store::Result
             complete: false,
         }),
     });
-    let bytes = serde_json::to_vec(&record)?.len();
     db.ingest(vec![record.clone()]).await?;
     let mut changed_body = record.clone();
     changed_body.attempts[0]
@@ -453,50 +435,8 @@ async fn jsonl_round_trip_checks_export_and_import_limits() -> mpx_store::Result
         db.ingest(vec![changed_body]).await,
         Err(Error::Conflict(_))
     ));
-    let limits = ReadLimits {
-        bytes,
-        ..ReadLimits::default()
-    };
-    let query = RequestQuery::default();
-    assert!(matches!(
-        db.bundles(
-            "owner",
-            query.clone(),
-            ReadLimits {
-                bytes: bytes - 1,
-                ..limits
-            }
-        )
-        .await,
-        Err(Error::Limit("export bytes"))
-    ));
-    let exported = db.bundles("owner", query, limits).await?;
+    let exported = db.bundles("owner", RequestQuery::default()).await?;
     assert_eq!(exported, [record]);
-    let mut jsonl = Vec::new();
-    write_bundle(&mut jsonl, &exported[0])?;
-    assert_eq!(jsonl.pop(), Some(b'\n'));
-    // Exercise the line limit without serializing a maximum-size bundle.
-    jsonl.resize(MAX_LINE_BYTES - 2, b' ');
-    jsonl.extend_from_slice(b"\r\n");
-
-    let imported = Sqlite::memory()?;
-    assert_eq!(
-        import_jsonl(&imported, "owner", &mut jsonl.as_slice()).await?,
-        1
-    );
-    assert_eq!(
-        imported
-            .bundles("owner", RequestQuery::default(), limits)
-            .await?,
-        exported
-    );
-
-    jsonl.insert(MAX_LINE_BYTES - 2, b' ');
-    assert!(matches!(
-        import_jsonl(&imported, "owner", &mut jsonl.as_slice()).await,
-        Err(Error::Line { line: 1, source })
-            if matches!(*source, Error::Limit("JSON Lines record"))
-    ));
     Ok(())
 }
 
@@ -520,12 +460,9 @@ async fn shared_paths_support_exact_queries_and_pruning() -> mpx_store::Result<(
     let second = bundle(&scope, "b", 2, vec![a, b, c]);
     db.ingest(vec![second.clone(), first.clone()]).await?;
     db.ingest(vec![first.clone()]).await?;
-    let graph = db.conversation(&scope, ReadLimits::default()).await?;
-    assert_eq!(graph.nodes.len(), 3);
-    assert_eq!(
-        db.call(&scope, "b", ReadLimits::default()).await?,
-        second.call
-    );
+    let graph = db.conversation(&scope).await?;
+    assert_eq!(graph.transcript.snapshot().nodes().count(), 3);
+    assert_eq!(db.call(&scope, "b").await?, second.call);
     assert_eq!(db.request("other", "b").await?, None);
     assert_eq!(db.request("owner", "b").await?.unwrap().1, second.attempts);
     let rows = db
@@ -542,32 +479,40 @@ async fn shared_paths_support_exact_queries_and_pruning() -> mpx_store::Result<(
         )
         .await?;
     assert_eq!(rows, vec![first.request.clone()]);
-    let selected = db.branch(&scope, "b", ReadLimits::default()).await?;
-    let branch = graph.atif("b", AtifMode::Branch)?;
-    assert_eq!(selected.atif("b", AtifMode::Branch)?, branch);
-    assert_eq!(branch["steps"].as_array().unwrap().len(), 4);
-    assert_eq!(selected.calls.len(), 1);
-    let bundles = db
-        .bundles("owner", RequestQuery::default(), ReadLimits::default())
-        .await?;
+    let selected = graph.transcript.thread("b")?.unwrap();
+    assert_eq!(selected.messages().len(), 4);
+    assert_eq!(
+        selected
+            .calls()
+            .iter()
+            .map(|call| call.id)
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    let bundles = db.bundles("owner", RequestQuery::default()).await?;
     assert_eq!(bundles, vec![second, first]);
     assert_eq!(db.conversations("owner", None, 10).await?[0].started_at, 2);
     assert_eq!(db.prune("owner", 2, 100).await?, 1);
     db.checkpoint().await?;
     assert_eq!(
-        db.conversation(&scope, ReadLimits::default())
+        db.conversation(&scope)
             .await?
-            .nodes
-            .len(),
+            .transcript
+            .snapshot()
+            .nodes()
+            .count(),
         3
     );
     assert_eq!(db.prune("owner", 3, 100).await?, 1);
     db.checkpoint().await?;
     assert!(
-        db.conversation(&scope, ReadLimits::default())
+        db.conversation(&scope)
             .await?
-            .nodes
-            .is_empty()
+            .transcript
+            .snapshot()
+            .nodes()
+            .next()
+            .is_none()
     );
     Ok(())
 }
@@ -588,10 +533,13 @@ async fn pruning_a_large_graph_defers_cleanup_and_allows_revival() -> mpx_store:
     assert_eq!(db.storage_stats().await?.pending_nodes, 1);
     assert_eq!(db.conversations("owner", None, 10).await?, []);
     assert!(
-        db.conversation(&scope, ReadLimits { rows: 0, bytes: 0 })
+        db.conversation(&scope)
             .await?
-            .nodes
-            .is_empty()
+            .transcript
+            .snapshot()
+            .nodes()
+            .next()
+            .is_none()
     );
 
     let reopened = Sqlite::open(&path)?;
@@ -600,10 +548,7 @@ async fn pruning_a_large_graph_defers_cleanup_and_allows_revival() -> mpx_store:
     reopened.checkpoint().await?;
     assert_eq!(reopened.storage_stats().await?.pending_nodes, 0);
     assert_eq!(reopened.conversations("owner", None, 10).await?.len(), 1);
-    assert_eq!(
-        reopened.call(&scope, "new", ReadLimits::default()).await?,
-        revived.call
-    );
+    assert_eq!(reopened.call(&scope, "new").await?, revived.call);
     assert_eq!(reopened.prune("owner", 3, 1).await?, 1);
     let scopes: i64 =
         inspector.query_row("SELECT count(*) FROM conversations", [], |row| row.get(0))?;
@@ -612,57 +557,17 @@ async fn pruning_a_large_graph_defers_cleanup_and_allows_revival() -> mpx_store:
 }
 
 #[tokio::test]
-async fn reversible_atif_recovers_submitted_calls_in_a_new_scope() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
-    let source = key("source");
-    let destination = ConversationKey {
-        owner: "destination".into(),
-        conversation: "imported".into(),
-    };
-    let prompt = Message::text(Role::User, "original prompt");
-    let bundles = [
-        bundle(&source, "main", 1, vec![prompt.clone()]),
-        bundle(
-            &source,
-            "fork",
-            2,
-            vec![prompt, Message::text(Role::User, "fork prompt")],
-        ),
-    ];
-    db.ingest(bundles.to_vec()).await?;
-
-    let limits = ReadLimits::default();
-    let mut snapshot = db.conversation(&source, limits).await?;
-    let document = snapshot.atif("main", AtifMode::Reversible)?;
-    let encoded = serde_json::to_vec(&document)?;
-    restore_atif(&db, destination.clone(), encoded.as_slice(), limits).await?;
-
-    assert_eq!(db.conversation(&source, limits).await?, snapshot);
-    snapshot.key = destination.clone();
-    assert_eq!(db.conversation(&destination, limits).await?, snapshot);
-    for bundle in bundles {
-        let id = &bundle.request.request_id;
-        assert_eq!(
-            db.call(&destination, id, limits).await?,
-            bundle.call,
-            "restored call {id}"
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn restores_and_imports_are_atomic_on_conflicts() -> mpx_store::Result<()> {
+async fn restores_and_ingests_are_atomic_on_conflicts() -> mpx_store::Result<()> {
     let db = Sqlite::memory()?;
     let scope = key("owner");
     let first = bundle(&scope, "same", 1, vec![Message::text(Role::User, "old")]);
     db.ingest(vec![first.clone()]).await?;
-    let snapshot = db.conversation(&scope, ReadLimits::default()).await?;
+    let snapshot = db.conversation(&scope).await?;
     let other = key("other");
     let mut restore = snapshot;
     restore.key = other.clone();
-    db.restore(restore.clone(), ReadLimits::default()).await?;
-    db.restore(restore, ReadLimits::default()).await?;
+    db.restore(restore.clone()).await?;
+    db.restore(restore).await?;
     let conflict = bundle(
         &other,
         "same",
@@ -678,16 +583,14 @@ async fn restores_and_imports_are_atomic_on_conflicts() -> mpx_store::Result<()>
         db.requests("other", RequestQuery::default()).await?,
         Vec::new()
     );
-    let mut jsonl = Vec::new();
-    write_bundle(&mut jsonl, &first)?;
-    assert_eq!(import_jsonl(&db, "owner", &mut jsonl.as_slice()).await?, 1);
+    db.ingest(vec![first]).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn recorder_shutdown_drains_partial_batch() -> mpx_store::Result<()> {
     let db = Sqlite::memory()?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     assert!(recorder.try_record(bundle(&key("owner"), "req", 1, Vec::new())));
     assert_eq!(recorder.shutdown().await.committed, 1);
     assert!(db.request("owner", "req").await?.is_some());
@@ -711,17 +614,38 @@ async fn committed_calls_survive_reopen() -> mpx_store::Result<()> {
         db.checkpoint().await?;
     }
     let reopened = Sqlite::open(&path)?;
-    assert_eq!(
-        reopened
-            .call(&scope, "saved", ReadLimits::default())
-            .await?,
-        logged.call
-    );
+    assert_eq!(reopened.call(&scope, "saved").await?, logged.call);
     Ok(())
 }
 
 #[tokio::test]
-async fn common_prefix_storage_grows_with_distinct_positions() -> mpx_store::Result<()> {
+async fn call_reads_reject_a_mismatched_tip() -> mpx_store::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store.sqlite3");
+    let scope = key("owner");
+    let db = Sqlite::open(&path)?;
+    db.ingest(vec![bundle(
+        &scope,
+        "saved",
+        1,
+        vec![Message::text(Role::User, "content")],
+    )])
+    .await?;
+    rusqlite::Connection::open(&path)?.execute("UPDATE calls SET tip = NULL", [])?;
+
+    assert!(matches!(
+        db.call(&scope, "saved").await,
+        Err(Error::Invalid("call key or tip mismatch"))
+    ));
+    assert!(matches!(
+        db.conversation(&scope).await,
+        Err(Error::Invalid("call key or tip mismatch"))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn common_prefix_storage_grows_with_distinct_nodes() -> mpx_store::Result<()> {
     let db = Sqlite::memory()?;
     let scope = key("owner");
     let mut history = Vec::new();
@@ -731,22 +655,22 @@ async fn common_prefix_storage_grows_with_distinct_positions() -> mpx_store::Res
         records.push(bundle(&scope, &turn.to_string(), turn, history.clone()));
     }
     db.ingest(records).await?;
-    let snapshot = db.conversation(&scope, ReadLimits::default()).await?;
-    assert_eq!(snapshot.nodes.len(), 64);
-    assert_eq!(snapshot.call("64")?.unwrap().request.messages, history);
+    let snapshot = db.conversation(&scope).await?;
+    assert_eq!(snapshot.transcript.snapshot().nodes().count(), 64);
     assert_eq!(
-        db.call(&scope, "64", ReadLimits::default()).await?,
-        snapshot.call("64")?
+        snapshot
+            .transcript
+            .snapshot()
+            .call("64")?
+            .unwrap()
+            .request
+            .messages,
+        history
     );
-    let limits = ReadLimits {
-        rows: 64,
-        ..ReadLimits::default()
-    };
-    assert_eq!(db.call(&scope, "63", limits).await?, snapshot.call("63")?);
-    assert!(matches!(
-        db.call(&scope, "64", limits).await,
-        Err(Error::Limit(_))
-    ));
+    assert_eq!(
+        db.call(&scope, "64").await?,
+        snapshot.transcript.snapshot().call("64")?
+    );
     assert_eq!(db.storage_stats().await?.pending_nodes, 0);
     Ok(())
 }
@@ -761,21 +685,15 @@ async fn log_only_requests_do_not_acquire_restored_transcripts() -> mpx_store::R
     observed.request.transcript_omission = Some("projection".into());
     let duplicate = Sqlite::memory()?;
     duplicate.ingest(vec![previous.clone()]).await?;
-    let conversation = duplicate
-        .conversation(&scope, ReadLimits::default())
-        .await?;
-    db.restore(conversation, ReadLimits::default()).await?;
+    let conversation = duplicate.conversation(&scope).await?;
+    db.restore(conversation).await?;
     db.ingest(vec![observed.clone()]).await?;
     assert_eq!(
-        db.bundles("owner", RequestQuery::default(), ReadLimits::default())
-            .await?,
+        db.bundles("owner", RequestQuery::default()).await?,
         vec![observed]
     );
     assert_eq!(db.prune("owner", 2, 100).await?, 1);
-    assert_eq!(
-        db.call(&scope, "shared", ReadLimits::default()).await?,
-        previous.call
-    );
+    assert_eq!(db.call(&scope, "shared").await?, previous.call);
     Ok(())
 }
 
@@ -790,12 +708,18 @@ async fn sqlite_stores_jsonb_metadata_and_zstd_transcripts() -> mpx_store::Resul
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("jsonb.sqlite3");
     let scope = key("jsonb");
-    let record = bundle(
+    let mut record = bundle(
         &scope,
         "first",
         1,
         vec![Message::text(Role::User, "hello ".repeat(1024))],
     );
+    record.call.as_mut().unwrap().thread = Some(ThreadMetadata {
+        id: "codex:chat".into(),
+        label: None,
+        parent_thread_id: None,
+        user_thread_matches_session: Some(true),
+    });
     let db = Sqlite::open(&path)?;
     db.ingest(vec![record.clone()]).await?;
 
@@ -807,12 +731,11 @@ async fn sqlite_stores_jsonb_metadata_and_zstd_transcripts() -> mpx_store::Resul
             SELECT payload AS value FROM requests
             UNION ALL SELECT cache_writes FROM requests
             UNION ALL SELECT payload FROM attempts
-            UNION ALL SELECT header FROM calls
         )",
         [],
         |row| row.get(0),
     )?;
-    assert_eq!(valid_jsonb, 4);
+    assert_eq!(valid_jsonb, 3);
     {
         let mut statement = inspector.prepare(
             "SELECT payload, bytes FROM calls UNION ALL SELECT payload, bytes FROM nodes",
@@ -829,14 +752,9 @@ async fn sqlite_stores_jsonb_metadata_and_zstd_transcripts() -> mpx_store::Resul
     }
 
     let reopened = Sqlite::open(&path)?;
-    let snapshot = reopened.conversation(&scope, ReadLimits::default()).await?;
+    let snapshot = reopened.conversation(&scope).await?;
     let read_only = Sqlite::open_read_only(&path)?;
-    assert_eq!(
-        read_only
-            .conversation(&scope, ReadLimits::default())
-            .await?,
-        snapshot
-    );
+    assert_eq!(read_only.conversation(&scope).await?, snapshot);
     let (frame, bytes): (Vec<u8>, i64) =
         inspector.query_row("SELECT payload, bytes FROM calls", [], |row| {
             Ok((row.get(0)?, row.get(1)?))
@@ -847,10 +765,10 @@ async fn sqlite_stores_jsonb_metadata_and_zstd_transcripts() -> mpx_store::Resul
     let reencoded = compressor.compress(&payload)?;
     assert_ne!(frame, reencoded);
     inspector.execute("UPDATE calls SET payload = ?", [&reencoded])?;
-    reopened.restore(snapshot, ReadLimits::default()).await?;
+    reopened.restore(snapshot).await?;
     assert_eq!(
         reopened
-            .bundles(&scope.owner, RequestQuery::default(), ReadLimits::default())
+            .bundles(&scope.owner, RequestQuery::default())
             .await?,
         vec![record],
     );
@@ -914,8 +832,7 @@ async fn deleting_a_conversation_cascades_to_its_requests_and_graph() -> mpx_sto
     assert_eq!(db.delete_conversation(&scope).await?, 1);
     assert_eq!(db.delete_conversation(&scope).await?, 0);
     assert_eq!(
-        db.bundles("owner", RequestQuery::default(), ReadLimits::default())
-            .await?,
+        db.bundles("owner", RequestQuery::default()).await?,
         vec![unscoped]
     );
     let inspector = rusqlite::Connection::open(&path)?;
@@ -984,9 +901,7 @@ async fn raw_bodies_use_adaptive_compression_and_keep_wire_bytes() -> mpx_store:
         (record.request.clone(), record.attempts.clone())
     );
     assert_eq!(
-        reopened
-            .bundles("owner", RequestQuery::default(), ReadLimits::default())
-            .await?,
+        reopened.bundles("owner", RequestQuery::default()).await?,
         vec![record]
     );
     inspector.execute(
@@ -1073,23 +988,9 @@ async fn repeated_raw_requests_reuse_only_the_preceding_capture() -> mpx_store::
         Some((record.request.clone(), record.attempts.clone())),
     );
     assert_eq!(
-        db.bundles("owner", RequestQuery::default(), ReadLimits::default())
-            .await?,
+        db.bundles("owner", RequestQuery::default()).await?,
         vec![record]
     );
-    assert!(matches!(
-        db.bundles(
-            "owner",
-            RequestQuery::default(),
-            ReadLimits {
-                rows: 1,
-                bytes: 8192
-            },
-        )
-        .await,
-        Err(Error::Limit("export bytes"))
-    ));
-
     inspector.execute(
         "UPDATE raw_exchanges SET request_frame = NULL WHERE ordinal = 3",
         [],
@@ -1215,6 +1116,15 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
         1,
         vec![Message::text(Role::User, "hello")],
     );
+    let thread = ThreadMetadata {
+        id: "claude:worker".into(),
+        label: None,
+        parent_thread_id: None,
+        user_thread_matches_session: None,
+    };
+    let call = selected.call.as_mut().unwrap();
+    call.kind = CallKind::Compaction;
+    call.thread = Some(thread.clone());
     selected.attempts[0].event.model = Some("upstream".to_owned());
     selected.attempts[0].event.cost = Some(mpx_store::CostSummary {
         units: Some(42),
@@ -1239,8 +1149,6 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
     });
     db.ingest(vec![selected, bundle(&key("other"), "other", 2, vec![])])
         .await?;
-    let (_, attempts) = db.request("owner", "selected").await?.unwrap();
-    assert_eq!(attempts[0].estimate.as_ref(), Some(&estimate));
 
     let archive = tempfile::tempdir()?;
     db.export_sessions_parquet(archive.path(), &scope.owner, &[&scope.conversation])
@@ -1283,6 +1191,15 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
         &scope.conversation
     );
     let call = archive_row(archive.path(), "calls.parquet")?;
+    let normalized: ModelRequest =
+        serde_json::from_str(call.get_string(column(&call, "normalized_request"))?)?;
+    assert_eq!(normalized.model, "example");
+    assert_eq!(normalized.messages, [] as [Message; 0]);
+    assert_eq!(call.get_string(column(&call, "call_kind"))?, "compaction");
+    assert_eq!(
+        serde_json::from_str::<ThreadMetadata>(call.get_string(column(&call, "thread"))?)?,
+        thread
+    );
     let message = archive_row(archive.path(), "messages.parquet")?;
     assert_eq!(
         call.get_string(column(&call, "input_tip_id"))?,
@@ -1292,70 +1209,16 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
 }
 
 #[tokio::test]
-#[cfg(feature = "parquet")]
-async fn parquet_preserves_the_stored_normalized_request_json() -> mpx_store::Result<()> {
+async fn bundle_reads_reject_invalid_request_metadata() -> mpx_store::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store.sqlite3");
     let db = Sqlite::open(&path)?;
-    let scope = key("owner");
-    db.ingest(vec![bundle(&scope, "id", 1, vec![])]).await?;
-    let snapshot = db.conversation(&scope, ReadLimits::default()).await?;
-    let mut call = serde_json::to_value(&snapshot.calls["id"])?;
-    call["envelope"]["request"]["reasoning"] = serde_json::json!({"legacy_budget_tokens": 128});
-    let expected = call["envelope"]["request"].to_string();
-    let payload = serde_json::to_vec(&call)?;
-    let frame = zstd::bulk::compress(&payload, zstd::DEFAULT_COMPRESSION_LEVEL)?;
-    rusqlite::Connection::open(&path)?.execute(
-        "UPDATE calls SET payload = ?, bytes = ? WHERE id = 'id'",
-        rusqlite::params![frame, i64::try_from(payload.len()).unwrap()],
-    )?;
-
-    db.export_parquet(tmp.path()).await?;
-    let row = archive_row(tmp.path(), "calls.parquet")?;
-    assert_eq!(
-        row.get_string(column(&row, "normalized_request"))?,
-        &expected
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn bundle_export_checks_metadata_limits_before_decoding() -> mpx_store::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let path = tmp.path().join("store.sqlite3");
-    let db = Sqlite::open(&path)?;
-    let mut record = bundle(&key("owner"), "id", 1, vec![]);
-    record.request.raw = Some(RawExchange {
-        request: Some(RawBody {
-            bytes: vec![0; 1024],
-            complete: true,
-        }),
-        response: None,
-    });
-    db.ingest(vec![record]).await?;
+    db.ingest(vec![bundle(&key("owner"), "id", 1, vec![])])
+        .await?;
     rusqlite::Connection::open(&path)?.execute("UPDATE requests SET payload = jsonb('{}')", [])?;
 
-    let query = RequestQuery::default();
-    let limits = ReadLimits::default();
     assert!(matches!(
-        db.bundles("owner", query.clone(), ReadLimits { rows: 0, ..limits })
-            .await,
-        Err(Error::Limit("export rows"))
-    ));
-    assert!(matches!(
-        db.bundles(
-            "owner",
-            query.clone(),
-            ReadLimits {
-                bytes: 1024,
-                ..limits
-            }
-        )
-        .await,
-        Err(Error::Limit("export bytes"))
-    ));
-    assert!(matches!(
-        db.bundles("owner", query, limits).await,
+        db.bundles("owner", RequestQuery::default()).await,
         Err(Error::Json(_))
     ));
     Ok(())
@@ -1414,9 +1277,9 @@ async fn processes_share_one_file() -> mpx_store::Result<()> {
             .requests,
         requests as u64
     );
-    let graph = db.conversation(&key(owner), ReadLimits::default()).await?;
-    assert_eq!(graph.calls.len(), requests);
-    assert_eq!(graph.nodes.len(), 1);
+    let graph = db.conversation(&key(owner)).await?;
+    assert_eq!(graph.transcript.snapshot().calls().len(), requests);
+    assert_eq!(graph.transcript.snapshot().nodes().count(), 1);
     Ok(())
 }
 
@@ -1437,10 +1300,7 @@ async fn shared_file_worker() -> mpx_store::Result<()> {
         let id = format!("{worker}-{sequence}");
         let entry = bundle(&scope, &id, sequence, messages.clone());
         db.ingest(vec![replay.clone(), entry.clone()]).await?;
-        assert_eq!(
-            db.call(&scope, &id, ReadLimits::default()).await?,
-            entry.call
-        );
+        assert_eq!(db.call(&scope, &id).await?, entry.call);
     }
     Ok(())
 }

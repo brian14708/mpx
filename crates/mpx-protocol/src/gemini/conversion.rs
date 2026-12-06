@@ -1078,7 +1078,8 @@ pub(super) fn decode_part(
                 id
             }
         };
-        let name = if deterministic_position.is_none() {
+        // A prepared reply resolves the exact wire name before applying Gemini's fallback.
+        let name = if deterministic_position.is_none() && cx.tool_aliases.is_none() {
             compat::restore_function_name(&call.name).into_owned()
         } else {
             call.name
@@ -1406,11 +1407,12 @@ pub(super) fn encode_part(
                         message: format!("{path}.arguments is not valid JSON: {error}"),
                     })?;
             part.thought_signature = encode_seal(seal.as_ref(), target, cx, path)?;
+            let name = crate::openai_responses::flat_call_name(name, extra.as_ref());
             let mut extra =
                 Extra::cloned_for(extra.as_ref(), PROTOCOL, cx, &format!("{path}.extra"))?;
             part.function_call = Some(FunctionCall {
                 id: nonempty(id.as_str()),
-                name: wire_function_name(name, cx, &format!("{path}.name"))?,
+                name: wire_function_name(&name, cx, &format!("{path}.name"))?,
                 args,
                 extra: extra.take_sub_object(FUNCTION_CALL),
             });
@@ -1609,6 +1611,7 @@ fn decode_tools(tools: Vec<WireTool>) -> Result<Vec<Tool>> {
             decoded.push(Tool::Hosted {
                 protocol: PROTOCOL,
                 json: Value::Object(tool.extra),
+                extra: None,
             });
         }
     }
@@ -1657,6 +1660,7 @@ fn encode_tools(tools: &[Tool], cx: &AdapterContext) -> Result<Vec<WireTool>> {
             Tool::Hosted {
                 protocol: PROTOCOL,
                 json,
+                ..
             } => {
                 flush(&mut wire, &mut declarations);
                 let hosted: WireTool = serde_json::from_value(json.clone())

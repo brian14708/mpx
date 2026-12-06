@@ -1,92 +1,76 @@
-# MPX persistent store
+# MPX Store
 
-`mpx-store` persists gateway request logs, upstream attempts, and optional
-transcripts in the normalized `mpx-protocol` format.
+Use `mpx-store` to record gateway traffic from Rust and read or export saved
+traces. For command-line usage, see the [MPX CLI guide](../mpx/README.md).
 
-## Gateway capture
+`mpx-protocol` defines normalized model requests and responses. `mpx-graph`
+resolves captured thread histories. `mpx-store` handles persistence and archive
+I/O. The MPX CLI projects histories to ATIF.
+
+## Record traffic
 
 Enable `mpx-tower/store` and attach `StoreCapture` to the ingress layer.
 
 ```rust
-use std::sync::Arc;
-
 use mpx_protocol::Translator;
 use mpx_store::{Recorder, RecorderConfig, Sqlite};
 use mpx_tower::{IngressLayer, StoreCapture};
 
 fn setup_capture() -> mpx_store::Result<(Sqlite, Recorder, IngressLayer)> {
     let db = Sqlite::open("requests.sqlite3")?;
-    let recorder = Recorder::new(Arc::new(db.clone()), RecorderConfig::default())?;
+    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let ingress = IngressLayer::new(Translator::default())
         .with_store_capture(StoreCapture::new(recorder.clone()));
     Ok((db, recorder, ingress))
 }
 ```
 
-Before calling ingress, attach a `CaptureScope` request extension with the
-authenticated owner. An explicit `CaptureScope::conversation` takes precedence.
-Otherwise, MPX uses the session ID decoded from the request to group requests
-by owner and session ID. Use `ConversationKey::from_session` to look up
-the resulting conversation. The client-facing generation is captured as a
-normalized call when a conversation is present. Use
-`StoreCapture::with_projection` to edit or omit that call.
+Attach a `CaptureScope` request extension with the authenticated owner. Supply
+a conversation key to record to an existing conversation. Use
+`ConversationKey::from_session` to look up a captured session.
 
-Capture records HTTP request and response bodies for the client exchange and
-each upstream attempt, including retries. Partial bodies carry
-`complete: false`. Capture preserves repeated headers and Content-Type values,
-including multipart boundaries. It redacts credential values and values marked
-sensitive. Captured bodies can include prompts, tool inputs, and text restored
-by redaction middleware.
+Check `Recorder::stats()` for dropped or failed recordings. After active
+requests finish, call `recorder.shutdown().await` to save queued traces.
 
-`request` and `bundles` return captured bodies in `raw`. `raw_omission` records
-when a capture limit was reached. JSON Lines encodes body bytes as base64.
+## Read and export traces
 
-Live capture queues writes on a best-effort basis. `Recorder::stats()` reports
-dropped and failed bundles. After the gateway drains active requests, call
-`recorder.shutdown().await` to flush queued writes. `StoreBackend::ingest`
-waits for the backend to commit.
-
-## Queries and interchange
-
-| API | Result |
+| Task | API |
 | --- | --- |
-| `requests`, `request` | List request metadata or fetch one log with its upstream attempts and captured bodies. |
-| `request_summaries`, `usage_summary` | Page through typed request columns or aggregate outcomes and token counts across the owner's filtered requests. |
-| `call`, `branch`, `conversation` | Recover one exact normalized call, a continuation branch, or the full compact snapshot. |
-| `bundles`, `write_bundle`, `import_jsonl` | Export and import request logs, attempts, and optional transcripts together as JSON Lines. |
-| `Conversation::atif`, `restore_atif` | Export a branch for Harbor or include a reversible snapshot in the ATIF manifest. Restore into an authorized destination scope. |
+| Browse requests or inspect one request with its attempts and captured bodies | `requests`, `request` |
+| Page through requests or summarize usage | `Sqlite::request_summaries`, `Sqlite::usage_summary` |
+| Read submitted calls or a complete conversation | `call`, `conversation` |
+| Read request bundles with upstream attempts and normalized calls | `bundles` |
+| Read resolved thread histories and messages | `mpx_graph::MessageGraph` |
 
-`import_jsonl` takes an `AsyncBufRead` and `restore_atif` takes an `AsyncRead`.
-Both require Tokio.
+The conversation returned by the store contains a `key` and a `transcript`.
+Use `transcript.thread(call_id)` to read a history through a selected call or
+`transcript.tips()` to list the terminal histories. Use `mpx trace export` for
+ATIF output.
 
 ## Parquet archive
 
-`parquet::ArchiveWriter` writes five tables. Requests and
-attempts join by `(owner, request_id)` and carry typed usage, latency,
-estimator-defined cost units, and optional HTTP bodies. Sessions, calls, and
-messages join by `(owner, session_id)`. A call's `input_tip_id` and each
-message's `parent_message_id` link its submitted history.
-For SQLite exports, `normalized_request` preserves the JSON stored at capture
-time, including fields written by earlier versions.
+Enable the `parquet` feature and use `Sqlite::export_parquet` to export traces. Query `requests.parquet` and
+`attempts.parquet` for request and retry data. Use `sessions.parquet`,
+`calls.parquet`, and `messages.parquet` for conversation data. The
+`call_kind` column identifies the purpose of each call. Call rows preserve
+agent and thread evidence.
 
-## Streaming latency
+## Storage
 
-Streaming requests and attempts record `time_to_first_token_ns` (TTFT) at
-the first observed non-empty text, reasoning, refusal, or tool argument
-fragment. Completed streams with at least two reported output tokens also
-record `time_per_output_token_ns` (TPOT), the elapsed time after the first
-token divided by the remaining output tokens.
+Use `Sqlite::prune` to remove old traces and `Sqlite::compact` to reclaim disk
+space. The current SQLite and Parquet revision is `2026120702`. Use a fresh
+database if MPX reports an incompatible schema.
 
-## Storage and maintenance
+To use a custom `StoreBackend`, disable default features and enable
+`conformance` when testing the backend.
 
-The default `sqlite` feature provides `mpx_store::Sqlite`. Gateway processes on
-the same host can share a database on a local filesystem.
+### Migrating from `async-trait`
 
-For a custom `StoreBackend`, disable default features. The `conformance` feature
-provides checks for an empty backend.
-
-Use a fresh database after a schema version change.
-
-`prune` removes older bundles. `delete_conversation` removes the conversation
-and its request logs. `storage_stats` reports database and WAL sizes, reusable
-space, and pending cleanup. Use `checkpoint()` to finish pending cleanup.
+- Remove `#[async_trait]` from `impl StoreBackend` blocks. Implement the methods
+  with ordinary `async fn`; their futures must be `Send`.
+- Replace `dyn StoreBackend` with a concrete backend or a `StoreBackend` bound.
+  The trait no longer supports trait objects.
+- Pass the backend directly to `Recorder::new`, for example
+  `Recorder::new(db.clone(), RecorderConfig::default())`. The recorder owns the
+  backend on its worker thread. `conformance::check` still borrows the backend:
+  `conformance::check(&db).await`.

@@ -198,8 +198,8 @@ pub struct AdapterOptions {
     pub max_sse_event_bytes: usize,
     /// Additional inbound headers safe to forward upstream.
     pub forward_headers: Vec<HeaderName>,
-    /// Whether streamed complete responses carry an internal JSON snapshot
-    /// comment for a downstream mpx hop. Off by default.
+    /// Whether to emit and accept internal JSON snapshot comments for trusted MPX hops.
+    /// Off by default.
     pub internal_stream_snapshots: bool,
 }
 
@@ -234,6 +234,7 @@ pub struct AdapterContext {
     pub(crate) cache_profile: Option<crate::PromptCacheProfile>,
     pub(crate) check_unmarked_chat: bool,
     pub(crate) preserve_cache_parts: bool,
+    pub(crate) tool_aliases: Option<Arc<crate::openai_responses::ToolAliases>>,
 }
 
 impl Default for AdapterContext {
@@ -255,6 +256,7 @@ impl AdapterContext {
             cache_profile: None,
             check_unmarked_chat: false,
             preserve_cache_parts: false,
+            tool_aliases: None,
         }
     }
 
@@ -387,6 +389,13 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
     /// The default uses the built-in family's body fields.
     fn body_session_ids(&self, request: &ModelRequest) -> Vec<String> {
         self.protocol().body_session_ids(request)
+    }
+
+    /// Reads session metadata from the wire when the full request could not be normalized.
+    ///
+    /// The translator reconciles this hint with the provider's primary headers.
+    fn body_session_hint(&self, _bytes: &[u8]) -> Option<String> {
+        None
     }
 
     /// Prepares the next request for a paused upstream response.

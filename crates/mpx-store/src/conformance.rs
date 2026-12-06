@@ -3,9 +3,9 @@
 use mpx_protocol::{Message, ModelRequest, Role};
 
 use crate::{
-    Bundle, CallOutcome, CallRecord, ConversationKey, Error, Event, Outcome, ReadLimits,
-    RequestLog, RequestQuery, Result, StoreBackend,
+    Bundle, ConversationKey, Error, Event, Outcome, RequestLog, RequestQuery, Result, StoreBackend,
 };
+use mpx_graph::{CallKind, CallOutcome, CallRecord};
 
 /// Exercise atomicity, idempotence, scoped reads, compaction, and pruning.
 ///
@@ -14,8 +14,7 @@ use crate::{
 ///
 /// # Errors
 /// Returns a store error or identifies a violated contract.
-pub async fn check(backend: &dyn StoreBackend) -> Result<()> {
-    let limits = ReadLimits::default();
+pub async fn check(backend: &impl StoreBackend) -> Result<()> {
     let key = ConversationKey {
         owner: "conformance".into(),
         conversation: "chat".into(),
@@ -30,9 +29,9 @@ pub async fn check(backend: &dyn StoreBackend) -> Result<()> {
     );
     backend.ingest(vec![first.clone(), second.clone()]).await?;
     backend.ingest(vec![first.clone()]).await?;
-    let exact = backend.call(&key, "two", limits).await?;
-    let graph = backend.conversation(&key, limits).await?;
-    if exact != second.call || graph.nodes.len() != 2 {
+    let exact = backend.call(&key, "two").await?;
+    let graph = backend.conversation(&key).await?;
+    if exact != second.call || graph.transcript.snapshot().nodes().count() != 2 {
         return Err(Error::Invalid("conformance: exact shared history"));
     }
     let mut conflict = first.clone();
@@ -53,8 +52,8 @@ pub async fn check(backend: &dyn StoreBackend) -> Result<()> {
         return Err(Error::Invalid("conformance: atomic scoped queries"));
     }
     if backend.prune(&key.owner, 2, 1).await? != 1
-        || backend.call(&key, "one", limits).await?.is_some()
-        || backend.call(&key, "two", limits).await? != exact
+        || backend.call(&key, "one").await?.is_some()
+        || backend.call(&key, "two").await? != exact
     {
         return Err(Error::Invalid("conformance: pruning shared paths"));
     }
@@ -71,6 +70,7 @@ fn bundle(key: &ConversationKey, id: &str, sequence: u64, messages: Vec<Message>
             owner: key.owner.clone(),
             request_id: id.to_owned(),
             conversation: Some(key.clone()),
+            call_kind: Some(CallKind::Turn),
             event: Event {
                 started_at: sequence,
                 observed_at: sequence + 1,
@@ -87,6 +87,7 @@ fn bundle(key: &ConversationKey, id: &str, sequence: u64, messages: Vec<Message>
                 outcome: Outcome::Interrupted,
                 error: None,
                 streaming: false,
+                stream_end: None,
                 usage: mpx_protocol::Usage::default(),
                 cost: None,
                 trace: None,
@@ -109,10 +110,7 @@ fn bundle(key: &ConversationKey, id: &str, sequence: u64, messages: Vec<Message>
                         .messages(messages)
                         .build(),
                 )
-                .outcome(CallOutcome::Interrupted {
-                    partial: None,
-                    error: None,
-                })
+                .outcome(CallOutcome::interrupted(None))
                 .build(),
         ),
     }

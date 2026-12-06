@@ -212,6 +212,7 @@ fn decode_tool(value: Value) -> Tool {
     Tool::Hosted {
         protocol: PROTOCOL,
         json: value,
+        extra: None,
     }
 }
 
@@ -451,6 +452,7 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
         Tool::Hosted {
             protocol: PROTOCOL,
             json,
+            ..
         } => Ok(Some(json.clone())),
         Tool::Hosted { json, .. }
             if json["type"]
@@ -488,6 +490,7 @@ fn encode_choice(choice: &ToolChoice, cx: &AdapterContext) -> Result<Option<Valu
         ToolChoice::Native {
             protocol: PROTOCOL,
             json,
+            ..
         } => json.clone(),
         ToolChoice::Native { .. } => {
             cx.diagnose(

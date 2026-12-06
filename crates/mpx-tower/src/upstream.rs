@@ -261,8 +261,9 @@ fn native_generation_protocol(
     protocol: Protocol,
     provider: Option<&crate::CaptureProvider>,
     wire: &http::Request<Bytes>,
+    translator: &Translator,
 ) -> Option<Protocol> {
-    use mpx_protocol::PromptCacheProfile;
+    use mpx_protocol::{Operation, PromptCacheProfile};
     if protocol != Protocol::Passthrough || wire.method() != http::Method::POST {
         return None;
     }
@@ -272,6 +273,20 @@ fn native_generation_protocol(
         .copied()
         .unwrap_or(PromptCacheProfile::Unknown);
     let provider = provider.map(|provider| provider.0.as_str());
+    if provider == Some("gemini") {
+        let head = http::Request::post(wire.uri().clone())
+            .body(())
+            .ok()?
+            .into_parts()
+            .0;
+        let endpoint = translator.detect(&head).ok()?;
+        return (matches!(endpoint.operation(), Operation::Generate)
+            && matches!(
+                endpoint.protocol(),
+                Protocol::GenerateContent | Protocol::Interactions
+            ))
+        .then_some(endpoint.protocol());
+    }
     let path = wire.uri().path();
     let compatible = matches!(
         profile,
@@ -347,7 +362,12 @@ where
                             let provider = request.extensions().get::<crate::CaptureProvider>();
                             state.dispatch(
                                 protocol,
-                                native_generation_protocol(protocol, provider, &wire),
+                                native_generation_protocol(
+                                    protocol,
+                                    provider,
+                                    &wire,
+                                    &self.translator,
+                                ),
                                 request.body(),
                                 provider,
                                 &wire,
@@ -359,17 +379,14 @@ where
                     }
                     (wire, observation)
                 };
+                #[cfg(feature = "store")]
+                let upload = match (&observation, upload) {
+                    (Some(observation), Some(body)) => Some(observation.observe_request(body)),
+                    (_, upload) => upload,
+                };
                 let wire = wire.map(|bytes| {
-                    upload.map_or_else(
-                        || Full::new(bytes).map_err(|never| match never {}).boxed(),
-                        |body| {
-                            #[cfg(feature = "store")]
-                            if let Some(observation) = &observation {
-                                return observation.observe_request(body);
-                            }
-                            body
-                        },
-                    )
+                    upload
+                        .unwrap_or_else(|| Full::new(bytes).map_err(|never| match never {}).boxed())
                 });
                 let response = self.transport.call(wire);
                 #[cfg(feature = "store")]

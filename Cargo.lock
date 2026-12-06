@@ -202,17 +202,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-trait"
-version = "0.1.92"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1477,6 +1466,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "mpx-graph",
  "mpx-protocol",
  "mpx-store",
  "mpx-tower",
@@ -1496,6 +1486,23 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "mpx-graph"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bon",
+ "bytes",
+ "http",
+ "mpx-protocol",
+ "once_cell",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
 ]
 
 [[package]]
@@ -1545,15 +1552,15 @@ name = "mpx-store"
 version = "0.1.0"
 dependencies = [
  "async-channel",
- "async-trait",
  "base64 0.23.1",
- "bon",
  "bytes",
+ "flate2",
  "futures-channel",
  "futures-util",
  "http",
  "http-body",
  "http-body-util",
+ "mpx-graph",
  "mpx-protocol",
  "mpx-tower",
  "parquet",
@@ -1584,11 +1591,13 @@ dependencies = [
  "http-body",
  "http-body-util",
  "httpdate",
+ "mpx-graph",
  "mpx-protocol",
  "mpx-redact",
  "mpx-store",
  "serde",
  "serde_json",
+ "sync_wrapper",
  "thiserror",
  "tokio",
  "tower",

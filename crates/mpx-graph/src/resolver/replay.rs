@@ -1,0 +1,378 @@
+use std::collections::{BTreeMap, HashMap};
+
+use mpx_protocol::{ContentBlock, Message, Protocol};
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+
+use crate::{Error, ObservedCall, ObservedMessageNode, Result, agents::Builtin};
+
+use super::compaction;
+
+type Fingerprint = [u8; 32];
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Prefix {
+    depth: usize,
+    fingerprint: Fingerprint,
+}
+
+impl Prefix {
+    fn append(self, message: Fingerprint) -> Self {
+        let fingerprint = Sha256::new()
+            .chain_update(self.fingerprint)
+            .chain_update(message)
+            .finalize()
+            .into();
+        Self {
+            depth: self.depth + 1,
+            fingerprint,
+        }
+    }
+}
+
+pub(crate) struct PathNode<'a, 'nodes> {
+    pub(crate) parent: Option<&'a str>,
+    pub(crate) replacement: Option<compaction::Marker<'nodes>>,
+    contexts: std::rc::Rc<HashMap<&'static str, &'nodes str>>,
+    prefix: Prefix,
+    message: Fingerprint,
+}
+
+pub(crate) fn index_paths<'a, 'nodes>(
+    calls: &[&ObservedCall<'a>],
+    nodes: &'nodes BTreeMap<&'a str, ObservedMessageNode<'a>>,
+) -> Result<HashMap<&'a str, PathNode<'a, 'nodes>>> {
+    let mut paths = HashMap::<_, PathNode<'_, '_>>::new();
+    let mut pending = Vec::new();
+    for call in calls {
+        let mut next = call.tip;
+        let mut prefix = Prefix::default();
+        let mut replacement = None;
+        let mut contexts = std::rc::Rc::default();
+        while let Some(id) = next {
+            if let Some(node) = paths.get(id) {
+                prefix = node.prefix;
+                replacement = node.replacement;
+                contexts = std::rc::Rc::clone(&node.contexts);
+                break;
+            }
+            if pending.len() >= call.length.min(nodes.len()) {
+                return Err(Error::Invalid("message path length or cycle"));
+            }
+            let node = nodes
+                .get(id)
+                .ok_or(Error::Invalid("missing message node"))?;
+            pending.push((id, node));
+            next = node.parent;
+        }
+        if prefix.depth.checked_add(pending.len()) != Some(call.length) {
+            return Err(Error::Invalid("message path length"));
+        }
+        while let Some((id, node)) = pending.pop() {
+            replacement = compaction::replacement(replacement, &node.message, prefix.depth);
+            for client in Builtin::all() {
+                if let Some(context) = client.context(&node.message) {
+                    std::rc::Rc::make_mut(&mut contexts).insert(client.namespace(), context);
+                }
+            }
+            let message = message_fingerprint(&node.message, None)?;
+            prefix = prefix.append(message);
+            paths.insert(
+                id,
+                PathNode {
+                    parent: node.parent,
+                    replacement,
+                    contexts: std::rc::Rc::clone(&contexts),
+                    prefix,
+                    message,
+                },
+            );
+        }
+    }
+    Ok(paths)
+}
+
+pub(crate) fn link_replays(
+    calls: &[&ObservedCall<'_>],
+    paths: &HashMap<&str, PathNode<'_, '_>>,
+    thread_ids: &[Option<&str>],
+    parents: &mut [Option<usize>],
+) -> Result<Vec<usize>> {
+    let histories = explicit_histories(calls, paths, parents)?;
+    let mut replies = Vec::new();
+    for (index, (call, history)) in calls.iter().zip(histories.iter().copied()).enumerate() {
+        let thread = thread_ids[index];
+        if let Some(reply) = &call.reply
+            && reply
+                .content
+                .iter()
+                .any(|block| !matches!(block, ContentBlock::Reasoning { .. }))
+        {
+            replies.push(Reply {
+                prefix: history.output,
+                scope: (thread, None),
+                call_index: index,
+            });
+            if call.previous_response_id.is_none()
+                && let Some(tip) = call.tip
+                && let Some(namespace) = call.client_namespace(thread)
+                && let Some(context) = paths[tip].contexts.get(namespace)
+                && let Some(format) = Builtin::named(namespace)
+            {
+                let echo = message_fingerprint(reply, Some((format, context)))?;
+                if history.reply != Some(echo) {
+                    replies.push(Reply {
+                        prefix: paths[tip].prefix.append(echo),
+                        scope: (thread, Some(namespace)),
+                        call_index: index,
+                    });
+                }
+            }
+        }
+    }
+
+    // Sort by prefix, scope, and capture order so each lookup can check the
+    // first two replies in its scope.
+    replies.sort_unstable();
+    let replies: HashMap<_, _> = replies
+        .chunk_by(|a, b| a.prefix == b.prefix)
+        .map(|group| (group[0].prefix, group))
+        .collect();
+    let mut ancestors = HashMap::new();
+    let mut skipped = Vec::new();
+    let mut offsets = Vec::with_capacity(calls.len());
+    for (index, (call, history)) in calls.iter().zip(histories).enumerate() {
+        let mut offset = history.submitted_from;
+        if call.previous_response_id.is_none() && index != 0 && !replies.is_empty() {
+            let thread = thread_ids[index];
+            let client = call.client_namespace(thread);
+            let mut next = call.tip;
+            while let Some(id) = replay_prefix(next, paths, &replies, &mut ancestors, &mut skipped)
+            {
+                let node = &paths[id];
+                let group = replies[&node.prefix];
+                let candidate = earlier_reply(group, (thread, None), index).or_else(|| {
+                    client.and_then(|client| earlier_reply(group, (thread, Some(client)), index))
+                });
+                if let Some(candidate) = candidate {
+                    // An ambiguous deepest echo leaves the call on its submitted path.
+                    if let Replay::Call(parent) = candidate {
+                        parents[index] = Some(parent);
+                        offset = node.prefix.depth;
+                    }
+                    break;
+                }
+                next = node.parent;
+            }
+        }
+        offsets.push(parents[index].map_or(0, |_| offset));
+    }
+    Ok(offsets)
+}
+
+fn replay_prefix<'a>(
+    mut next: Option<&'a str>,
+    paths: &HashMap<&str, PathNode<'a, '_>>,
+    replies: &HashMap<Prefix, &[Reply<'_>]>,
+    ancestors: &mut HashMap<&'a str, Option<&'a str>>,
+    skipped: &mut Vec<&'a str>,
+) -> Option<&'a str> {
+    let candidate = loop {
+        let Some(id) = next else { break None };
+        if let Some(&candidate) = ancestors.get(id) {
+            break candidate;
+        }
+        let node = &paths[id];
+        if replies.contains_key(&node.prefix) {
+            break Some(id);
+        }
+        skipped.push(id);
+        next = node.parent;
+    };
+    // Memoize the jump across prefixes with no matching reply fingerprint.
+    ancestors.extend(skipped.drain(..).map(|id| (id, candidate)));
+    candidate
+}
+
+// The second field is the client namespace for a rewritten reply.
+type ReplyScope<'a> = (Option<&'a str>, Option<&'a str>);
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Reply<'a> {
+    prefix: Prefix,
+    scope: ReplyScope<'a>,
+    call_index: usize,
+}
+
+fn earlier_reply(replies: &[Reply<'_>], scope: ReplyScope<'_>, before: usize) -> Option<Replay> {
+    let start = replies.partition_point(|reply| reply.scope < scope);
+    let (first, rest) = replies[start..].split_first()?;
+    if first.scope != scope || first.call_index >= before {
+        return None;
+    }
+    let ambiguous = rest
+        .first()
+        .is_some_and(|second| second.scope == scope && second.call_index < before);
+    Some(if ambiguous {
+        Replay::Ambiguous
+    } else {
+        Replay::Call(first.call_index)
+    })
+}
+
+enum Replay {
+    Call(usize),
+    Ambiguous,
+}
+
+#[derive(Clone, Copy)]
+struct History {
+    output: Prefix,
+    reply: Option<Fingerprint>,
+    submitted_from: usize,
+}
+
+fn explicit_histories(
+    calls: &[&ObservedCall<'_>],
+    paths: &HashMap<&str, PathNode<'_, '_>>,
+    parents: &[Option<usize>],
+) -> Result<Vec<History>> {
+    let mut histories = Vec::<History>::with_capacity(calls.len());
+    let mut suffix = Vec::new();
+    let submitted =
+        |call: &ObservedCall<'_>| call.tip.map_or_else(Prefix::default, |id| paths[id].prefix);
+    for (index, call) in calls.iter().enumerate() {
+        let (input, submitted_from) = parents[index].map_or_else(
+            || (submitted(call), 0),
+            |parent| {
+                continued_input(
+                    call.tip,
+                    submitted(calls[parent]),
+                    histories[parent],
+                    paths,
+                    &mut suffix,
+                )
+            },
+        );
+        let reply = call
+            .reply
+            .as_deref()
+            .map(|reply| message_fingerprint(reply, None))
+            .transpose()?;
+        histories.push(History {
+            output: reply.map_or(input, |reply| input.append(reply)),
+            reply,
+            submitted_from,
+        });
+    }
+    Ok(histories)
+}
+
+fn continued_input<'a>(
+    mut next: Option<&'a str>,
+    parent_submitted: Prefix,
+    parent: History,
+    paths: &HashMap<&str, PathNode<'a, '_>>,
+    suffix: &mut Vec<Fingerprint>,
+) -> (Prefix, usize) {
+    // Require an echo of the parent's reply. A repeated prompt can be a new turn.
+    let echoed = parent
+        .reply
+        .map(|reply| [parent.output, parent_submitted.append(reply)]);
+    let mut offset = 0;
+    while let Some(id) = next {
+        let node = &paths[id];
+        if echoed.is_some_and(|echoed| echoed.contains(&node.prefix)) {
+            offset = node.prefix.depth;
+            break;
+        }
+        suffix.push(node.message);
+        next = node.parent;
+    }
+    let mut input = parent.output;
+    while let Some(message) = suffix.pop() {
+        input = input.append(message);
+    }
+    (input, offset)
+}
+
+// Replayed tool JSON can change whitespace, so compare its parsed value. Every
+// other field remains significant: a mismatch may be a distinct generation.
+fn message_fingerprint(message: &Message, replay: Option<(Builtin, &str)>) -> Result<Fingerprint> {
+    fn comparable(block: &ContentBlock, replay: Option<(Builtin, &str)>) -> Result<Value> {
+        let mut block = block.clone();
+        block.strip_replay_bookkeeping();
+        normalize_replay_reasoning(&mut block);
+        let mut value = serde_json::to_value(&block)?;
+        let fields = value
+            .as_object_mut()
+            .ok_or(Error::Invalid("content block shape"))?;
+        match &block {
+            ContentBlock::ToolCall {
+                name, arguments, ..
+            } if !arguments.is_text() => {
+                if let Ok(mut parsed) = arguments.value() {
+                    if let Some((format, context)) = replay
+                        && let Some(candidate) = format.replay_candidate(name, &parsed, context)
+                    {
+                        parsed = candidate;
+                    }
+                    fields.insert("arguments".to_owned(), parsed);
+                }
+            }
+            ContentBlock::ToolResult { content, .. } => {
+                fields.insert(
+                    "content".to_owned(),
+                    Value::Array(comparable_blocks(content, None)?),
+                );
+            }
+            _ => {}
+        }
+        value.sort_all_objects();
+        Ok(value)
+    }
+
+    fn comparable_blocks(
+        blocks: &[ContentBlock],
+        replay: Option<(Builtin, &str)>,
+    ) -> Result<Vec<Value>> {
+        blocks
+            .iter()
+            .map(|block| comparable(block, replay))
+            .collect()
+    }
+
+    Ok(mpx_protocol::json::digest_counted(&(
+        message.role,
+        comparable_blocks(&message.content, replay)?,
+    ))?
+    .0)
+}
+
+// Responses streams expose reasoning text, while replayed conversation items
+// carry the same content as summaries with response-specific seals.
+fn normalize_replay_reasoning(block: &mut ContentBlock) {
+    let ContentBlock::Reasoning {
+        text,
+        summary,
+        seal,
+        ..
+    } = block
+    else {
+        return;
+    };
+    let mut combined = Vec::new();
+    for part in std::iter::once(text.as_str()).chain(summary.iter().map(String::as_str)) {
+        if !part.is_empty() && !combined.iter().any(|existing| existing == part) {
+            combined.push(part.to_owned());
+        }
+    }
+    *text = combined.join("\n");
+    summary.clear();
+    if seal
+        .as_ref()
+        .is_some_and(|seal| seal.protocol == Protocol::Responses)
+    {
+        *seal = None;
+    }
+}

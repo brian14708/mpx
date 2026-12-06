@@ -1,18 +1,28 @@
 use bytes::Bytes;
-use http::{HeaderMap, Method, Uri, header, response, uri::PathAndQuery};
+#[cfg(feature = "http-body")]
+use http::response;
+use http::{HeaderMap, Method, Uri, header, uri::PathAndQuery};
+#[cfg(feature = "http-body")]
 use http_body::{Body as HttpBody, Frame, SizeHint};
+#[cfg(feature = "http-body")]
 use http_body_util::BodyExt;
+#[cfg(feature = "http-body")]
 use std::{
     pin::Pin,
     task::{Context, Poll},
 };
+#[cfg(feature = "http-body")]
 use sync_wrapper::SyncWrapper;
 
+#[cfg(feature = "http-body")]
 use crate::{
-    ApiError, Body, BoxError, Endpoint, Error, ModelResponseBody, NativeRoute, Operation, Protocol,
-    Result,
-    http_headers::{request_headers, strip_connection_headers, strip_oauth_betas},
+    ApiError, Body, BoxError, ModelResponseBody,
+    http_headers::strip_connection_headers,
     translator::{box_body_error, bytes_body},
+};
+use crate::{
+    Endpoint, Error, NativeRoute, Operation, Protocol, Result,
+    http_headers::{request_headers, strip_oauth_betas},
 };
 
 pub(crate) fn resolve_endpoint(endpoint: Endpoint, method: &Method, uri: &Uri) -> Result<Endpoint> {
@@ -116,6 +126,7 @@ fn without_key_query(path: &PathAndQuery) -> Result<PathAndQuery> {
     })
 }
 
+#[cfg(feature = "http-body")]
 pub(crate) fn decode_response<B>(
     parts: response::Parts,
     body: B,
@@ -128,6 +139,7 @@ where
 }
 
 /// Boxes a wire body while preserving its frames, trailers, and size hints.
+#[cfg(feature = "http-body")]
 pub fn forward_body<B>(body: B) -> Body
 where
     B: HttpBody<Data = Bytes> + Send + 'static,
@@ -142,12 +154,14 @@ where
 }
 
 // Preserve framing and end-of-body signals without requiring the upstream body to be Sync.
+#[cfg(feature = "http-body")]
 struct RawBody<B> {
     inner: SyncWrapper<Pin<Box<B>>>,
     end: bool,
     size: SizeHint,
 }
 
+#[cfg(feature = "http-body")]
 impl<B> HttpBody for RawBody<B>
 where
     B: HttpBody<Data = Bytes>,
@@ -177,6 +191,7 @@ where
     }
 }
 
+#[cfg(feature = "http-body")]
 pub(crate) fn encode_response(mut parts: response::Parts, body: Body) -> http::Response<Body> {
     strip_connection_headers(&mut parts.headers);
     // Raw bodies keep their framing headers; only the never-forward list goes.
@@ -192,6 +207,7 @@ pub(crate) fn encode_response(mut parts: response::Parts, body: Body) -> http::R
     http::Response::from_parts(parts, body)
 }
 
+#[cfg(feature = "http-body")]
 pub(crate) fn encode_error(error: &ApiError) -> http::Response<Body> {
     let mut response = http::Response::new(bytes_body(Bytes::from(error.message.clone())));
     *response.status_mut() = error.status();

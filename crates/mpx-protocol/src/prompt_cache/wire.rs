@@ -113,16 +113,7 @@ impl Site {
                 match self {
                     Self::Message(_) => message_marks,
                     _ if text_only => matches!(kind, "input_text" | "text"),
-                    _ => matches!(
-                        kind,
-                        "input_text"
-                            | "text"
-                            | "input_image"
-                            | "image_url"
-                            | "input_file"
-                            | "file"
-                            | "input_audio"
-                    ),
+                    _ => cacheable_content_kind(kind),
                 }
             }
             Contract::Alibaba(Protocol::Messages) => {
@@ -179,19 +170,75 @@ fn sites(body: &Value, list: &str) -> Vec<Site> {
     sites.extend((0..crate::json::array(body.get("tools")).len()).map(Site::Tool));
     sites.extend((0..crate::json::array(body.get("system")).len()).map(Site::System));
     for (index, message) in crate::json::array(body.get(list)).iter().enumerate() {
-        sites.extend(
-            (0..crate::json::array(message.get("content")).len())
-                .map(|part| Site::Part(index, part)),
-        );
-        if list == "input" {
-            sites.extend(
-                (0..crate::json::array(message.get("output")).len())
-                    .map(|part| Site::ResultPart(index, part)),
-            );
-        }
-        sites.push(Site::Message(index));
+        sites.extend(message_sites(message, index, list));
     }
     sites
+}
+
+fn message_sites(message: &Value, index: usize, list: &str) -> impl Iterator<Item = Site> + use<> {
+    let parts = crate::json::array(message.get("content")).len();
+    let results = if list == "input" {
+        crate::json::array(message.get("output")).len()
+    } else {
+        0
+    };
+    (0..parts)
+        .map(move |part| Site::Part(index, part))
+        .chain((0..results).map(move |part| Site::ResultPart(index, part)))
+        .chain(std::iter::once(Site::Message(index)))
+}
+
+fn cacheable_content_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "input_text" | "text" | "input_image" | "image_url" | "input_file" | "file" | "input_audio"
+    )
+}
+
+pub(super) fn strip_inspection_markers(
+    protocol: Protocol,
+    section: super::WirePromptSection,
+    block: &mut Value,
+) {
+    use super::WirePromptSection::{Instructions, Messages, Settings, Tools};
+    if !supports_controls(protocol) {
+        return;
+    }
+    let fields = match section {
+        Tools => block.as_object_mut(),
+        Instructions if protocol == Protocol::Messages => block.as_object_mut(),
+        Messages => {
+            let (message, result) = if protocol == Protocol::Responses {
+                match block["type"].as_str() {
+                    None | Some("message") => (true, false),
+                    Some("function_call_output" | "custom_tool_call_output") => (false, true),
+                    Some(_) => (false, false),
+                }
+            } else {
+                (true, false)
+            };
+            for site in message_sites(block, 0, list_key(protocol)) {
+                let value = match site {
+                    Site::Part(_, index) if message => block["content"].get_mut(index),
+                    Site::ResultPart(_, index) if result => block["output"]
+                        .get_mut(index)
+                        .filter(|part| part["type"].as_str().is_some_and(cacheable_content_kind)),
+                    Site::Message(_) if message => Some(&mut *block),
+                    _ => None,
+                };
+                if let Some(fields) = value.and_then(Value::as_object_mut) {
+                    fields.remove(CONTROL);
+                    fields.remove(MARK);
+                }
+            }
+            return;
+        }
+        Instructions | Settings => None,
+    };
+    if let Some(fields) = fields {
+        fields.remove(CONTROL);
+        fields.remove(MARK);
+    }
 }
 
 pub(crate) const fn supports_controls(protocol: Protocol) -> bool {
@@ -201,7 +248,7 @@ pub(crate) const fn supports_controls(protocol: Protocol) -> bool {
     )
 }
 
-fn is_cache_field(key: &str) -> bool {
+pub(super) fn is_cache_field(key: &str) -> bool {
     matches!(key, CONTROL | MARK | OPTIONS)
 }
 
@@ -1228,15 +1275,19 @@ fn default_claude_sites(body: &Value) -> impl Iterator<Item = Site> {
         .map(Site::System)
         .or_else(|| last_index(body.get("tools")).map(Site::Tool));
     let list = list_key(Protocol::Messages);
-    let user = last_index(body.get(list)).and_then(|index| {
-        let message = &body[list][index];
-        if message["role"] != "user" {
-            return None;
-        }
-        last_index(message.get("content"))
-            .map(|part| Site::Part(index, part))
-            .filter(|site| site.eligible(body, Protocol::Messages, Contract::Claude))
-    });
+    let messages = crate::json::array(body.get(list));
+    let user = messages
+        .iter()
+        .rposition(|message| message["role"] != "system")
+        .and_then(|index| {
+            let message = &messages[index];
+            if message["role"] != "user" {
+                return None;
+            }
+            last_index(message.get("content"))
+                .map(|part| Site::Part(index, part))
+                .filter(|site| site.eligible(body, Protocol::Messages, Contract::Claude))
+        });
     preamble.into_iter().chain(user)
 }
 

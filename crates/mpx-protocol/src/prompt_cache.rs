@@ -374,7 +374,10 @@ fn hash_element(hash: &mut Sha256, buffer: &mut Vec<u8>, kind: &str, value: &imp
 
 mod profile;
 pub use profile::PromptCacheProfile;
+mod inspection;
 mod wire;
+
+pub use inspection::{WirePrompt, WirePromptSection};
 pub(crate) use wire::{
     CacheDestination, CacheRestrictions, CacheSource, SentCache, UnmarkedChatUsage, decode, encode,
     encode_json, has_untyped_fields, inspect, merge_message_probe, preserve_parts, replay_allowed,

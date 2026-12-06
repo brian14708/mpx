@@ -58,7 +58,7 @@ enum OrdinaryKind {
 /// no name yet, is held and released whole, in index order, at the finish.
 #[derive(Debug)]
 struct StreamCall {
-    wire_index: u32,
+    wire_index: Option<u32>,
     wire_id: Option<String>,
     id: String,
     name: String,
@@ -208,7 +208,10 @@ impl ChatStreamDecoder {
         let mut held: Vec<usize> = (0..self.calls.len())
             .filter(|&position| self.calls[position].state == CallState::Held)
             .collect();
-        held.sort_by_key(|&position| self.calls[position].wire_index);
+        held.sort_by_key(|&position| {
+            let index = self.calls[position].wire_index;
+            (index.is_none(), index)
+        });
         for position in held {
             if self.calls[position].name.is_empty() {
                 // A call that never named a function runs nowhere.
@@ -350,7 +353,7 @@ impl ChatStreamDecoder {
 
     fn tool_call(&mut self, call: DeltaToolCallWire, events: &mut Vec<StreamEvent>) {
         self.close_ordinary(events);
-        let wire_id = call.id.clone().filter(|id| !id.is_empty());
+        let wire_id = call.id.filter(|id| !id.is_empty());
         let wire_index = call.index;
         let mut extra = call.extra;
         extra.extend(call.function.extra);
@@ -362,14 +365,43 @@ impl ChatStreamDecoder {
         };
         let name = name.filter(|name| !name.is_empty());
         let arguments = arguments.unwrap_or_default();
-        let existing = self
-            .calls
-            .iter()
-            .rposition(|known| known.wire_index == wire_index)
-            .filter(|&position| {
-                let known = &self.calls[position].wire_id;
-                wire_id.is_none() || known.is_none() || known == &wire_id
-            });
+        let existing = match (wire_index, &wire_id) {
+            (Some(_), _) => {
+                let indexed = self
+                    .calls
+                    .iter()
+                    .rposition(|known| known.wire_index == wire_index)
+                    .filter(|&position| {
+                        let known = &self.calls[position].wire_id;
+                        wire_id.is_none() || known.is_none() || known == &wire_id
+                    });
+                indexed.or_else(|| {
+                    if self
+                        .calls
+                        .iter()
+                        .any(|known| known.wire_index == wire_index)
+                    {
+                        return None;
+                    }
+                    wire_id.as_ref().and_then(|id| {
+                        self.calls.iter().rposition(|known| {
+                            known.wire_id.as_ref() == Some(id) && known.wire_index.is_none()
+                        })
+                    })
+                })
+            }
+            (None, Some(_)) => self
+                .calls
+                .iter()
+                .rposition(|known| known.wire_id == wire_id),
+            // With neither identifier, a named fragment starts a new call.
+            (None, None) if name.is_none() => self
+                .calls
+                .len()
+                .checked_sub(1)
+                .filter(|&last| self.calls[last].wire_index.is_none()),
+            (None, None) => None,
+        };
         let position = if let Some(position) = existing {
             let known = &mut self.calls[position];
             if known.state == CallState::Held {
@@ -382,6 +414,9 @@ impl ChatStreamDecoder {
             }
             if known.wire_id.is_none() {
                 known.wire_id = wire_id;
+            }
+            if known.wire_index.is_none() {
+                known.wire_index = wire_index;
             }
             match known.state {
                 CallState::Live(index) => {
@@ -776,7 +811,7 @@ impl ChatStreamEncoder {
         self.chunk(
             DeltaWire {
                 tool_calls: vec![DeltaToolCallWire {
-                    index: client_index,
+                    index: Some(client_index),
                     id: Some(id),
                     kind: Some(kind),
                     function,
@@ -882,7 +917,7 @@ impl ChatStreamEncoder {
             } => self.tool_start(
                 index,
                 id,
-                name,
+                &crate::openai_responses::flat_call_name(name, extra.as_ref()),
                 arguments,
                 seal.as_ref(),
                 extra.as_ref(),
@@ -983,7 +1018,7 @@ impl ChatStreamEncoder {
                     self.tools.get(&index).copied().unwrap_or_default()
                 };
                 let mut call = DeltaToolCallWire {
-                    index: client_index,
+                    index: Some(client_index),
                     ..DeltaToolCallWire::default()
                 };
                 if custom {

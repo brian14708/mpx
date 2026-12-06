@@ -1,17 +1,20 @@
 # Fuzzing
 
-Requires the toolchain in `rust-toolchain.toml` and cargo-fuzz (`nix develop`
-provides both).
+Use Python 3, cargo-fuzz, and the Rust toolchain listed in `rust-toolchain.toml`.
+`nix develop` provides cargo-fuzz and the toolchain.
 
-From the repository root:
+Run these commands from the repository root.
+
+| Task | Command |
+| --- | --- |
+| List targets | `cargo fuzz list` |
+| Replay all corpora | `python3 scripts/fuzz.py --jobs 4` |
+| Replay repository seeds only | `python3 scripts/fuzz.py --seeds-only --jobs 4` |
+| Fuzz every target for 60 seconds each | `python3 scripts/fuzz.py --seconds 60 --jobs 4` |
+| Fuzz a single target | `python3 scripts/fuzz.py protocol_stream --seconds 60` |
+
+To reproduce a crash, substitute the target name and saved artifact path.
 
 ```sh
-python3 scripts/fuzz.py --jobs 4                         # seed, build, replay all corpora
-python3 scripts/fuzz.py --seeds-only --jobs 4            # replay repository seeds in temporary corpora
-python3 scripts/fuzz.py --seconds 60 --jobs 4            # fuzz each target for 60 seconds
-python3 scripts/fuzz.py protocol_stream --seconds 60     # fuzz one target
-cargo fuzz run -s none TARGET fuzz/artifacts/TARGET/crash-HASH  # reproduce a crash
+cargo fuzz run -s none TARGET fuzz/artifacts/TARGET/crash-HASH
 ```
-
-`cargo fuzz list` shows the targets. Seeds come from `src/seeds.rs`, and input
-layouts are documented in `src/protocol_input.rs` and the target sources.

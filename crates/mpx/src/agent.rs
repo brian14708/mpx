@@ -34,6 +34,7 @@ use uuid::Uuid;
 use crate::{Run, gateway, invalid, pricing, provider::Target, trace};
 
 const TOKEN_ENV: &str = "MPX_AGENT_TOKEN";
+const CLAUDE_GATEWAY_HINTS: &str = "CLAUDE_CODE_GATEWAY_HINT_HEADERS";
 const CLAUDE_ENV: [(&str, &str); 5] = [
     ("ANTHROPIC_API_KEY", ""),
     ("CLAUDE_CODE_OAUTH_TOKEN", ""),
@@ -91,6 +92,9 @@ impl Agent {
             }
             Self::Claude => {
                 command.envs(claude_gateway_env(url, token, translated));
+                if env::var_os(CLAUDE_GATEWAY_HINTS).is_none() {
+                    command.env(CLAUDE_GATEWAY_HINTS, "1");
+                }
                 for (key, _) in CLAUDE_ENV {
                     command.env_remove(key);
                 }
@@ -258,7 +262,7 @@ pub(crate) async fn run(run: Run) -> Result<ExitCode, BoxError> {
     let mut interrupt = Interrupt::new()?;
     let mut terminate = signal(SignalKind::terminate())?;
     let (path, database) = trace::create(run.trace_db)?;
-    let recorder = Recorder::new(std::sync::Arc::new(database), RecorderConfig::default())?;
+    let recorder = Recorder::new(database, RecorderConfig::default())?;
     let (pricing_updates, prices) = watch::channel(pricing::Pricing::default());
     let gateway = gateway::build(target, protocol, &token, session, recorder.clone(), prices)?;
     let (stop, stopped) = oneshot::channel();

@@ -143,6 +143,7 @@ pub(crate) enum OriginalRequestBody {
 mod sealed {
     pub trait Sealed {}
     impl<B> Sealed for http::Request<B> {}
+    #[cfg(feature = "http-body")]
     impl Sealed for http::Response<crate::ModelResponseBody> {}
 }
 
@@ -172,6 +173,7 @@ impl<B> RequestExt for Request<B> {
 /// Operations on a decoded model response.
 ///
 /// Import through [`crate::prelude`].
+#[cfg(feature = "http-body")]
 pub trait ResponseExt: sealed::Sealed {
     /// Discards the upstream wire snapshots so encoding uses the edited response
     /// or events instead of replaying the provider's original bytes.
@@ -180,6 +182,7 @@ pub trait ResponseExt: sealed::Sealed {
     fn disable_replay(&mut self);
 }
 
+#[cfg(feature = "http-body")]
 impl ResponseExt for http::Response<crate::ModelResponseBody> {
     fn disable_replay(&mut self) {
         crate::translator::disable_response_replay(self);

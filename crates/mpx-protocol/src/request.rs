@@ -182,6 +182,7 @@ impl AssistantPrefill {
 /// An editable, protocol-independent model request.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct ModelRequest {
     /// Provider model identifier.
     #[builder(into)]
@@ -247,6 +248,20 @@ pub struct ModelRequest {
     pub continuation: Option<Continuation>,
     /// Unmodeled request fields.
     pub extra: Option<Extra>,
+}
+
+impl Serialize for ModelRequest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut request = Self::deserialize(deserializer)?;
+        crate::openai_responses::upgrade_tool_choice(&mut request);
+        Ok(request)
+    }
 }
 
 impl ModelRequest {

@@ -63,6 +63,7 @@ struct Catalog {
     anthropic: Option<Provider>,
     openai: Option<Provider>,
     google: Option<Provider>,
+    openrouter: Option<Provider>,
 }
 
 #[derive(Deserialize)]
@@ -265,6 +266,9 @@ pub(super) fn parse(data: &[u8]) -> Result<Pricing, BoxError> {
             )));
         }
         pricing.providers.insert(maker.to_owned(), models);
+    }
+    if let Some(openrouter) = catalog.openrouter {
+        pricing.openrouter = openrouter.rates("openrouter")?;
     }
     Ok(pricing)
 }

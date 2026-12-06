@@ -23,52 +23,39 @@ fn canonical_mime(kind: &str, mime: &str) -> Option<&'static str> {
     })
 }
 
-pub(super) enum Part {
-    Included(Value),
-    Omitted(&'static str),
-}
-
 enum Location<'a> {
     Inline(&'a str),
     Url(&'a str),
 }
 
-pub(super) fn part(kind: &str, source: &MediaSource) -> Part {
+pub(super) fn part(kind: &str, source: &MediaSource) -> Option<Value> {
     let (location, named_type) = match source {
         MediaSource::Base64 { data, .. } => (Location::Inline(data), None),
         MediaSource::Url { url, .. } => {
             if let Some(data_url) = url.strip_prefix("data:") {
-                let Some((header, data)) = data_url.split_once(',') else {
-                    return Part::Omitted("invalid_data_url");
-                };
+                let (header, data) = data_url.split_once(',')?;
                 if !header.ends_with(";base64") {
-                    return Part::Omitted("unsupported_data_url");
+                    return None;
                 }
                 let mime = header.split(';').next().filter(|mime| !mime.is_empty());
                 (Location::Inline(data), mime)
             } else if url.contains("://") {
                 (Location::Url(url), None)
             } else {
-                return Part::Omitted("unsupported_url");
+                return None;
             }
         }
-        MediaSource::File { .. } => return Part::Omitted("provider_file_reference"),
-        _ => return Part::Omitted("unsupported_source"),
+        _ => return None,
     };
     let mime = named_type
         .map(Cow::Borrowed)
         .or_else(|| source.effective_media_type().map(Cow::Owned));
-    let Some(mime) = mime.and_then(|mime| canonical_mime(kind, &mime)) else {
-        return Part::Omitted("unsupported_media_type");
-    };
+    let mime = canonical_mime(kind, &mime?)?;
     let path = match location {
-        Location::Inline(data) => match data_uri(mime, data) {
-            Some(uri) => Cow::Owned(uri),
-            None => return Part::Omitted("invalid_base64"),
-        },
+        Location::Inline(data) => Cow::Owned(data_uri(mime, data)?),
         Location::Url(url) => Cow::Borrowed(url),
     };
-    Part::Included(json!({
+    Some(json!({
         "type": kind, "source": {"path": path, "media_type": mime},
     }))
 }

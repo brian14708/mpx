@@ -4,41 +4,30 @@
 //! SQLite file shared across processes on one host or an application-provided
 //! [`StoreBackend`].
 
-pub mod agents;
-mod atif;
-mod call;
 #[cfg(feature = "conformance")]
 pub mod conformance;
-pub mod conversation;
-mod graph;
-mod jsonl;
 #[cfg(feature = "parquet")]
-pub mod parquet;
+mod parquet;
 mod recorder;
 
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
-pub use atif::{AtifMode, read_atif, restore_atif};
-pub use call::{CallOutcome, CallRecord, CallTokens, agent_from_user_agent};
-pub use graph::{
-    CallHeader, CompactCall, Conversation, MessageNode, StoredMessage, digest_counted,
-};
-pub use jsonl::{import_jsonl, write_bundle};
 pub use recorder::{Recorder, RecorderConfig, RecorderStats};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
     BodyAvailability, BodyPart, CapturedAttemptRequest, HttpExchange, Sqlite, SqliteChangeReader,
 };
 
-use std::{collections::BTreeMap, io::Write};
+use std::collections::BTreeMap;
 
-use async_trait::async_trait;
+use mpx_graph::{CallKind, CallRecord, MessageGraph};
+use mpx_protocol::json::{digest_counted, encoded_size};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Current SQLite and Parquet schema version in `YYYYMMDD` format.
-pub const SCHEMA_VERSION: i32 = 20_261_205;
+/// Current SQLite and Parquet schema revision.
+pub const SCHEMA_VERSION: i32 = 2_026_120_702;
 
 const MAX_INGEST_BUNDLES: usize = 1024;
 // A full-size gateway request can appear at both HTTP boundaries and in the
@@ -63,21 +52,24 @@ pub enum Error {
     /// A storage engine failed.
     #[error("storage error: {0}")]
     Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// An interchange record failed validation or decoding.
-    #[error("JSON Lines record {line}: {source}")]
-    Line {
-        /// One-based line number.
-        line: usize,
-        /// Underlying error.
-        #[source]
-        source: Box<Self>,
-    },
     /// JSON encoding or decoding failed.
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     /// Reading or writing interchange data failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+impl From<mpx_graph::Error> for Error {
+    fn from(error: mpx_graph::Error) -> Self {
+        use mpx_graph::Error as GraphError;
+
+        match error {
+            GraphError::Invalid(reason) => Self::Invalid(reason),
+            GraphError::Json(error) => Self::Json(error),
+            other => Self::Backend(Box::new(other)),
+        }
+    }
 }
 
 /// Result returned by the store.
@@ -203,8 +195,11 @@ impl ConversationKey {
         let conversation = if key_part(session_id).is_ok() && !session_id.starts_with("sha256:") {
             session_id.to_owned()
         } else {
-            let digest = graph::digest(&session_id).expect("serializing a session ID cannot fail");
-            format!("sha256:{digest}")
+            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+            let (digest, _) =
+                digest_counted(&session_id).expect("serializing a session ID cannot fail");
+            format!("sha256:{}", URL_SAFE_NO_PAD.encode(digest))
         };
         Some(Self {
             owner: owner.to_owned(),
@@ -219,6 +214,32 @@ impl ConversationKey {
     pub fn validate(&self) -> Result<()> {
         key_part(&self.owner)?;
         key_part(&self.conversation)
+    }
+}
+
+/// The transcript saved under an authorized conversation key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conversation {
+    /// Authorized scope from which the transcript was read.
+    pub key: ConversationKey,
+    /// Captured calls and submitted message paths in this scope.
+    pub transcript: MessageGraph,
+}
+
+impl Conversation {
+    /// Validate the storage scope and the transcript before a restore.
+    ///
+    /// # Errors
+    /// Returns an error for invalid identifiers or transcript data.
+    pub fn validate(&self) -> Result<()> {
+        self.key.validate()?;
+        for row in self.transcript.snapshot().calls() {
+            key_part(&row.envelope.id)?;
+        }
+        if self.transcript.snapshot().session() != self.key.conversation {
+            return Err(Error::Invalid("snapshot session mismatch"));
+        }
+        Ok(())
     }
 }
 
@@ -267,6 +288,22 @@ impl std::str::FromStr for Outcome {
             .find(|outcome| outcome.as_str() == value)
             .ok_or(Error::Invalid("unknown outcome"))
     }
+}
+
+/// End of a stream, when the gateway could observe its cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamEnd {
+    /// The provider sent the protocol's terminal event.
+    Complete,
+    /// The downstream consumer stopped reading before a terminal event.
+    ClientCancelled,
+    /// Upstream transport failed or the provider stream ended prematurely.
+    UpstreamTruncated,
+    /// The provider reported an error.
+    ProviderError,
+    /// The observer could not determine a terminal model outcome.
+    ObservationIncomplete,
 }
 
 /// Trace context attached by the host or extracted at ingress.
@@ -388,6 +425,9 @@ pub struct Event {
     pub error: Option<String>,
     /// Whether this event involved a stream.
     pub streaming: bool,
+    /// Observed stream end reason for streaming responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_end: Option<StreamEnd>,
     /// Reported token accounting.
     pub usage: mpx_protocol::Usage,
     /// Estimated token cost and generation attempt coverage.
@@ -412,6 +452,9 @@ pub struct RequestLog {
     pub request_id: String,
     /// Authorized conversation, when available.
     pub conversation: Option<ConversationKey>,
+    /// Purpose of the normalized call or the kind observed when capture was unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_kind: Option<CallKind>,
     /// Completion metadata.
     pub event: Event,
     /// Diagnostics recorded during translation. Messages may include request-derived details.
@@ -631,6 +674,7 @@ impl Bundle {
             }
         }
         if let Some(call) = &self.call {
+            call.validate()?;
             if self.request.conversation.is_none() || call.id != self.request.request_id {
                 return Err(Error::Invalid(
                     "call requires matching request ID and conversation",
@@ -715,24 +759,6 @@ pub struct RequestQuery {
     pub limit: usize,
 }
 
-/// Limits for retrieving and exporting compact conversation data.
-#[derive(Debug, Clone, Copy)]
-pub struct ReadLimits {
-    /// Maximum combined number of calls and nodes.
-    pub rows: usize,
-    /// Maximum encoded bytes read.
-    pub bytes: usize,
-}
-
-impl Default for ReadLimits {
-    fn default() -> Self {
-        Self {
-            rows: 50_000,
-            bytes: 64 * 1024 * 1024,
-        }
-    }
-}
-
 /// A conversation and the latest start time of its stored requests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationEntry {
@@ -756,86 +782,66 @@ pub struct SessionSummary {
     pub requests: u64,
     /// Model from the latest request with model metadata, preferring the upstream model.
     pub model: Option<String>,
+    /// User-Agent from the latest request with a User-Agent header.
+    pub user_agent: Option<String>,
 }
 
 /// Backends implement scoped snapshot queries and atomic ingestion.
-#[async_trait]
+///
+/// Implement these methods with `async fn` or return a `Send` future directly.
+/// The returned futures may borrow their inputs. Use a concrete backend or a
+/// generic bound rather than a trait object: this trait is not dyn-compatible.
 pub trait StoreBackend: Send + Sync {
     /// Commit one batch. Equivalent replays are idempotent.
-    async fn ingest(&self, bundles: Vec<Bundle>) -> Result<()>;
+    fn ingest(&self, bundles: Vec<Bundle>) -> impl Future<Output = Result<()>> + Send;
     /// List request metadata in descending cursor order.
-    async fn requests(&self, owner: &str, query: RequestQuery) -> Result<Vec<RequestLog>>;
+    fn requests(
+        &self,
+        owner: &str,
+        query: RequestQuery,
+    ) -> impl Future<Output = Result<Vec<RequestLog>>> + Send;
     /// List conversations in descending latest activity and key order.
-    async fn conversations(
+    fn conversations(
         &self,
         owner: &str,
         after: Option<ConversationEntry>,
         limit: usize,
-    ) -> Result<Vec<ConversationEntry>>;
+    ) -> impl Future<Output = Result<Vec<ConversationEntry>>> + Send;
     /// Get the request and attempts, including captured HTTP bodies.
-    async fn request(&self, owner: &str, id: &str)
-    -> Result<Option<(RequestLog, Vec<AttemptLog>)>>;
+    fn request(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<(RequestLog, Vec<AttemptLog>)>>> + Send;
     /// Restore validated compact calls and nodes without fabricating request logs.
-    async fn restore(&self, conversation: Conversation, limits: ReadLimits) -> Result<()>;
+    fn restore(&self, conversation: Conversation) -> impl Future<Output = Result<()>> + Send;
     /// Read a compact conversation from one committed snapshot.
-    async fn conversation(&self, key: &ConversationKey, limits: ReadLimits)
-    -> Result<Conversation>;
-    /// Read the selected branch and its required nodes from one snapshot.
-    async fn branch(
+    fn conversation(
         &self,
         key: &ConversationKey,
-        id: &str,
-        limits: ReadLimits,
-    ) -> Result<Conversation> {
-        self.conversation(key, limits).await?.select_branch(id)
-    }
+    ) -> impl Future<Output = Result<Conversation>> + Send;
     /// Read a consistent page of complete request bundles for interchange.
-    async fn bundles(
+    fn bundles(
         &self,
         owner: &str,
         query: RequestQuery,
-        limits: ReadLimits,
-    ) -> Result<Vec<Bundle>>;
+    ) -> impl Future<Output = Result<Vec<Bundle>>> + Send;
     /// Recover exactly the submitted normalized call.
-    async fn call(
+    fn call(
         &self,
         key: &ConversationKey,
         id: &str,
-        limits: ReadLimits,
-    ) -> Result<Option<CallRecord>>;
+    ) -> impl Future<Output = Result<Option<CallRecord>>> + Send;
     /// Delete a conversation and its request logs.
-    async fn delete_conversation(&self, key: &ConversationKey) -> Result<usize>;
+    fn delete_conversation(
+        &self,
+        key: &ConversationKey,
+    ) -> impl Future<Output = Result<usize>> + Send;
     /// Prune up to `limit` request bundles from the owner before the cutoff.
-    async fn prune(&self, owner: &str, before: u64, limit: usize) -> Result<usize>;
-}
-
-/// JSON-encoded size of `value`, or `None` once it would exceed `limit` bytes.
-///
-/// Encoding stops as soon as the limit is crossed.
-pub fn encoded_size_within(value: &impl Serialize, limit: usize) -> Option<usize> {
-    let mut budget = Budget(limit);
-    serde_json::to_writer(&mut budget, value).ok()?;
-    Some(limit - budget.0)
-}
-
-pub(crate) fn encoded_size(value: &impl Serialize) -> Result<usize> {
-    let mut budget = Budget(usize::MAX);
-    serde_json::to_writer(&mut budget, value)?;
-    Ok(usize::MAX - budget.0)
-}
-
-struct Budget(usize);
-
-impl Write for Budget {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_sub(bytes.len())
-            .ok_or(std::io::ErrorKind::WriteZero)?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    fn prune(
+        &self,
+        owner: &str,
+        before: u64,
+        limit: usize,
+    ) -> impl Future<Output = Result<usize>> + Send;
 }

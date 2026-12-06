@@ -1,8 +1,8 @@
+use mpx_graph::{CallOutcome, snapshot::CallPath};
 use mpx_protocol::{
-    AssistantPrefill, ModelRequest, OutputFormatKind, RefusalCause, SamplingParams, StopReason,
-    Tool, ToolChoice,
+    AssistantPrefill, OutputFormatKind, RefusalCause, SamplingParams, StopReason, Tool, ToolChoice,
 };
-use mpx_store::{CallOutcome, CallRecord, Outcome};
+use mpx_store::Outcome;
 use topcoat::{
     Result,
     context::Cx,
@@ -14,13 +14,14 @@ use super::{content, display_response};
 
 pub(super) fn details(
     cx: &Cx,
-    call: &CallRecord,
+    path: &CallPath,
     duration: Option<String>,
 ) -> Result<impl View + use<>> {
+    let call = &path.envelope;
     let request = &call.request;
     let instructions = content::blocks(cx, &request.instructions)?;
-    let tools = request.tools.iter().map(tool_name).collect::<Vec<_>>();
-    let request_fields = request_fields(request);
+    let tools = request.tools.iter().map(tool_label).collect::<Vec<_>>();
+    let request_fields = request_fields(path);
     let response = display_response(&call.outcome);
     let (status, error) = match &call.outcome {
         CallOutcome::Complete { .. } => (Some(Outcome::Complete), None),
@@ -112,19 +113,19 @@ pub(super) fn details(
 }
 
 fn request_fields(
-    request: &ModelRequest,
+    path: &CallPath,
 ) -> impl IntoIterator<Item = (&'static str, Option<String>)> + use<> {
+    let call = &path.envelope;
+    let request = &call.request;
     let format = request.output_format.as_ref();
     let continuation = request.continuation.as_ref();
     [
+        ("Call kind", Some(call.kind.as_str().to_owned())),
         (
             "Requested model",
             Some(request.model.clone()).filter(|model| !model.is_empty()),
         ),
-        (
-            "Submitted messages",
-            Some(request.messages.len().to_string()),
-        ),
+        ("Submitted messages", Some(path.length.to_string())),
         ("Stream requested", Some(yes_no(request.stream))),
         ("Requested service tier", request.service_tier.clone()),
     ]
@@ -134,17 +135,7 @@ fn request_fields(
         request.reasoning.as_ref(),
     ))
     .chain([
-        (
-            "Tool choice",
-            request.tool_choice.as_ref().map(|choice| match choice {
-                ToolChoice::Auto => "Auto".to_owned(),
-                ToolChoice::None => "None".to_owned(),
-                ToolChoice::Required => "Required".to_owned(),
-                ToolChoice::Named(name) => name.clone(),
-                ToolChoice::Native { protocol, .. } => format!("Provider-defined ({protocol})"),
-                _ => "Unknown".to_owned(),
-            }),
-        ),
+        ("Tool choice", request.tool_choice.as_ref().map(tool_choice)),
         (
             "Parallel tool calls",
             request.parallel_tool_calls.map(yes_no),
@@ -281,10 +272,12 @@ fn fields(
     .boxed()
 }
 
-fn tool_name(tool: &Tool) -> String {
+fn tool_label(tool: &Tool) -> String {
+    if let Some(name) = tool.name() {
+        return name.to_owned();
+    }
     match tool {
-        Tool::Function { name, .. } | Tool::Custom { name, .. } => name.clone(),
-        Tool::Hosted { protocol, json } => {
+        Tool::Hosted { protocol, json, .. } => {
             let kind = json
                 .get("type")
                 .and_then(serde_json::Value::as_str)
@@ -292,6 +285,19 @@ fn tool_name(tool: &Tool) -> String {
             format!("{kind} ({protocol})")
         }
         _ => "Unknown tool".to_owned(),
+    }
+}
+
+fn tool_choice(choice: &ToolChoice) -> String {
+    if let Some(name) = choice.name() {
+        return name.to_owned();
+    }
+    match choice {
+        ToolChoice::Auto => "Auto".to_owned(),
+        ToolChoice::None => "None".to_owned(),
+        ToolChoice::Required => "Required".to_owned(),
+        ToolChoice::Native { protocol, .. } => format!("Provider-defined ({protocol})"),
+        _ => "Unknown".to_owned(),
     }
 }
 

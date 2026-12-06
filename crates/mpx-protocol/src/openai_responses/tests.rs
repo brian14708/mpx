@@ -7,7 +7,7 @@ use crate::test_support::{
 use crate::{
     ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Endpoint, Error, EventStream,
     Extra, LossPolicy, Message, ModelResponse, ModelResponseBody, Protocol, ResponsesSocket, Role,
-    StreamEvent, Translator, UpstreamScope, prelude::*,
+    StreamEvent, Tool, Translator, UpstreamScope, prelude::*,
 };
 
 #[test]
@@ -173,6 +173,220 @@ async fn responses_accepts_string_and_array_message_content() {
     assert_eq!(wire["input"][0]["content"], "Be concise");
     assert_eq!(wire["input"][1]["content"], "First question");
     assert_eq!(wire["input"][2]["content"][0]["text"], "Second question");
+}
+
+#[test]
+fn native_input_items_use_their_reported_role() {
+    let translator = Translator::default();
+    let decoded = translator
+        .decode_request(request(
+            "/v1/responses",
+            &json!({
+                "model":"gpt-5",
+                "input":[
+                    {
+                        "type":"future_item",
+                        "role":"developer",
+                        "payload":"native content"
+                    },
+                    {"role":"user","content":"question"}
+                ]
+            }),
+        ))
+        .expect("Responses request decodes");
+
+    let [native, user] = decoded.body().messages.as_slice() else {
+        panic!("expected two input messages");
+    };
+    assert_eq!(native.role, Role::Developer);
+    assert_eq!(user.role, Role::User);
+    let [ContentBlock::Native { protocol, json }] = native.content.as_slice() else {
+        panic!("expected one native block");
+    };
+    assert_eq!(*protocol, Protocol::Responses);
+    assert_eq!(json["type"], "future_item");
+    assert_eq!(json["role"], "developer");
+}
+
+#[test]
+fn leading_additional_tools_are_normalized_and_reencoded_as_the_first_input_item() {
+    let leading = json!({
+        "type":"additional_tools", "id":"at_1", "role":"developer", "tools":[
+            {"type":"namespace", "name":"clock", "description":"Clock tools", "tools":[
+                {"type":"function", "name":"sleep", "strict":null},
+                {"type":"custom", "name":"set_time"}
+            ]},
+            {"type":"tool_search", "execution":"client"}
+        ]
+    });
+    let later = json!({"type":"additional_tools", "tools":[{"type":"custom", "name":"later"}]});
+    let translator = Translator::default();
+    let mut decoded = translator
+        .decode_request(request(
+            "/v1/responses",
+            &json!({
+                "model":"m", "instructions":"policy",
+                "tools":[{"type":"function", "name":"lookup", "parameters":{}}],
+                "input":[leading, {"role":"user", "content":"hello"}, later]
+            }),
+        ))
+        .unwrap();
+    let body = decoded.body();
+    assert_eq!(body.messages[0], Message::text(Role::User, "hello"));
+    assert!(
+        matches!(&body.messages[1].content[..], [ContentBlock::Native { json, .. }] if json == &later)
+    );
+    let [
+        Tool::Function { name: lookup, .. },
+        Tool::Function { name: sleep, .. },
+        Tool::Custom { name: set_time, .. },
+        Tool::Hosted { .. },
+    ] = &body.tools[..]
+    else {
+        panic!("expected regular, namespaced, and hosted tools");
+    };
+    assert_eq!(
+        [lookup.as_str(), sleep.as_str(), set_time.as_str()],
+        ["lookup", "sleep", "set_time"]
+    );
+    assert!(body.tools[0].extra().is_none());
+    assert_eq!(
+        body.tools[1].extra().unwrap().nested["additional_tools"]["namespace"],
+        "clock"
+    );
+    assert!(
+        body.tools[3]
+            .extra()
+            .unwrap()
+            .nested
+            .contains_key("additional_tools")
+    );
+
+    let Tool::Function {
+        description,
+        parameters,
+        strict,
+        ..
+    } = &mut decoded.body_mut().tools[1]
+    else {
+        unreachable!();
+    };
+    *description = Some("Updated description".to_owned());
+    *parameters = json!({"type":"object"});
+    *strict = Some(false);
+    decoded.context_mut().disable_replay();
+    let encoded = translator
+        .encode_request(&decoded, Protocol::Responses)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    let mut expected = leading;
+    expected["tools"][0]["tools"][0] = json!({
+        "type":"function", "name":"sleep", "description":"Updated description",
+        "parameters":{"type":"object"}, "strict":false
+    });
+    assert_eq!(wire["input"][0], expected);
+    assert_eq!(wire["input"][2], later);
+    assert_eq!(wire["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(wire["tools"][0]["name"], "lookup");
+}
+
+#[test]
+fn namespaced_tools_keep_local_names_through_normalized_serialization() {
+    let translator = Translator::default();
+    let original = json!({
+        "model": "m",
+        "tools": [
+            {"type": "namespace", "name": "clock", "description": "Clock tools", "tools": [
+                {"type": "function", "name": "clock__inspect", "strict": null}
+            ]},
+            {"type": "function", "name": "clock__plain", "parameters": {}, "strict": false}
+        ],
+        "tool_choice": {"type": "function", "namespace": "clock", "name": "clock__inspect"},
+        "input": [
+            {"type": "function_call", "call_id": "c", "namespace": "clock", "name": "clock__inspect", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c", "output": "done"}
+        ]
+    });
+    let decoded = translator
+        .decode_request(request("/v1/responses", &original))
+        .unwrap();
+    let normalized = serde_json::to_value(decoded.body()).unwrap();
+    assert_eq!(normalized["tools"][0]["name"], "clock__inspect");
+    assert_eq!(normalized["tools"][1]["name"], "clock__plain");
+    assert_eq!(
+        normalized["messages"][0]["content"][0]["name"],
+        "clock__inspect"
+    );
+    let choice = decoded.body().tool_choice.as_ref().unwrap();
+    assert_eq!(choice.name(), Some("clock__inspect"));
+    let call = &decoded.body().messages[0].content[0];
+    assert_eq!(
+        call.native_tool_call_name(),
+        Some(("clock", "clock__inspect"))
+    );
+
+    let mut legacy = normalized.clone();
+    legacy["tools"][0]["name"] = json!("clock__clock__inspect");
+    legacy["tools"][0]["extra"]["nested"]["tool_namespaces"]["flat_name"] = json!(true);
+    legacy["messages"][0]["content"][0]["name"] = json!("clock__clock__inspect");
+    legacy["messages"][0]["content"][0]["extra"]["nested"]["flat_tool_name"] = json!({});
+    legacy["tool_choice"] = json!({"named": "clock__clock__inspect"});
+    legacy["extra"]["nested"]["tool_choice"] = original["tool_choice"].clone();
+
+    for capture in [normalized, legacy] {
+        let recorded = http::Request::new(serde_json::from_value(capture).unwrap());
+        assert_eq!(recorded.body(), decoded.body());
+        let encoded = translator
+            .encode_request(&recorded, Protocol::Responses)
+            .unwrap();
+        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        for field in ["tools", "tool_choice", "input"] {
+            assert_eq!(wire[field], original[field], "{field}");
+        }
+        let encoded = translator
+            .encode_request(&recorded, Protocol::ChatCompletions)
+            .unwrap();
+        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        assert_eq!(
+            wire["tools"][0]["function"]["name"],
+            "clock__clock__inspect"
+        );
+        assert_eq!(
+            wire["tool_choice"]["function"]["name"],
+            "clock__clock__inspect"
+        );
+    }
+}
+
+#[test]
+fn additional_tools_round_trip_through_serialized_model_requests() {
+    let translator = Translator::default();
+    let original = json!({
+        "model":"m", "stream":false, "input":[
+            {"type":"additional_tools", "id":"at_1", "role":"developer", "tools":[
+                {"type":"function", "name":"lookup", "description":null, "strict":null, "defer_loading":null},
+                {"name":"functions", "tools":[{"type":"custom", "name":"edit", "format":null}]},
+                {"type":"namespace", "name":"empty", "tools":[]},
+                {"type":"namespace", "name":"functions", "tools":[
+                    {"type":"function", "name":"inspect", "parameters":{}, "strict":false, "defer_loading":true, "vendor_field":{"value":null}}
+                ]},
+                {"type":"future_tool", "details":{"payload":[1, null]}}
+            ]},
+            {"type":"message", "role":"user", "content":[{"type":"input_text", "text":"hello"}]}
+        ]
+    });
+    let decoded = translator
+        .decode_request(request("/v1/responses", &original))
+        .unwrap();
+    let serialized = serde_json::to_vec(decoded.body()).unwrap();
+    // Start with a new HTTP request so the original wire body is unavailable.
+    let restored = http::Request::new(serde_json::from_slice(&serialized).unwrap());
+    assert_eq!(restored.body(), decoded.body());
+    let encoded = translator
+        .encode_request(&restored, Protocol::Responses)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    assert_eq!(wire, original);
 }
 
 #[test]
@@ -421,7 +635,7 @@ mod conformance {
     use serde_json::{Value, json};
 
     use crate::adapter_test_support::json_frames;
-    use crate::openai_responses::Namespaces;
+    use crate::openai_responses::ToolAliases;
     use crate::openai_responses::stream::{ResponsesStreamDecoder, ResponsesStreamEncoder};
     use crate::test_support::request;
     use crate::{
@@ -476,7 +690,7 @@ mod conformance {
         }
     }
 
-    fn stop(reason: StopReason) -> StreamEvent {
+    const fn stop(reason: StopReason) -> StreamEvent {
         StreamEvent::MessageStop {
             stop_reason: reason,
         }
@@ -543,41 +757,45 @@ mod conformance {
         let wire = translate(
             "/v1/responses",
             &json!({"model":"m",
-            "tools":[{"type":"custom","name":"apply_patch","description":"Patch files"}],
+            "tools":[{"type":"namespace","name":"workspace","tools":[
+                {"type":"custom","name":"apply_patch","description":"Patch files"}
+            ]}],
             "input":[
                 {"role":"user","content":"fix it"},
-                {"type":"custom_tool_call","call_id":"c1","name":"apply_patch","input":"*** Begin Patch"},
+                {"type":"custom_tool_call","call_id":"c1","namespace":"workspace","name":"apply_patch","input":"*** Begin Patch"},
                 {"type":"custom_tool_call_output","call_id":"c1","output":"done"}
             ]}),
             Protocol::Messages,
         );
         let tool = &wire["tools"][0];
-        assert_eq!(tool["name"], "apply_patch");
+        assert_eq!(tool["name"], "workspace__apply_patch");
         assert_eq!(
             tool["input_schema"]["properties"]["input"]["type"],
             "string"
         );
         let use_block = &wire["messages"][1]["content"][0];
         assert_eq!(use_block["type"], "tool_use");
+        assert_eq!(use_block["name"], tool["name"]);
         assert_eq!(use_block["input"], json!({"input":"*** Begin Patch"}));
         let result = &wire["messages"][2]["content"][0];
         assert_eq!(result["type"], "tool_result");
         assert_eq!(result["tool_use_id"], "c1");
     }
 
-    fn custom_namespaces() -> Namespaces {
+    fn custom_namespaces() -> ToolAliases {
         let translator = Translator::default();
         let decoded = translator
             .decode_request(request(
                 "/v1/responses",
                 &json!({"model":"m","input":"x","tools":[
                     {"type":"custom","name":"apply_patch"},
-                    {"type":"namespace","name":"mcp","tools":[{"type":"function","name":"read","parameters":{}}]}
+                    {"type":"namespace","name":"mcp","tools":[{"type":"function","name":"read","parameters":{}}]},
+                    {"type":"namespace","name":"functions","tools":[{"type":"function","name":"lookup","parameters":{}}]}
                 ]}),
             ))
             .unwrap();
         let mut body = decoded.into_body();
-        Namespaces::translate(&mut body, Protocol::Messages).unwrap()
+        ToolAliases::translate(&mut body, Protocol::Messages).unwrap()
     }
 
     #[test]
@@ -587,10 +805,13 @@ mod conformance {
         namespaces.restore(&mut block);
         let mut flat = call("mcp__read", "{}", None);
         namespaces.restore(&mut flat);
+        assert!(matches!(&flat, ContentBlock::ToolCall { name, .. } if name == "read"));
+        let mut plain = call("lookup", "{}", None);
+        namespaces.restore(&mut plain);
         let response = ModelResponse {
             id: "resp_1".to_owned(),
             model: "m".to_owned(),
-            content: vec![block, flat],
+            content: vec![block, flat, plain],
             stop_reason: StopReason::ToolUse,
             ..ModelResponse::default()
         };
@@ -604,6 +825,9 @@ mod conformance {
         assert_eq!(item["name"], "read");
         assert_eq!(item["namespace"], "mcp");
         assert_eq!(item["encrypted_function_args"], json!([]));
+        let item = &output["output"][2];
+        assert_eq!(item["name"], "lookup");
+        assert_eq!(item["namespace"], "functions");
     }
 
     #[tokio::test]
@@ -1446,13 +1670,19 @@ mod conformance {
             "tool_choice":{"type":"allowed_tools","mode":"required","tools":[
                 {"type":"function","name":"tool_search"},
                 {"type":"function","name":"lifted"},
-                {"type":"function","name":"found"}
+                {"type":"function","name":"found"},
+                {"type":"function","name":"sleep","namespace":"clock"}
             ]},
             "input":[
-                {"type":"additional_tools","tools":[{"type":"function","name":"lifted","parameters":{}}]},
+                {"type":"additional_tools","tools":[
+                    {"type":"function","name":"lifted","parameters":{}},
+                    {"type":"namespace","name":"clock","tools":[{"type":"function","name":"sleep","parameters":{}}]}
+                ]},
                 {"role":"user","content":"hi"},
                 {"type":"tool_search_call","call_id":"s1","execution":"client","arguments":{"query":"x"}},
-                {"type":"tool_search_output","call_id":"s1","execution":"client","tools":[{"type":"function","name":"found","parameters":{}}]}
+                {"type":"tool_search_output","call_id":"s1","execution":"client","tools":[{"type":"function","name":"found","parameters":{}}]},
+                {"type":"function_call","call_id":"s2","name":"sleep","namespace":"clock","arguments":"{}"},
+                {"type":"function_call_output","call_id":"s2","output":"done"}
             ]}),
             Protocol::ChatCompletions,
         );
@@ -1463,7 +1693,7 @@ mod conformance {
             .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
             .collect();
         names.sort();
-        assert_eq!(names, ["found", "lifted", "tool_search"]);
+        assert_eq!(names, ["clock__sleep", "found", "lifted", "tool_search"]);
         assert_eq!(wire["tool_choice"], "required");
         let messages = wire["messages"].as_array().unwrap();
         let search = messages
@@ -1471,6 +1701,11 @@ mod conformance {
             .find(|message| message["role"] == "assistant")
             .unwrap();
         assert_eq!(search["tool_calls"][0]["function"]["name"], "tool_search");
+        assert!(
+            messages
+                .iter()
+                .any(|message| message["tool_calls"][0]["function"]["name"] == "clock__sleep")
+        );
         let output = messages
             .iter()
             .find(|message| message["role"] == "tool")
@@ -1488,7 +1723,7 @@ mod conformance {
             ))
             .unwrap();
         let mut body = decoded.into_body();
-        let namespaces = Namespaces::translate(&mut body, Protocol::Messages).unwrap();
+        let namespaces = ToolAliases::translate(&mut body, Protocol::Messages).unwrap();
         let mut block = call("tool_search", r#"{"query":"files"}"#, None);
         namespaces.restore(&mut block);
         let response = ModelResponse {

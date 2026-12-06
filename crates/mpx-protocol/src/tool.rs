@@ -83,11 +83,11 @@ pub(crate) fn wants_visible_reasoning(reasoning: &ReasoningParams) -> bool {
 /// A client- or provider-hosted tool declaration.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
 pub enum Tool {
     /// A JSON-schema function tool.
     Function {
-        /// Function name.
+        /// Function name within its namespace, when present.
         name: String,
         /// Human- and model-readable purpose.
         description: Option<String>,
@@ -102,7 +102,7 @@ pub enum Tool {
     },
     /// A free-form custom tool.
     Custom {
-        /// Tool name.
+        /// Tool name within its namespace, when present.
         name: String,
         /// Human- and model-readable purpose.
         description: Option<String>,
@@ -117,10 +117,77 @@ pub enum Tool {
         protocol: Protocol,
         /// Complete original tool declaration.
         json: Value,
+        /// Metadata about where the declaration appeared on the wire.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra: Option<Extra>,
     },
 }
 
+impl Serialize for Tool {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Tool {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut tool = Self::deserialize(deserializer)?;
+        crate::openai_responses::upgrade_tool_name(&mut tool);
+        Ok(tool)
+    }
+}
+
 impl Tool {
+    /// Returns the stored name of a function or custom tool.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Function { name, .. } | Self::Custom { name, .. } => Some(name),
+            Self::Hosted { .. } => None,
+        }
+    }
+
+    /// Returns the namespace of a function or custom tool, when present.
+    #[must_use]
+    pub fn namespace(&self) -> Option<&str> {
+        match self {
+            Self::Function { extra, .. } | Self::Custom { extra, .. } => {
+                crate::openai_responses::declaration_namespace(extra.as_ref())
+            }
+            Self::Hosted { .. } => None,
+        }
+    }
+
+    /// Decodes namespaced tool definitions in older normalized records.
+    pub fn namespace_members(&self) -> impl Iterator<Item = Self> {
+        let json = match self {
+            Self::Hosted {
+                protocol: Protocol::Responses,
+                json,
+                ..
+            } => Some(json),
+            _ => None,
+        };
+        json.into_iter()
+            .flat_map(crate::openai_responses::legacy_namespace_members)
+    }
+
+    pub(crate) const fn extra(&self) -> Option<&Extra> {
+        match self {
+            Self::Function { extra, .. }
+            | Self::Custom { extra, .. }
+            | Self::Hosted { extra, .. } => extra.as_ref(),
+        }
+    }
+
+    pub(crate) const fn extra_slot_mut(&mut self) -> &mut Option<Extra> {
+        match self {
+            Self::Function { extra, .. }
+            | Self::Custom { extra, .. }
+            | Self::Hosted { extra, .. } => extra,
+        }
+    }
+
     /// Creates a function declaration with no optional fields.
     pub fn function(
         name: impl Into<String>,
@@ -136,6 +203,63 @@ impl Tool {
             extra: None,
         }
     }
+
+    /// Wraps a custom tool as a function with the same name and one string input.
+    #[must_use]
+    pub fn custom_as_function(&self) -> Option<Self> {
+        let Self::Custom {
+            name,
+            description,
+            format,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(Self::function(
+            name.clone(),
+            custom_description(description.as_deref(), format.as_ref()),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "input": {
+                        "type": "string",
+                        "description": "The tool's free-form input, the whole of it, exactly as it is to be run."
+                    }
+                },
+                "required": ["input"],
+                "additionalProperties": false
+            }),
+        ))
+    }
+}
+
+fn custom_description(description: Option<&str>, format: Option<&Value>) -> String {
+    let mut text = description.unwrap_or_default().trim().to_owned();
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str(
+        "Put the tool's whole free-form input, as it is to be run, in the `input` string; it is passed on as written, so it is not itself JSON.",
+    );
+    if let Some(format) = format
+        && format.get("type").and_then(Value::as_str) == Some("grammar")
+        && let Some(definition) = format
+            .get("definition")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|definition| !definition.is_empty())
+    {
+        let syntax = format
+            .get("syntax")
+            .and_then(Value::as_str)
+            .unwrap_or("the");
+        text.push_str("\n\nThe input follows this ");
+        text.push_str(syntax);
+        text.push_str(" grammar:\n");
+        text.push_str(definition);
+    }
+    text
 }
 
 /// Canonical tool-selection policy.
@@ -158,6 +282,21 @@ pub enum ToolChoice {
         /// Complete original value.
         json: Value,
     },
+}
+
+impl ToolChoice {
+    /// Returns the stored name of a selection for a single tool.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Named(name) => Some(name),
+            Self::Native {
+                protocol: Protocol::Responses,
+                json,
+            } if json["type"] != "allowed_tools" => json.get("name")?.as_str(),
+            _ => None,
+        }
+    }
 }
 
 /// Normalized sampling controls.

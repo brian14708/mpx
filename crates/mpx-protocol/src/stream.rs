@@ -1,15 +1,19 @@
+#[cfg(feature = "http-body")]
 use core::{
     pin::Pin,
     task::{Context, Poll},
 };
 
+#[cfg(feature = "http-body")]
 use futures_util::{Stream, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "http-body")]
 use std::{collections::VecDeque, iter::FromIterator};
 
-use crate::{
-    ApiError, ContentBlock, Extra, ReasoningSeal, Result, StopReason, Usage, sse::StreamSnapshot,
-};
+use crate::{ApiError, ContentBlock, Extra, ReasoningSeal, StopReason, Usage};
+
+#[cfg(feature = "http-body")]
+use crate::{Result, sse::StreamSnapshot};
 
 /// An annotation attached to a text block by a provider.
 #[non_exhaustive]
@@ -246,6 +250,7 @@ impl StreamEvent {
 ///
 /// Middleware can map or collect this stream without depending on an async
 /// runtime. Use [`EventStream::from_stream`] to wrap any compatible stream.
+#[cfg(feature = "http-body")]
 pub struct EventStream {
     inner: Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send + 'static>>,
     snapshot: Option<StreamSnapshot>,
@@ -255,6 +260,7 @@ pub struct EventStream {
     ended: bool,
 }
 
+#[cfg(feature = "http-body")]
 impl EventStream {
     /// Wraps any `Send` stream of normalized events.
     pub fn from_stream<S>(stream: S) -> Self
@@ -302,6 +308,7 @@ impl EventStream {
     where
         F: FnMut(&Result<StreamEvent>) + Send + 'static,
     {
+        #[cfg(feature = "http-body")]
         use futures_util::StreamExt as _;
 
         let snapshot = self.snapshot.take();
@@ -364,6 +371,7 @@ impl EventStream {
 
     /// Moves the next item of the underlying stream into `held`.
     async fn read_ahead(&mut self) {
+        #[cfg(feature = "http-body")]
         use futures_util::StreamExt as _;
         if self.ended {
             return;
@@ -375,18 +383,21 @@ impl EventStream {
     }
 }
 
+#[cfg(feature = "http-body")]
 impl Default for EventStream {
     fn default() -> Self {
         Self::empty()
     }
 }
 
+#[cfg(feature = "http-body")]
 impl FromIterator<StreamEvent> for EventStream {
     fn from_iter<T: IntoIterator<Item = StreamEvent>>(iter: T) -> Self {
         Self::from_events(iter.into_iter().collect())
     }
 }
 
+#[cfg(feature = "http-body")]
 impl Stream for EventStream {
     type Item = Result<StreamEvent>;
 
@@ -406,6 +417,7 @@ impl Stream for EventStream {
     }
 }
 
+#[cfg(feature = "http-body")]
 impl core::fmt::Debug for EventStream {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("EventStream").finish_non_exhaustive()

@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use mpx_protocol::{
     ApiError, ApiErrorKind, BlockDelta, BoxError, ContentBlock, Error, EventStream, Extra,
     ModelRequest, ModelResponseBody, PromptBoundary, RequestContext, StreamEvent, Tool,
-    ToolArguments, prelude::*,
+    ToolArguments, ToolChoice, prelude::*,
 };
 use serde_json::Value;
 use tower_layer::Layer;
@@ -289,6 +289,7 @@ trait FieldWalker {
     }
 
     fn block(&mut self, block: &mut ContentBlock) -> Result<bool, Self::Error> {
+        let namespaced = block.native_tool_call_name().is_some();
         match block {
             ContentBlock::Text { text, .. } => {
                 let value = json_container(text);
@@ -305,14 +306,30 @@ trait FieldWalker {
                 }
                 Ok(changed)
             }
-            ContentBlock::ToolCall { arguments, .. } => match arguments {
-                ToolArguments::Text(text) => self.string(text),
-                ToolArguments::Json(text) => {
-                    let value = serde_json::from_str(text).ok();
-                    self.encoded_json(text, value)
+            ContentBlock::ToolCall {
+                name, arguments, ..
+            } => {
+                let mut changed = namespaced && self.string(name)?;
+                changed |= match arguments {
+                    ToolArguments::Text(text) => self.string(text),
+                    ToolArguments::Json(text) => {
+                        let value = serde_json::from_str(text).ok();
+                        self.encoded_json(text, value)
+                    }
+                }?;
+                Ok(changed)
+            }
+            ContentBlock::ToolResult {
+                content,
+                discovered_tools,
+                ..
+            } => {
+                let mut changed = self.blocks(content)?;
+                for tool in discovered_tools.iter_mut().flatten() {
+                    changed |= self.tool(tool)?;
                 }
-            },
-            ContentBlock::ToolResult { content, .. } => self.blocks(content),
+                Ok(changed)
+            }
             ContentBlock::WebSearchResult { query, results, .. } => {
                 let mut changed = self.optional_string(query)?;
                 for result in results {
@@ -331,11 +348,48 @@ trait FieldWalker {
     }
 
     fn extra(&mut self, extra: Option<&mut Extra>) -> Result<bool, Self::Error> {
-        let Some(extra) = extra else {
-            return Ok(false);
+        extra.map_or(Ok(false), |extra| self.json_values(extra.values_mut()))
+    }
+
+    fn tool(&mut self, tool: &mut Tool) -> Result<bool, Self::Error> {
+        let namespaced = tool.namespace().is_some();
+        let (name, description, schema, extra) = match tool {
+            Tool::Function {
+                name,
+                description,
+                parameters,
+                extra,
+                ..
+            } => (name, description, Some(parameters), extra),
+            Tool::Custom {
+                name,
+                description,
+                format,
+                extra,
+                ..
+            } => (name, description, format.as_mut(), extra),
+            Tool::Hosted { json, extra, .. } => {
+                let mut changed = self.json_value(json)?;
+                changed |= self.extra(extra.as_mut())?;
+                return Ok(changed);
+            }
+            _ => return Ok(false),
         };
+        let mut changed = namespaced && self.string(name)?;
+        changed |= self.optional_string(description)?;
+        if let Some(schema) = schema {
+            changed |= self.json_value(schema)?;
+        }
+        changed |= self.extra(extra.as_mut())?;
+        Ok(changed)
+    }
+
+    fn json_values<'a>(
+        &mut self,
+        values: impl IntoIterator<Item = &'a mut Value>,
+    ) -> Result<bool, Self::Error> {
         let mut changed = false;
-        for value in extra.values_mut() {
+        for value in values {
             changed |= self.json_value(value)?;
         }
         Ok(changed)
@@ -365,20 +419,8 @@ trait FieldWalker {
     fn json_value(&mut self, value: &mut Value) -> Result<bool, Self::Error> {
         match value {
             Value::String(text) => self.string(text),
-            Value::Array(values) => {
-                let mut changed = false;
-                for value in values {
-                    changed |= self.json_value(value)?;
-                }
-                Ok(changed)
-            }
-            Value::Object(values) => {
-                let mut changed = false;
-                for value in values.values_mut() {
-                    changed |= self.json_value(value)?;
-                }
-                Ok(changed)
-            }
+            Value::Array(values) => self.json_values(values),
+            Value::Object(values) => self.json_values(values.values_mut()),
             Value::Null | Value::Bool(_) | Value::Number(_) => Ok(false),
         }
     }
@@ -470,39 +512,28 @@ impl RequestFieldVisitor<'_> {
         if let Some(reasoning) = &mut request.reasoning {
             changed |= self.extra(reasoning.extra.as_mut())?;
         }
+        if let Some(ToolChoice::Native {
+            protocol: mpx_protocol::Protocol::Responses,
+            json,
+        }) = &mut request.tool_choice
+        {
+            if json["type"] == "allowed_tools" {
+                for choice in json
+                    .get_mut("tools")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    if choice["namespace"].is_string() {
+                        changed |= self.json_value(choice)?;
+                    }
+                }
+            } else if json["namespace"].is_string() {
+                changed |= self.json_value(json)?;
+            }
+        }
         changed |= self.extra(request.extra.as_mut())?;
         Ok(changed)
-    }
-
-    fn tool(&mut self, tool: &mut Tool) -> Result<bool, BoxError> {
-        match tool {
-            Tool::Function {
-                description,
-                parameters,
-                extra,
-                ..
-            } => {
-                let mut changed = self.optional_string(description)?;
-                changed |= self.json_value(parameters)?;
-                changed |= self.extra(extra.as_mut())?;
-                Ok(changed)
-            }
-            Tool::Custom {
-                description,
-                format,
-                extra,
-                ..
-            } => {
-                let mut changed = self.optional_string(description)?;
-                if let Some(format) = format {
-                    changed |= self.json_value(format)?;
-                }
-                changed |= self.extra(extra.as_mut())?;
-                Ok(changed)
-            }
-            Tool::Hosted { json, .. } => self.json_value(json),
-            _ => Ok(false),
-        }
     }
 }
 
@@ -744,6 +775,46 @@ fn flush_closing_field(
         .map_or(Ok(None), |field| field.finish(*index, session))
 }
 
+fn restore_block_start(
+    block: &mut ContentBlock,
+    index: u32,
+    fields: &mut BTreeMap<u32, StreamField>,
+    session: &RedactionSession,
+) -> Result<(), Error> {
+    let mut restore = restoring(session);
+    if block.native_tool_call_name().is_some()
+        && let ContentBlock::ToolCall { name, .. } = block
+    {
+        restore.string(name)?;
+    }
+    restore.extra(block.extra_mut())?;
+    if let Some((kind, text)) = block_text(block, session) {
+        let (field, restored) = StreamField::text(kind, session, std::mem::take(text));
+        *text = restored;
+        fields.insert(index, field);
+    } else if let ContentBlock::ToolCall { arguments, .. } = block {
+        let initial = arguments.as_str();
+        let raw = arguments.is_text();
+        if raw || (!initial.is_empty() && initial != "{}") {
+            fields.insert(
+                index,
+                StreamField::Arguments {
+                    input: initial.to_owned(),
+                    raw,
+                },
+            );
+            *arguments = if raw {
+                ToolArguments::text("")
+            } else {
+                ToolArguments::new("")
+            };
+        }
+    } else {
+        restoring(session).block(block)?;
+    }
+    Ok(())
+}
+
 fn restore_event(
     event: &mut StreamEvent,
     fields: &mut BTreeMap<u32, StreamField>,
@@ -751,31 +822,7 @@ fn restore_event(
 ) -> Result<bool, Error> {
     match event {
         StreamEvent::BlockStart { index, block } => {
-            restoring(session).extra(block.extra_mut())?;
-            if let Some((kind, text)) = block_text(block, session) {
-                let (field, restored) = StreamField::text(kind, session, std::mem::take(text));
-                *text = restored;
-                fields.insert(*index, field);
-            } else if let ContentBlock::ToolCall { arguments, .. } = block {
-                let initial = arguments.as_str();
-                let raw = arguments.is_text();
-                if raw || (!initial.is_empty() && initial != "{}") {
-                    fields.insert(
-                        *index,
-                        StreamField::Arguments {
-                            input: initial.to_owned(),
-                            raw,
-                        },
-                    );
-                    *arguments = if raw {
-                        ToolArguments::text("")
-                    } else {
-                        ToolArguments::new("")
-                    };
-                }
-            } else {
-                restoring(session).block(block)?;
-            }
+            restore_block_start(block, *index, fields, session)?;
         }
         StreamEvent::MessageStart { extra, .. } => {
             restoring(session).extra(extra.as_mut())?;
@@ -915,6 +962,56 @@ mod tests {
 
     fn replacement() -> Replacement {
         Replacement::kind("SECRET").unwrap()
+    }
+
+    #[test]
+    fn masks_namespaced_tool_identifiers_in_the_responses_request() {
+        let translator = mpx_protocol::Translator::default();
+        let named = serde_json::json!({"type": "function", "namespace": "hidden_ns", "name": "hidden_tool"});
+        for choice in [
+            named.clone(),
+            serde_json::json!({"type": "allowed_tools", "mode": "auto", "tools": [named]}),
+        ] {
+            let wire = serde_json::json!({
+                "model": "test",
+                "tools": [{"type": "namespace", "name": "hidden_ns", "tools": [
+                    {"type": "function", "name": "hidden_tool", "parameters": {}}
+                ]}],
+                "tool_choice": choice,
+                "input": [
+                    {"type": "function_call", "namespace": "hidden_ns", "name": "hidden_tool", "call_id": "c", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "c", "output": "done"}
+                ]
+            });
+            let request = http::Request::post("/v1/responses")
+                .body(wire.to_string().into())
+                .unwrap();
+            let mut request = translator.decode_request(request).unwrap();
+            let layer = RedactionLayer::new(Rules::new([
+                (Matcher::literal("hidden_ns"), Replacement::mask("safe_ns")),
+                (
+                    Matcher::literal("hidden_tool"),
+                    Replacement::mask("safe_tool"),
+                ),
+            ]));
+            let _ = mask_request(&layer, &mut request).unwrap();
+            let tool = &request.body().tools[0];
+            assert_eq!(tool.name(), Some("safe_tool"));
+            assert_eq!(tool.namespace(), Some("safe_ns"));
+
+            let encoded = translator
+                .encode_request(&request, mpx_protocol::Protocol::Responses)
+                .unwrap();
+            let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+            assert_eq!(wire["tools"][0]["name"], "safe_ns");
+            assert_eq!(wire["tools"][0]["tools"][0]["name"], "safe_tool");
+            let choice = &wire["tool_choice"];
+            let selected = choice.pointer("/tools/0").unwrap_or(choice);
+            for item in [selected, &wire["input"][0]] {
+                assert_eq!(item["namespace"], "safe_ns");
+                assert_eq!(item["name"], "safe_tool");
+            }
+        }
     }
 
     #[tokio::test]

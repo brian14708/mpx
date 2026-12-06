@@ -1,85 +1,55 @@
 # MPX CLI
 
-## Record and view traces
+Use MPX to run a coding agent, inspect its model traffic, and export traces.
 
-MPX launches Codex, Claude Code, or Google Antigravity CLI through a local gateway
-and records API traffic to SQLite. With your agent installed, set `OPENAI_API_KEY`
-for `mpx run codex`, `ANTHROPIC_API_KEY` for `mpx run claude`, or `GEMINI_API_KEY`
-for `mpx run agy`. MPX selects Antigravity's Gemini API provider for the launched
-session. Pass agent options after `--`, for example `mpx run agy -- --print "Hello"`.
+## Run an agent
 
-MPX can route Antigravity to another model using `--model`. For Gemini 3 clients
-that send `thinkingBudget`, MPX converts it to an approximate reasoning effort
-when translating:
+Install the agent and set its API key before launching it.
 
-```sh
-mpx run agy --model gemini-content/gemini-4-argon
-```
+| Agent | Launch | API key |
+| --- | --- | --- |
+| Codex | `mpx run codex` | `OPENAI_API_KEY` |
+| Claude Code | `mpx run claude` | `ANTHROPIC_API_KEY` |
+| Google Antigravity CLI | `mpx run agy` | `GEMINI_API_KEY` |
 
-In another terminal, run `mpx trace serve` and open the printed URL. The default
-database is `~/.local/state/mpx/trace.sqlite3`, or
-`$XDG_STATE_HOME/mpx/trace.sqlite3` when `XDG_STATE_HOME` is set. To use a
-specific database, pass `--trace-db FILE` to `mpx run` and `--path FILE` to
-`mpx trace serve`. Choose a new file if MPX reports a schema version mismatch.
-The viewer binds to `127.0.0.1` by default. Use `--port` to choose a fixed port.
-To listen on all IPv6 interfaces, pass `--host ::` and open
-`http://[<server-ipv6>]:<port>/`.
+Pass agent arguments after `--`. To run against a different model, put
+`--model SELECTOR/MODEL` before `--` and set the selected provider's API key.
+See `mpx run --help` for selectors and provider options. From the repository
+root, use `nix run . --` or `cargo run --locked -p mpx --` in place of `mpx`.
 
-The Requests page lists requests by start time. Reload it to see new requests.
-Its Model / Protocol column describes the final upstream attempt. The Sessions page
-groups requests by client session ID, including `labels.session_id` in Gemini
-requests. For native Gemini passthrough, MPX reads the label only when the raw
-exchange is retained with a complete upload. Each launch uses a proxy base URL
-of the form `http://127.0.0.1:<port>/<session>/`. When no client session ID is
-available, MPX groups requests by the ID in that URL. Request details show each
-HTTP exchange and link to the session and transcript when available.
-**Download HAR** exports one exchange with its headers, bodies, and MPX metadata.
-MPX redacts credential values and omits query strings and user information from
-captured URLs.
-The Requests page flags translation warnings that may affect behavior. Request
-details also show a collapsed **Translation notes** section for informational
-changes, such as loss of provider-specific usage breakdowns. Older diagnostics
-without a recorded severity are shown as warnings.
-Timestamps use the browser's local timezone.
+Run with your usual agent setup. `mpx run claude` requests Claude Code gateway
+hints by default. Set `CLAUDE_CODE_GATEWAY_HINT_HEADERS=0` to opt out. Claude
+settings can also set this value.
+
+## Inspect traces
+
+Run `mpx trace serve` and open the printed URL. The default database is
+`~/.local/state/mpx/trace.sqlite3`, or `$XDG_STATE_HOME/mpx/trace.sqlite3` if
+`XDG_STATE_HOME` is absolute. To use a custom database, pass `--trace-db FILE`
+to `mpx run` and `--path FILE` to `mpx trace serve`.
+
+Open **Requests** to inspect an exchange or download its HAR file. Open
+**Transcript** from a session or follow **View conversation** from a request.
+Reload to see new requests. Traces and exports can contain prompts, replies,
+and tool content.
 
 ## Export traces
 
 ```sh
-mpx trace export all > sessions.jsonl
+mpx trace export all > sessions.atif.jsonl
+mpx trace export session-a,session-b -o trajectories
 mpx trace export all --format parquet -o trace-parquet
-mpx trace export first-session,second-session > selected-sessions.jsonl
 ```
 
-Use `all` or a comma-separated list of session IDs with any format. ATIF is
-the default and writes JSONL to stdout, with one document per top-level branch.
-Resolved subagent branches are embedded in their parent trajectory. In the
-conversation transcript, **Download session ATIF** exports the same JSONL for
-that session. Captured images and audio use base64 `data:` URIs in `source.path`.
-Remote media keeps its original URL. Omitted media is counted by content type and
-reason in `extra.mpx.omitted_media`. Harbor's local media-file check treats `data:`
-URIs as paths, so validate these exports with the media-file check disabled.
+Find session IDs with `mpx trace list`. Export `all` sessions or a
+comma-separated list of IDs. ATIF exports include every top-level branch and
+linked subagent trajectory. Standard output and **Download session ATIF** use JSONL. Use `-o` with a new
+directory for individual ATIF JSON files or a [Parquet archive](../mpx-store/README.md#parquet-archive).
+To export from a custom database, pass its path after the session selection.
 
-Use `--format parquet` to write a [directory of tables](../mpx-store/README.md#parquet-archive).
+For exports with embedded media, disable Harbor's local media-file check.
 
-## Build the trace viewer
+## Pricing
 
-Run from the repository root.
-
-```sh
-cargo run --locked --package mpx -- trace serve
-```
-
-## Estimated token costs
-
-MPX shows estimated costs in USD and displays the rates used for each estimate.
-Request totals include retries and continuations, and HTTP 4xx attempts count
-as zero. Session totals cover all recorded requests in the session. **Partial**
-means the estimate covers only part of the usage. **Unavailable** means MPX
-could not calculate an estimate from the reported usage and available rates.
-
-Estimates use model makers' list rates from models.dev and documented tariffs
-for supported context lengths, service tiers, and cache lifetimes. Ambiguous
-model names or tariffs can leave an estimate unavailable. Estimates exclude
-relay markups, separately billed tools, and subscription allowances.
-
-Run `mpx pricing refresh` to update rates on demand.
+The viewer estimates token costs in USD using provider list rates. Run
+`mpx pricing refresh` to update the rate catalog.
