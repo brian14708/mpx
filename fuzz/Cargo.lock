@@ -452,6 +452,7 @@ dependencies = [
  "mpx-redact",
  "mpx-tower",
  "pollster",
+ "serde",
  "serde_json",
  "tower",
 ]
@@ -463,18 +464,14 @@ dependencies = [
  "async-stream",
  "base64",
  "bon",
- "bytes",
  "futures-util",
  "hashlink",
  "http",
- "http-body",
- "http-body-util",
  "memchr",
  "percent-encoding",
  "serde",
  "serde_json",
  "sha2",
- "sync_wrapper",
  "thiserror",
 ]
 
@@ -498,6 +495,7 @@ name = "mpx-tower"
 version = "0.1.0"
 dependencies = [
  "async-stream",
+ "base64",
  "bytes",
  "flate2",
  "futures-timer",
@@ -506,9 +504,13 @@ dependencies = [
  "http-body",
  "http-body-util",
  "httpdate",
+ "memchr",
  "mpx-protocol",
  "mpx-redact",
+ "percent-encoding",
+ "serde",
  "serde_json",
+ "sync_wrapper",
  "thiserror",
  "tower-layer",
  "tower-service",

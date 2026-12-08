@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    AdapterContext, ContentBlock, DiagnosticKind, Diagnostics, Error, Message, ModelRequest,
-    Protocol, Result, Role, ToolCallId, ToolExecutor,
+    AdapterContext, ContentBlock, DiagnosticKind, Error, Message, ModelRequest, Protocol, Result,
+    Role, ToolCallId, ToolExecutor,
 };
 
 /// Validates structural tool-call invariants before encoding.
@@ -13,7 +13,7 @@ pub(crate) fn validate_request(
     request: &ModelRequest,
     target: Protocol,
     source: Protocol,
-    diagnostics: &Diagnostics,
+    cx: &AdapterContext,
 ) -> Result<()> {
     if let Some(prefill) = request.assistant_prefill
         && crate::AssistantPrefill::infer(&request.messages) != Some(prefill)
@@ -56,13 +56,12 @@ pub(crate) fn validate_request(
         }
     }
     if request.messages.is_empty() {
-        diagnostics.push(crate::Diagnostic {
-            severity: crate::DiagnosticSeverity::Warning,
-            kind: DiagnosticKind::Approximated,
-            protocol: target,
-            path: "messages".to_owned(),
-            message: "request contains no messages".to_owned(),
-        });
+        cx.diagnose(
+            DiagnosticKind::Approximated,
+            target,
+            "messages",
+            "request contains no messages",
+        )?;
     }
     if source == target {
         return Ok(());
@@ -465,7 +464,7 @@ fn merge_split_assistant_messages(
                     DiagnosticKind::Dropped,
                     target,
                     "messages.extra",
-                    "extension fields of a merged assistant message were dropped",
+                    "extra fields of a merged assistant message were dropped",
                 )?;
             }
             continue;

@@ -90,7 +90,7 @@ pub fn catalog() -> Vec<Seed> {
                 text,
             ));
         }
-        let translated = (SelectorFlags::STREAM | SelectorFlags::DISABLE_RESPONSE_REPLAY).bits();
+        let translated = SelectorFlags::STREAM.bits();
         seeds.push(seed(
             "protocol_response",
             format!("{name}-translated-stream"),
@@ -102,6 +102,21 @@ pub fn catalog() -> Vec<Seed> {
             ],
             &[],
         ));
+        for (target_index, target_fixture) in FIXTURES.iter().enumerate() {
+            let target = selector(target_index, 0);
+            seeds.push(seed(
+                "protocol_response",
+                format!("{name}-semantic-to-{}", target_fixture.name),
+                &[GENERATED, upstream, target, translator_flags],
+                b"semantic \"\\\n\0".as_slice(),
+            ));
+            seeds.push(seed(
+                "protocol_roundtrip",
+                format!("{name}-semantic-to-{}", target_fixture.name),
+                &[native, target, translator_flags | 64],
+                ROUNDTRIP_TEXTS[0].1,
+            ));
+        }
     }
     for (status, message) in ["bad request", "rate limited", "server error"]
         .into_iter()
@@ -115,7 +130,26 @@ pub fn catalog() -> Vec<Seed> {
         ));
     }
     let gemini = selector(3, 0);
-    for (prefix, name) in [(2, "double-bom"), (3, "buffered-second-bom")] {
+    let chat = selector(0, 0);
+    seeds.push(seed(
+        "protocol_response",
+        "mislabeled-sse",
+        &[RAW, status_selector(0, OK), chat, 0],
+        FIXTURES[0].stream,
+    ));
+    seeds.push(seed(
+        "protocol_response",
+        "stop-without-tool-calls",
+        &[RAW, status_selector(0, OK), chat, 0],
+        br#"{"id":"chat_1","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"tool_calls"}]}"#,
+    ));
+    seeds.push(seed(
+        "protocol_stream",
+        "gemini-missing-tool-id",
+        &stream_header([RAW, gemini, gemini, 0], &[1, u16::MAX / 2]),
+        b"data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"lookup\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+    ));
+    for (prefix, name) in [(2, "double-bom"), (3, "comment-before-bom")] {
         debug_assert!(prefix < STREAM_PREFIXES.len());
         seeds.push(seed(
             "protocol_stream",
@@ -125,12 +159,24 @@ pub fn catalog() -> Vec<Seed> {
         ));
     }
     seeds.push(seed(
+        "protocol_roundtrip",
+        "chat-stream-portable-extension",
+        &[0, 0, 105],
+        &[],
+    ));
+    seeds.push(seed(
         "protocol_stream",
         "invalid-utf8",
         &stream_header([RAW, gemini, gemini, 0], &[1, 2, 3]),
         &[b"data: \xff\n\n".as_slice(), FIXTURES[3].stream].concat(),
     ));
     let responses = selector(1, 0);
+    seeds.push(seed(
+        "protocol_response",
+        "float-roundtrip-in-extras",
+        &[RAW, status_selector(1, OK), responses, 0],
+        br#"{"":9696E63}"#,
+    ));
     let responses_stream = selector(1, SelectorFlags::STREAM.bits());
     let reject = TranslatorFlags::REJECT_LOSS.bits();
     let cuts = [1, u16::MAX / 2, u16::MAX - 1];
@@ -195,6 +241,42 @@ pub fn catalog() -> Vec<Seed> {
             &[0; 128],
         ));
     }
+    seeds.push(seed(
+        "protocol_serde",
+        "request",
+        &[0],
+        br#"{
+            "model":"m",
+            "extensions":{
+                "chat":{"include_usage":true},
+                "future":{"value":[null,true,42,"text"]}
+            },
+            "extra":{
+                "protocol":"responses",
+                "fields":{"vendor":{"value":1}},
+                "nested":{"message":{"id":"msg_1"}}
+            }
+        }"#,
+    ));
+    seeds.push(seed(
+        "protocol_serde",
+        "extra",
+        &[1],
+        br#"{
+            "protocol":"generate_content",
+            "fields":{"vendor":[1,true,null]},
+            "nested":{"candidate":{"safety":"unknown"}}
+        }"#,
+    ));
+    seeds.push(seed(
+        "protocol_serde",
+        "extensions",
+        &[2],
+        br#"{
+            "chat":{"include_usage":true},
+            "future":{"number":1.5,"nested":{"value":false}}
+        }"#,
+    ));
     seeds
 }
 
@@ -218,7 +300,7 @@ mod tests {
                 .map(|(target, _)| *target)
                 .collect::<HashSet<_>>()
                 .len(),
-            9
+            10
         );
     }
 

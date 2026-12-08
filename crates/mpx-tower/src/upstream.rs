@@ -1,3 +1,7 @@
+use crate::transport::{
+    Body, HttpReply as _, HttpReplyTranslator, HttpTranslator as _, PreparedHttpRequest,
+    UpstreamBody, encode_native_request, is_passthrough_request,
+};
 use std::{
     fmt,
     future::Future,
@@ -12,8 +16,8 @@ use tower_service::Service;
 
 use http_body_util::{BodyExt, Full};
 use mpx_protocol::{
-    Body, BoxError, Error, ModelRequest, ModelResponseBody, PreparedRequest, Protocol,
-    ReplyTranslator, ResponseId, Translator, UpstreamBody, UpstreamScope, adapter::ProtocolAdapter,
+    BoxError, Error, ModelRequest, ModelResponseBody, Protocol, ResponseId, Translator,
+    UpstreamScope, adapter::ProtocolAdapter,
 };
 
 use crate::ServiceError;
@@ -24,8 +28,8 @@ pub(crate) type ResponseFuture =
 enum Dispatch {
     Upstream(
         http::Request<Bytes>,
-        ReplyTranslator,
-        Protocol,
+        HttpReplyTranslator,
+        Option<Protocol>,
         Option<Body>,
     ),
     Local(http::Response<ModelResponseBody>),
@@ -53,11 +57,11 @@ impl NativeUpload {
     }
 }
 
-/// A selected upstream protocol and base URI.
+/// A selected upstream base URI and optional model protocol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Upstream {
-    /// Protocol used to encode requests and decode responses.
-    pub protocol: Protocol,
+    /// Protocol used for model translation. Passthrough-only upstreams use `None`.
+    pub protocol: Option<Protocol>,
     /// Base URI supplying scheme, authority, and an optional path prefix.
     pub base_uri: Uri,
 }
@@ -66,7 +70,19 @@ impl Upstream {
     /// Creates an upstream target.
     #[must_use]
     pub const fn new(protocol: Protocol, base_uri: Uri) -> Self {
-        Self { protocol, base_uri }
+        Self {
+            protocol: Some(protocol),
+            base_uri,
+        }
+    }
+
+    /// Creates an upstream for opaque HTTP forwarding.
+    #[must_use]
+    pub const fn passthrough(base_uri: Uri) -> Self {
+        Self {
+            protocol: None,
+            base_uri,
+        }
     }
 
     fn apply(&self, uri: &mut Uri) -> Result<(), ServiceError> {
@@ -119,7 +135,7 @@ fn validate_origin(
     let Some(continuation) = request.body().continuation.as_ref() else {
         return Ok(());
     };
-    if upstream.protocol != Protocol::Responses {
+    if upstream.protocol != Some(Protocol::Responses) {
         return Ok(());
     }
     let extensions = request.extensions();
@@ -135,7 +151,7 @@ fn validate_origin(
         return Ok(());
     }
     Err(Error::InvalidRequest {
-        protocol: upstream.protocol,
+        protocol: Protocol::Responses,
         message: "previous_response_id has no authorized origin on the selected provider account"
             .to_owned(),
     })
@@ -183,7 +199,7 @@ impl<C> UpstreamService<C> {
         &self,
         request: &http::Request<ModelRequest>,
     ) -> Option<Arc<dyn ProtocolAdapter>> {
-        let protocol = self.upstream_for(request)?.protocol;
+        let protocol = self.upstream_for(request)?.protocol?;
         let adapter = self.translator.adapter(protocol)?;
         adapter.capabilities().pause_turn.then_some(adapter)
     }
@@ -216,18 +232,18 @@ impl<C> UpstreamService<C> {
 
     fn scope_for(&self, request: &http::Request<ModelRequest>) -> Option<UpstreamScope> {
         self.upstream_for(request)
-            .map(|upstream| Self::scope(upstream, request))
+            .and_then(|upstream| Self::scope(upstream, request))
     }
 
-    fn scope(upstream: &Upstream, request: &http::Request<ModelRequest>) -> UpstreamScope {
-        UpstreamScope {
-            protocol: upstream.protocol,
+    fn scope(upstream: &Upstream, request: &http::Request<ModelRequest>) -> Option<UpstreamScope> {
+        Some(UpstreamScope {
+            protocol: upstream.protocol?,
             base_uri: upstream.base_uri.clone(),
             account_id: request
                 .extensions()
                 .get::<UpstreamIdentity>()
                 .map(|identity| identity.0.clone()),
-        }
+        })
     }
 
     /// Encodes the request for its upstream, or answers it locally.
@@ -235,17 +251,19 @@ impl<C> UpstreamService<C> {
         let upstream = self
             .upstream_for(request)
             .ok_or(ServiceError::MissingUpstream)?;
-        if let Some(response) = self
-            .translator
-            .local_token_count(request, upstream.protocol)?
-        {
-            return Ok(Dispatch::Local(response));
-        }
-        validate_origin(request, upstream)?;
-        let scope = Self::scope(upstream, request);
-        let PreparedRequest { mut wire, reply } = self
-            .translator
-            .encode_request_for_upstream(request, &scope)?;
+        let PreparedHttpRequest { mut wire, reply } = if is_passthrough_request(request) {
+            encode_native_request(&self.translator, request, upstream.protocol)?
+        } else {
+            let scope = Self::scope(upstream, request).ok_or_else(|| Error::Request {
+                message: "a model request requires an upstream protocol".to_owned(),
+            })?;
+            if let Some(response) = self.translator.local_token_count(request, scope.protocol)? {
+                return Ok(Dispatch::Local(response));
+            }
+            validate_origin(request, upstream)?;
+            self.translator
+                .encode_http_request_for_upstream(request, &scope)?
+        };
         upstream.apply(wire.uri_mut())?;
         let upload = request
             .extensions()
@@ -258,65 +276,20 @@ impl<C> UpstreamService<C> {
 
 #[cfg(feature = "store")]
 fn native_generation_protocol(
-    protocol: Protocol,
-    provider: Option<&crate::CaptureProvider>,
+    protocol: Option<Protocol>,
     wire: &http::Request<Bytes>,
     translator: &Translator,
 ) -> Option<Protocol> {
-    use mpx_protocol::{Operation, PromptCacheProfile};
-    if protocol != Protocol::Passthrough || wire.method() != http::Method::POST {
+    use mpx_protocol::Operation;
+    if protocol.is_some() || wire.method() != http::Method::POST {
         return None;
     }
-    let profile = wire
-        .extensions()
-        .get::<PromptCacheProfile>()
-        .copied()
-        .unwrap_or(PromptCacheProfile::Unknown);
-    let provider = provider.map(|provider| provider.0.as_str());
-    if provider == Some("gemini") {
-        let head = http::Request::post(wire.uri().clone())
-            .body(())
-            .ok()?
-            .into_parts()
-            .0;
-        let endpoint = translator.detect(&head).ok()?;
-        return (matches!(endpoint.operation(), Operation::Generate)
-            && matches!(
-                endpoint.protocol(),
-                Protocol::GenerateContent | Protocol::Interactions
-            ))
-        .then_some(endpoint.protocol());
-    }
-    let path = wire.uri().path();
-    let compatible = matches!(
-        profile,
-        PromptCacheProfile::Kimi | PromptCacheProfile::Alibaba
-    );
-    let openai = provider == Some("openai")
-        || matches!(
-            profile,
-            PromptCacheProfile::OpenAi
-                | PromptCacheProfile::OpenAiDeployment { .. }
-                | PromptCacheProfile::OpenRouterOpenAi
-        );
-    if (provider == Some("anthropic") || compatible || profile == PromptCacheProfile::Anthropic)
-        && path.ends_with("/v1/messages")
-    {
-        Some(Protocol::Messages)
-    } else if (openai || compatible) && path.ends_with("/v1/responses") {
-        Some(Protocol::Responses)
-    } else if (openai
-        || compatible
-        || matches!(
-            profile,
-            PromptCacheProfile::OpenRouterClaude | PromptCacheProfile::OpenRouterGemini
-        ))
-        && path.ends_with("/v1/chat/completions")
-    {
-        Some(Protocol::ChatCompletions)
-    } else {
-        None
-    }
+    let (parts, ()) = http::Request::post(wire.uri().clone())
+        .body(())
+        .ok()?
+        .into_parts();
+    let endpoint = translator.detect(&parts)?;
+    (matches!(endpoint.operation(), Operation::Generate)).then_some(endpoint.protocol())
 }
 
 impl<C, B> Service<http::Request<ModelRequest>> for UpstreamService<C>
@@ -362,12 +335,7 @@ where
                             let provider = request.extensions().get::<crate::CaptureProvider>();
                             state.dispatch(
                                 protocol,
-                                native_generation_protocol(
-                                    protocol,
-                                    provider,
-                                    &wire,
-                                    &self.translator,
-                                ),
+                                native_generation_protocol(protocol, &wire, &self.translator),
                                 request.body(),
                                 provider,
                                 &wire,
@@ -431,6 +399,9 @@ fn transport_error(error: impl Into<BoxError>) -> ServiceError {
 
 impl fmt::Display for Upstream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.protocol, self.base_uri)
+        match self.protocol {
+            Some(protocol) => write!(f, "{protocol} {}", self.base_uri),
+            None => write!(f, "passthrough {}", self.base_uri),
+        }
     }
 }

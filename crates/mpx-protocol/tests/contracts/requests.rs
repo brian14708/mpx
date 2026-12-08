@@ -1,9 +1,10 @@
 use bytes::Bytes;
 use http::header;
 use mpx_protocol::{
-    ContentBlock, DiagnosticKind, Endpoint, Error, LossPolicy, Message, Protocol, Role, Route,
-    RouteCapabilities, Translator, prelude::*,
+    ContentBlock, DiagnosticKind, Endpoint, Error, LossPolicy, Message, Operation, Protocol, Role,
+    Route, RouteCapabilities, Translator, prelude::*,
 };
+use mpx_tower::transport::HttpTranslator as _;
 use serde_json::{Value, json};
 
 use super::request;
@@ -30,6 +31,10 @@ fn detects_all_builtin_endpoints_and_configured_routes() {
         let parts = request(path, &json!({})).into_parts().0;
         let endpoint = translator.detect(&parts).expect("endpoint is detected");
         assert_eq!(endpoint.protocol(), protocol);
+        assert_eq!(
+            translator.classify_request(&parts),
+            Some((protocol, Some(Operation::Generate)))
+        );
     }
 
     let translator = Translator::builder()
@@ -72,10 +77,9 @@ fn explicit_endpoints_override_detection_and_routes_do_not_depend_on_headers() {
         .header("anthropic-version", "2023-06-01")
         .body(())
         .expect("test request is valid");
-    let endpoint = translator
-        .detect(&request.into_parts().0)
-        .expect("raw HTTP fallback");
-    assert_eq!(endpoint.protocol(), Protocol::Passthrough);
+    let (parts, ()) = request.into_parts();
+    assert_eq!(translator.classify_request(&parts), None);
+    assert!(translator.detect(&parts).is_none());
 
     let request = http::Request::post("/v1/messages")
         .header("anthropic-version", "2023-06-01")
@@ -85,6 +89,49 @@ fn explicit_endpoints_override_detection_and_routes_do_not_depend_on_headers() {
         .detect(&request.into_parts().0)
         .expect("path wins");
     assert_eq!(endpoint.protocol(), Protocol::Messages);
+}
+
+#[test]
+fn requests_without_an_action_are_left_to_the_caller() {
+    let translator = Translator::default();
+    for (path, classification) in [
+        ("/v1/messages", Some((Protocol::Messages, None))),
+        (
+            "/v1beta/interactions/int1?stream=true",
+            Some((Protocol::Interactions, None)),
+        ),
+        ("/v1/files", None),
+    ] {
+        let json = serde_json::value::to_raw_value(&json!({})).unwrap();
+        let request = http::Request::get(path).body(json).unwrap();
+        let (parts, json) = request.into_parts();
+        assert_eq!(translator.classify_request(&parts), classification);
+        assert!(matches!(
+            translator.decode_request(http::Request::from_parts(parts, json)),
+            Err(Error::NotFound { .. })
+        ));
+    }
+
+    let request = http::Request::post("/v1/messages")
+        .extension(
+            Endpoint::passthrough(
+                Protocol::Messages,
+                http::Method::POST,
+                "/v1/files".parse().unwrap(),
+            )
+            .unwrap(),
+        )
+        .body(())
+        .unwrap();
+    let (parts, ()) = request.into_parts();
+    assert_eq!(
+        translator.classify_request(&parts),
+        Some((Protocol::Messages, None))
+    );
+    assert!(matches!(
+        translator.decode_request_head(parts),
+        Err(Error::NotFound { .. })
+    ));
 }
 
 #[tokio::test]
@@ -110,9 +157,11 @@ async fn diagnostics_reject_loss_and_preserve_warnings() {
         header::HeaderValue::from_static("test-agent"),
     );
     let diagnostics = request.context_mut().diagnostics().clone();
-    let request = translator.decode_request(request).expect("request decodes");
+    let request = translator
+        .decode_http_request(request)
+        .expect("request decodes");
     let encoded = translator
-        .encode_request(&request, Protocol::Messages)
+        .encode_http_request(&request, Protocol::Messages)
         .expect("missing max_tokens is synthesized");
     assert!(!diagnostics.is_empty());
     assert_eq!(encoded.wire.headers()[header::USER_AGENT], "test-agent");
@@ -125,14 +174,14 @@ async fn diagnostics_reject_loss_and_preserve_warnings() {
         .loss_policy(LossPolicy::Reject)
         .build();
     let request = translator
-        .decode_request(
+        .decode_http_request(
             http::Request::post("/v1/chat/completions")
                 .body(Bytes::from_static(br#"{"model":"gpt","messages":[]}"#))
                 .expect("request is valid"),
         )
         .expect("request decodes");
     let error = translator
-        .encode_request(&request, Protocol::Messages)
+        .encode_http_request(&request, Protocol::Messages)
         .expect_err("loss is rejected");
     assert!(matches!(error, Error::LossPolicy { .. }));
 }
@@ -205,7 +254,7 @@ async fn supported_request_fields_survive_every_protocol_pair() {
         .build();
     for (origin, path, fixture) in &fixtures {
         let decoded = translator
-            .decode_request(request(path, fixture))
+            .decode_http_request(request(path, fixture))
             .expect("fixture decodes");
         let canonical = decoded.body();
         assert_eq!(canonical.model, "m");
@@ -221,14 +270,20 @@ async fn supported_request_fields_survive_every_protocol_pair() {
         assert!(canonical.stream);
         assert_eq!(canonical.sampling.max_output_tokens, Some(128));
 
-        for (target, _, _) in &fixtures {
+        for (target, target_path, _) in &fixtures {
             let encoded = translator
-                .encode_request(&decoded, *target)
+                .encode_http_request(&decoded, *target)
                 .unwrap_or_else(|error| panic!("{origin} to {target}: {error}"));
             let (parts, body) = encoded.wire.into_parts();
             let wire: Value = serde_json::from_slice(&body).expect("translated body is JSON");
             if origin == target {
-                assert_eq!(&wire, fixture);
+                let actual = translator
+                    .decode_http_request(request(target_path, &wire))
+                    .expect("translated request decodes");
+                assert_eq!(
+                    super::semantic_model(actual.body()),
+                    super::semantic_model(canonical)
+                );
                 continue;
             }
             let (messages, instruction, budget, temperature) = match target {
@@ -321,9 +376,9 @@ fn assert_dialogue(origin: Protocol, target: Protocol, messages: &Value) {
     }
 }
 
-// Magpie's native replay scenarios exercise opaque provider-issued state through request history.
+// Opaque provider-issued state must survive history re-encoding.
 #[tokio::test]
-async fn native_reasoning_state_survives_request_replay() {
+async fn native_reasoning_state_survives_request_reencoding() {
     let translator = Translator::default();
     for (protocol, path, fixture, pointer) in [
         (
@@ -352,15 +407,29 @@ async fn native_reasoning_state_survives_request_replay() {
         ),
     ] {
         let expected = fixture.pointer(pointer).expect("fixture contains a seal");
+        let expected = expected.as_str().expect("seal is a string");
         let decoded = translator
-            .decode_request(request(path, &fixture))
+            .decode_http_request(request(path, &fixture))
             .expect("history decodes");
         let encoded = translator
-            .encode_request(&decoded, protocol)
+            .encode_http_request(&decoded, protocol)
             .expect("history replays");
         let wire: Value =
-            serde_json::from_slice(&encoded.wire.into_body()).expect("replayed request is JSON");
-        assert_eq!(wire.pointer(pointer), Some(expected), "{protocol}");
+            serde_json::from_slice(&encoded.wire.into_body()).expect("re-encoded request is JSON");
+        assert!(json_contains_string(&wire, expected), "{protocol}");
+    }
+}
+
+fn json_contains_string(value: &Value, expected: &str) -> bool {
+    match value {
+        Value::String(value) => value == expected,
+        Value::Array(values) => values
+            .iter()
+            .any(|value| json_contains_string(value, expected)),
+        Value::Object(values) => values
+            .values()
+            .any(|value| json_contains_string(value, expected)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }
 
@@ -370,7 +439,7 @@ fn strict_translation_rejects_an_orphan_tool_result() {
         .loss_policy(LossPolicy::Reject)
         .build();
     let request = translator
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1/chat/completions",
             &json!({
                 "model":"m","max_completion_tokens":100,"messages":[{"role":"user","content":"hi"},
@@ -379,7 +448,7 @@ fn strict_translation_rejects_an_orphan_tool_result() {
         ))
         .unwrap();
     let error = translator
-        .encode_request(&request, Protocol::Messages)
+        .encode_http_request(&request, Protocol::Messages)
         .unwrap_err();
     assert!(error.to_string().contains("orphan tool result"));
     let diagnostics = request.context().unwrap().diagnostics();
@@ -391,11 +460,11 @@ async fn responses_developer_role_merges_into_chat_system() {
     let translator = Translator::builder()
         .loss_policy(LossPolicy::Reject)
         .build();
-    let request = translator.decode_request(request("/v1/responses", &json!({
+    let request = translator.decode_http_request(request("/v1/responses", &json!({
         "model":"m","input":[{"role":"developer","content":"instruction"},{"role":"user","content":"hi"}]
     }))).unwrap();
     let encoded = translator
-        .encode_request(&request, Protocol::ChatCompletions)
+        .encode_http_request(&request, Protocol::ChatCompletions)
         .unwrap();
     // Many Chat-compatible upstreams reject `developer` from a translated client.
     let wire = serde_json::from_slice::<Value>(encoded.wire.body()).unwrap();
@@ -404,7 +473,7 @@ async fn responses_developer_role_merges_into_chat_system() {
 }
 
 #[test]
-fn chat_translation_reports_relocated_instructions() {
+fn chat_translation_keeps_late_instructions_in_place() {
     let payload = json!({
         "model":"m", "max_tokens":64, "messages":[
             {"role":"user", "content":"First"},
@@ -413,38 +482,252 @@ fn chat_translation_reports_relocated_instructions() {
             {"role":"user", "content":"Second"}
         ]
     });
-    let translate = |policy| {
-        let translator = Translator::builder().loss_policy(policy).build();
-        let decoded = translator.decode_request(request("/v1/messages", &payload))?;
-        translator.encode_request(&decoded, Protocol::ChatCompletions)
-    };
-
-    let encoded = translate(LossPolicy::Warn).expect("warn allows relocation");
+    let translator = Translator::builder()
+        .loss_policy(LossPolicy::Reject)
+        .build();
+    let encoded = translator
+        .translate_http_request(request("/v1/messages", &payload), Protocol::ChatCompletions)
+        .unwrap();
     let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
-    assert_eq!(wire["messages"][0]["role"], "system");
+    assert_eq!(wire["messages"][0]["role"], "user");
+    assert_eq!(wire["messages"][2]["role"], "system");
     assert_eq!(
-        wire["messages"][0]["content"],
+        wire["messages"][2]["content"],
         "Use different instructions now"
     );
-    let diagnostics = encoded.reply.diagnostics();
-    assert!(
-        diagnostics.entries().iter().any(|diagnostic| {
-            diagnostic.kind == DiagnosticKind::Approximated && diagnostic.path == "messages[2].role"
-        }),
-        "{diagnostics:?}"
+    assert!(encoded.reply.diagnostics().is_empty());
+}
+
+#[test]
+fn late_instructions_keep_the_prefix_stable_on_wires_without_instruction_turns() {
+    let payload = json!({
+        "model":"claude-sonnet-4-7","max_completion_tokens":64,"messages":[
+            {"role":"system","content":"Initial rules"},
+            {"role":"user","content":"First"},
+            {"role":"assistant","content":"Answer"},
+            {"role":"developer","content":"New rules"},
+            {"role":"user","content":"Second"}
+        ]
+    });
+    let reminder = "<system-reminder>\nNew rules\n</system-reminder>";
+    for target in [
+        Protocol::GenerateContent,
+        Protocol::Interactions,
+        Protocol::Messages,
+    ] {
+        let translate = |policy| {
+            Translator::builder()
+                .loss_policy(policy)
+                .build()
+                .translate_http_request(request("/v1/chat/completions", &payload), target)
+        };
+        let encoded = translate(LossPolicy::Warn).unwrap();
+        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        let (prefix, before, fallback) = match target {
+            Protocol::GenerateContent => (
+                &wire["systemInstruction"]["parts"][0]["text"],
+                &wire["contents"][1]["parts"][0]["text"],
+                &wire["contents"][2]["parts"][0]["text"],
+            ),
+            Protocol::Interactions => (
+                &wire["system_instruction"],
+                &wire["input"][1]["content"][0]["text"],
+                &wire["input"][2]["content"][0]["text"],
+            ),
+            Protocol::Messages => (
+                &wire["system"][0]["text"],
+                &wire["messages"][1]["content"][0]["text"],
+                &wire["messages"][2]["content"][0]["text"],
+            ),
+            _ => unreachable!(),
+        };
+        assert_eq!(prefix, "Initial rules", "{target}: {wire}");
+        assert_eq!(before, "Answer", "{target}: {wire}");
+        assert_eq!(fallback, reminder, "{target}: {wire}");
+        assert!(
+            encoded
+                .reply
+                .diagnostics()
+                .entries()
+                .iter()
+                .any(|diagnostic| {
+                    diagnostic.kind == DiagnosticKind::Approximated
+                        && diagnostic.path == "messages[2].role"
+                })
+        );
+        let err = translate(LossPolicy::Reject).unwrap_err();
+        assert!(
+            matches!(err, Error::LossPolicy { message } if message.contains("messages[2].role"))
+        );
+    }
+
+    let mut modern = payload;
+    modern["model"] = json!("claude-sonnet-4-8");
+    let encoded = Translator::default()
+        .translate_http_request(request("/v1/chat/completions", &modern), Protocol::Messages)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    assert_eq!(wire["system"][0]["text"], "Initial rules");
+    let update = wire["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "system")
+        .unwrap();
+    assert_eq!(update["content"][0]["text"], "New rules");
+}
+
+#[test]
+fn interactions_allowlist_reaches_each_other_protocol() {
+    let tools = ["a", "b", "c"]
+        .map(|name| json!({"type":"function","name":name,"parameters":{"type":"object"}}));
+    let payload = json!({
+        "model":"gemini-3-flash","input":"hello",
+        "tools":tools,
+        "generation_config":{
+            "max_output_tokens":64,
+            "tool_choice":{"allowed_tools":{"mode":"any","tools":["a","c"]}}
+        }
+    });
+    let translator = Translator::builder()
+        .loss_policy(LossPolicy::Reject)
+        .build();
+    let translated = |target| {
+        let request = translator
+            .translate_http_request(request("/v1/interactions", &payload), target)
+            .unwrap_or_else(|error| panic!("{target}: {error}"));
+        serde_json::from_slice::<Value>(request.wire.body()).unwrap()
+    };
+
+    let chat = translated(Protocol::ChatCompletions);
+    assert_eq!(chat["tool_choice"], "required");
+    let names: Vec<_> = chat["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["a", "c"]);
+
+    let messages = translated(Protocol::Messages);
+    assert_eq!(messages["tool_choice"]["type"], "any");
+    let names: Vec<_> = messages["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["a", "c"]);
+
+    let gemini = translated(Protocol::GenerateContent);
+    assert_eq!(
+        gemini["toolConfig"]["functionCallingConfig"],
+        json!({"mode":"ANY","allowedFunctionNames":["a","c"]}),
+    );
+    let responses = translated(Protocol::Responses);
+    assert_eq!(
+        responses["tool_choice"],
+        json!({
+            "type":"allowed_tools","mode":"required",
+            "tools":[{"type":"function","name":"a"},{"type":"function","name":"c"}]
+        })
     );
 
-    let error = translate(LossPolicy::Reject).unwrap_err();
-    assert!(
-        matches!(&error, Error::LossPolicy { message } if message.contains("messages[2].role")),
-        "{error}"
+    let mut optional = payload;
+    optional["generation_config"]["tool_choice"]["allowed_tools"]["mode"] = json!("auto");
+    let prepared = translator
+        .translate_http_request(
+            request("/v1/interactions", &optional),
+            Protocol::GenerateContent,
+        )
+        .unwrap();
+    let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+    assert_eq!(
+        wire["toolConfig"]["functionCallingConfig"],
+        json!({"mode":"AUTO"})
     );
+    let declarations = wire["tools"][0]["functionDeclarations"].as_array().unwrap();
+    let names: Vec<_> = declarations
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["a", "c"]);
+}
+
+#[test]
+fn required_tool_choice_fails_after_filtering_unavailable_tools() {
+    let responses = json!({
+        "model":"m","input":"hi","max_output_tokens":64,
+        "tools":[{"type":"function","name":"known","parameters":{"type":"object"}}],
+        "tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"unknown"}]}
+    });
+    let hosted = json!({
+        "model":"m","input":"hi","max_output_tokens":64,
+        "tools":[{"type":"web_search_preview"}],
+        "tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"web_search_preview"}]}
+    });
+    let mut different_kind = responses.clone();
+    different_kind["tool_choice"]["tools"] = json!([{"type":"mcp","name":"known"}]);
+    let gemini = json!({
+        "contents":[{"role":"user","parts":[{"text":"hi"}]}],
+        "tools":[{"functionDeclarations":[{"name":"known","parametersJsonSchema":{"type":"object"}}]}],
+        "toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["unknown"]}},
+        "generationConfig":{"maxOutputTokens":64}
+    });
+    let translator = Translator::default();
+    for (path, payload, target) in [
+        ("/v1/responses", &responses, Protocol::ChatCompletions),
+        ("/v1/responses", &responses, Protocol::Messages),
+        ("/v1/responses", &different_kind, Protocol::ChatCompletions),
+        ("/v1/responses", &hosted, Protocol::ChatCompletions),
+        (
+            "/v1beta/models/m:generateContent",
+            &gemini,
+            Protocol::Messages,
+        ),
+    ] {
+        let error = translator
+            .translate_http_request(request(path, payload), target)
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidRequest { message, .. } if message.contains("no callable tools"))
+        );
+    }
+    let native_search = translator
+        .translate_http_request(request("/v1/responses", &hosted), Protocol::Messages)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(native_search.wire.body()).unwrap();
+    assert_eq!(wire["tool_choice"]["type"], "any");
+    assert_eq!(wire["tools"][0]["name"], "web_search");
+}
+
+#[test]
+fn route_manifest_allows_disabling_tools_on_a_toolless_route() {
+    let translator = Translator::default();
+    let mut decoded = translator
+        .decode_http_request(request(
+            "/v1/chat/completions",
+            &json!({
+                "model":"gpt-5.6",
+                "messages":[{"role":"user","content":"hi"}],
+                "tool_choice":"none"
+            }),
+        ))
+        .unwrap();
+    decoded
+        .context_mut()
+        .set_route_capabilities(Some(RouteCapabilities::default()));
+    let encoded = translator
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    assert_eq!(wire["tool_choice"], "none");
 }
 
 #[test]
 fn route_manifest_rejects_unsupported_strict_structured_output() {
     let translator = Translator::default();
-    let mut request = translator.decode_request(request("/v1/responses", &json!({
+    let mut request = translator.decode_http_request(request("/v1/responses", &json!({
         "model":"m","input":"hello","text":{"format":{"type":"json_schema","name":"test","schema":{},"strict":true}}
     }))).unwrap();
     request
@@ -452,7 +735,7 @@ fn route_manifest_rejects_unsupported_strict_structured_output() {
         .set_route_capabilities(Some(RouteCapabilities::default()));
     assert!(
         translator
-            .encode_request(&request, Protocol::Responses)
+            .encode_http_request(&request, Protocol::Responses)
             .unwrap_err()
             .to_string()
             .contains("output_format.strict")

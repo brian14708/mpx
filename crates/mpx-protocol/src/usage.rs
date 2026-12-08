@@ -74,6 +74,7 @@ pub struct CacheWrite {
     /// Number of input tokens written.
     pub tokens: u64,
     /// Cache lifetime in seconds. `None` means the provider did not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime_seconds: Option<u64>,
 }
 
@@ -105,6 +106,7 @@ pub struct Usage {
     pub output_tokens: Option<u64>,
     /// Input tokens served from a provider cache, when reported.
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_input_tokens: Option<u64>,
     /// Input tokens written to a provider cache, grouped by reported lifetime.
     /// An empty list means unreported. An explicit zero has a zero-token entry.
@@ -113,8 +115,10 @@ pub struct Usage {
     pub cache_writes: Vec<CacheWrite>,
     /// Output tokens attributed to reasoning, when reported.
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
     /// Provider-specific accounting not modeled above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 

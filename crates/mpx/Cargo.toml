@@ -24,7 +24,7 @@ hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-rustls = { workspace = true, features = ["http1", "http2", "ring", "tls12", "webpki-tokio"] }
 hyper-util = { workspace = true, features = ["client-legacy", "server-graceful", "tokio"] }
 mpx-graph.workspace = true
-mpx-protocol = { workspace = true, features = ["http-body"] }
+mpx-protocol.workspace = true
 mpx-store = { workspace = true, features = ["sqlite", "parquet"] }
 mpx-tower = { workspace = true, features = ["store"] }
 nix = { workspace = true, features = ["signal"] }

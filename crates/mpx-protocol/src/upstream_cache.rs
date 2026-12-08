@@ -9,7 +9,7 @@ use http::Uri;
 
 use crate::Protocol;
 
-/// The routed destination for learned upstream capabilities.
+/// The routed destination for learned capabilities and opaque cache fields.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UpstreamScope {
     /// The protocol used to send the request.

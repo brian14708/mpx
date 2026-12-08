@@ -1,3 +1,4 @@
+use mpx_tower::transport::{Body, ResponsesSocket};
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex},
@@ -8,9 +9,9 @@ use futures_util::{StreamExt as _, TryStreamExt};
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use mpx_protocol::{
-    ApiError, ApiErrorKind, Body, ContentBlock, EventStream, ModelRequest, ModelResponse,
-    ModelResponseBody, PromptCacheProfile, Protocol, RefusalCause, ResponseScope, ResponsesSocket,
-    ResponsesStore, StopReason, StreamEvent, Translator, prelude::*,
+    ApiError, ApiErrorKind, ContentBlock, EventStream, ModelRequest, ModelResponse,
+    ModelResponseBody, Protocol, RefusalCause, ResponseScope, ResponsesStore, StopReason,
+    StreamEvent, Translator,
 };
 use mpx_tower::{ClientLayer, IngressLayer, Upstream};
 use serde_json::{Value, json};
@@ -64,21 +65,18 @@ async fn responses_replays_marked_continuations_at_the_shifted_sites() {
                 ))
                 .layer(transport),
         );
-    let mut first = scoped(
+    let first = scoped(
         "alice",
         post_json(
             "/v1/responses",
             &json!({"model":"gpt-5.6-sol","input":"original"}),
         ),
     );
-    first
-        .context_mut()
-        .set_prompt_cache_profile(PromptCacheProfile::OpenAi);
     let response = ingress.clone().oneshot(first).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let original = collect_json(response.into_body()).await;
     let mark = json!({"mode":"explicit"});
-    let mut continuation = scoped(
+    let continuation = scoped(
         "alice",
         post_json(
             "/v1/responses",
@@ -93,9 +91,6 @@ async fn responses_replays_marked_continuations_at_the_shifted_sites() {
             }),
         ),
     );
-    continuation
-        .context_mut()
-        .set_prompt_cache_profile(PromptCacheProfile::OpenAi);
     let response = ingress.oneshot(continuation).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
@@ -719,7 +714,7 @@ async fn responses_socket_warmup_is_local_and_unstored_turns_continue() {
         calls[1]
             .extra
             .as_ref()
-            .is_none_or(|extra| !extra.fields.contains_key("generate"))
+            .is_none_or(|extra| extra.field("generate").is_none())
     );
     let texts: Vec<_> = calls[1]
         .messages

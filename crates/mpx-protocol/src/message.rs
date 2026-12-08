@@ -3,7 +3,7 @@ use core::fmt;
 use bon::Builder;
 use serde::{Deserialize, Serialize};
 
-use crate::{Extra, Protocol, ReasoningSeal};
+use crate::{AdapterContext, DiagnosticKind, Extra, Protocol, ReasoningSeal};
 
 /// A stable identifier joining a tool call to its result.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -57,13 +57,50 @@ impl AsRef<str> for ToolCallId {
 ///
 /// Keeping the original text avoids re-escaping arguments during replay and
 /// continuation. Use [`ToolArguments::value`] when structured access is needed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolArguments {
     /// Function arguments in their original JSON spelling.
     Json(String),
     /// The exact input of a free-form tool.
     Text(String),
+}
+
+impl Serialize for ToolArguments {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        match self {
+            Self::Json(json) => serializer.serialize_str(json),
+            Self::Text(text) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("text", text)?;
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolArguments {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Json(String),
+            Text { text: String },
+            Legacy(Legacy),
+        }
+
+        #[derive(Deserialize)]
+        #[serde(tag = "type", content = "value", rename_all = "snake_case")]
+        enum Legacy {
+            Json(String),
+            Text(String),
+        }
+
+        match Stored::deserialize(deserializer)? {
+            Stored::Json(json) | Stored::Legacy(Legacy::Json(json)) => Ok(Self::Json(json)),
+            Stored::Text { text } | Stored::Legacy(Legacy::Text(text)) => Ok(Self::Text(text)),
+        }
+    }
 }
 
 impl ToolArguments {
@@ -194,6 +231,7 @@ pub enum MediaSource {
         /// Media location.
         url: String,
         /// MIME type when supplied by the client.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         media_type: Option<String>,
     },
     /// Base64-encoded inline bytes.
@@ -210,6 +248,7 @@ pub enum MediaSource {
         /// Provider file identifier.
         file_id: String,
         /// MIME type when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         media_type: Option<String>,
         /// Protocol whose provider stores the file, when known.
         ///
@@ -345,14 +384,18 @@ pub(crate) fn standard_base64(data: &str) -> Option<String> {
 pub struct SearchResult {
     /// Result title.
     #[builder(into)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Result URL.
     #[builder(into)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// Snippet or page text.
     #[builder(into)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// Unmodeled origin-protocol fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 
@@ -383,8 +426,10 @@ pub enum ContentBlock {
     /// Visible text.
     Text {
         /// Text contents.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         text: String,
         /// Unmodeled fields on the original block.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// Structured JSON content supplied by a tool or provider.
@@ -392,6 +437,7 @@ pub enum ContentBlock {
         /// JSON content.
         value: serde_json::Value,
         /// Unmodeled fields on the original block.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// An image input or output.
@@ -402,6 +448,7 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<ImageDetail>,
         /// Unmodeled fields on the original block.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// A file or document.
@@ -409,8 +456,10 @@ pub enum ContentBlock {
         /// File location or bytes.
         source: MediaSource,
         /// Original filename, when supplied.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         filename: Option<String>,
         /// Unmodeled fields on the original block.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// Audio content.
@@ -418,19 +467,25 @@ pub enum ContentBlock {
         /// Audio location or bytes.
         source: MediaSource,
         /// Unmodeled fields on the original block.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// Visible reasoning, a summary, or redacted reasoning.
     Reasoning {
         /// Reasoning text, empty for summary-only or redacted blocks.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         text: String,
         /// Provider-generated reasoning summaries.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         summary: Vec<String>,
         /// Opaque provider signature or encrypted content.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         seal: Option<ReasoningSeal>,
         /// Whether the provider intentionally redacted this reasoning.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         redacted: bool,
         /// Unmodeled fields on the original block.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// A model request to invoke a tool.
@@ -445,8 +500,10 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "ToolExecutor::is_client")]
         executor: ToolExecutor,
         /// Reasoning seal attached to this call by Gemini.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         seal: Option<ReasoningSeal>,
         /// Unmodeled fields on the original block.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// A client tool's result.
@@ -454,31 +511,40 @@ pub enum ContentBlock {
         /// Identifier of the matching call.
         call_id: ToolCallId,
         /// Function name, required by Gemini and recovered from history elsewhere.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         /// Result content.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         content: Vec<Self>,
         /// Tool definitions introduced by this result, in discovery order.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         discovered_tools: Option<Vec<crate::Tool>>,
         /// Whether execution failed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
         /// Unmodeled fields on the original block.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// Results of a provider-hosted web search.
     WebSearchResult {
         /// Search query when exposed by the provider.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
         /// Normalized search results.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         results: Vec<SearchResult>,
         /// Unmodeled fields on the original block.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// Model refusal text.
     Refusal {
         /// Refusal explanation.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         text: String,
         /// Unmodeled fields on the original block.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// A block meaningful only to its origin protocol.
@@ -606,7 +672,7 @@ impl ContentBlock {
         crate::request::visit_slice(std::slice::from_mut(self), visitor);
     }
 
-    /// Creates a text block with no extension fields.
+    /// Creates a text block with no extra fields.
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text {
             text: text.into(),
@@ -626,7 +692,7 @@ impl ContentBlock {
         }
     }
 
-    /// Creates a tool call with no seal or extension fields.
+    /// Creates a tool call with no seal or extra fields.
     pub fn tool_call(
         id: impl Into<ToolCallId>,
         name: impl Into<String>,
@@ -714,8 +780,10 @@ pub struct Message {
     pub role: Role,
     /// Ordered content blocks.
     #[builder(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub content: Vec<ContentBlock>,
     /// Unmodeled message-level fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 
@@ -729,7 +797,51 @@ impl Message {
         messages.split_at(end)
     }
 
-    /// Creates a plain-text message with no extension fields.
+    /// Carries an instruction in place on a wire without an instruction role.
+    pub(crate) fn instruction_reminder(
+        &self,
+        protocol: Protocol,
+        path: impl Into<String>,
+        cx: &AdapterContext,
+    ) -> crate::Result<Self> {
+        cx.diagnose(
+            DiagnosticKind::Approximated,
+            protocol,
+            path,
+            "an in-conversation instruction was sent as a user reminder",
+        )?;
+        let plain_text: Option<Vec<_>> = self
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text { text, extra }
+                    if extra.as_ref().is_none_or(Extra::is_empty) =>
+                {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        let content = if let Some(text) = plain_text {
+            vec![ContentBlock::text(format!(
+                "<system-reminder>\n{}\n</system-reminder>",
+                text.join("\n")
+            ))]
+        } else {
+            let mut blocks = Vec::with_capacity(self.content.len() + 2);
+            blocks.push(ContentBlock::text("<system-reminder>\n"));
+            blocks.extend(self.content.iter().cloned());
+            blocks.push(ContentBlock::text("\n</system-reminder>"));
+            blocks
+        };
+        Ok(Self {
+            role: Role::User,
+            content,
+            extra: None,
+        })
+    }
+
+    /// Creates a plain-text message with no extra fields.
     pub fn text(role: Role, text: impl Into<String>) -> Self {
         Self {
             role,

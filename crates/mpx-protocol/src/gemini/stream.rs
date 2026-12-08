@@ -54,7 +54,7 @@ impl StreamDecoder for GeminiStreamDecoder {
         if crate::sse::is_done(&frame) {
             return Ok(self.terminal_events());
         }
-        let mut value: Value = crate::json::from_slice(PROTOCOL, frame.data.as_bytes())?;
+        let mut value: Value = crate::json::from_str(PROTOCOL, &frame.data)?;
         if let Some(wrapped) = value
             .as_object_mut()
             .and_then(|object| object.remove("response"))

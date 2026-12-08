@@ -3,10 +3,10 @@ use bytes::Bytes;
 use http_body_util::Full;
 use mpx_protocol::{
     BlockDelta, ClientContext, ContentBlock, DiagnosticKind, Endpoint, ModelCatalog,
-    ModelResponseBody, Operation, PreparedRequest, Protocol, ResponseAccumulator,
-    RouteCapabilities, StopReason, StreamEvent, Support, TokenCount, TokenCountPolicy, Translator,
-    prelude::*,
+    ModelResponseBody, Operation, Protocol, ResponseAccumulator, RouteCapabilities, StopReason,
+    StreamEvent, Support, TokenCount, TokenCountPolicy, Translator, prelude::*,
 };
+use mpx_tower::transport::{HttpReply as _, HttpTranslator as _, PreparedHttpRequest};
 use serde_json::json;
 
 use super::{body, collect_body, collect_json, request, sse_json};
@@ -23,24 +23,27 @@ async fn standalone_replies_use_the_context_of_each_attempt() {
             ]}]
         }),
     );
-    let mut decoded = translator.decode_request(raw).unwrap();
+    let mut decoded = translator.decode_http_request(raw).unwrap();
     decoded.body_mut().model = "upstream-model".into();
-    let PreparedRequest { wire, reply: chat } = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
+    let PreparedHttpRequest { wire, reply: chat } = translator
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
         .unwrap();
     let outbound = wire.map(Full::new);
     assert_eq!(outbound.uri(), "/v1/chat/completions");
     let messages = translator
-        .encode_request(&decoded, Protocol::Messages)
+        .encode_http_request(&decoded, Protocol::Messages)
         .unwrap();
     assert_eq!(messages.wire.uri(), "/v1/messages");
-    assert_eq!(chat.client_context().request_model(), "client-model");
     assert_eq!(
-        chat.upstream_endpoint().protocol(),
+        chat.client_context().unwrap().request_model(),
+        "client-model"
+    );
+    assert_eq!(
+        chat.upstream_endpoint().unwrap().protocol(),
         Protocol::ChatCompletions
     );
     assert_eq!(
-        messages.reply.upstream_endpoint().protocol(),
+        messages.reply.upstream_endpoint().unwrap().protocol(),
         Protocol::Messages
     );
 
@@ -104,10 +107,10 @@ async fn endpoints_round_trip_the_operation_and_native_target() {
     assert_eq!(restored, endpoint);
     parts.extensions.insert(restored);
     let count = translator
-        .decode_request(Request::from_parts(parts, body))
+        .decode_http_request(Request::from_parts(parts, body))
         .unwrap();
     let prepared = translator
-        .encode_request(&count, Protocol::Messages)
+        .encode_http_request(&count, Protocol::Messages)
         .unwrap();
     assert_eq!(prepared.wire.uri(), "/v1/messages/count_tokens");
 
@@ -125,9 +128,9 @@ async fn endpoints_round_trip_the_operation_and_native_target() {
         .extension(restored)
         .body(Bytes::from_static(b"blob"))
         .unwrap();
-    let decoded = translator.decode_request(raw).unwrap();
+    let decoded = translator.decode_http_request(raw).unwrap();
     let prepared = translator
-        .encode_request(&decoded, Protocol::Messages)
+        .encode_http_request(&decoded, Protocol::Messages)
         .unwrap();
     assert_eq!(prepared.wire.method(), Method::PUT);
     assert_eq!(prepared.wire.uri(), "/files/one?x=y");
@@ -139,25 +142,23 @@ async fn endpoints_round_trip_the_operation_and_native_target() {
         .unwrap();
     assert_eq!(collect_body(wire.into_body()).await, "native");
 
-    for protocol in [Protocol::Messages, Protocol::Passthrough] {
-        let default = Endpoint::from(protocol);
-        let mut legacy = serde_json::to_value(&default).unwrap();
-        legacy.as_object_mut().unwrap().remove("operation");
-        assert_eq!(serde_json::from_value::<Endpoint>(legacy).unwrap(), default);
-        assert_eq!(
-            serde_json::from_value::<Endpoint>(serde_json::to_value(&default).unwrap()).unwrap(),
-            default
-        );
-    }
+    let default = Endpoint::from(Protocol::Messages);
+    let mut legacy = serde_json::to_value(&default).unwrap();
+    legacy.as_object_mut().unwrap().remove("operation");
+    assert_eq!(serde_json::from_value::<Endpoint>(legacy).unwrap(), default);
+    assert_eq!(
+        serde_json::from_value::<Endpoint>(serde_json::to_value(&default).unwrap()).unwrap(),
+        default
+    );
 
     let local = translator
-        .decode_request(Request::get("/v1/models").body(Bytes::new()).unwrap())
+        .decode_http_request(Request::get("/v1/models").body(Bytes::new()).unwrap())
         .unwrap();
     let operation = local.context().unwrap().endpoint().unwrap().operation();
     assert_eq!(*operation, Operation::ListModels);
     assert!(operation.is_local());
     assert!(matches!(
-        translator.encode_request(&local, Protocol::Messages),
+        translator.encode_http_request(&local, Protocol::Messages),
         Err(mpx_protocol::Error::InvalidRequest { .. })
     ));
 }
@@ -176,7 +177,7 @@ fn interaction_resource_validation_yields_to_configured_routes() {
             .unwrap(),
     ] {
         assert!(matches!(
-            translator.decode_request(request),
+            translator.decode_http_request(request),
             Err(mpx_protocol::Error::InvalidRequest {
                 protocol: Protocol::Interactions,
                 ..
@@ -185,20 +186,26 @@ fn interaction_resource_validation_yields_to_configured_routes() {
     }
 
     let translator = Translator::builder()
-        .routes(vec![mpx_protocol::Route::alias(
-            "/v1beta/interactions/{id}",
-            Protocol::Passthrough,
-        )])
+        .routes(vec![mpx_protocol::Route::new(move |parts| {
+            (parts.uri.path_and_query()?.as_str() == cursor_path).then(|| {
+                Endpoint::passthrough(
+                    Protocol::Messages,
+                    parts.method.clone(),
+                    parts.uri.path_and_query().unwrap().clone(),
+                )
+                .unwrap()
+            })
+        })])
         .build();
     let decoded = translator
-        .decode_request(
+        .decode_http_request(
             Request::get(cursor_path)
                 .body(Bytes::from_static(b"blob"))
                 .unwrap(),
         )
         .unwrap();
     let encoded = translator
-        .encode_request(&decoded, Protocol::Messages)
+        .encode_http_request(&decoded, Protocol::Messages)
         .unwrap();
     assert_eq!(encoded.wire.uri(), cursor_path);
     assert_eq!(*encoded.wire.body(), "blob");
@@ -207,7 +214,6 @@ fn interaction_resource_validation_yields_to_configured_routes() {
 #[test]
 fn endpoints_reject_invalid_operations_and_native_paths() {
     for (protocol, operation) in [
-        (Protocol::Passthrough, Operation::Generate),
         (
             Protocol::ChatCompletions,
             Operation::GetResponse {
@@ -238,7 +244,7 @@ async fn token_counting_respects_route_policy_and_preserves_numeric_wire_shape()
         .token_count_policy(TokenCountPolicy::AllowEstimate)
         .build();
     let decoded = exact_only
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1/messages/count_tokens",
             &json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
         ))
@@ -250,11 +256,11 @@ async fn token_counting_respects_route_policy_and_preserves_numeric_wire_shape()
     );
     assert!(
         exact_only
-            .encode_request(&decoded, Protocol::ChatCompletions)
+            .encode_http_request(&decoded, Protocol::ChatCompletions)
             .is_err()
     );
     let exact = exact_only
-        .encode_request(&decoded, Protocol::Messages)
+        .encode_http_request(&decoded, Protocol::Messages)
         .unwrap()
         .reply;
     let response = exact
@@ -308,7 +314,7 @@ fn route_manifest_selects_or_disables_token_counting() {
         .token_count_policy(TokenCountPolicy::AllowEstimate)
         .build();
     let mut decoded = estimator
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1/messages/count_tokens",
             &json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
         ))
@@ -323,7 +329,7 @@ fn route_manifest_selects_or_disables_token_counting() {
     );
     assert!(
         estimator
-            .encode_request(&decoded, Protocol::Messages)
+            .encode_http_request(&decoded, Protocol::Messages)
             .is_err()
     );
     decoded.context_mut().set_route_capabilities(Some(
@@ -338,7 +344,7 @@ fn route_manifest_selects_or_disables_token_counting() {
     );
     assert!(
         estimator
-            .encode_request(&decoded, Protocol::Messages)
+            .encode_http_request(&decoded, Protocol::Messages)
             .is_ok()
     );
     decoded.context_mut().set_route_capabilities(Some(
@@ -348,7 +354,7 @@ fn route_manifest_selects_or_disables_token_counting() {
     ));
     assert!(
         estimator
-            .encode_request(&decoded, Protocol::Messages)
+            .encode_http_request(&decoded, Protocol::Messages)
             .is_err()
     );
     assert!(
@@ -360,10 +366,8 @@ fn route_manifest_selects_or_disables_token_counting() {
 }
 
 #[tokio::test]
-async fn snapshot_replay_yields_to_stream_edits_for_both_client_formats() {
-    let translator = Translator::builder()
-        .internal_stream_snapshots(true)
-        .build();
+async fn stream_edits_are_reencoded_for_both_client_formats() {
+    let translator = Translator::default();
     let complete = Bytes::from_static(br#"{"id":"c","model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"before"}}]}"#);
     let endpoint = Endpoint::from(Protocol::ChatCompletions).with_stream(true);
     let stream_client = ClientContext::new(endpoint);
@@ -388,7 +392,7 @@ async fn snapshot_replay_yields_to_stream_edits_for_both_client_formats() {
 
     for streaming in [false, true] {
         let request = translator
-            .decode_request(request(
+            .decode_http_request(request(
                 "/v1/chat/completions",
                 &json!({
                     "model":"m","messages":[{"role":"user","content":"hi"}],"stream":streaming
@@ -396,12 +400,8 @@ async fn snapshot_replay_yields_to_stream_edits_for_both_client_formats() {
             ))
             .unwrap();
         let prepared = translator
-            .encode_request(&request, Protocol::ChatCompletions)
+            .encode_http_request(&request, Protocol::ChatCompletions)
             .unwrap();
-        if !streaming {
-            let replayed = prepared.reply.translate(upstream()).await.unwrap();
-            assert_eq!(collect_body(replayed.into_body()).await, complete);
-        }
         let mut response = prepared.reply.decode(upstream()).await.unwrap();
         let ModelResponseBody::Stream(events) = response.body_mut() else {
             panic!("expected SSE events");
@@ -453,56 +453,6 @@ async fn tool_use_stops_without_tool_calls_become_end_turn() {
     assert_eq!(accumulator.finish().stop_reason, StopReason::EndTurn);
 }
 
-#[tokio::test]
-async fn internal_stream_snapshots_are_opt_in() {
-    const CHAT_RESPONSE: &[u8] = br#"{"id":"c","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
-    const SNAPSHOT_PREFIX: &[u8] = b": mpx-buffered-response-v1 ";
-    let protocol = Protocol::ChatCompletions;
-    let default = Translator::default();
-    let trusted = Translator::builder()
-        .internal_stream_snapshots(true)
-        .build();
-    let stream_reply = async |translator: &Translator| {
-        let upstream = Response::new(body(Bytes::from_static(CHAT_RESPONSE)));
-        let decoded = translator
-            .decode_response(upstream, protocol)
-            .await
-            .unwrap();
-        let client = ClientContext::new(Endpoint::from(protocol).with_stream(true));
-        let streamed = translator.encode_response(decoded, &client).await.unwrap();
-        collect_body(streamed.into_body()).await
-    };
-
-    assert!(!stream_reply(&default).await.starts_with(SNAPSHOT_PREFIX));
-    let streamed = stream_reply(&trusted).await;
-    assert!(streamed.starts_with(SNAPSHOT_PREFIX));
-    // Give the events a different ID so the two replay paths are distinguishable.
-    let with_stream_id = std::str::from_utf8(&streamed)
-        .unwrap()
-        .replace(r#""id":"c""#, r#""id":"stream-id""#);
-    for (translator, expected_id) in [(&default, "stream-id"), (&trusted, "c")] {
-        let upstream = Response::builder()
-            .header(header::CONTENT_TYPE, "text/event-stream")
-            .body(body(with_stream_id.clone()))
-            .unwrap();
-        let decoded = translator
-            .decode_response(upstream, protocol)
-            .await
-            .unwrap();
-        let buffered = translator
-            .encode_response(decoded, &ClientContext::new(protocol))
-            .await
-            .unwrap();
-        let bytes = collect_body(buffered.into_body()).await;
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["id"], expected_id);
-        assert_eq!(value["choices"][0]["message"]["content"], "ok");
-        if expected_id == "c" {
-            assert_eq!(bytes, CHAT_RESPONSE);
-        }
-    }
-}
-
 fn catalog_request(path: &str, headers: &[(&str, &str)]) -> Request<()> {
     let mut builder = Request::get(path);
     for (name, value) in headers {
@@ -516,8 +466,8 @@ fn catalog_request(path: &str, headers: &[(&str, &str)]) -> Request<()> {
     request
 }
 
-#[tokio::test]
-async fn model_discovery_uses_the_client_protocol_shape() {
+#[test]
+fn model_discovery_uses_the_client_protocol_shape() {
     let translator = Translator::default();
     let catalog = |path, headers: &[(&str, &str)]| {
         let (parts, ()) = catalog_request(path, headers).into_parts();
@@ -529,11 +479,13 @@ async fn model_discovery_uses_the_client_protocol_shape() {
             .unwrap()
             .into_body()
     };
-    let anthropic = collect_json(catalog(
+    let parse = |raw: Box<serde_json::value::RawValue>| -> serde_json::Value {
+        serde_json::from_str(raw.get()).unwrap()
+    };
+    let anthropic = parse(catalog(
         "/v1/models",
         &[("anthropic-version", "2023-06-01")],
-    ))
-    .await;
+    ));
     assert_eq!(
         anthropic,
         json!({"data":[
@@ -541,26 +493,26 @@ async fn model_discovery_uses_the_client_protocol_shape() {
             {"type":"model","id":"beta","display_name":"beta","created_at":"1970-01-01T00:00:00Z"}],
             "has_more":false,"first_id":"alpha","last_id":"beta"})
     );
-    let single = collect_json(catalog("/v1/models/beta", &[("x-api-key", "k")])).await;
+    let single = parse(catalog("/v1/models/beta", &[("x-api-key", "k")]));
     assert_eq!(single["type"], "model");
     assert_eq!(single["id"], "beta");
 
-    let gemini = collect_json(catalog("/v1beta/models", &[])).await;
+    let gemini = parse(catalog("/v1beta/models", &[]));
     assert_eq!(gemini["models"][0]["name"], "models/alpha");
     assert_eq!(gemini["models"][1]["name"], "models/beta");
-    let model = collect_json(catalog("/v1beta/models/alpha", &[])).await;
+    let model = parse(catalog("/v1beta/models/alpha", &[]));
     assert_eq!(model["name"], "models/alpha");
 
-    let openai = collect_json(catalog("/v1/models", &[])).await;
+    let openai = parse(catalog("/v1/models", &[]));
     assert_eq!(openai["object"], "list");
     assert_eq!(openai["data"][0]["id"], "alpha");
 }
 
 #[test]
-fn responses_replay_never_keeps_edited_leading_system_items() {
+fn responses_reencoding_never_keeps_edited_leading_system_items() {
     let translator = Translator::default();
     let mut decoded = translator
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1/responses",
             &json!({
                 "model": "m",
@@ -578,7 +530,7 @@ fn responses_replay_never_keeps_edited_leading_system_items() {
         }
     });
     let encoded = translator
-        .encode_request(&decoded, Protocol::Responses)
+        .encode_http_request(&decoded, Protocol::Responses)
         .expect("request encodes");
     let body = String::from_utf8(encoded.wire.into_body().to_vec()).expect("utf-8");
     assert!(
@@ -588,7 +540,7 @@ fn responses_replay_never_keeps_edited_leading_system_items() {
 }
 
 #[test]
-fn replay_never_keeps_edited_system_text_for_any_protocol() {
+fn reencoding_never_keeps_edited_system_text_for_any_protocol() {
     let cases = [
         (
             "/v1/chat/completions",
@@ -621,7 +573,7 @@ fn replay_never_keeps_edited_system_text_for_any_protocol() {
     let translator = Translator::default();
     for (path, protocol, input) in cases {
         let mut decoded = translator
-            .decode_request(request(path, &input))
+            .decode_http_request(request(path, &input))
             .expect("request decodes");
         decoded.body_mut().visit_blocks_mut(&mut |block| {
             if let ContentBlock::Text { text, .. } = block {
@@ -629,7 +581,7 @@ fn replay_never_keeps_edited_system_text_for_any_protocol() {
             }
         });
         let encoded = translator
-            .encode_request(&decoded, protocol)
+            .encode_http_request(&decoded, protocol)
             .expect("request encodes");
         let body = String::from_utf8(encoded.wire.into_body().to_vec()).expect("utf-8");
         assert!(
@@ -643,7 +595,7 @@ fn replay_never_keeps_edited_system_text_for_any_protocol() {
 fn tool_results_cannot_nest_tool_exchanges() {
     let translator = Translator::default();
     let mut decoded = translator
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1/messages",
             &json!({"model":"m","max_tokens":8,"messages":[
                 {"role":"assistant","content":[
@@ -658,7 +610,7 @@ fn tool_results_cannot_nest_tool_exchanges() {
         }
     });
     let error = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
         .expect_err("nested tool call is rejected");
     assert!(error.to_string().contains("nested tool_call"), "{error}");
 }
@@ -667,7 +619,7 @@ fn tool_results_cannot_nest_tool_exchanges() {
 fn wire_shape_markers_are_not_reported_as_dropped_fields() {
     let translator = Translator::default();
     let decoded = translator
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1/chat/completions",
             &json!({"model":"m","max_completion_tokens":8,"stream":true,
                 "stream_options":{"include_usage":true},
@@ -675,7 +627,7 @@ fn wire_shape_markers_are_not_reported_as_dropped_fields() {
         ))
         .expect("request decodes");
     translator
-        .encode_request(&decoded, Protocol::Messages)
+        .encode_http_request(&decoded, Protocol::Messages)
         .expect("request encodes");
     let dropped: Vec<_> = decoded
         .context()

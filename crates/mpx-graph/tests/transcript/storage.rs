@@ -1,3 +1,4 @@
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use mpx_graph::{
     CallOutcome, CallRecord, Error, MessageGraph, Result, Thread, ThreadMetadata,
     snapshot::{CallPath, MessageNode, Snapshot},
@@ -163,6 +164,71 @@ fn restoring_compact_paths_preserves_shared_nodes() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn compact_messages_keep_the_node_id_of_nested_legacy_content() -> Result<()> {
+    let mut legacy = json!({
+        "role": "tool",
+        "extra": {"protocol": "responses", "fields": {}, "nested": {"message": {}}},
+        "content": [{
+            "type": "tool_result", "call_id": "prior", "name": null, "is_error": false, "extra": null,
+            "content": [
+                {
+                    "type": "tool_call", "id": "nested", "name": "lookup",
+                    "arguments": {"type": "json", "value": "{ \"x\": 1 }"},
+                    "seal": null, "extra": null
+                },
+                {
+                    "type": "tool_call", "id": "custom", "name": "write",
+                    "arguments": {"type": "text", "value": "free-form input"},
+                    "seal": null, "extra": null
+                },
+                {
+                    "type": "image", "extra": null,
+                    "source": {"type": "url", "url": "https://example.com/image", "media_type": null}
+                },
+                {
+                    "type": "reasoning", "text": "", "summary": [], "seal": null,
+                    "redacted": false, "extra": null
+                },
+                {
+                    "type": "web_search_result", "query": null, "extra": null,
+                    "results": [{"title": null, "url": null, "text": null, "extra": null}]
+                }
+            ],
+            "discovered_tools": [
+                {
+                    "type": "function", "name": "lookup", "parameters": {},
+                    "description": null, "strict": false, "defer_loading": null, "extra": null
+                },
+                {"type": "custom", "name": "write", "description": null, "format": null, "extra": null},
+                {
+                    "type": "hosted", "protocol": "responses", "json": {"type": "web_search"},
+                    "extra": {"protocol": "responses", "fields": {}}
+                }
+            ]
+        }]
+    });
+    legacy.sort_all_objects();
+    let (hash, _) = mpx_protocol::json::digest_counted(&(None::<&str>, &legacy))?;
+    let message: Message = serde_json::from_value(legacy)?;
+    let compact = serde_json::to_vec(&message)?;
+    let message = serde_json::from_slice(&compact)?;
+    let snapshot = Snapshot::from_calls(
+        "conversation",
+        [record(
+            "call",
+            1,
+            request(vec![message], None),
+            CallOutcome::complete(response("reply", "done")),
+        )],
+    )?;
+    assert_eq!(
+        snapshot.nodes().next().unwrap().id,
+        URL_SAFE_NO_PAD.encode(hash)
+    );
+    Ok(())
+}
+
 fn rebuild_paths(snapshot: &Snapshot, mut edit: impl FnMut(&mut CallPath)) -> Result<Snapshot> {
     let nodes = snapshot.nodes().cloned();
     let calls = snapshot.calls().cloned().map(|mut path| {
@@ -192,9 +258,12 @@ fn restoring_paths_rejects_duplicate_calls() {
 
 #[test]
 fn call_serde_retains_decoded_request_flags_and_partial_outcomes() {
-    let wire = ::http::Request::post("/v1/chat/completions").body(bytes::Bytes::from_static(
-        br#"{"model":"model","messages":[{"role":"user","content":"hello"}],"max_completion_tokens":42,"stream":true,"stream_options":{"include_usage":true}}"#,
-    )).unwrap();
+    let raw = serde_json::value::RawValue::from_string(
+        r#"{"model":"model","messages":[{"role":"user","content":"hello"}],"max_completion_tokens":42,"stream":true,"stream_options":{"include_usage":true}}"#.to_owned(),
+    ).unwrap();
+    let wire = ::http::Request::post("/v1/chat/completions")
+        .body(raw)
+        .unwrap();
     let request = Translator::default()
         .decode_request(wire)
         .unwrap()

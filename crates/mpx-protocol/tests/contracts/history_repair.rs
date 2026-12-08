@@ -1,10 +1,11 @@
+use mpx_tower::transport::HttpTranslator as _;
+use serde_json::value::RawValue;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use mpx_protocol::adapter::{AdapterContext, ProtocolAdapter, StreamDecoder, StreamEncoder};
 use mpx_protocol::{
-    ApiError, ClientContext, ContentBlock, Diagnostic, DiagnosticKind, Endpoint, ModelRequest,
-    ModelResponse, Protocol, Result, Translator, prelude::*,
+    ApiError, ClientContext, ContentBlock, Diagnostic, DiagnosticKind, DiagnosticStage, Endpoint,
+    ModelRequest, ModelResponse, Protocol, Result, Translator, prelude::*,
 };
 use serde_json::{Value, json};
 
@@ -15,10 +16,10 @@ use super::request;
 fn repaired(path: &str, input: &Value, target: Protocol) -> (Value, Vec<String>) {
     let translator = Translator::default();
     let decoded = translator
-        .decode_request(request(path, input))
+        .decode_http_request(request(path, input))
         .expect("request decodes");
     let encoded = translator
-        .encode_request(&decoded, target)
+        .encode_http_request(&decoded, target)
         .expect("request encodes");
     let body = serde_json::from_slice(&encoded.wire.into_body()).expect("upstream body is JSON");
     let diagnostics = decoded
@@ -275,6 +276,7 @@ struct RepairingChat(Arc<dyn ProtocolAdapter>);
 impl RepairingChat {
     fn warning() -> Diagnostic {
         Diagnostic::builder()
+            .stage(DiagnosticStage::ClientRequestDecode)
             .kind(DiagnosticKind::Synthesized)
             .protocol(Protocol::ChatCompletions)
             .path("model")
@@ -292,7 +294,7 @@ impl ProtocolAdapter for RepairingChat {
         &self,
         endpoint: &Endpoint,
         parts: &http::request::Parts,
-        body: &[u8],
+        body: &RawValue,
         cx: &AdapterContext,
     ) -> Result<ModelRequest> {
         let mut request = self.0.decode_request(endpoint, parts, body, cx)?;
@@ -306,20 +308,20 @@ impl ProtocolAdapter for RepairingChat {
         request: &ModelRequest,
         _client: Option<&ClientContext>,
         cx: &AdapterContext,
-    ) -> Result<http::Request<Bytes>> {
+    ) -> Result<http::Request<Box<RawValue>>> {
         self.0.encode_request(request, None, cx)
     }
 
     fn decode_response(
         &self,
         parts: &http::response::Parts,
-        body: &[u8],
+        body: &RawValue,
         cx: &AdapterContext,
     ) -> Result<ModelResponse> {
         self.0.decode_response(parts, body, cx)
     }
 
-    fn decode_error(&self, parts: &http::response::Parts, body: &[u8]) -> ApiError {
+    fn decode_error(&self, parts: &http::response::Parts, body: &RawValue) -> ApiError {
         self.0.decode_error(parts, body)
     }
 
@@ -328,11 +330,11 @@ impl ProtocolAdapter for RepairingChat {
         response: &ModelResponse,
         client: &ClientContext,
         cx: &AdapterContext,
-    ) -> Result<http::Response<Bytes>> {
+    ) -> Result<http::Response<Box<RawValue>>> {
         self.0.encode_response(response, client, cx)
     }
 
-    fn encode_error(&self, error: &ApiError) -> http::Response<Bytes> {
+    fn encode_error(&self, error: &ApiError) -> http::Response<Box<RawValue>> {
         self.0.encode_error(error)
     }
 
@@ -346,7 +348,7 @@ impl ProtocolAdapter for RepairingChat {
 }
 
 #[tokio::test]
-async fn repeat_decode_warnings_still_prevent_native_replay() {
+async fn repeat_decode_warnings_are_reported_after_reencoding() {
     let chat = Translator::default()
         .adapter(Protocol::ChatCompletions)
         .expect("Chat is built in");
@@ -361,9 +363,9 @@ async fn repeat_decode_warnings_still_prevent_native_replay() {
         .context_mut()
         .diagnostics()
         .push(RepairingChat::warning());
-    let decoded = translator.decode_request(input).unwrap();
+    let decoded = translator.decode_http_request(input).unwrap();
     let encoded = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
         .unwrap();
     let body: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
     assert_eq!(body["model"], "repaired-model");
@@ -381,8 +383,7 @@ async fn repeat_decode_warnings_still_prevent_native_replay() {
 
 #[tokio::test]
 async fn same_protocol_chat_decode_repairs_reach_the_wire() {
-    // An unedited Chat request is normally replayed byte-for-byte; decode-time
-    // repairs must force a re-encode so the upstream sees the fixed history.
+    // Decode-time repairs must reach the re-encoded upstream request.
     let (body, diagnostics) = repaired(
         "/v1/chat/completions",
         &json!({"model":"m","messages":[

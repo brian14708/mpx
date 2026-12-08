@@ -1,9 +1,9 @@
-use bytes::Bytes;
-use http::{Method, StatusCode};
+use http::StatusCode;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock,
+    AdapterContext, ApiError, ApiErrorKind, BlockDelta, ChatExtension, ClientContext, ContentBlock,
     DiagnosticKind, Endpoint, Error, Extra, ImageDetail, MediaSource, Message, ModelRequest,
     ModelResponse, OutputFormat, OutputFormatKind, Protocol, ProtocolAdapter, ReasoningParams,
     RequestUsageHints, Result, Role, SamplingParams, StopReason, Tool, ToolArguments, ToolCallId,
@@ -14,7 +14,7 @@ use crate::{
         decode_data_url, effective_media_type, inline_text, media_type_of_filename,
         omitted_file_note, sniff_base64, url_source,
     },
-    prompt_cache::{UnmarkedChatUsage, has_untyped_fields, unmarked_chat_write_hint},
+    prompt_cache::{UnmarkedChatHints, contains_untyped_cache_fields, unmarked_chat_write_hint},
     request::take_session_id,
     tool::{normalize_effort, requested_effort, synthesized_tool_call_id, unique_tool_call_id},
     translator::{json_response, unix_now},
@@ -30,9 +30,6 @@ use super::{
         StopWire, StreamOptionsWire, ToolCallKind, ToolCallWire, UsageWire, WireRole,
     },
 };
-
-/// The client asked for usage in its stream (`stream_options.include_usage`).
-pub(crate) const INCLUDE_USAGE: &str = "marker:include_usage";
 
 const URI: &str = "/v1/chat/completions";
 const RETIRED_REQUEST_FIELDS: &[(&[&str], &str)] = &[
@@ -76,10 +73,10 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         &self,
         endpoint: &Endpoint,
         _parts: &http::request::Parts,
-        body: &[u8],
+        body: &RawValue,
         cx: &AdapterContext,
     ) -> Result<ModelRequest> {
-        let mut wire: RequestWire = crate::json::from_slice(Protocol::ChatCompletions, body)?;
+        let mut wire: RequestWire = crate::json::from_raw(Protocol::ChatCompletions, body)?;
         if let Some((path, replacement)) = RETIRED_REQUEST_FIELDS
             .iter()
             .find(|(path, _)| has_extra_field(&wire.extra, path))
@@ -89,16 +86,15 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
                 message: format!("{} is not supported; {replacement}", path.join(".")),
             });
         }
-        if wire
-            .extra
-            .get("n")
-            .and_then(Value::as_u64)
-            .is_some_and(|count| count > 1)
-        {
-            return Err(Error::InvalidRequest {
-                protocol: Protocol::ChatCompletions,
-                message: "n exceeds the supported single choice".to_owned(),
-            });
+        match wire.extra.remove("n") {
+            None => {}
+            Some(Value::Number(count)) if count.as_u64() == Some(1) => {}
+            Some(_) => {
+                return Err(Error::InvalidRequest {
+                    protocol: Protocol::ChatCompletions,
+                    message: "n must be 1; multiple choices are not supported".to_owned(),
+                });
+            }
         }
         let model = if wire.model.is_empty() {
             endpoint.model_from_path().unwrap_or_default().to_owned()
@@ -116,8 +112,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             }
             validate_message_shape(&message, &path, true)?;
             if silent_assistant(&message) {
-                // Recorded so the request is re-encoded (which drops it) rather
-                // than replayed byte-for-byte to a Chat upstream.
+                // Recorded so callers can observe that translation drops it.
                 cx.diagnose(
                     DiagnosticKind::Dropped,
                     Protocol::ChatCompletions,
@@ -173,12 +168,15 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             .and_then(|value| u32::try_from(value).ok());
         let mut shared = ModelRequest::default();
         shared.take_openai_shared(&mut wire.extra);
-        let mut extra = make_extra(wire.extra);
-        if wire
+        let extra = make_extra(wire.extra);
+        let stream_include_usage = wire
             .stream_options
-            .is_some_and(|options| options.include_usage)
-        {
-            Extra::mark(&mut extra, Protocol::ChatCompletions, INCLUDE_USAGE);
+            .is_some_and(|options| options.include_usage);
+        let mut extensions = crate::Extensions::new();
+        if stream_include_usage {
+            extensions.insert(ChatExtension {
+                include_usage: true,
+            });
         }
         Ok(ModelRequest {
             model,
@@ -204,6 +202,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
                 .then_some(crate::Logprobs { enabled, top }),
             parallel_tool_calls: wire.parallel_tool_calls,
             stream: wire.stream.unwrap_or(false) || endpoint.stream(),
+            extensions,
             metadata,
             continuation: None,
             extra,
@@ -211,20 +210,12 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         })
     }
 
-    fn replay_request(
-        &self,
-        req: &ModelRequest,
-        body: Bytes,
-    ) -> Option<Result<http::Request<Bytes>>> {
-        Some(crate::translator::json_request(URI, req.stream, body))
-    }
-
     fn encode_request(
         &self,
         req: &ModelRequest,
         client: Option<&ClientContext>,
         cx: &AdapterContext,
-    ) -> Result<http::Request<Bytes>> {
+    ) -> Result<http::Request<Box<RawValue>>> {
         let portable = crate::media::portable_files(req, Protocol::ChatCompletions, cx)?;
         let req = portable.as_ref().unwrap_or(req);
         encode_chat_request(req, cx, client.map(|client| client.endpoint().protocol()))
@@ -233,10 +224,10 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
     fn decode_response(
         &self,
         _parts: &http::response::Parts,
-        body: &[u8],
+        body: &RawValue,
         cx: &AdapterContext,
     ) -> Result<ModelResponse> {
-        let wire: ResponseWire = crate::json::from_slice(Protocol::ChatCompletions, body)?;
+        let wire: ResponseWire = crate::json::from_raw(Protocol::ChatCompletions, body)?;
         if has_retired_message_fields(&wire.extra) {
             return Err(retired_chat_shape("response"));
         }
@@ -322,9 +313,9 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         })
     }
 
-    fn decode_error(&self, parts: &http::response::Parts, body: &[u8]) -> ApiError {
+    fn decode_error(&self, parts: &http::response::Parts, body: &RawValue) -> ApiError {
         let fallback = ApiErrorKind::from_status(parts.status);
-        let value = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+        let value = serde_json::from_str::<Value>(body.get()).unwrap_or(Value::Null);
         match serde_json::from_value::<ErrorEnvelopeWire>(value.clone()) {
             Ok(envelope) => ApiError::new(
                 ApiErrorKind::classify(&value, fallback),
@@ -345,7 +336,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         response: &ModelResponse,
         _client: &ClientContext,
         cx: &AdapterContext,
-    ) -> Result<http::Response<Bytes>> {
+    ) -> Result<http::Response<Box<RawValue>>> {
         let content = client_visible_content(&response.content);
         let mut message = encode_response_message(&content, cx)?;
         let ResponseExtra {
@@ -411,20 +402,18 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         };
         Ok(json_response(
             StatusCode::OK,
-            crate::json::to_bytes(Protocol::ChatCompletions, &wire)?,
+            crate::json::to_raw(Protocol::ChatCompletions, &wire)?,
         ))
     }
 
-    fn encode_error(&self, error: &ApiError) -> http::Response<Bytes> {
-        let envelope = error_envelope(error);
-        let body = serde_json::to_vec(&envelope).map_or_else(
-            |_| {
-                Bytes::from_static(
-                    br#"{"error":{"message":"internal error","type":"server_error","code":"internal"}}"#,
-                )
-            },
-            Bytes::from,
-        );
+    fn encode_error(&self, error: &ApiError) -> http::Response<Box<RawValue>> {
+        let body = serde_json::value::to_raw_value(&error_envelope(error)).unwrap_or_else(|_| {
+            RawValue::from_string(
+                r#"{"error":{"message":"internal error","type":"server_error","code":"internal"}}"#
+                    .to_owned(),
+            )
+            .expect("static JSON")
+        });
         json_response(error.status(), body)
     }
 
@@ -485,16 +474,7 @@ fn encode_chat_request(
     req: &ModelRequest,
     cx: &AdapterContext,
     source: Option<Protocol>,
-) -> Result<http::Request<Bytes>> {
-    if Extra::field_for(req.extra.as_ref(), Protocol::ChatCompletions, "n")
-        .and_then(Value::as_u64)
-        .is_some_and(|count| count > 1)
-    {
-        return Err(Error::InvalidRequest {
-            protocol: Protocol::ChatCompletions,
-            message: "n exceeds the supported single choice".to_owned(),
-        });
-    }
+) -> Result<http::Request<Box<RawValue>>> {
     if req.continuation.is_some() {
         cx.diagnose(
             DiagnosticKind::Dropped,
@@ -518,22 +498,19 @@ fn encode_chat_request(
     };
 
     let mut system = req.instructions.clone();
+    let mut first_turn = 0;
     if !same_protocol {
-        let mut saw_turn = false;
-        for (index, message) in history.iter().enumerate() {
-            if message.role.is_instruction() {
-                if saw_turn {
-                    cx.diagnose(
-                        DiagnosticKind::Approximated,
-                        Protocol::ChatCompletions,
-                        format!("messages[{index}].role"),
-                        "a mid-conversation instruction was moved to the leading system message",
-                    )?;
-                }
-                system.extend(message.content.iter().cloned());
-            } else {
-                saw_turn = true;
+        let (leading, _) = Message::split_instruction_prefix(&history);
+        for message in leading {
+            if message
+                .extra
+                .as_ref()
+                .is_some_and(|extra| !extra.is_empty())
+            {
+                break;
             }
+            system.extend(message.content.iter().cloned());
+            first_turn += 1;
         }
     }
     if needs_json_hint(req) {
@@ -549,10 +526,7 @@ fn encode_chat_request(
         let encoded = encode_message(&instructions, cx, "instructions", &mut messages.seen)?;
         messages.extend(encoded);
     }
-    for (index, message) in history.iter().enumerate() {
-        if !same_protocol && message.role.is_instruction() {
-            continue;
-        }
+    for (index, message) in history.iter().enumerate().skip(first_turn) {
         let encoded = encode_message(
             message,
             cx,
@@ -565,13 +539,38 @@ fn encode_chat_request(
 
     let mut tools = Vec::with_capacity(req.tools.len());
     for (index, tool) in req.tools.iter().enumerate() {
-        if let Some(tool) = encode_tool(tool, cx, &format!("tools[{index}]"))? {
+        if req
+            .tool_choice
+            .as_ref()
+            .is_none_or(|choice| choice.allows_declaration(tool))
+            && let Some(tool) = encode_tool(tool, cx, &format!("tools[{index}]"))?
+        {
             tools.push(tool);
         }
     }
+    ToolChoice::validate_callable(
+        req.tool_choice.as_ref(),
+        tools.iter().filter(|tool| tool.is_object()).map(|tool| {
+            tool["function"]["name"]
+                .as_str()
+                .or_else(|| tool["custom"]["name"].as_str())
+        }),
+        Protocol::ChatCompletions,
+        cx,
+    )?;
     let tool_choice = req
         .tool_choice
         .as_ref()
+        .filter(|choice| {
+            !tools.is_empty()
+                || !matches!(
+                    choice,
+                    ToolChoice::AllowedFunctions {
+                        required: false,
+                        ..
+                    }
+                )
+        })
         .map(|choice| encode_tool_choice(choice, cx))
         .transpose()?
         .flatten();
@@ -656,16 +655,13 @@ fn encode_chat_request(
     let mut request = crate::translator::json_request(
         URI,
         req.stream,
-        crate::json::to_bytes(Protocol::ChatCompletions, &wire)?,
+        crate::json::to_raw(Protocol::ChatCompletions, &wire)?,
     )?;
-    if cx.check_unmarked_chat
-        && let Some(profile) = cx.cache_profile
-        && !has_cache_fields(&wire)
-    {
-        let hints = UnmarkedChatUsage {
+    if cx.check_unmarked_chat && !has_cache_fields(&wire) {
+        let hints = UnmarkedChatHints {
             body: request.body().clone(),
             usage: RequestUsageHints {
-                cache_write: unmarked_chat_write_hint(profile, &wire.model),
+                cache_write: unmarked_chat_write_hint(),
                 model: Some(wire.model),
                 service_tier: wire
                     .extra
@@ -680,16 +676,16 @@ fn encode_chat_request(
 }
 
 fn has_cache_fields(wire: &RequestWire) -> bool {
-    has_untyped_fields(&wire.extra)
+    contains_untyped_cache_fields(&wire.extra)
         || wire
             .tools
             .iter()
             .filter_map(Value::as_object)
-            .any(has_untyped_fields)
+            .any(contains_untyped_cache_fields)
         || wire.messages.iter().any(|message| {
-            has_untyped_fields(&message.extra)
+            contains_untyped_cache_fields(&message.extra)
                 || matches!(&message.content, Some(MessageContentWire::Parts(parts))
-                    if parts.iter().any(|part| has_untyped_fields(&part.extra)))
+                    if parts.iter().any(|part| contains_untyped_cache_fields(&part.extra)))
         })
 }
 
@@ -768,7 +764,7 @@ fn user_parts_message(parts: Vec<ContentPartWire>) -> MessageWire {
 /// Whether an assistant message says nothing: no content or blank text, and
 /// no tool calls, refusal, or audio.
 ///
-/// Strict upstreams (`DeepSeek`, Kimi) reject such a message with "content or
+/// Strict upstreams reject such a message with "content or
 /// `tool_calls` must be set", and `reasoning_content` does not count as content.
 fn silent_assistant(message: &MessageWire) -> bool {
     if message.role != WireRole::Assistant
@@ -851,11 +847,7 @@ fn join_user_content(
     }
 }
 
-pub(crate) fn detect(parts: &http::request::Parts) -> Option<Endpoint> {
-    if parts.method != Method::POST {
-        return None;
-    }
-    let path = parts.uri.path();
+pub(crate) fn detect(path: &str) -> Option<Endpoint> {
     let base = path.strip_suffix("/chat/completions")?;
     if (!base.is_empty() && !base.starts_with('/')) || path.contains("/openai/deployments/") {
         return None;
@@ -885,7 +877,7 @@ pub(super) fn response_extras(
     message: Map<String, Value>,
     choice: Map<String, Value>,
 ) -> Option<Extra> {
-    let mut extra = Extra::with_fields(Protocol::ChatCompletions, fields);
+    let mut extra = Extra::from_fields(Protocol::ChatCompletions, fields);
     if !message.is_empty() {
         extra.insert_sub_object(Extra::MESSAGE, message);
     }
@@ -1013,7 +1005,7 @@ fn decode_role(role: &WireRole, cx: &AdapterContext, path: &str) -> Result<Role>
                 DiagnosticKind::Approximated,
                 Protocol::ChatCompletions,
                 format!("{path}.role"),
-                format!("unknown role `{role}` was treated as user"),
+                format!("extra role `{role}` was treated as user"),
             )?;
             Ok(Role::User)
         }
@@ -1933,7 +1925,7 @@ fn text_part(text: String, extra: Map<String, Value>) -> ContentPartWire {
 fn parts_to_content_joined(
     parts: Vec<ContentPartWire>,
     separator: &str,
-    preserve_parts: bool,
+    requires_cache_sites: bool,
 ) -> Option<MessageContentWire> {
     if parts.is_empty() {
         return None;
@@ -1941,7 +1933,7 @@ fn parts_to_content_joined(
     let plain_text = parts.iter().all(|part| {
         matches!(part.kind, ContentPartKind::Text) && part.extra.is_empty() && part.text.is_some()
     });
-    if plain_text && (!preserve_parts || parts.len() == 1) {
+    if plain_text && (!requires_cache_sites || parts.len() == 1) {
         // Separate parts the way chat templates render a list of text parts.
         let text = parts
             .into_iter()
@@ -2052,13 +2044,12 @@ fn decode_tool(value: Value, cx: &AdapterContext, path: &str) -> Result<Tool> {
             })
         }
         _ => {
-            cx.diagnostics.push(crate::Diagnostic {
-                severity: crate::DiagnosticSeverity::Info,
-                kind: DiagnosticKind::Approximated,
-                protocol: Protocol::ChatCompletions,
-                path: path.to_owned(),
-                message: "unknown tool declaration was retained as native content".to_owned(),
-            });
+            cx.report_lossless(
+                DiagnosticKind::Approximated,
+                Protocol::ChatCompletions,
+                path,
+                "extra tool declaration was retained as native content",
+            );
             Ok(Tool::Hosted {
                 protocol: Protocol::ChatCompletions,
                 json: value,
@@ -2197,6 +2188,9 @@ fn encode_tool_choice(choice: &ToolChoice, cx: &AdapterContext) -> Result<Option
         ToolChoice::Auto => Ok(Some(Value::String("auto".to_owned()))),
         ToolChoice::None => Ok(Some(Value::String("none".to_owned()))),
         ToolChoice::Required => Ok(Some(Value::String("required".to_owned()))),
+        ToolChoice::AllowedFunctions { required, .. } => {
+            Ok(Some(json!(if *required { "required" } else { "auto" })))
+        }
         ToolChoice::Named(name) => Ok(Some(json!({
             "type": "function",
             "function": {"name": name}
@@ -2258,7 +2252,7 @@ fn decode_output_format(value: Value, cx: &AdapterContext) -> Result<Option<Outp
                 DiagnosticKind::Dropped,
                 Protocol::ChatCompletions,
                 "response_format",
-                "unknown response format was omitted",
+                "extra response format was omitted",
             )?;
             Ok(None)
         }
@@ -2331,13 +2325,12 @@ fn encode_reasoning_params(
     };
     let fields = same_extra(reasoning.extra.as_ref(), cx, "reasoning.extra")?;
     if !fields.is_empty() || reasoning.summary.is_some() {
-        cx.diagnostics.push(crate::Diagnostic {
-            severity: crate::DiagnosticSeverity::Warning,
-            kind: DiagnosticKind::Dropped,
-            protocol: Protocol::ChatCompletions,
-            path: "reasoning".to_owned(),
-            message: "Chat Completions accepts only reasoning_effort".to_owned(),
-        });
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            Protocol::ChatCompletions,
+            "reasoning",
+            "Chat Completions accepts only reasoning_effort",
+        )?;
     }
     Ok(requested_effort(reasoning).map(|effort| {
         if effort == "max" {
@@ -2479,12 +2472,10 @@ fn error_code(code: Option<Value>) -> Option<String> {
     })
 }
 
-fn fallback_error_message(status: StatusCode, body: &[u8]) -> String {
-    if !body.is_empty() {
-        let text = String::from_utf8_lossy(body);
-        if !text.trim().is_empty() {
-            return text.into_owned();
-        }
+fn fallback_error_message(status: StatusCode, body: &RawValue) -> String {
+    let text = crate::json::raw_error_text(body);
+    if !text.trim().is_empty() {
+        return text.into_owned();
     }
     status
         .canonical_reason()
@@ -2534,20 +2525,25 @@ const fn error_type(kind: ApiErrorKind) -> &'static str {
 ///
 /// A context overflow uses `OpenAI`'s exact `context_length_exceeded` code,
 /// which clients such as Codex match to auto-compact.
-pub(crate) fn error_envelope(error: &ApiError) -> ErrorEnvelopeWire {
+pub(crate) fn error_envelope(error: &ApiError) -> Value {
     let code = if error.kind == ApiErrorKind::ContextLengthExceeded {
         Some("context_length_exceeded".to_owned())
     } else {
         error.code.clone()
     };
-    ErrorEnvelopeWire {
+    let mut envelope = serde_json::to_value(ErrorEnvelopeWire {
         error: ErrorBodyWire {
             message: error.message.clone(),
             kind: Some(error_type(error.kind).to_owned()),
             code: code.map(Value::String),
             param: error.param.clone().map(Value::String),
         },
+    })
+    .expect("error envelope serializes");
+    if let Some(millis) = crate::error::retry_after_millis(error) {
+        envelope["retry_after_ms"] = json!(millis);
     }
+    envelope
 }
 
 /// Whether a tool call must not reach a Chat client as a function call.

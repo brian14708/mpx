@@ -1,4 +1,5 @@
 use mpx_protocol::RequestExt as _;
+use mpx_tower::transport::HttpTranslator as _;
 
 use ::http::Response as HttpResponse;
 use mpx_protocol::{
@@ -114,7 +115,7 @@ async fn responses_reasoning_seal_round_trips_through_messages() {
             assert_ne!(thinking["signature"].as_str().unwrap(), "");
 
             let next = translator
-                .decode_request(request(
+                .decode_http_request(request(
                     "/v1/messages",
                     &json!({"model":"m","max_tokens":64,"messages":[
                         {"role":"user","content":"hi"},
@@ -124,13 +125,13 @@ async fn responses_reasoning_seal_round_trips_through_messages() {
                 ))
                 .unwrap();
             let to_responses = translator
-                .encode_request(&next, Protocol::Responses)
+                .encode_http_request(&next, Protocol::Responses)
                 .unwrap();
             let wire: Value = serde_json::from_slice(to_responses.wire.body()).unwrap();
             assert_eq!(wire["input"][1], reasoning);
 
             let to_anthropic = translator
-                .encode_request(&next, Protocol::Messages)
+                .encode_http_request(&next, Protocol::Messages)
                 .unwrap();
             let wire: Value = serde_json::from_slice(to_anthropic.wire.body()).unwrap();
             assert_eq!(
@@ -160,7 +161,7 @@ async fn gemini_thinking_signature_round_trips_through_messages() {
     let response: Value = serde_json::from_slice(&response).unwrap();
 
     let next = translator
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1/messages",
             &json!({"model":"m","max_tokens":64,"messages":[
                 {"role":"user","content":"hi"},
@@ -170,7 +171,7 @@ async fn gemini_thinking_signature_round_trips_through_messages() {
         ))
         .unwrap();
     let replay = translator
-        .encode_request(&next, Protocol::GenerateContent)
+        .encode_http_request(&next, Protocol::GenerateContent)
         .unwrap();
     let replay: Value = serde_json::from_slice(replay.wire.body()).unwrap();
     assert_eq!(replay["contents"][1]["parts"][0], thought);
@@ -202,7 +203,7 @@ async fn free_form_tool_input_keeps_its_type_and_spelling_across_reply_modes() {
         assert_eq!(call["type"], "custom_tool_call");
         assert_eq!(call["call_id"], "custom-1");
         assert_eq!(call["input"], input);
-        let next = translator.decode_request(request("/v1/responses", &json!({"model":"m","input":[call,{"type":"custom_tool_call_output","call_id":"custom-1","output":"ok"}]}))).unwrap();
+        let next = translator.decode_http_request(request("/v1/responses", &json!({"model":"m","input":[call,{"type":"custom_tool_call_output","call_id":"custom-1","output":"ok"}]}))).unwrap();
         assert!(
             matches!(&next.body().messages[0].content[0], mpx_protocol::ContentBlock::ToolCall { arguments, .. } if arguments.is_text() && arguments.as_str() == input)
         );
@@ -218,7 +219,7 @@ fn discovery_stays_with_the_result_that_introduced_the_tools() {
             {"type":"function","name":"two","parameters":{},"strict":true}
         ]}
     ]);
-    let mut decoded = translator.decode_request(request("/v1/responses", &json!({
+    let decoded = translator.decode_http_request(request("/v1/responses", &json!({
         "model":"m", "input":[
             {"type":"tool_search_call","call_id":"search","execution":"client","arguments":{}},
             {"type":"tool_search_output","call_id":"search","execution":"client","tools":found},
@@ -228,9 +229,8 @@ fn discovery_stays_with_the_result_that_introduced_the_tools() {
     assert!(matches!(&decoded.body().messages[1].content[0],
             mpx_protocol::ContentBlock::ToolResult { discovered_tools: Some(tools), .. }
             if matches!(&tools[..], [_, mpx_protocol::Tool::Function { name, .. }] if name == "two" && tools[1].namespace() == Some("clock"))));
-    decoded.context_mut().disable_replay();
     let wire = translator
-        .encode_request(&decoded, Protocol::Responses)
+        .encode_http_request(&decoded, Protocol::Responses)
         .unwrap()
         .wire;
     let wire: Value = serde_json::from_slice(wire.body()).unwrap();
@@ -241,7 +241,7 @@ fn discovery_stays_with_the_result_that_introduced_the_tools() {
 #[test]
 fn chat_custom_tool_results_follow_the_type_of_the_preceding_call() {
     let translator = Translator::default();
-    let decoded = translator.decode_request(request("/v1/chat/completions", &json!({
+    let decoded = translator.decode_http_request(request("/v1/chat/completions", &json!({
         "model":"m","messages":[
             {"role":"user","content":"hello"},
             {"role":"assistant","tool_calls":[
@@ -253,7 +253,7 @@ fn chat_custom_tool_results_follow_the_type_of_the_preceding_call() {
         ]
     }))).unwrap();
     let encoded = translator
-        .encode_request(&decoded, Protocol::Responses)
+        .encode_http_request(&decoded, Protocol::Responses)
         .unwrap();
     let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
     assert_eq!(wire["input"][1]["input"], "{}\nsecond line");
@@ -273,7 +273,7 @@ fn chat_rejects_legacy_prefill_flags() {
                 {"role":"assistant","content":"I am",(field):value}
             ]});
             assert!(
-                matches!(translator.decode_request(request("/v1/chat/completions", &input)),
+                matches!(translator.decode_http_request(request("/v1/chat/completions", &input)),
                 Err(Error::InvalidRequest { message, .. }) if message.contains(field))
             );
         }
@@ -282,7 +282,7 @@ fn chat_rejects_legacy_prefill_flags() {
         {"role":"user","content":"hello"}, {"role":"assistant","content":"I am"}
     ]});
     let decoded = translator
-        .decode_request(request("/v1/chat/completions", &ordinary))
+        .decode_http_request(request("/v1/chat/completions", &ordinary))
         .unwrap();
     assert_eq!(decoded.body().assistant_prefill, None);
 }
@@ -294,20 +294,19 @@ fn messages_answer_prefill_is_native_and_validated_for_the_selected_route() {
         {"role":"user","content":"hello"}, {"role":"assistant","content":"I am"}
     ]});
     let mut decoded = translator
-        .decode_request(request("/v1/messages", &input))
+        .decode_http_request(request("/v1/messages", &input))
         .unwrap();
     assert_eq!(
         decoded.body().assistant_prefill,
         Some(AssistantPrefill::Answer)
     );
-    decoded.context_mut().disable_replay();
     decoded.context_mut().set_route_capabilities(Some(
         RouteCapabilities::builder()
             .assistant_prefill(Support::Native)
             .build(),
     ));
     let wire = translator
-        .encode_request(&decoded, Protocol::Messages)
+        .encode_http_request(&decoded, Protocol::Messages)
         .unwrap()
         .wire;
     let wire: Value = serde_json::from_slice(wire.body()).unwrap();
@@ -321,7 +320,7 @@ fn messages_answer_prefill_is_native_and_validated_for_the_selected_route() {
 
     for protocol in [Protocol::ChatCompletions, Protocol::Responses] {
         assert!(matches!(
-            translator.encode_request(&decoded, protocol),
+            translator.encode_http_request(&decoded, protocol),
             Err(Error::InvalidRequest { .. })
         ));
     }
@@ -330,7 +329,7 @@ fn messages_answer_prefill_is_native_and_validated_for_the_selected_route() {
         .set_route_capabilities(Some(RouteCapabilities::default()));
     assert!(
         translator
-            .encode_request(&decoded, Protocol::Messages)
+            .encode_http_request(&decoded, Protocol::Messages)
             .is_err()
     );
 
@@ -342,7 +341,7 @@ fn messages_answer_prefill_is_native_and_validated_for_the_selected_route() {
     decoded.body_mut().messages.swap(0, 1);
     assert!(
         translator
-            .encode_request(&decoded, Protocol::Messages)
+            .encode_http_request(&decoded, Protocol::Messages)
             .is_err()
     );
 }
@@ -350,11 +349,11 @@ fn messages_answer_prefill_is_native_and_validated_for_the_selected_route() {
 #[tokio::test]
 async fn token_scores_survive_live_buffered_and_synthesized_replies() {
     let translator = Translator::default();
-    let decoded = translator.decode_request(request("/v1/chat/completions", &json!({
+    let decoded = translator.decode_http_request(request("/v1/chat/completions", &json!({
         "model":"m", "messages":[{"role":"user","content":"hello"}],"logprobs":true,"top_logprobs":1
     }))).unwrap();
     let encoded = translator
-        .encode_request(&decoded, Protocol::Responses)
+        .encode_http_request(&decoded, Protocol::Responses)
         .unwrap();
     let encoded: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
     assert_eq!(
@@ -468,7 +467,7 @@ async fn responses_terminal_snapshot_adds_scores_after_the_part_closes() {
 fn url_safe_inline_base64_is_normalized() {
     let translator = Translator::default();
     let decoded = translator
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1/chat/completions",
             &json!({"model":"m","messages":[{"role":"user","content":[
                 {"type":"image_url","image_url":{"url":"data:image/png;base64,ab-_cd"}}
@@ -476,7 +475,7 @@ fn url_safe_inline_base64_is_normalized() {
         ))
         .unwrap();
     let encoded = translator
-        .encode_request(&decoded, Protocol::Messages)
+        .encode_http_request(&decoded, Protocol::Messages)
         .unwrap();
     let body: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
     let source = &body["messages"][0]["content"][0]["source"];

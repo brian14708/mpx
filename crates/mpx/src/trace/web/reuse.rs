@@ -168,7 +168,7 @@ fn parse_prompt(
     } else {
         url.to_owned()
     };
-    let wire = WirePrompt::parse(protocol, body)?;
+    let wire = WirePrompt::parse(protocol, serde_json::from_slice(body).ok()?)?;
     let model = wire.model.as_deref().or(event.model.as_deref())?;
     let (scope, _) = digest_counted(&(endpoint, protocol, model, &wire.cache_key)).ok()?;
     let blocks = fingerprint_prefixes(protocol, wire.sections(), block_encodings)?;

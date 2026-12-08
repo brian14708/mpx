@@ -9,17 +9,11 @@ publish.workspace = true
 bench = false
 
 [features]
-store = [
-    "dep:mpx-graph",
-    "dep:mpx-store",
-    "dep:uuid",
-    "dep:serde",
-    "dep:sync_wrapper",
-    "dep:tokio",
-]
+store = ["dep:mpx-graph", "dep:mpx-store", "dep:uuid", "dep:tokio"]
 
 [dependencies]
 async-stream.workspace = true
+base64.workspace = true
 bytes.workspace = true
 flate2.workspace = true
 futures-timer.workspace = true
@@ -28,13 +22,15 @@ http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 httpdate.workspace = true
+memchr.workspace = true
 mpx-graph = { workspace = true, optional = true }
-mpx-protocol = { workspace = true, features = ["http-body"] }
+mpx-protocol.workspace = true
 mpx-redact.workspace = true
 mpx-store = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
+percent-encoding.workspace = true
+serde.workspace = true
 serde_json.workspace = true
-sync_wrapper = { workspace = true, optional = true }
+sync_wrapper.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"], optional = true }
 tower-layer.workspace = true
@@ -43,7 +39,6 @@ uuid = { workspace = true, features = ["v4"], optional = true }
 zstd.workspace = true
 
 [dev-dependencies]
-base64.workspace = true
 criterion = { workspace = true, features = ["async_tokio"] }
 eventsource-stream.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }

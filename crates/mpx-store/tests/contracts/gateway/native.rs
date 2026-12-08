@@ -1,5 +1,6 @@
 //! Native passthrough capture contracts.
 
+use mpx_tower::transport::Body;
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex},
@@ -9,14 +10,14 @@ use bytes::Bytes;
 use http::{Request, Response, StatusCode, header};
 use http_body_util::{BodyExt as _, Full};
 use mpx_graph::{CallKind, CallOutcome};
-use mpx_protocol::{
-    ApiErrorKind, Body, CacheWrite, CacheWriteHint, ContentBlock, Endpoint, Protocol, Translator,
-};
+use mpx_protocol::{ApiErrorKind, CacheWrite, CacheWriteHint, ContentBlock, Protocol, Translator};
 use mpx_store::{
     Bundle, ConversationKey, Outcome, Recorder, RecorderConfig, RequestQuery, Sqlite, StoreBackend,
     StreamEnd,
 };
-use mpx_tower::{CaptureProvider, CaptureScope, ClientLayer, IngressLayer, StoreCapture, Upstream};
+use mpx_tower::{
+    CaptureProvider, CaptureScope, ClientLayer, IngressLayer, Passthrough, StoreCapture, Upstream,
+};
 use tower::{Layer, ServiceExt as _, service_fn};
 
 use super::{STREAM_REQUEST, scope};
@@ -31,8 +32,7 @@ where
 {
     ClientLayer::new()
         .with_translator(translator.clone())
-        .default_upstream(Upstream::new(
-            Protocol::Passthrough,
+        .default_upstream(Upstream::passthrough(
             upstream.parse().expect("valid upstream URL"),
         ))
         .layer(transport)
@@ -285,9 +285,7 @@ fn native_request(
     conversation: Option<ConversationKey>,
 ) -> Result<Request<Full<Bytes>>, http::Error> {
     let mut request = Request::post(route).body(Full::new(Bytes::from_static(body)))?;
-    request
-        .extensions_mut()
-        .insert(Endpoint::from(Protocol::Passthrough));
+    request.extensions_mut().insert(Passthrough);
     request
         .extensions_mut()
         .insert(CaptureProvider(provider.into()));

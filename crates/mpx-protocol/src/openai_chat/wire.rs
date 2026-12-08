@@ -597,7 +597,7 @@ pub(crate) struct UsageWire {
 pub(crate) struct PromptTokensDetailsWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cached_tokens: Option<u64>,
-    /// `OpenRouter`'s cache-write count.
+    /// Tokens written to the provider-managed prompt cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cache_write_tokens: Option<u64>,
     #[serde(flatten)]

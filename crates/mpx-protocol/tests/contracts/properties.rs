@@ -3,6 +3,7 @@ use mpx_protocol::{
     Error, Extra, Message, ModelCapabilities, ModelRequest, Protocol, ReasoningLevels, Role,
     Translator,
 };
+use mpx_tower::transport::HttpTranslator as _;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
@@ -13,7 +14,7 @@ fn payload(
     request: &::http::Request<ModelRequest>,
     protocol: Protocol,
 ) -> Value {
-    let prepared = translator.encode_request(request, protocol).unwrap();
+    let prepared = translator.encode_http_request(request, protocol).unwrap();
     serde_json::from_slice(prepared.wire.body()).unwrap()
 }
 
@@ -28,7 +29,7 @@ proptest! {
             "model": "client", "max_completion_tokens": limit, "vendor_field": extension,
             "messages": [{"role": "user", "content": prompt}],
         });
-        let mut decoded = translator.decode_request(request("/v1/chat/completions", &input)).unwrap();
+        let mut decoded = translator.decode_http_request(request("/v1/chat/completions", &input)).unwrap();
         decoded.body_mut().model.clone_from(&model);
         let wire = payload(&translator, &decoded, Protocol::ChatCompletions);
         prop_assert_eq!(&wire["model"], &json!(model));
@@ -36,7 +37,7 @@ proptest! {
         prop_assert!(wire.get("max_tokens").is_none());
         prop_assert_eq!(&wire["vendor_field"], &json!(extension));
 
-        let round_trip = translator.decode_request(request("/v1/chat/completions", &wire)).unwrap();
+        let round_trip = translator.decode_http_request(request("/v1/chat/completions", &wire)).unwrap();
         prop_assert_eq!(&round_trip.body().messages, &decoded.body().messages);
         prop_assert_eq!(round_trip.body().sampling.max_output_tokens, Some(limit));
     }
@@ -49,10 +50,14 @@ proptest! {
         let model = ModelRequest::builder()
             .model("target")
             .messages(vec![Message::text(Role::User, &prompt)])
-            .extra(Extra::with_fields(
+            .extra(Extra::from_fields(
                 Protocol::ChatCompletions,
-                json!({"model": shadow, "messages": shadow, "stream": true, "vendor": extension})
-                    .as_object().unwrap().clone(),
+                [
+                    ("model", json!(shadow)),
+                    ("messages", json!(shadow)),
+                    ("stream", json!(true)),
+                    ("vendor", json!(extension)),
+                ],
             ))
             .build();
         let wire = payload(&translator, &::http::Request::new(model), Protocol::ChatCompletions);
@@ -81,7 +86,7 @@ proptest! {
                 {"role":"tool","tool_call_id":id,"content":return_value.to_string()},
             ],
         });
-        let decoded = translator.decode_request(request("/v1/chat/completions", &input)).unwrap();
+        let decoded = translator.decode_http_request(request("/v1/chat/completions", &input)).unwrap();
         let wire = payload(&translator, &decoded, Protocol::Responses);
         prop_assert_eq!(&wire["tools"][0]["parameters"], &schema);
         for item in ["function_call", "function_call_output"] {
@@ -102,7 +107,7 @@ proptest! {
     ) {
         let translator = Translator::default();
         let input = json!({"model":"target","messages":[{"role":"user","content":"hi"}],(field):value});
-        let decoded = translator.decode_request(request("/v1/chat/completions", &input));
+        let decoded = translator.decode_http_request(request("/v1/chat/completions", &input));
         prop_assert!(matches!(decoded, Err(Error::InvalidRequest { .. })), "accepted {}", field);
     }
 
@@ -132,7 +137,7 @@ proptest! {
 }
 
 #[test]
-fn current_chat_requests_replay_byte_for_byte() {
+fn current_chat_requests_round_trip_semantically() {
     let translator = Translator::default();
     let input = Bytes::from_static(
         br#"{ "model":"alias", "messages":[{"role":"user","content":"hi"}], "max_completion_tokens":32, "reasoning_effort":"low" }"#,
@@ -140,12 +145,15 @@ fn current_chat_requests_replay_byte_for_byte() {
     let raw = ::http::Request::post("/v1/chat/completions")
         .body(input.clone())
         .unwrap();
-    let decoded = translator.decode_request(raw).unwrap();
+    let decoded = translator.decode_http_request(raw).unwrap();
     assert_eq!(decoded.body().sampling.max_output_tokens, Some(32));
     let replay = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
         .unwrap();
-    assert_eq!(replay.wire.body(), &input);
+    assert_eq!(
+        serde_json::from_slice::<Value>(replay.wire.body()).unwrap(),
+        serde_json::from_slice::<Value>(&input).unwrap()
+    );
 }
 
 #[test]
@@ -155,7 +163,7 @@ fn route_profile_selects_gemini_reasoning_dialect() {
     let mut profile = ModelCapabilities::for_model(Protocol::GenerateContent, "alias");
     profile.reasoning_levels = ReasoningLevels::GeminiFlashExtended;
     let mut decoded = translator
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1/responses",
             &json!({"model":"alias","input":"hi","reasoning":{"effort":"xhigh"}}),
         ))

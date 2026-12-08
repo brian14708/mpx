@@ -4,68 +4,37 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
-#[cfg(feature = "http-body")]
-use futures_util::{Stream, StreamExt, TryStreamExt, stream};
+use futures_util::{TryStreamExt, stream};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-#[cfg(feature = "http-body")]
-use http_body::Body as HttpBody;
-#[cfg(feature = "http-body")]
-use http_body_util::{
-    BodyDataStream, BodyExt, Full, LengthLimitError, Limited, combinators::BoxBody,
-};
-#[cfg(feature = "http-body")]
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, ClientContext, Diagnostic, DiagnosticKind, Diagnostics,
-    Endpoint, Error, LossPolicy, ModelRequest, PromptCacheProfile, Protocol, ProtocolAdapter,
-    RequestContext, Result, Route, RouteCapabilities, Support, UpstreamScope,
+    AdapterContext, ApiError, ApiErrorKind, ClientContext, Diagnostic, DiagnosticKind,
+    DiagnosticStage, Diagnostics, Endpoint, Error, GenerationBody, LossPolicy, ModelRequest,
+    ModelResponseBody, Protocol, ProtocolAdapter, RequestContext, ResponseStreamDecoder, Result,
+    Route, RouteCapabilities, Support, TokenCount, UpstreamScope,
     anthropic_messages::MessagesAdapter,
     gemini::GenerateContentAdapter,
+    generation::{decode_complete, decode_error},
     http_headers::{forward_header, is_forbidden_request_header, request_headers},
     interactions::InteractionsAdapter,
+    json,
     openai_chat::ChatCompletionsAdapter,
     openai_responses::{ResponsesAdapter, ToolAliases},
     operation::Operation,
-    passthrough,
     prelude::*,
-    prompt_cache::{self, CacheDestination, CacheRestrictions, CacheSource, SentCache},
-    protocol_adapter::{AdapterOptions, ReplayPolicy},
-    request_context::OriginalRequestBody,
+    prompt_cache::{self, CacheEncodeContext, DecodedCache, RejectedCacheFields, SentCacheFields},
+    protocol_adapter::AdapterOptions,
+    sse::{decode_event_stream, encode_event_stream, encode_events},
     upstream_cache::UpstreamCache,
     validate::{history_may_change, needs_repair, repair_history, validate_request},
 };
 
-#[cfg(feature = "http-body")]
-use crate::{
-    BoxError, ModelResponseBody, TokenCount, json,
-    response_decoder::{ResponseBuffer, decode_complete, decode_error},
-    sse::{
-        StreamSnapshot, decode_event_stream, encode_event_body, encode_events, is_event_stream,
-        prepend_buffered_response,
-    },
-};
-
-/// HTTP body type returned by [`Translator`] response encoders.
-#[cfg(feature = "http-body")]
-pub type Body = BoxBody<Bytes, Error>;
-
-/// An upstream HTTP response body the translator can decode.
-///
-/// Implemented for every [`http_body::Body`] yielding [`Bytes`] whose error
-/// converts into a [`BoxError`].
-#[cfg(feature = "http-body")]
-pub trait UpstreamBody: HttpBody<Data = Bytes, Error: Into<BoxError>> + Send + 'static {}
-
-#[cfg(feature = "http-body")]
-impl<B> UpstreamBody for B where B: HttpBody<Data = Bytes, Error: Into<BoxError>> + Send + 'static {}
-
-/// Outbound HTTP bytes paired with the translator for that attempt's reply.
+/// Outbound request paired with the translator for that attempt's reply.
 #[derive(Debug)]
 pub struct PreparedRequest {
     /// Wire request. Resolve its URI against the upstream origin before sending.
-    pub wire: http::Request<Bytes>,
+    pub wire: http::Request<Box<RawValue>>,
     /// Upstream decoder and original-client encoder for this request.
     pub reply: ReplyTranslator,
 }
@@ -96,27 +65,66 @@ impl ReplyTranslator {
         &self.upstream.diagnostics
     }
 
-    /// Create a byte-fed decoder for a prepared generation request's response.
-    ///
-    /// Tool names and arguments are restored to their original client representation.
-    pub fn response_decoder(
+    /// Decodes a generation reply made of raw JSON or already-framed SSE.
+    pub fn decode_generation(
         &self,
-        mut head: http::response::Parts,
-    ) -> Result<crate::ResponseDecoder> {
+        mut upstream: http::Response<GenerationBody>,
+    ) -> Result<http::Response<ModelResponseBody>> {
         let endpoint = self.upstream_endpoint();
-        let protocol = endpoint.protocol();
+        upstream
+            .extensions_mut()
+            .insert(self.upstream.diagnostics.clone());
+        let mut response = self.upstream.translator.decode_generation_for(
+            upstream,
+            endpoint,
+            self.upstream.tool_aliases.clone(),
+        )?;
+        if let Some(cache) = &self.upstream.sent_cache_fields {
+            response.extensions_mut().insert(cache.clone());
+        }
+        Ok(response)
+    }
+
+    /// Options the caller can use when collecting and framing an upstream reply.
+    #[must_use]
+    pub fn adapter_options(&self) -> &AdapterOptions {
+        self.upstream.translator.adapter_options()
+    }
+
+    /// The translator configured for this prepared request.
+    #[doc(hidden)]
+    pub const fn translator(&self) -> &Translator {
+        &self.upstream.translator
+    }
+
+    /// Creates an incremental decoder for the provider's already-framed SSE payloads.
+    pub fn response_stream_decoder(&self) -> Result<ResponseStreamDecoder> {
+        let endpoint = self.upstream_endpoint();
         if !matches!(endpoint.operation(), Operation::Generate) {
             return Err(Error::InvalidRequest {
-                protocol,
-                message: "expected a generation response".into(),
+                protocol: endpoint.protocol(),
+                message: "expected a generation response".to_owned(),
             });
         }
-        head.extensions.insert(self.upstream.diagnostics.clone());
-        self.upstream.translator.response_decoder_for(
-            protocol,
-            head,
+        self.upstream.translator.response_stream_decoder_for(
+            endpoint.protocol(),
+            self.upstream.diagnostics.clone(),
             self.upstream.tool_aliases.clone(),
         )
+    }
+
+    /// Encodes a model reply as raw JSON or parsed SSE frames in the client's protocol.
+    pub async fn encode_generation(
+        &self,
+        mut response: http::Response<ModelResponseBody>,
+    ) -> Result<http::Response<GenerationBody>> {
+        response
+            .extensions_mut()
+            .insert(self.upstream.diagnostics.clone());
+        self.upstream
+            .translator
+            .encode_generation(response, &self.client)
+            .await
     }
 
     /// Record a provider rejection of this attempt's cache controls.
@@ -130,54 +138,15 @@ impl ReplyTranslator {
         error: &ApiError,
     ) -> bool {
         status == StatusCode::BAD_REQUEST
-            && self.upstream.sent_cache.as_ref().is_some_and(|sent| {
-                self.upstream
-                    .translator
-                    .retry_cache_rejection(request, scope, sent, error)
-            })
-    }
-
-    /// Decodes the provider's response and restores translated tool names.
-    #[cfg(feature = "http-body")]
-    pub async fn decode<B>(
-        &self,
-        upstream: http::Response<B>,
-    ) -> Result<http::Response<ModelResponseBody>>
-    where
-        B: UpstreamBody,
-    {
-        let mut response = self
-            .upstream
-            .decode(upstream, self.client.endpoint())
-            .await?;
-        if let Some(cache) = &self.upstream.sent_cache {
-            response.extensions_mut().insert(cache.clone());
-        }
-        Ok(response)
-    }
-
-    /// Encodes an edited or synthesized response in the original client's format.
-    #[cfg(feature = "http-body")]
-    pub async fn encode(
-        &self,
-        mut response: http::Response<ModelResponseBody>,
-    ) -> Result<http::Response<Body>> {
-        response
-            .extensions_mut()
-            .insert(self.upstream.diagnostics.clone());
-        self.upstream
-            .translator
-            .encode_response(response, &self.client)
-            .await
-    }
-
-    /// Decodes an upstream response and encodes it for the original client.
-    #[cfg(feature = "http-body")]
-    pub async fn translate<B>(&self, upstream: http::Response<B>) -> Result<http::Response<Body>>
-    where
-        B: UpstreamBody,
-    {
-        self.encode(self.decode(upstream).await?).await
+            && self
+                .upstream
+                .sent_cache_fields
+                .as_ref()
+                .is_some_and(|sent| {
+                    self.upstream
+                        .translator
+                        .retry_cache_rejection(request, scope, sent, error)
+                })
     }
 }
 
@@ -188,43 +157,7 @@ struct UpstreamReply {
     endpoint: Endpoint,
     diagnostics: Diagnostics,
     tool_aliases: Option<Arc<ToolAliases>>,
-    sent_cache: Option<SentCache>,
-}
-
-#[cfg(feature = "http-body")]
-impl UpstreamReply {
-    async fn decode<B>(
-        &self,
-        mut upstream: http::Response<B>,
-        client: &Endpoint,
-    ) -> Result<http::Response<ModelResponseBody>>
-    where
-        B: UpstreamBody,
-    {
-        upstream.extensions_mut().insert(self.diagnostics.clone());
-        let response = self
-            .translator
-            .decode_response_for(
-                upstream,
-                self.endpoint.clone(),
-                Some(client),
-                self.tool_aliases.clone(),
-            )
-            .await?;
-        let Some(tool_aliases) = &self.tool_aliases else {
-            return Ok(response);
-        };
-        Ok(response.map(|body| match body {
-            ModelResponseBody::Complete(mut response) => {
-                response.visit_blocks_mut(&mut |block| tool_aliases.restore(block));
-                ModelResponseBody::Complete(response)
-            }
-            ModelResponseBody::Stream(events) => {
-                ModelResponseBody::Stream(tool_aliases.restore_stream(events))
-            }
-            other => other,
-        }))
-    }
+    sent_cache_fields: Option<SentCacheFields>,
 }
 
 /// Controls whether routes may return local token-count estimates.
@@ -247,7 +180,7 @@ enum CountMethod {
 /// Primary identifiers must agree. Fallback headers only participate when the
 /// request carries no primary session ID.
 fn request_session_id(
-    protocol: Protocol,
+    protocol: Option<Protocol>,
     adapter: Option<&dyn ProtocolAdapter>,
     headers: &HeaderMap,
     request: Option<&ModelRequest>,
@@ -276,9 +209,10 @@ fn request_session_id(
         if !value.is_empty() {
             match session.as_deref() {
                 Some(current) if current != value => {
-                    return Err(Error::InvalidRequest {
-                        protocol,
-                        message: "conflicting session identifiers".to_owned(),
+                    let message = "conflicting session identifiers".to_owned();
+                    return Err(match protocol {
+                        Some(protocol) => Error::InvalidRequest { protocol, message },
+                        None => Error::Request { message },
                     });
                 }
                 None => *session = Some(value.to_owned()),
@@ -313,17 +247,9 @@ fn request_session_id(
     Ok(session)
 }
 
-#[derive(Clone)]
-#[cfg(feature = "http-body")]
-struct OriginalBody<T> {
-    protocol: Protocol,
-    body: Bytes,
-    value: Arc<T>,
-}
-
 struct TranslatorInner {
     adapters: Vec<(Protocol, Arc<dyn ProtocolAdapter>)>,
-    cache_rejections: UpstreamCache<(String, PromptCacheProfile), CacheRestrictions>,
+    rejected_cache_fields: UpstreamCache<String, RejectedCacheFields>,
     options: Arc<AdapterOptions>,
     routes: Vec<Route>,
     token_count_policy: TokenCountPolicy,
@@ -347,7 +273,7 @@ impl fmt::Debug for TranslatorInner {
     }
 }
 
-/// A clone-cheap registry of protocol adapters that translates HTTP requests and responses.
+/// A shareable registry of adapters for parsed model requests and replies.
 ///
 /// `Translator::default()` registers all built-in protocol adapters. Use
 /// [`Translator::builder`] to add routes, change translation policy, or replace a
@@ -359,29 +285,54 @@ pub struct Translator {
 }
 
 impl Translator {
-    /// Selects an endpoint without consuming the request body.
+    /// Classifies a parsed request head using the configured routes and adapters.
     ///
-    /// Requests with no configured or recognized model route use raw HTTP passthrough.
-    pub fn detect(&self, parts: &http::request::Parts) -> Result<Endpoint> {
-        let configured = parts.extensions.get::<Endpoint>().cloned().or_else(|| {
-            self.inner
-                .routes
-                .iter()
-                .find_map(|route| route.detect(parts))
-        });
-        let endpoint = if let Some(endpoint) = configured {
-            endpoint
-        } else {
-            Operation::detect_endpoint(parts)?
-                .or_else(|| {
-                    self.inner
-                        .adapters
-                        .iter()
-                        .find_map(|(_, adapter)| adapter.detect_endpoint(parts))
-                })
-                .unwrap_or_else(|| Protocol::Passthrough.into())
+    /// Returns `None` when the protocol is unrecognized. A recognized protocol
+    /// can have no operation, such as an Interactions resource request. The
+    /// caller handles requests that have no operation.
+    #[must_use]
+    pub fn classify_request(
+        &self,
+        parts: &http::request::Parts,
+    ) -> Option<(Protocol, Option<Operation>)> {
+        let Some(endpoint) = self.detect(parts) else {
+            return Protocol::hint(parts).map(|protocol| (protocol, None));
         };
-        passthrough::resolve_endpoint(endpoint, &parts.method, &parts.uri)
+        let operation = (!endpoint.is_native()).then(|| endpoint.operation().clone());
+        Some((endpoint.protocol(), operation))
+    }
+
+    /// Finds endpoint metadata, including the model in the path and the stream flag.
+    ///
+    /// An explicit endpoint or configured route can carry a caller's passthrough
+    /// target. Unmatched requests have no endpoint.
+    #[must_use]
+    pub fn detect(&self, parts: &http::request::Parts) -> Option<Endpoint> {
+        parts
+            .extensions
+            .get::<Endpoint>()
+            .cloned()
+            .or_else(|| {
+                self.inner
+                    .routes
+                    .iter()
+                    .find_map(|route| route.detect(parts))
+            })
+            .or_else(|| Operation::detect_endpoint(parts))
+            .or_else(|| {
+                self.inner
+                    .adapters
+                    .iter()
+                    .find_map(|(_, adapter)| adapter.detect_endpoint(parts))
+            })
+    }
+
+    fn require_endpoint(&self, parts: &http::request::Parts) -> Result<Endpoint> {
+        self.detect(parts)
+            .filter(|endpoint| !endpoint.is_native())
+            .ok_or_else(|| Error::NotFound {
+                path: parts.uri.path().to_owned(),
+            })
     }
 
     /// Returns the registered adapter for the protocol.
@@ -455,13 +406,8 @@ impl Translator {
         {
             return false;
         }
-        let repaired = self
-            .find_adapter(upstream)
-            .is_some_and(|adapter| repair(adapter.as_ref(), request));
-        if repaired {
-            request.context_mut().disable_replay();
-        }
-        repaired
+        self.find_adapter(upstream)
+            .is_some_and(|adapter| repair(adapter.as_ref(), request))
     }
 
     /// Returns the capabilities of the registered adapter, including any overrides.
@@ -492,17 +438,19 @@ impl Translator {
     }
 
     /// Resolves a session ID from HTTP headers for routes served without decoding a request body.
+    /// With no protocol, only the common session headers apply.
     ///
     /// # Errors
     /// Returns an error if the applicable headers contain conflicting session IDs.
     pub fn session_id_from_headers(
         &self,
-        protocol: Protocol,
+        protocol: impl Into<Option<Protocol>>,
         headers: &HeaderMap,
     ) -> Result<Option<String>> {
+        let protocol = protocol.into();
         request_session_id(
             protocol,
-            self.find_adapter(protocol).map(Arc::as_ref),
+            protocol.and_then(|protocol| self.find_adapter(protocol).map(Arc::as_ref)),
             &request_headers(headers),
             None,
             None,
@@ -517,16 +465,16 @@ impl Translator {
         &self,
         protocol: Protocol,
         headers: &HeaderMap,
-        bytes: &[u8],
+        body: &RawValue,
     ) -> Result<Option<String>> {
         let Some(adapter) = self.find_adapter(protocol) else {
             return Ok(None);
         };
-        let Some(hint) = adapter.body_session_hint(bytes) else {
+        let Some(hint) = adapter.body_session_hint(body) else {
             return Ok(None);
         };
         request_session_id(
-            protocol,
+            Some(protocol),
             Some(adapter.as_ref()),
             &request_headers(headers),
             None,
@@ -534,87 +482,89 @@ impl Translator {
         )
     }
 
-    /// Decodes a collected client request and attaches its [`RequestContext`].
+    /// Decodes a client JSON request and attaches its [`RequestContext`].
     pub fn decode_request(
         &self,
-        request: http::Request<Bytes>,
+        request: http::Request<Box<RawValue>>,
     ) -> Result<http::Request<ModelRequest>> {
-        self.decode_request_for(request, None)
+        self.decode_json_request_for(request)
+    }
+
+    fn decode_json_request_for(
+        &self,
+        request: http::Request<Box<RawValue>>,
+    ) -> Result<http::Request<ModelRequest>> {
+        let (parts, body) = request.into_parts();
+        let endpoint = self.require_endpoint(&parts)?;
+        if endpoint.operation().is_local() {
+            return Err(Error::InvalidRequest {
+                protocol: endpoint.protocol(),
+                message: "expected a JSON model endpoint".to_owned(),
+            });
+        }
+        self.decode_request_for(parts, Some(body), endpoint)
+    }
+
+    /// Initializes a supported bodyless operation from its parsed request head.
+    pub fn decode_request_head(
+        &self,
+        parts: http::request::Parts,
+    ) -> Result<http::Request<ModelRequest>> {
+        let endpoint = self.require_endpoint(&parts)?;
+        if !endpoint.operation().is_local() {
+            return Err(Error::InvalidRequest {
+                protocol: endpoint.protocol(),
+                message: "expected a local endpoint".to_owned(),
+            });
+        }
+        self.decode_request_for(parts, None, endpoint)
     }
 
     fn decode_request_for(
         &self,
-        request: http::Request<Bytes>,
-        target: Option<Protocol>,
+        mut parts: http::request::Parts,
+        body: Option<Box<RawValue>>,
+        endpoint: Endpoint,
     ) -> Result<http::Request<ModelRequest>> {
-        let (mut parts, body) = request.into_parts();
-        let endpoint = self.detect(&parts)?;
-        crate::interactions::validate_resource_body(&endpoint, &body)?;
-        let diagnostics = parts
-            .extensions
-            .get_or_insert_default::<RequestContext>()
-            .diagnostics()
-            .clone();
-        let cx = AdapterContext::new(Arc::clone(&self.inner.options), diagnostics.clone());
-        let adapter = if endpoint.is_native() || endpoint.operation().is_local() {
+        let cx = AdapterContext::new(
+            Arc::clone(&self.inner.options),
+            parts
+                .extensions
+                .get_or_insert_default::<RequestContext>()
+                .diagnostics()
+                .clone(),
+        )
+        .with_stage(DiagnosticStage::ClientRequestDecode);
+        let adapter = if endpoint.operation().is_local() {
             None
         } else {
             Some(self.protocol_adapter(endpoint.protocol())?)
         };
-        let recorded = diagnostics.emissions();
-        let ((mut decoded, replay), cache_source) = match adapter {
+        let payload = || body.as_deref().expect("model endpoint has JSON");
+        let (mut decoded, decoded_cache) = match adapter {
             Some(adapter) if endpoint.is_count_tokens() => (
-                (
-                    adapter.decode_count_tokens_request(&endpoint, &parts, &body, &cx)?,
-                    ReplayPolicy::Reencode,
-                ),
-                CacheSource::default(),
+                adapter.decode_count_tokens_request(&endpoint, &parts, payload(), &cx)?,
+                DecodedCache::default(),
             ),
             Some(adapter) => {
                 let protocol = endpoint.protocol();
-                let profile = parts
-                    .extensions
-                    .get::<RequestContext>()
-                    .and_then(RequestContext::source_prompt_cache_profile)
-                    .unwrap_or_else(|| PromptCacheProfile::for_protocol(protocol));
-                prompt_cache::decode(protocol, profile, &body, |bytes, probe| {
+                prompt_cache::decode_request_cache(protocol, payload(), |raw, probe| {
                     let mut cx = cx.clone();
                     cx.cache_probe = probe.map(Arc::from);
-                    if target.is_none_or(|target| target == protocol) {
-                        adapter.decode_request_with_replay(&endpoint, &parts, bytes, &cx)
-                    } else {
-                        Ok((
-                            adapter.decode_request(&endpoint, &parts, bytes, &cx)?,
-                            ReplayPolicy::Reencode,
-                        ))
-                    }
+                    adapter.decode_request(&endpoint, &parts, raw, &cx)
                 })?
             }
-            None => (
-                (ModelRequest::default(), ReplayPolicy::Reencode),
-                CacheSource::default(),
-            ),
+            None => (ModelRequest::default(), DecodedCache::default()),
         };
-        let replayable = replay == ReplayPolicy::Unchanged && diagnostics.emissions() == recorded;
         if let Some(model) = endpoint.model_from_path() {
             model.clone_into(&mut decoded.model);
         }
         decoded.stream = !endpoint.is_count_tokens() && (decoded.stream || endpoint.stream());
         let endpoint = endpoint.with_stream(decoded.stream);
-        let client = ClientContext::from_request(endpoint, &decoded, body.clone(), &parts.headers);
-        // Keep the body-derived session ID in the replay baseline so header overrides reach the wire.
-        let original = if client.endpoint().is_native() {
-            Some(OriginalRequestBody::Passthrough(body))
-        } else if replayable {
-            Some(OriginalRequestBody::Model {
-                body,
-                value: Arc::new(decoded.clone()),
-            })
-        } else {
-            None
-        };
+        let body = body.map(Arc::new);
+        let client = ClientContext::from_request(endpoint, &decoded, body.as_ref(), &parts.headers);
         decoded.session_id = request_session_id(
-            client.endpoint().protocol(),
+            Some(client.endpoint().protocol()),
             adapter,
             client.headers(),
             Some(&decoded),
@@ -623,27 +573,17 @@ impl Translator {
         parts.extensions.remove::<Endpoint>();
         let context = parts.extensions.get_or_insert_default::<RequestContext>();
         context.client = Some(client);
-        context.original = original;
-        context.cache_source = cache_source;
+        context.decoded_cache = decoded_cache;
         Ok(http::Request::from_parts(parts, decoded))
     }
 
-    /// Translates a collected client request into the wire request for `protocol`.
-    ///
-    /// This decodes the client request and encodes it for the upstream in one
-    /// step. The returned [`PreparedRequest`] carries the outbound bytes and the
-    /// [`ReplyTranslator`] that returns the upstream's response in the client's
-    /// own format, so it is the request-side counterpart of
-    /// [`Self::response_decoder`].
-    ///
-    /// Middleware that must inspect or edit the model request in between should
-    /// call [`Self::decode_request`] and [`Self::encode_request`] separately.
+    /// Translates a client JSON request into an upstream JSON request.
     pub fn translate_request(
         &self,
-        request: http::Request<Bytes>,
+        request: http::Request<Box<RawValue>>,
         protocol: Protocol,
     ) -> Result<PreparedRequest> {
-        let decoded = self.decode_request_for(request, Some(protocol))?;
+        let decoded = self.decode_json_request_for(request)?;
         self.encode_request(&decoded, protocol)
     }
 
@@ -655,8 +595,6 @@ impl Translator {
     ///
     /// The request is borrowed so retry and continuation layers can amend and
     /// encode it again. Model requests use an allowlist and omit inbound queries.
-    /// Raw HTTP requests preserve the route's query and omit inbound credentials,
-    /// cookies, and hop-by-hop headers.
     /// The caller authorizes any provider-side continuation before sending.
     pub fn encode_request(
         &self,
@@ -666,7 +604,7 @@ impl Translator {
         self.encode_routed(request, protocol, None, None)
     }
 
-    /// Encodes for the selected upstream, using the verified route profile and learned capabilities.
+    /// Encodes for the selected upstream, using its verified scope and learned capabilities.
     /// Gemini cached-content references also require a matching verified origin recorded with
     /// [`RequestContext::set_source_prompt_cache_scope`].
     pub fn encode_request_for_upstream(
@@ -679,7 +617,6 @@ impl Translator {
 
     /// Learns a rejection of an emitted cache field. Returns true only if the
     /// original model request can be re-encoded under the narrowed capability.
-    #[cfg(feature = "http-body")]
     pub fn prepare_cache_retry(
         &self,
         request: &http::Request<ModelRequest>,
@@ -692,7 +629,7 @@ impl Translator {
         let ModelResponseBody::Error(error) = response.body() else {
             return false;
         };
-        let Some(sent) = response.extensions().get::<SentCache>() else {
+        let Some(sent) = response.extensions().get::<SentCacheFields>() else {
             return false;
         };
         self.retry_cache_rejection(request, scope, sent, error)
@@ -702,19 +639,18 @@ impl Translator {
         &self,
         request: &http::Request<ModelRequest>,
         scope: &UpstreamScope,
-        sent: &SentCache,
+        sent: &SentCacheFields,
         error: &ApiError,
     ) -> bool {
         let rejected = sent.rejected(error);
-        if !rejected.any() {
+        if !rejected.any_rejected() {
             return false;
         }
-        let profile = cache_profile(request, scope.protocol, Some(scope));
-        let key = (scope.clone(), (request.body().model.clone(), profile));
+        let key = (scope.clone(), request.body().model.clone());
         let now = Instant::now();
         self.inner
-            .cache_rejections
-            .merge(key, rejected, now, CacheRestrictions::merge);
+            .rejected_cache_fields
+            .merge(key, rejected, now, RejectedCacheFields::merge);
         self.encode_routed(
             request,
             scope.protocol,
@@ -735,7 +671,13 @@ impl Translator {
         let client = context.and_then(RequestContext::client_context);
         let source = context.and_then(RequestContext::endpoint);
         let capabilities = context.and_then(RequestContext::route_capabilities);
-        let endpoint = match source {
+        if source.is_some_and(Endpoint::is_native) {
+            return Err(Error::InvalidRequest {
+                protocol,
+                message: "expected a model route; the caller handles passthrough".to_owned(),
+            });
+        }
+        let mut endpoint = match source {
             Some(source) if source.operation().is_local() => {
                 return Err(Error::InvalidRequest {
                     protocol: source.protocol(),
@@ -754,76 +696,46 @@ impl Translator {
                 }
                 Endpoint::from(protocol).with_operation(Operation::CountTokens)?
             }
-            Some(source) if source.is_native() => source.clone(),
-            Some(_) if protocol == Protocol::Passthrough => {
-                return Err(Error::InvalidRequest {
-                    protocol,
-                    message: "a model request requires a model upstream".to_owned(),
-                });
-            }
             _ => Endpoint::from(protocol),
         };
-        let mut endpoint =
-            passthrough::resolve_endpoint(endpoint, request.method(), request.uri())?;
         let source_protocol = source.map_or(protocol, Endpoint::protocol);
         let diagnostics = diagnostics_override
             .or_else(|| context.map(RequestContext::diagnostics).cloned())
             .unwrap_or_default();
-        let cx = AdapterContext::new(Arc::clone(&self.inner.options), diagnostics.clone());
-        let original = context.and_then(|context| context.original.as_ref());
-        let profile = cache_profile(request, protocol, scope);
+        let mut cx = AdapterContext::new(Arc::clone(&self.inner.options), diagnostics.clone())
+            .with_stage(DiagnosticStage::UpstreamRequestEncode);
+        cx.retry_effort_as_is = context.is_some_and(RequestContext::retry_effort_as_is);
         let origin = context.and_then(RequestContext::source_prompt_cache_scope);
         // A native cache reference requires an explicitly verified origin.
         let verified_origin = origin.is_some() && origin == scope;
         let origin_matches = match (origin, scope) {
-            (Some(_), _) => verified_origin,
+            (Some(origin), Some(scope)) => origin == scope,
             (None, None) => true,
-            (None, Some(scope)) => {
-                scope.account_id.is_none()
-                    && profile != PromptCacheProfile::Unknown
-                    && PromptCacheProfile::for_upstream(&scope.base_uri) == profile
-            }
+            _ => false,
         };
-        let default_source = CacheSource::default();
-        let cache_source = context.map_or(&default_source, |context| &context.cache_source);
-        let restrictions = scope
+        let default_decoded = DecodedCache::default();
+        let decoded_cache = context.map_or(&default_decoded, |context| &context.decoded_cache);
+        let rejected_fields = scope
             .and_then(|scope| {
-                self.inner.cache_rejections.get(
-                    &(scope.clone(), (request.body().model.clone(), profile)),
+                self.inner.rejected_cache_fields.get(
+                    &(scope.clone(), request.body().model.clone()),
                     Instant::now(),
                 )
             })
             .unwrap_or_default();
         let mut tool_aliases = None;
-        let mut encoded = if let Some(route) = endpoint.native_target() {
-            if endpoint.protocol() != Protocol::Passthrough && endpoint.protocol() != protocol {
-                return Err(Error::InvalidRequest {
-                    protocol,
-                    message: "a passthrough route requires an upstream of its own protocol"
-                        .to_owned(),
-                });
-            }
-            let body = match original {
-                Some(
-                    OriginalRequestBody::Passthrough(body)
-                    | OriginalRequestBody::Model { body, .. },
-                ) => body.clone(),
-                None => Bytes::new(),
-            };
-            passthrough::encode_request(
-                &route,
-                endpoint.protocol(),
-                endpoint.stream(),
-                body,
-                request.headers(),
-            )?
-        } else {
+        let mut encoded = {
             let adapter = self.protocol_adapter(protocol)?;
             let adapter_capabilities = adapter.capabilities();
             // Copied only when a step below must change the client's request.
             let mut prepared = std::borrow::Cow::Borrowed(request.body());
             let count_tokens = endpoint.is_count_tokens();
-            prompt_cache::validate(&prepared, source_protocol, protocol, verified_origin)?;
+            prompt_cache::validate_request_cache(
+                &prepared,
+                source_protocol,
+                protocol,
+                verified_origin,
+            )?;
             if count_tokens && prepared.stream {
                 prepared.to_mut().stream = false;
             }
@@ -836,7 +748,6 @@ impl Translator {
                         .to_owned(),
                 });
             }
-            let recorded = diagnostics.emissions();
             if prepared
                 .logprobs
                 .is_some_and(|scores| scores.enabled.unwrap_or_else(|| scores.top.is_some()))
@@ -860,7 +771,7 @@ impl Translator {
                 });
             }
             if needs_media_normalization(&prepared) {
-                normalize_inline_media(prepared.to_mut(), protocol, &diagnostics);
+                normalize_inline_media(prepared.to_mut(), protocol, &cx);
             }
             let wrap_custom_tools = !matches!(protocol, Protocol::ChatCompletions | Protocol::Responses)
                 && (prepared.tools.iter().any(|tool| matches!(tool, crate::Tool::Custom { .. }))
@@ -875,127 +786,74 @@ impl Translator {
                     tool_aliases = Some(Arc::new(mappings));
                 }
             }
-            let repaired = self.inner.options.repair_history
+            if self.inner.options.repair_history
                 && needs_repair(source_protocol, protocol)
                 && history_may_change(&prepared)
-                && repair_history(prepared.to_mut(), protocol, &cx)?;
-            // Repairs must reach the wire, so a repaired request is not replayed.
-            let replayable = !repaired && diagnostics.emissions() == recorded;
-            validate_request(&prepared, protocol, source_protocol, &diagnostics)?;
+            {
+                repair_history(prepared.to_mut(), protocol, &cx)?;
+            }
+            validate_request(&prepared, protocol, source_protocol, &cx)?;
             if let Some(manifest) = capabilities {
                 manifest.validate(&prepared, protocol)?;
             }
-            let override_profile = request
+            let capability_override = request
                 .extensions()
                 .get::<crate::ModelCapabilities>()
-                .filter(|profile| profile.protocol() == protocol);
-            let replay = match original {
-                Some(OriginalRequestBody::Model { body, value })
-                    if replayable
-                        && override_profile.is_none()
-                        && source_protocol == protocol
-                        && prompt_cache::replay_allowed(
-                            cache_source,
-                            profile,
-                            restrictions.any(),
-                            origin_matches,
-                        )
-                        && &*prepared == value.as_ref()
-                        && prompt_cache::replay_honors_opt_out(
-                            protocol, profile, &prepared, body,
-                        ) =>
-                {
-                    Some(body)
-                }
-                _ => None,
-            };
-            let replayed = replay.and_then(|body| adapter.replay_request(&prepared, body.clone()));
-            let mut encoded = if let Some(replayed) = replayed {
-                replayed?
+                .filter(|capabilities| capabilities.protocol() == protocol);
+            let mut encoded = if count_tokens {
+                let count_cx = cx.clone().with_count_tokens(true);
+                let encoded = adapter.encode_request(&prepared, client, &count_cx)?;
+                adapter.encode_count_tokens_request(encoded, &prepared, &cx)?
             } else {
-                let model_capabilities = override_profile.copied().unwrap_or_else(|| {
+                let model_capabilities = capability_override.copied().unwrap_or_else(|| {
                     crate::ModelCapabilities::for_model(protocol, &prepared.model)
                 });
                 let mut cx = cx
                     .with_count_tokens(count_tokens)
                     .with_model_capabilities(model_capabilities);
-                cx.cache_profile = Some(profile);
-                cx.preserve_cache_parts = prompt_cache::preserve_parts(&prepared, cache_source);
-                if let Some(body) = replay {
-                    let mut encoded = adapter.encode_request(&prepared, client, &cx)?;
-                    *encoded.body_mut() = body.clone();
-                    encoded
-                } else if count_tokens {
-                    let encoded = adapter.encode_request(&prepared, client, &cx)?;
-                    adapter.encode_count_tokens_request(encoded, &prepared, &cx)?
-                } else {
-                    let destination = CacheDestination {
-                        protocol,
-                        profile,
-                        source: cache_source,
-                        translated: source_protocol != protocol,
-                        origin_matches,
-                        restrictions,
-                    };
-                    cx.check_unmarked_chat = destination.can_skip_chat_cache_processing(&prepared);
-                    let project = |bytes: &[u8], probe: &str| {
-                        let mut probe_cx = AdapterContext::default();
-                        probe_cx.cache_probe = Some(Arc::from(probe));
-                        let endpoint = Endpoint::from(protocol);
-                        let (parts, ()) = http::Request::new(()).into_parts();
-                        adapter.decode_request(&endpoint, &parts, bytes, &probe_cx)
-                    };
-                    if prompt_cache::supports_controls(protocol)
-                        && let Some(wire) = adapter.encode_request_json(&prepared, client, &cx)
-                    {
-                        prompt_cache::encode_json(destination, &prepared, wire?, &cx, project)?
-                    } else {
-                        let mut encoded = adapter.encode_request(&prepared, client, &cx)?;
-                        prompt_cache::encode(destination, &prepared, &mut encoded, &cx, project)?;
-                        encoded
-                    }
-                }
+                cx.preserve_cache_parts =
+                    prompt_cache::requires_cache_sites(&prepared, decoded_cache);
+                let mut encoded = adapter.encode_request(&prepared, client, &cx)?;
+                let encode_context = CacheEncodeContext {
+                    protocol,
+                    decoded: decoded_cache,
+                    translated: source_protocol != protocol,
+                    origin_matches,
+                    rejected_fields,
+                };
+                cx.check_unmarked_chat = encode_context.is_cache_free_chat(&prepared);
+                let project = |raw: &RawValue, probe: &str| {
+                    let mut probe_cx = AdapterContext::default();
+                    probe_cx.cache_probe = Some(Arc::from(probe));
+                    let endpoint = Endpoint::from(protocol);
+                    let (parts, ()) = http::Request::new(()).into_parts();
+                    adapter.decode_request(&endpoint, &parts, raw, &probe_cx)
+                };
+                prompt_cache::encode_request_cache(
+                    encode_context,
+                    &prepared,
+                    &mut encoded,
+                    &cx,
+                    project,
+                )?;
+                encoded
             };
-            if replay.is_some()
-                && !count_tokens
-                && let Some(sent) = SentCache::from_bytes(protocol, encoded.body())
+            if !count_tokens
+                && let Some(sent) = SentCacheFields::from_encoded_request(protocol, encoded.body())
             {
                 encoded.extensions_mut().insert(sent);
             }
             endpoint = endpoint.with_stream(prepared.stream);
             encoded
         };
-        if endpoint.protocol() != Protocol::Passthrough {
-            let headers = encoded.headers_mut();
-            let forward_headers = &self.inner.options.forward_headers;
-            if let Some(client) = client {
-                self.protocol_adapter(protocol)?.apply_request_headers(
-                    source_protocol,
-                    client.headers(),
-                    headers,
-                );
-                for name in forward_headers {
-                    forward_header(client.headers(), headers, name);
-                }
-            }
-            let session_header = HeaderName::from_static("x-session-id");
-            if forward_headers.contains(&session_header) {
-                let session_id = request
-                    .body()
-                    .session_id
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-                    .and_then(|value| HeaderValue::from_str(value).ok())
-                    .filter(|value| value.to_str().is_ok());
-                if let Some(session_id) = session_id {
-                    headers.insert(session_header, session_id);
-                } else {
-                    headers.remove(session_header);
-                }
-            }
-        }
-        let sent_cache = encoded.extensions_mut().remove::<SentCache>();
-        encoded.extensions_mut().insert(profile);
+        self.forward_request_headers(
+            source_protocol,
+            protocol,
+            client,
+            request.body().session_id.as_deref(),
+            encoded.headers_mut(),
+        )?;
+        let sent_cache_fields = encoded.extensions_mut().remove::<SentCacheFields>();
         let client = client
             .cloned()
             .unwrap_or_else(|| ClientContext::new(endpoint.clone()));
@@ -1008,17 +866,49 @@ impl Translator {
                     endpoint,
                     diagnostics,
                     tool_aliases,
-                    sent_cache,
+                    sent_cache_fields,
                 },
             },
         })
+    }
+
+    /// Applies the registered model protocol's forwarding rules to a parsed request head.
+    #[doc(hidden)]
+    pub fn forward_request_headers(
+        &self,
+        source: Protocol,
+        target: Protocol,
+        client: Option<&ClientContext>,
+        session_id: Option<&str>,
+        headers: &mut HeaderMap,
+    ) -> Result<()> {
+        let forward_headers = &self.inner.options.forward_headers;
+        if let Some(client) = client {
+            self.protocol_adapter(target)?
+                .apply_request_headers(source, client.headers(), headers);
+            for name in forward_headers {
+                forward_header(client.headers(), headers, name);
+            }
+        }
+        let name = HeaderName::from_static("x-session-id");
+        if forward_headers.contains(&name) {
+            let session_id = session_id
+                .filter(|value| !value.is_empty())
+                .and_then(|value| HeaderValue::from_str(value).ok())
+                .filter(|value| value.to_str().is_ok());
+            if let Some(session_id) = session_id {
+                headers.insert(name, session_id);
+            } else {
+                headers.remove(name);
+            }
+        }
+        Ok(())
     }
 
     /// Returns a local reply when the endpoint calls for an estimated token count.
     ///
     /// Returns `None` for model requests and native token-count operations.
     /// Returns an error when the selected route cannot count tokens under the configured policy.
-    #[cfg(feature = "http-body")]
     pub fn local_token_count(
         &self,
         request: &http::Request<ModelRequest>,
@@ -1077,189 +967,157 @@ impl Translator {
         }
     }
 
-    /// Create a generation response decoder for caller-supplied bytes. The response head
-    /// carries status and provider headers and can come from any transport.
-    pub fn response_decoder(
+    /// Returns the translator configuration used by adapters and HTTP transports.
+    #[must_use]
+    pub fn adapter_options(&self) -> &AdapterOptions {
+        &self.inner.options
+    }
+
+    /// Creates an incremental decoder for parsed SSE frames in a provider protocol.
+    pub fn response_stream_decoder(&self, protocol: Protocol) -> Result<ResponseStreamDecoder> {
+        self.response_stream_decoder_for(protocol, Diagnostics::default(), None)
+    }
+
+    fn response_stream_decoder_for(
         &self,
         protocol: Protocol,
-        head: http::response::Parts,
-    ) -> Result<crate::ResponseDecoder> {
-        self.response_decoder_for(protocol, head, None)
-    }
-
-    fn response_decoder_for(
-        &self,
-        protocol: Protocol,
-        head: http::response::Parts,
+        diagnostics: Diagnostics,
         tool_aliases: Option<Arc<ToolAliases>>,
-    ) -> Result<crate::ResponseDecoder> {
-        let adapter = Arc::clone(self.registered_adapter(protocol)?);
-        let diagnostics = head
-            .extensions
-            .get::<Diagnostics>()
-            .cloned()
-            .unwrap_or_default();
-        let mut cx = AdapterContext::new(Arc::clone(&self.inner.options), diagnostics);
+    ) -> Result<ResponseStreamDecoder> {
+        let mut cx = AdapterContext::new(Arc::clone(&self.inner.options), diagnostics)
+            .with_stage(DiagnosticStage::UpstreamResponseDecode);
         cx.tool_aliases = tool_aliases;
-        Ok(crate::ResponseDecoder::new(head, adapter, cx))
-    }
-
-    /// Decodes an upstream response using a protocol or the endpoint attached by
-    /// [`Translator::encode_request`]. Use that endpoint for native passthrough routes.
-    #[cfg(feature = "http-body")]
-    pub async fn decode_response<B>(
-        &self,
-        response: http::Response<B>,
-        endpoint: impl Into<Endpoint>,
-    ) -> Result<http::Response<ModelResponseBody>>
-    where
-        B: UpstreamBody,
-    {
-        self.decode_response_for(response, endpoint.into(), None, None)
-            .await
-    }
-
-    #[cfg(feature = "http-body")]
-    async fn decode_response_for<B: UpstreamBody>(
-        &self,
-        response: http::Response<B>,
-        endpoint: Endpoint,
-        client: Option<&Endpoint>,
-        tool_aliases: Option<Arc<ToolAliases>>,
-    ) -> Result<http::Response<ModelResponseBody>> {
-        let (mut parts, body) = response.into_parts();
-        if endpoint.is_native() {
-            return Ok(passthrough::decode_response(parts, body));
-        }
-        let response_limit = self.inner.options.max_response_bytes;
-        let count_tokens = endpoint.is_count_tokens();
-        let protocol = endpoint.protocol();
-        let same_protocol = client.is_none_or(|client| client.protocol() == protocol);
-        if count_tokens && parts.status.is_success() {
-            let bytes = collect_upstream(body, response_limit).await?;
-            let count: Value = json::from_slice(protocol, &bytes)?;
-            let field = self.count_tokens_field(protocol);
-            let count = count[field].as_u64().ok_or_else(|| Error::Body {
-                message: format!("{protocol} token count reply has no exact {field} count"),
-            })?;
-            return Ok(http::Response::from_parts(
-                parts,
-                ModelResponseBody::TokenCount(TokenCount::Exact(count)),
-            ));
-        }
-        let adapter = self.protocol_adapter(protocol)?;
-        if !parts.status.is_success() {
-            let bytes = collect_upstream(body, response_limit).await?;
-            let error = decode_error(adapter, &parts, &bytes);
-            if same_protocol {
-                parts.extensions.insert(OriginalBody {
-                    protocol,
-                    body: bytes,
-                    value: Arc::new(error.clone()),
-                });
-            }
-            return Ok(http::Response::from_parts(
-                parts,
-                ModelResponseBody::Error(error),
-            ));
-        }
-        let diagnostics = parts
-            .extensions
-            .get::<Diagnostics>()
-            .cloned()
-            .unwrap_or_default();
-        parts.extensions.insert(diagnostics.clone());
-        let mut cx = AdapterContext::new(Arc::clone(&self.inner.options), diagnostics);
-        cx.tool_aliases = tool_aliases;
-        let body = BodyDataStream::new(body).map_err(box_body_error);
-        if is_event_stream(&parts.headers) {
-            return Ok(decoded_stream_response(parts, body, adapter, cx));
-        }
-        let mut body = Box::pin(body);
-        let mut buffer = ResponseBuffer::new(true);
-        while let Some(chunk) = body.try_next().await? {
-            if let Some(tail) = buffer
-                .push(chunk, response_limit)
-                .map_err(|error| match error {
-                    Error::BodyTooLarge { limit } => upstream_body_limit(limit),
-                    error => error,
-                })?
-            {
-                let prefix = buffer.into_bytes();
-                let body = stream::iter([Ok(prefix), Ok(tail)]).chain(body);
-                return Ok(decoded_stream_response(parts, body, adapter, cx));
-            }
-        }
-        let bytes = buffer.into_bytes();
-        let (response, unchanged) = decode_complete(adapter, &parts, &bytes, &cx)?;
-        // Re-encode corrected responses; keep wire bytes only for targets that can replay them.
-        let replayable = same_protocol
-            && (self.inner.options.internal_stream_snapshots
-                || client.is_none_or(|client| !client.stream()));
-        if unchanged && replayable {
-            parts.extensions.insert(OriginalBody {
-                protocol,
-                body: bytes,
-                value: Arc::new(response.clone()),
-            });
-        }
-        Ok(http::Response::from_parts(
-            parts,
-            ModelResponseBody::Complete(response),
+        Ok(ResponseStreamDecoder::new(
+            self.protocol_adapter(protocol)?.stream_decoder(),
+            cx,
         ))
     }
 
-    /// Encodes a model response for the original client protocol.
-    #[cfg(feature = "http-body")]
-    pub async fn encode_response(
+    /// Decodes a generation response from raw JSON or already-framed SSE.
+    pub fn decode_generation(
+        &self,
+        response: http::Response<GenerationBody>,
+        protocol: Protocol,
+    ) -> Result<http::Response<ModelResponseBody>> {
+        self.decode_reply(response, protocol)
+    }
+
+    /// Decodes a parsed reply for a generation or token-count endpoint.
+    pub fn decode_reply(
+        &self,
+        response: http::Response<GenerationBody>,
+        endpoint: impl Into<Endpoint>,
+    ) -> Result<http::Response<ModelResponseBody>> {
+        self.decode_generation_for(response, &endpoint.into(), None)
+    }
+
+    fn decode_generation_for(
+        &self,
+        response: http::Response<GenerationBody>,
+        endpoint: &Endpoint,
+        tool_aliases: Option<Arc<ToolAliases>>,
+    ) -> Result<http::Response<ModelResponseBody>> {
+        let (mut parts, body) = response.into_parts();
+        if endpoint.is_native() || endpoint.operation().is_local() {
+            return Err(Error::InvalidRequest {
+                protocol: endpoint.protocol(),
+                message: "expected a generation or token-count endpoint".to_owned(),
+            });
+        }
+        let protocol = endpoint.protocol();
+        let adapter = self.protocol_adapter(protocol)?;
+        let diagnostics = parts
+            .extensions
+            .get_or_insert_default::<Diagnostics>()
+            .clone();
+        let body = match body {
+            GenerationBody::Json(raw) => {
+                if parts.status.is_success() && endpoint.is_count_tokens() {
+                    let count: Value = json::from_raw(protocol, &raw)?;
+                    let field = self.count_tokens_field(protocol);
+                    let count = count[field].as_u64().ok_or_else(|| Error::Body {
+                        message: format!("{protocol} token count reply has no exact {field} count"),
+                    })?;
+                    ModelResponseBody::TokenCount(TokenCount::Exact(count))
+                } else if parts.status.is_success() {
+                    let mut cx = AdapterContext::new(Arc::clone(&self.inner.options), diagnostics)
+                        .with_stage(DiagnosticStage::UpstreamResponseDecode);
+                    cx.tool_aliases = tool_aliases;
+                    let response = decode_complete(adapter, &parts, &raw, &cx)?;
+                    ModelResponseBody::Complete(response)
+                } else {
+                    let error = decode_error(adapter, &parts, &raw);
+                    ModelResponseBody::Error(error)
+                }
+            }
+            GenerationBody::Sse(frames)
+                if parts.status.is_success() && !endpoint.is_count_tokens() =>
+            {
+                let decoder =
+                    self.response_stream_decoder_for(protocol, diagnostics, tool_aliases)?;
+                ModelResponseBody::Stream(decode_event_stream(frames, decoder, protocol))
+            }
+            GenerationBody::Sse(_) => {
+                return Err(Error::InvalidRequest {
+                    protocol,
+                    message: "expected a JSON reply for errors and token counts".to_owned(),
+                });
+            }
+        };
+        Ok(http::Response::from_parts(parts, body))
+    }
+
+    /// Encodes a model reply for a caller that will handle HTTP or SSE framing.
+    pub async fn encode_generation(
         &self,
         response: http::Response<ModelResponseBody>,
         client: &ClientContext,
-    ) -> Result<http::Response<Body>> {
-        let (mut parts, body) = response.into_parts();
-        let body = match body {
-            ModelResponseBody::Passthrough(body) => {
-                if !client.endpoint().is_native() {
-                    return Err(Error::InvalidRequest {
-                        protocol: client.endpoint().protocol(),
-                        message: "a passthrough response requires a passthrough client endpoint"
-                            .to_owned(),
-                    });
-                }
-                return Ok(passthrough::encode_response(parts, body));
-            }
-            body => body,
-        };
-        // Re-encoded responses carry only allowlisted upstream headers, the
-        // same set whether the client streams, buffers, or receives an error.
+    ) -> Result<http::Response<GenerationBody>> {
+        if client.endpoint().is_native() || client.endpoint().operation().is_local() {
+            return Err(Error::InvalidRequest {
+                protocol: client.endpoint().protocol(),
+                message: "expected a generation or token-count endpoint".to_owned(),
+            });
+        }
+        let (parts, body) = response.into_parts();
+        self.encode_model_response(parts, body, client).await
+    }
+
+    async fn encode_model_response(
+        &self,
+        mut parts: http::response::Parts,
+        body: ModelResponseBody,
+        client: &ClientContext,
+    ) -> Result<http::Response<GenerationBody>> {
         let forwarded = crate::response_headers::model_headers(&parts.headers);
         let content_type = parts.headers.remove(header::CONTENT_TYPE);
         parts.headers.clear();
         if let Some(content_type) = content_type {
             parts.headers.insert(header::CONTENT_TYPE, content_type);
         }
-        let mut encoded = self.encode_model_response(parts, body, client).await?;
+        let mut encoded = self.encode_model_payload(parts, body, client).await?;
         crate::response_headers::apply(encoded.headers_mut(), &forwarded);
         Ok(encoded)
     }
 
-    #[cfg(feature = "http-body")]
-    async fn encode_model_response(
+    async fn encode_model_payload(
         &self,
-        mut parts: http::response::Parts,
+        parts: http::response::Parts,
         body: ModelResponseBody,
         client: &ClientContext,
-    ) -> Result<http::Response<Body>> {
+    ) -> Result<http::Response<GenerationBody>> {
         let client_adapter = || self.protocol_adapter(client.endpoint().protocol());
         let diagnostics = parts
             .extensions
             .get::<Diagnostics>()
             .cloned()
             .unwrap_or_default();
-        let cx = AdapterContext::new(Arc::clone(&self.inner.options), diagnostics);
+        let cx = AdapterContext::new(Arc::clone(&self.inner.options), diagnostics)
+            .with_stage(DiagnosticStage::ClientResponseEncode);
         match body {
-            ModelResponseBody::Passthrough(_) => Err(Error::Internal {
-                message: "passthrough bodies are encoded before model responses".to_owned(),
+            ModelResponseBody::Passthrough(_) => Err(Error::InvalidRequest {
+                protocol: client.endpoint().protocol(),
+                message: "the caller handles passthrough responses".to_owned(),
             }),
             ModelResponseBody::TokenCount(count) => {
                 if !client.endpoint().is_count_tokens() {
@@ -1272,12 +1130,14 @@ impl Translator {
                 let count = serde_json::json!({
                     self.count_tokens_field(client.endpoint().protocol()): count.value()
                 });
-                let mut response =
-                    json_response(parts.status, bytes_body(Bytes::from(count.to_string())));
+                let mut response = json_response(
+                    parts.status,
+                    GenerationBody::Json(json::to_raw(client.endpoint().protocol(), &count)?),
+                );
                 response.extensions_mut().extend(parts.extensions);
                 Ok(response)
             }
-            ModelResponseBody::Complete(mut response) => {
+            ModelResponseBody::Complete(response) => {
                 let adapter = client_adapter()?;
                 if !client.endpoint().stream()
                     && !response.logprobs.is_empty()
@@ -1290,17 +1150,7 @@ impl Translator {
                         "the client adapter cannot emit token scores",
                     )?;
                 }
-                let snapshots = self.inner.options.internal_stream_snapshots;
                 let stream = client.endpoint().stream();
-                let original = parts
-                    .extensions
-                    .remove::<OriginalBody<crate::ModelResponse>>()
-                    .filter(|original| {
-                        (!stream || snapshots)
-                            && original.protocol == client.endpoint().protocol()
-                            && original.value.as_ref() == &response
-                    })
-                    .map(|original| original.body);
                 if stream {
                     // A complete response already knows the prompt counts Messages emits up front.
                     let opening_usage =
@@ -1312,80 +1162,34 @@ impl Translator {
                                 ..crate::Usage::default()
                             }
                         });
-                    // Snapshots re-encode the complete response below; otherwise it is consumed.
-                    let stream_events = if snapshots {
-                        response.clone()
-                    } else {
-                        std::mem::take(&mut response)
-                    }
-                    .into_stream_events_with_opening_usage(opening_usage);
-                    // Encode up front so failures surface before the response starts.
-                    let events = bytes_body(encode_events(
-                        stream_events,
-                        adapter.stream_encoder(client),
-                        &cx,
-                    )?);
-                    if !snapshots {
-                        return Ok(stream_response(parts, events));
-                    }
-                    let complete_json = original.map_or_else(
-                        || {
-                            adapter
-                                .encode_response(&response, client, &cx)
-                                .map(http::Response::into_body)
-                        },
-                        Ok,
-                    )?;
-                    let body = prepend_buffered_response(
-                        events,
-                        client.endpoint().protocol(),
-                        &complete_json,
-                    );
-                    return Ok(stream_response(parts, body));
-                }
-                if let Some(original) = original {
-                    return Ok(replay_json_response(parts, original));
+                    let stream_events =
+                        response.into_stream_events_with_opening_usage(opening_usage);
+                    let frames = encode_events(stream_events, adapter.stream_encoder(client), &cx)?;
+                    let frames = stream::iter(frames.into_iter().map(Ok));
+                    return Ok(stream_response(
+                        parts,
+                        GenerationBody::Sse(Box::pin(frames)),
+                    ));
                 }
                 let mut encoded = adapter.encode_response(&response, client, &cx)?;
                 encoded.extensions_mut().extend(parts.extensions);
-                Ok(encoded.map(bytes_body))
+                Ok(encoded.map(GenerationBody::Json))
             }
-            ModelResponseBody::Error(error) => {
-                if client.endpoint().protocol() == Protocol::Passthrough {
-                    return Ok(encode_response_error(
-                        passthrough::encode_error(&error),
-                        parts,
-                        error.status(),
-                    ));
-                }
-                if let Some(original) = parts.extensions.remove::<OriginalBody<ApiError>>()
-                    && original.protocol == client.endpoint().protocol()
-                    && original.value.as_ref() == &error
-                {
-                    let content_type = parts.headers.get(header::CONTENT_TYPE).cloned();
-                    let mut response = replay_json_response(parts, original.body);
-                    if let Some(content_type) = content_type {
-                        response
-                            .headers_mut()
-                            .insert(header::CONTENT_TYPE, content_type);
-                    }
-                    return Ok(response);
-                }
-                Ok(encode_response_error(
-                    client_adapter()?.encode_error(&error).map(bytes_body),
-                    parts,
-                    error.status(),
-                ))
-            }
+            ModelResponseBody::Error(error) => Ok(encode_response_error(
+                client_adapter()?
+                    .encode_error(&error)
+                    .map(GenerationBody::Json),
+                parts,
+                error.status(),
+            )),
             ModelResponseBody::Stream(mut events) => {
                 let adapter = client_adapter()?;
                 if !client.endpoint().stream() {
-                    let snapshot = events.snapshot().cloned();
                     let mut accumulator = crate::ResponseAccumulator::new();
                     let limit = self.inner.options.max_response_bytes;
                     let mut bytes = 0_usize;
                     while let Some(event) = events.try_next().await? {
-                        bytes = bytes.saturating_add(crate::sse::serialized_size(&event)?);
+                        bytes = bytes.saturating_add(json::wire_size(&event)?);
                         if bytes > limit {
                             return Err(Error::Body {
                                 message: format!(
@@ -1397,32 +1201,29 @@ impl Translator {
                     }
                     let encoded = if let Some(error) = accumulator.error() {
                         encode_response_error(
-                            adapter.encode_error(error).map(bytes_body),
+                            adapter.encode_error(error).map(GenerationBody::Json),
                             parts,
                             error.status(),
                         )
-                    } else if let Some(upstream) = snapshot
-                        && upstream.protocol == client.endpoint().protocol()
-                        && let Some(bytes) = upstream.replay_body()
-                        && adapter.decode_response(&parts, bytes, &cx).is_ok()
-                    {
-                        replay_json_response(parts, bytes.clone())
+                    } else if !accumulator.is_complete() {
+                        return Err(Error::Interrupted {
+                            message: "generation stream ended without a terminal event".to_owned(),
+                        });
                     } else {
                         let mut encoded =
                             adapter.encode_response(&accumulator.finish(), client, &cx)?;
                         encoded.extensions_mut().extend(parts.extensions);
-                        encoded.map(bytes_body)
+                        encoded.map(GenerationBody::Json)
                     };
                     return Ok(encoded);
                 }
-                let body = encode_event_body(events, adapter.stream_encoder(client), cx);
-                Ok(stream_response(parts, body))
+                let frames = encode_event_stream(events, adapter.stream_encoder(client), cx);
+                Ok(stream_response(parts, GenerationBody::Sse(frames)))
             }
         }
     }
 
     /// Names the count field of a protocol's token-count reply.
-    #[cfg(feature = "http-body")]
     fn count_tokens_field(&self, protocol: Protocol) -> &'static str {
         self.find_adapter(protocol).map_or_else(
             || protocol.count_tokens_field(),
@@ -1430,9 +1231,12 @@ impl Translator {
         )
     }
 
-    #[cfg(feature = "http-body")]
-    pub(crate) fn responses_resource(&self, response: &crate::ModelResponse) -> Result<Bytes> {
-        let cx = AdapterContext::new(Arc::clone(&self.inner.options), Diagnostics::new());
+    pub(crate) fn responses_resource(
+        &self,
+        response: &crate::ModelResponse,
+    ) -> Result<Box<RawValue>> {
+        let cx = AdapterContext::new(Arc::clone(&self.inner.options), Diagnostics::new())
+            .with_stage(DiagnosticStage::ClientResponseEncode);
         let client = ClientContext::new(Protocol::Responses);
         let encoded = self
             .protocol_adapter(Protocol::Responses)?
@@ -1440,33 +1244,14 @@ impl Translator {
         Ok(encoded.into_body())
     }
 
-    /// Encodes an error in a selected protocol, useful at ingress boundaries.
-    #[must_use]
-    #[cfg(feature = "http-body")]
-    pub fn encode_error(&self, protocol: Protocol, error: &ApiError) -> http::Response<Body> {
-        if let Some(adapter) = self.find_adapter(protocol) {
-            return adapter.encode_error(error).map(bytes_body);
-        }
-        passthrough::encode_error(error)
+    /// Encodes an API error as JSON for the selected model protocol.
+    pub fn encode_api_error(
+        &self,
+        protocol: Protocol,
+        error: &ApiError,
+    ) -> Result<http::Response<Box<RawValue>>> {
+        Ok(self.protocol_adapter(protocol)?.encode_error(error))
     }
-}
-
-/// Discards wire body snapshots so encoding uses the edited response or events.
-#[cfg(feature = "http-body")]
-pub(crate) fn disable_response_replay(response: &mut http::Response<ModelResponseBody>) {
-    let extensions = response.extensions_mut();
-    extensions.remove::<OriginalBody<crate::ModelResponse>>();
-    extensions.remove::<OriginalBody<ApiError>>();
-    if let ModelResponseBody::Stream(events) = response.body_mut() {
-        events.disable_replay();
-    }
-}
-
-#[cfg(feature = "http-body")]
-fn replay_json_response(parts: http::response::Parts, bytes: Bytes) -> http::Response<Body> {
-    let mut response = json_response(parts.status, bytes_body(bytes));
-    *response.extensions_mut() = parts.extensions;
-    response
 }
 
 /// Builds an upstream POST with a JSON body, accepting SSE when `stream`.
@@ -1497,12 +1282,11 @@ pub(crate) fn json_response<B>(status: StatusCode, body: B) -> http::Response<B>
     response
 }
 
-#[cfg(feature = "http-body")]
-fn encode_response_error(
-    mut response: http::Response<Body>,
+fn encode_response_error<B>(
+    mut response: http::Response<B>,
     parts: http::response::Parts,
     error_status: StatusCode,
-) -> http::Response<Body> {
+) -> http::Response<B> {
     *response.status_mut() = if parts.status.is_success() {
         error_status
     } else {
@@ -1514,8 +1298,7 @@ fn encode_response_error(
 
 /// Builds a client event stream; the caller has already reduced the
 /// upstream headers to the forwarded allowlist.
-#[cfg(feature = "http-body")]
-fn stream_response(mut parts: http::response::Parts, body: Body) -> http::Response<Body> {
+fn stream_response<B>(mut parts: http::response::Parts, body: B) -> http::Response<B> {
     parts.headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/event-stream"),
@@ -1546,7 +1329,8 @@ impl Translator {
     )]
     #[allow(clippy::too_many_arguments)]
     pub fn builder(
-        /// Adapter overrides in registration order. The last adapter for a protocol wins.
+        /// Adapter overrides in registration order. The last adapter for a model
+        /// protocol wins.
         #[builder(default)]
         adapters: Vec<Arc<dyn ProtocolAdapter>>,
         /// Routes checked in order before adapter detection.
@@ -1580,10 +1364,6 @@ impl Translator {
         /// filtered out. Adapter-generated headers take precedence. The outgoing
         /// `x-session-id` comes from [`ModelRequest::session_id`].
         forward_headers: Option<Vec<HeaderName>>,
-        /// Enables internal JSON snapshot comments for trusted MPX-to-MPX traffic.
-        /// This emits snapshots on streamed complete replies and accepts upstream
-        /// snapshots for buffered replay. Leave disabled for untrusted upstreams.
-        internal_stream_snapshots: Option<bool>,
     ) -> Self {
         let builtins = [
             Arc::new(InteractionsAdapter) as Arc<dyn ProtocolAdapter>,
@@ -1616,8 +1396,6 @@ impl Translator {
             max_response_bytes: max_response_bytes.unwrap_or(defaults.max_response_bytes),
             max_sse_event_bytes: max_sse_event_bytes.unwrap_or(defaults.max_sse_event_bytes),
             forward_headers: forward_headers.unwrap_or(defaults.forward_headers),
-            internal_stream_snapshots: internal_stream_snapshots
-                .unwrap_or(defaults.internal_stream_snapshots),
         };
         options
             .forward_headers
@@ -1625,94 +1403,12 @@ impl Translator {
         Self {
             inner: Arc::new(TranslatorInner {
                 adapters: registered_adapters,
-                cache_rejections: UpstreamCache::new(256, Duration::from_mins(15)),
+                rejected_cache_fields: UpstreamCache::new(256, Duration::from_mins(15)),
                 options: Arc::new(options),
                 routes,
                 token_count_policy,
             }),
         }
-    }
-}
-
-fn cache_profile(
-    request: &http::Request<ModelRequest>,
-    protocol: Protocol,
-    scope: Option<&UpstreamScope>,
-) -> PromptCacheProfile {
-    request
-        .context()
-        .and_then(RequestContext::prompt_cache_profile)
-        .unwrap_or_else(|| {
-            scope.map_or_else(
-                || PromptCacheProfile::for_protocol(protocol),
-                |scope| PromptCacheProfile::for_upstream(&scope.base_uri),
-            )
-        })
-}
-
-#[cfg(feature = "http-body")]
-pub(crate) async fn collect_upstream<B>(body: B, limit: usize) -> Result<Bytes>
-where
-    B: HttpBody<Data = Bytes>,
-    B::Error: Into<BoxError>,
-{
-    Limited::new(body, limit)
-        .collect()
-        .await
-        .map(http_body_util::Collected::to_bytes)
-        .map_err(|error| {
-            if error.is::<LengthLimitError>() {
-                upstream_body_limit(limit)
-            } else {
-                box_body_error(error)
-            }
-        })
-}
-
-#[cfg(feature = "http-body")]
-fn upstream_body_limit(limit: usize) -> Error {
-    Error::Body {
-        message: format!("upstream response exceeds the {limit}-byte limit"),
-    }
-}
-
-/// Decodes an upstream event-stream body into a streaming response.
-#[cfg(feature = "http-body")]
-fn decoded_stream_response(
-    parts: http::response::Parts,
-    body: impl Stream<Item = Result<Bytes>> + Send + 'static,
-    adapter: &dyn ProtocolAdapter,
-    cx: AdapterContext,
-) -> http::Response<ModelResponseBody> {
-    let protocol = adapter.protocol();
-    let snapshot = cx
-        .options
-        .internal_stream_snapshots
-        .then(|| StreamSnapshot::new(protocol));
-    let stream = decode_event_stream(
-        body,
-        adapter.stream_decoder(),
-        cx,
-        protocol,
-        snapshot.clone(),
-    );
-    let stream = match snapshot {
-        Some(snapshot) => stream.with_snapshot(snapshot),
-        None => stream,
-    };
-    http::Response::from_parts(parts, ModelResponseBody::Stream(stream))
-}
-
-#[cfg(feature = "http-body")]
-pub(crate) fn bytes_body(bytes: Bytes) -> Body {
-    Full::new(bytes).map_err(|never| match never {}).boxed()
-}
-
-#[cfg(feature = "http-body")]
-pub(crate) fn box_body_error(error: impl Into<BoxError>) -> Error {
-    let error = error.into();
-    Error::Interrupted {
-        message: error.to_string(),
     }
 }
 
@@ -1777,13 +1473,13 @@ pub(crate) fn classify_context_overflow(error: &mut ApiError, status: Option<Sta
 /// The estimate is about one token per four bytes of the serialized prompt
 /// (instructions, messages, and tools), with each inline media item counted
 /// as a fixed 1024 tokens instead of its encoded size. It is approximate.
-#[cfg(feature = "http-body")]
 fn estimate_token_count(
     request: &ModelRequest,
     endpoint: &Endpoint,
     diagnostics: &Diagnostics,
 ) -> TokenCount {
     diagnostics.push(Diagnostic {
+        stage: DiagnosticStage::UpstreamRequestEncode,
         severity: crate::DiagnosticSeverity::Warning,
         kind: DiagnosticKind::Approximated,
         protocol: endpoint.protocol(),
@@ -1793,7 +1489,6 @@ fn estimate_token_count(
     TokenCount::Estimated(estimate_input_tokens(request))
 }
 
-#[cfg(feature = "http-body")]
 fn estimate_input_tokens(request: &ModelRequest) -> u64 {
     const MEDIA_TOKENS: u64 = 1024;
     let mut media = 0_u64;
@@ -1810,9 +1505,9 @@ fn estimate_input_tokens(request: &ModelRequest) -> u64 {
         });
     }
     let bytes = [
-        crate::sse::serialized_size(&prompt.instructions),
-        crate::sse::serialized_size(&prompt.messages),
-        crate::sse::serialized_size(&prompt.tools),
+        json::wire_size(&prompt.instructions),
+        json::wire_size(&prompt.messages),
+        json::wire_size(&prompt.tools),
     ]
     .into_iter()
     .map(Result::unwrap_or_default)
@@ -1854,7 +1549,7 @@ fn any_media_source(
             .any(|message| any(&message.content, &predicate))
 }
 
-fn normalize_inline_media(request: &mut ModelRequest, target: Protocol, diagnostics: &Diagnostics) {
+fn normalize_inline_media(request: &mut ModelRequest, target: Protocol, cx: &AdapterContext) {
     let mut changed = false;
     request.visit_blocks_mut(&mut |block| {
         if let Some(source) = block.media_source_mut() {
@@ -1862,14 +1557,12 @@ fn normalize_inline_media(request: &mut ModelRequest, target: Protocol, diagnost
         }
     });
     if changed {
-        diagnostics.push(Diagnostic {
-            severity: crate::DiagnosticSeverity::Info,
-            kind: DiagnosticKind::Approximated,
-            protocol: target,
-            path: "messages.content.source".to_owned(),
-            message: "URL-safe or unpadded inline base64 was rewritten as standard base64"
-                .to_owned(),
-        });
+        cx.report_lossless(
+            DiagnosticKind::Approximated,
+            target,
+            "messages.content.source",
+            "URL-safe or unpadded inline base64 was rewritten as standard base64",
+        );
     }
 }
 
@@ -1878,31 +1571,4 @@ pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
-}
-
-#[cfg(test)]
-mod sniff_tests {
-    use crate::sse::looks_like_event_stream;
-
-    #[test]
-    fn sse_sniff_requires_a_terminated_sse_line() {
-        assert!(looks_like_event_stream(b"data: {}\n\n"));
-        assert!(looks_like_event_stream(b": ping\n\ndata: {}\n\n"));
-        assert!(looks_like_event_stream(
-            b"\xef\xbb\xbf event: x\r\ndata: 1\r\n\r\n"
-        ));
-        // A JSON-ish body that begins with a colon is not an event stream.
-        assert!(!looks_like_event_stream(b":{\"\":tr"));
-        assert!(!looks_like_event_stream(b":{\"a\":1}\n"));
-        assert!(!looks_like_event_stream(b"{\"id\":1}"));
-        // An unterminated line is not enough to commit to a stream.
-        assert!(!looks_like_event_stream(b"data: {}"));
-        // Blank and comment lines alone, or before garbage, are not a stream.
-        assert!(!looks_like_event_stream(b"\n\n\t\n:\n\n\t\xf5\xf5"));
-        assert!(!looks_like_event_stream(b": ping\n\n"));
-        // Field lines without any data line are not a stream.
-        assert!(!looks_like_event_stream(b"id:\n"));
-        assert!(!looks_like_event_stream(b"event: x\nretry: 5\n"));
-        assert!(looks_like_event_stream(b"id: 1\nevent: x\ndata: {}\n\n"));
-    }
 }

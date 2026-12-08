@@ -156,6 +156,12 @@ pub(super) fn decode_step(value: Value) -> Result<Vec<ContentBlock>> {
 pub(super) fn encode_content(block: &ContentBlock, cx: &AdapterContext) -> Result<Option<Value>> {
     let (kind, source, extension) = match block {
         ContentBlock::Json { value, extra } => {
+            cx.diagnose(
+                DiagnosticKind::Approximated,
+                PROTOCOL,
+                "content.json",
+                "structured JSON content was encoded as text",
+            )?;
             return merge(
                 json!({"type": "text", "text": value.to_string()}),
                 extra.as_ref(),
@@ -164,7 +170,7 @@ pub(super) fn encode_content(block: &ContentBlock, cx: &AdapterContext) -> Resul
             )
             .map(Some);
         }
-        ContentBlock::Text { text, extra } | ContentBlock::Refusal { text, extra } => {
+        ContentBlock::Text { text, extra } => {
             return merge(
                 json!({"type": "text", "text": text}),
                 extra.as_ref(),
@@ -173,9 +179,50 @@ pub(super) fn encode_content(block: &ContentBlock, cx: &AdapterContext) -> Resul
             )
             .map(Some);
         }
-        ContentBlock::Image { source, extra, .. } => ("image", source, extra),
+        ContentBlock::Refusal { text, extra } => {
+            cx.diagnose(
+                DiagnosticKind::Approximated,
+                PROTOCOL,
+                "content.refusal",
+                "a refusal was encoded as visible text",
+            )?;
+            return merge(
+                json!({"type": "text", "text": text}),
+                extra.as_ref(),
+                cx,
+                "content",
+            )
+            .map(Some);
+        }
+        ContentBlock::Image {
+            source,
+            detail,
+            extra,
+        } => {
+            if detail.is_some() {
+                cx.diagnose(
+                    DiagnosticKind::Dropped,
+                    PROTOCOL,
+                    "content.image.detail",
+                    "Interactions image content has no detail control",
+                )?;
+            }
+            ("image", source, extra)
+        }
         ContentBlock::Audio { source, extra } => ("audio", source, extra),
-        ContentBlock::File { source, extra, .. } => {
+        ContentBlock::File {
+            source,
+            filename,
+            extra,
+        } => {
+            if filename.is_some() {
+                cx.diagnose(
+                    DiagnosticKind::Dropped,
+                    PROTOCOL,
+                    "content.file.filename",
+                    "Interactions file content has no filename field",
+                )?;
+            }
             let mime = match source {
                 MediaSource::Url { media_type, .. } | MediaSource::File { media_type, .. } => {
                     media_type.as_deref()
@@ -283,9 +330,17 @@ pub(super) fn encode_step(block: &ContentBlock, cx: &AdapterContext) -> Result<O
             text,
             summary,
             seal,
+            redacted,
             extra,
-            ..
         } => {
+            if *redacted {
+                cx.diagnose(
+                    DiagnosticKind::Approximated,
+                    PROTOCOL,
+                    "step.thought.redacted",
+                    "Interactions has no explicit redacted-thought marker",
+                )?;
+            }
             let mut content: Vec<_> = summary
                 .iter()
                 .map(|text| json!({"type": "text", "text": text}))

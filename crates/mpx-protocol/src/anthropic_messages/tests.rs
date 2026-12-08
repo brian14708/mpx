@@ -1,4 +1,5 @@
 mod conformance {
+    use crate::test_transport::HttpTranslator as _;
     use serde_json::{Value, json};
 
     use crate::{
@@ -7,7 +8,6 @@ mod conformance {
         Protocol, ProtocolAdapter, ReasoningParams, ReasoningSeal, RefusalCause, Role,
         SearchResult, SseEvent, StopReason, StreamEvent, Tool, ToolCallId, ToolChoice, Usage,
         anthropic_messages::{MessagesAdapter, adapter::decode_block, wire},
-        prelude::*,
         tool::requested_effort,
     };
 
@@ -27,7 +27,7 @@ mod conformance {
         let encoded = MessagesAdapter
             .encode_request(req, client.as_ref(), cx)
             .unwrap();
-        serde_json::from_slice(encoded.body()).unwrap()
+        serde_json::from_str(encoded.body().get()).unwrap()
     }
 
     fn encode(req: &ModelRequest) -> Value {
@@ -43,7 +43,7 @@ mod conformance {
             .decode_request(
                 &Protocol::Messages.into(),
                 &parts,
-                body.as_bytes(),
+                serde_json::from_str(&body).unwrap(),
                 &AdapterContext::default(),
             )
             .unwrap()
@@ -299,13 +299,25 @@ mod conformance {
 
         req.tools.clear();
         req.tool_choice = Some(ToolChoice::Required);
-        assert!(encode(&req).get("tool_choice").is_none());
+        assert!(
+            MessagesAdapter
+                .encode_request(&req, None, &AdapterContext::default())
+                .unwrap_err()
+                .to_string()
+                .contains("no callable tools")
+        );
 
         req.messages = vec![
             user("hi"),
             assistant(vec![ContentBlock::tool_call("call_1", "lookup", "{}")]),
             tool_message(vec![tool_result("call_1", "ok")]),
         ];
+        assert!(
+            MessagesAdapter
+                .encode_request(&req, None, &AdapterContext::default())
+                .is_err()
+        );
+        req.tool_choice = None;
         let body = encode(&req);
         assert_eq!(body["tools"][0]["name"], "lookup");
         assert_eq!(body["tools"][0]["input_schema"], json!({"type":"object"}));
@@ -356,7 +368,7 @@ mod conformance {
     fn errors_use_anthropic_types() {
         let body = |kind, message: &str| -> Value {
             let error = ApiError::new(kind, message).with_code(Some("context_length_exceeded"));
-            serde_json::from_slice(MessagesAdapter.encode_error(&error).body()).unwrap()
+            serde_json::from_str(MessagesAdapter.encode_error(&error).body().get()).unwrap()
         };
         let overflow = body(ApiErrorKind::ContextLengthExceeded, "too many tokens");
         assert_eq!(overflow["error"]["type"], "invalid_request_error");
@@ -384,7 +396,7 @@ mod conformance {
             .into_parts();
         let error = MessagesAdapter.decode_error(
             &parts,
-            br#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#,
+            serde_json::from_str(r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#).unwrap(),
         );
         assert_eq!(error.kind, ApiErrorKind::ContextLengthExceeded);
     }
@@ -685,7 +697,7 @@ mod conformance {
         let mut legacy = serde_json::to_value(&buffered.content[0]).unwrap();
         assert_eq!(legacy["executor"], "provider");
         legacy.as_object_mut().unwrap().remove("executor");
-        legacy["extra"] = serde_json::to_value(Extra::with_fields(
+        legacy["extra"] = serde_json::to_value(Extra::from_fields(
             Protocol::Messages,
             serde_json::Map::from_iter([("type".to_owned(), json!("server_tool_use"))]),
         ))
@@ -754,6 +766,9 @@ mod conformance {
             ("claude-opus-4-7", false),
             ("claude-opus-4-8", true),
             ("claude-opus-5", true),
+            ("claude-sonnet-4-7", false),
+            ("claude-sonnet-4-8", true),
+            ("anthropic.claude-haiku-5.5-v1", true),
         ] {
             assert_eq!(
                 ModelCapabilities::for_model(Protocol::Messages, model)
@@ -814,12 +829,11 @@ mod conformance {
 
     fn translated(path: &str, body: &Value, target: Protocol) -> Value {
         let translator = crate::Translator::default();
-        let mut decoded = translator
-            .decode_request(crate::test_support::request(path, body))
+        let decoded = translator
+            .decode_http_request(crate::test_support::request(path, body))
             .expect("request decodes");
-        decoded.context_mut().disable_replay();
         let encoded = translator
-            .encode_request(&decoded, target)
+            .encode_http_request(&decoded, target)
             .expect("request encodes");
         serde_json::from_slice(&encoded.wire.into_body()).expect("JSON body")
     }
@@ -942,7 +956,7 @@ mod conformance {
         let response = MessagesAdapter
             .decode_response(
                 &parts,
-                body.to_string().as_bytes(),
+                &serde_json::value::to_raw_value(&body).unwrap(),
                 &AdapterContext::default(),
             )
             .unwrap();

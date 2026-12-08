@@ -2,6 +2,7 @@
 // add noise without improving the public documentation.
 #![allow(missing_docs)]
 
+use mpx_tower::transport::{Body, HttpReply as _, HttpTranslator as _};
 use std::sync::{
     Arc, Mutex as StdMutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -18,8 +19,8 @@ use http::{Request as HttpRequest, Response as HttpResponse, StatusCode, Uri, he
 use http_body::{Body as HttpBody, Frame};
 use http_body_util::{BodyExt, Full};
 use mpx_protocol::{
-    Body, ContentBlock, DiagnosticKind, Diagnostics, ModelRequest, ModelResponseBody, Protocol,
-    Role, Translator,
+    ContentBlock, DiagnosticKind, Diagnostics, ModelRequest, ModelResponseBody, Protocol, Role,
+    Translator,
 };
 use mpx_tower::{
     ClientConfig, ClientLayer, ContinuationOrigin, IngressLayer, ServiceError, Upstream,
@@ -81,10 +82,7 @@ async fn responses_retry_remembers_unsupported_cache_breakpoints_by_upstream() {
         "https://relay.example",
         "https://other.example",
     ] {
-        use mpx_protocol::{
-            Breakpoint, Message, PromptBoundary, PromptCache, PromptCacheProfile, PromptGap,
-            prelude::*,
-        };
+        use mpx_protocol::{Breakpoint, Message, PromptBoundary, PromptCache, PromptGap};
         let mut request = HttpRequest::new(
             ModelRequest::builder()
                 .model("gpt-5.6-sol")
@@ -102,9 +100,6 @@ async fn responses_retry_remembers_unsupported_cache_breakpoints_by_upstream() {
                 lifetime: Some(Lifetime::Minimum(43_200.try_into().unwrap())),
             }],
         });
-        request
-            .context_mut()
-            .set_prompt_cache_profile(PromptCacheProfile::OpenAi);
         request
             .extensions_mut()
             .insert(Upstream::new(Protocol::Responses, Uri::from_static(origin)));
@@ -908,7 +903,7 @@ async fn native_continuation_requires_matching_provider_account() {
         .layer(transport);
     let decode = || {
         translator
-            .decode_request(
+            .decode_http_request(
                 HttpRequest::post("/v1/responses")
                     .body(Bytes::from_static(br#"{"model":"m","input":"follow-up","previous_response_id":"resp_parent"}"#))
                     .unwrap(),
@@ -933,71 +928,11 @@ async fn native_continuation_requires_matching_provider_account() {
 }
 
 #[tokio::test]
-async fn cache_capability_retry_does_not_enable_alibaba_implicit_caching() {
-    use mpx_protocol::{
-        AutomaticCache, Breakpoint, Message, PromptBoundary, PromptCache, PromptCacheProfile,
-        PromptGap, prelude::*,
-    };
-
-    let calls = Arc::new(AtomicUsize::new(0));
-    let upstream_calls = Arc::clone(&calls);
-    let transport = service_fn(move |request: HttpRequest<Body>| {
-        upstream_calls.fetch_add(1, Ordering::SeqCst);
-        async move {
-            let bytes = request.into_body().collect().await.unwrap().to_bytes();
-            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(
-                value["messages"][0]["content"][0]["prompt_cache_breakpoint"]["mode"],
-                "explicit"
-            );
-            Ok::<_, Infallible>(HttpResponse::builder().status(StatusCode::BAD_REQUEST).body(Full::new(Bytes::from_static(
-                br#"{"error":{"message":"Unknown parameter: prompt_cache_breakpoint","type":"invalid_request_error","param":"messages[0].content[0].prompt_cache_breakpoint"}}"#,
-            ))).unwrap())
-        }
-    });
-    let mut request = HttpRequest::new(
-        ModelRequest::builder()
-            .model("qwen4-max")
-            .messages(vec![Message::text(Role::User, "Policy")])
-            .build(),
-    );
-    let after = PromptBoundary::bind(
-        request.body(),
-        PromptGap::Part {
-            message: 0,
-            part: 0,
-        },
-    )
-    .unwrap();
-    request.body_mut().prompt_cache = Some(PromptCache {
-        automatic: Some(AutomaticCache::Off),
-        breakpoints: vec![Breakpoint {
-            after,
-            lifetime: None,
-        }],
-    });
-    request
-        .context_mut()
-        .set_prompt_cache_profile(PromptCacheProfile::Alibaba);
-    request.extensions_mut().insert(Upstream::new(
-        Protocol::ChatCompletions,
-        Uri::from_static("https://relay.example"),
-    ));
-    let response = ClientLayer::new()
-        .layer(transport)
-        .oneshot(request)
-        .await
-        .unwrap();
-    assert!(matches!(response.into_body(), ModelResponseBody::Error(_)));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
 async fn cache_retry_distinguishes_root_and_inline_cache_control() {
-    use mpx_protocol::{PromptCacheProfile, UpstreamScope, prelude::*};
+    use mpx_protocol::{UpstreamScope, prelude::*};
     use serde_json::Value;
 
-    let body = json!({"model":"claude", "max_tokens":50,
+    let body = json!({"model":"claude", "max_tokens":50, "stream":false,
         "cache_control":{"type":"ephemeral"},
         "messages":[{"role":"user","content":[{"type":"text", "text":"hello",
             "cache_control":{"type":"ephemeral"}}]}]});
@@ -1016,11 +951,9 @@ async fn cache_retry_distinguishes_root_and_inline_cache_control() {
             .unwrap();
         raw.context_mut()
             .set_source_prompt_cache_scope(scope.clone());
-        raw.context_mut()
-            .set_source_prompt_cache_profile(PromptCacheProfile::Anthropic);
-        let request = translator.decode_request(raw).unwrap();
+        let request = translator.decode_http_request(raw).unwrap();
         let initial = translator
-            .encode_request_for_upstream(&request, &scope)
+            .encode_http_request_for_upstream(&request, &scope)
             .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(initial.wire.body()).unwrap(),
@@ -1040,7 +973,7 @@ async fn cache_retry_distinguishes_root_and_inline_cache_control() {
             .unwrap();
         assert!(translator.prepare_cache_retry(&request, &scope, &response));
         let retry = translator
-            .encode_request_for_upstream(&request, &scope)
+            .encode_http_request_for_upstream(&request, &scope)
             .unwrap();
         let wire: Value = serde_json::from_slice(retry.wire.body()).unwrap();
         assert_eq!(wire.get("cache_control").is_none(), drops_root);
@@ -1054,8 +987,8 @@ async fn cache_retry_distinguishes_root_and_inline_cache_control() {
 }
 
 #[tokio::test]
-async fn cache_retry_detects_opaque_only_options_on_replay_and_reencode() {
-    use mpx_protocol::{PromptCacheProfile, UpstreamScope, prelude::*};
+async fn cache_retry_detects_opaque_only_options() {
+    use mpx_protocol::{UpstreamScope, prelude::*};
     use serde_json::Value;
 
     let body = json!({"model":"gpt-6.2-sol", "input":"question",
@@ -1065,41 +998,34 @@ async fn cache_retry_detects_opaque_only_options_on_replay_and_reencode() {
         base_uri: "https://api.openai.com".parse().unwrap(),
         account_id: None,
     };
-    for force_reencode in [false, true] {
-        let translator = Translator::default();
-        let mut raw = HttpRequest::post("/v1/responses")
-            .body(Bytes::from(body.to_string()))
-            .unwrap();
-        raw.context_mut()
-            .set_source_prompt_cache_scope(scope.clone());
-        raw.context_mut()
-            .set_source_prompt_cache_profile(PromptCacheProfile::OpenAi);
-        let mut request = translator.decode_request(raw).unwrap();
-        if force_reencode {
-            request.context_mut().disable_replay();
-        }
-        let initial = translator
-            .encode_request_for_upstream(&request, &scope)
-            .unwrap();
-        let wire: Value = serde_json::from_slice(initial.wire.body()).unwrap();
-        assert_eq!(wire["prompt_cache_options"]["provider_flag"], "opaque");
-        let error = json!({"error":{"type":"invalid_request_error", "param":"prompt_cache_options.provider_flag",
+    let translator = Translator::default();
+    let mut raw = HttpRequest::post("/v1/responses")
+        .body(Bytes::from(body.to_string()))
+        .unwrap();
+    raw.context_mut()
+        .set_source_prompt_cache_scope(scope.clone());
+    let request = translator.decode_http_request(raw).unwrap();
+    let initial = translator
+        .encode_http_request_for_upstream(&request, &scope)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(initial.wire.body()).unwrap();
+    assert_eq!(wire["prompt_cache_options"]["provider_flag"], "opaque");
+    let error = json!({"error":{"type":"invalid_request_error", "param":"prompt_cache_options.provider_flag",
             "message":"Unexpected parameter"}});
-        let response = initial
-            .reply
-            .decode(
-                HttpResponse::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .body(Full::new(Bytes::from(error.to_string())))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(translator.prepare_cache_retry(&request, &scope, &response));
-        let retry = translator
-            .encode_request_for_upstream(&request, &scope)
-            .unwrap();
-        let wire: Value = serde_json::from_slice(retry.wire.body()).unwrap();
-        assert!(wire.get("prompt_cache_options").is_none());
-    }
+    let response = initial
+        .reply
+        .decode(
+            HttpResponse::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Full::new(Bytes::from(error.to_string())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(translator.prepare_cache_retry(&request, &scope, &response));
+    let retry = translator
+        .encode_http_request_for_upstream(&request, &scope)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(retry.wire.body()).unwrap();
+    assert!(wire.get("prompt_cache_options").is_none());
 }

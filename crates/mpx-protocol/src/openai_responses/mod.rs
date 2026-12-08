@@ -1,16 +1,12 @@
 mod echo;
 mod namespace;
 pub(crate) use echo::ResponseEcho;
-#[cfg(feature = "http-body")]
 mod socket;
 pub(crate) use namespace::{
     ToolAliases, ToolCallRestorer, call_namespace, flat_call_name, upgrade_call_name,
     upgrade_tool_choice,
 };
-#[cfg(feature = "http-body")]
-pub use socket::ResponsesSocket;
-#[cfg(feature = "http-body")]
-pub(crate) use socket::SocketTurn;
+pub use socket::SocketTurn;
 mod adapter;
 mod additional_tools;
 mod stream;
@@ -37,5 +33,5 @@ pub(crate) fn decode_text_annotation(event: &serde_json::Value) -> Option<crate:
     ))
 }
 
-#[cfg(all(test, feature = "http-body"))]
+#[cfg(test)]
 mod tests;

@@ -1,5 +1,8 @@
 //! Contracts for native token counting, session IDs, and adapter hooks.
 
+use mpx_tower::transport::{HttpReply as _, HttpTranslator as _, PreparedHttpRequest};
+use serde_json::value::RawValue;
+
 use std::sync::Arc;
 
 use ::http::{Request, Response, header};
@@ -9,8 +12,8 @@ use mpx_protocol::adapter::{
     AdapterContext, Capabilities, ProtocolAdapter, StreamDecoder, StreamEncoder,
 };
 use mpx_protocol::{
-    ApiError, ClientContext, Endpoint, Error, ModelResponseBody, PreparedRequest, Protocol, Result,
-    Route, TokenCount, Translator,
+    ApiError, ClientContext, Endpoint, Error, ModelResponseBody, Protocol, Result, Route,
+    TokenCount, Translator,
 };
 use serde_json::{Value, json};
 
@@ -36,10 +39,10 @@ fn messages_count_strips_generation_fields_and_keeps_prompt_and_counting_beta() 
         "anthropic-beta",
         header::HeaderValue::from_static("token-counting-2024-11-01,oauth-2025"),
     );
-    let decoded = translator.decode_request(raw).unwrap();
+    let decoded = translator.decode_http_request(raw).unwrap();
     assert!(!decoded.body().stream);
     let prepared = translator
-        .encode_request(&decoded, Protocol::Messages)
+        .encode_http_request(&decoded, Protocol::Messages)
         .unwrap();
     assert_eq!(prepared.wire.uri().path(), MESSAGES_COUNT);
     assert_eq!(
@@ -70,10 +73,10 @@ fn messages_count_preserves_current_thinking_modes_during_replay() {
             input["output_config"] = output_config;
         }
         let decoded = translator
-            .decode_request(request(MESSAGES_COUNT, &input))
+            .decode_http_request(request(MESSAGES_COUNT, &input))
             .unwrap();
         let prepared = translator
-            .encode_request(&decoded, Protocol::Messages)
+            .encode_http_request(&decoded, Protocol::Messages)
             .unwrap();
         let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
         assert!(wire.get("max_tokens").is_none());
@@ -108,11 +111,11 @@ fn gemini_count_accepts_flat_and_wrapped_bodies_and_uses_route_model() {
         ),
     ] {
         let decoded = translator
-            .decode_request(request(GEMINI_COUNT, &input))
+            .decode_http_request(request(GEMINI_COUNT, &input))
             .unwrap();
         assert_eq!(decoded.body().model, "gemini-pro");
         let prepared = translator
-            .encode_request(&decoded, Protocol::GenerateContent)
+            .encode_http_request(&decoded, Protocol::GenerateContent)
             .unwrap();
         assert_eq!(prepared.wire.uri().path(), GEMINI_COUNT);
         let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
@@ -142,8 +145,10 @@ async fn count_replies_translate_between_provider_fields() {
             json!({"totalTokens": 5}),
         ),
     ] {
-        let decoded = translator.decode_request(request(path, &input)).unwrap();
-        let prepared = translator.encode_request(&decoded, upstream).unwrap();
+        let decoded = translator
+            .decode_http_request(request(path, &input))
+            .unwrap();
+        let prepared = translator.encode_http_request(&decoded, upstream).unwrap();
         let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
         match upstream {
             Protocol::GenerateContent => {
@@ -192,7 +197,7 @@ fn messages_count_rejects_fixed_thinking_budgets() {
         "thinking":{"type":"enabled","budget_tokens":500}
     });
     assert!(matches!(
-        translator.decode_request(request(MESSAGES_COUNT, &input)),
+        translator.decode_http_request(request(MESSAGES_COUNT, &input)),
         Err(Error::InvalidRequest {
             protocol: Protocol::Messages,
             ..
@@ -210,10 +215,10 @@ fn count_requests_keep_session_context_across_protocols() {
     let mut raw = request(MESSAGES_COUNT, &input);
     raw.headers_mut()
         .insert("x-session-id", header::HeaderValue::from_static("s1"));
-    let decoded = translator.decode_request(raw).unwrap();
+    let decoded = translator.decode_http_request(raw).unwrap();
     assert_eq!(decoded.body().session_id.as_deref(), Some("s1"));
     let prepared = translator
-        .encode_request(&decoded, Protocol::GenerateContent)
+        .encode_http_request(&decoded, Protocol::GenerateContent)
         .unwrap();
     let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
     assert_eq!(
@@ -286,7 +291,7 @@ fn wrapping_chat_adapter_can_edit_the_generation_body() {
             .build(),
     );
     let prepared = translator
-        .encode_request(&request, Protocol::ChatCompletions)
+        .encode_http_request(&request, Protocol::ChatCompletions)
         .unwrap();
     let body: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
     assert_eq!(body["model"], "rewritten-chat");
@@ -314,30 +319,38 @@ impl ProtocolAdapter for CountingChat {
         &self,
         endpoint: &Endpoint,
         parts: &::http::request::Parts,
-        body: &[u8],
+        body: &RawValue,
         cx: &AdapterContext,
     ) -> Result<mpx_protocol::ModelRequest> {
-        let mut body: Value = serde_json::from_slice(body).unwrap();
+        let mut body: Value = serde_json::from_str(body.get()).unwrap();
         let request = if self.wrapped {
             body["request"].take()
         } else {
             body.as_object_mut().unwrap().remove("count_variant");
             body
         };
-        self.decode_request(endpoint, parts, request.to_string().as_bytes(), cx)
+        self.decode_request(
+            endpoint,
+            parts,
+            &serde_json::value::to_raw_value(&request).unwrap(),
+            cx,
+        )
     }
 
     fn encode_count_tokens_request(
         &self,
-        generation: Request<Bytes>,
+        generation: Request<Box<RawValue>>,
         request: &mpx_protocol::ModelRequest,
         _cx: &AdapterContext,
-    ) -> Result<Request<Bytes>> {
+    ) -> Result<Request<Box<RawValue>>> {
         let (mut parts, mut body) = generation.into_parts();
         parts.uri = ::http::Uri::from_static("/v1/count");
         if self.wrapped {
-            let request_body: Value = serde_json::from_slice(&body).unwrap();
-            body = Bytes::from(json!({"for": request.model, "request": request_body}).to_string());
+            let request_body: Value = serde_json::from_str(body.get()).unwrap();
+            body = serde_json::value::to_raw_value(
+                &json!({"for": request.model, "request": request_body}),
+            )
+            .unwrap();
         }
         Ok(Request::from_parts(parts, body))
     }
@@ -350,7 +363,7 @@ impl ProtocolAdapter for CountingChat {
         &self,
         endpoint: &Endpoint,
         parts: &http::request::Parts,
-        body: &[u8],
+        body: &RawValue,
         cx: &AdapterContext,
     ) -> Result<mpx_protocol::ModelRequest> {
         self.chat.decode_request(endpoint, parts, body, cx)
@@ -361,17 +374,17 @@ impl ProtocolAdapter for CountingChat {
         request: &mpx_protocol::ModelRequest,
         _client: Option<&ClientContext>,
         cx: &AdapterContext,
-    ) -> Result<Request<Bytes>> {
+    ) -> Result<Request<Box<RawValue>>> {
         let mut encoded = self.chat.encode_request(request, None, cx)?;
         if cx.counts_tokens() && !self.wrapped {
-            let mut body: Value = serde_json::from_slice(encoded.body()).unwrap();
+            let mut body: Value = serde_json::from_str(encoded.body().get()).unwrap();
             body["count_variant"] = json!("canonical");
-            *encoded.body_mut() = Bytes::from(body.to_string());
+            *encoded.body_mut() = serde_json::value::to_raw_value(&body).unwrap();
         } else if !cx.counts_tokens() && self.wrapped {
-            let mut body: Value = serde_json::from_slice(encoded.body()).unwrap();
+            let mut body: Value = serde_json::from_str(encoded.body().get()).unwrap();
             body["model"] = json!("rewritten-chat");
             body["prompt_cache_options"] = json!({"mode": "explicit"});
-            *encoded.body_mut() = Bytes::from(body.to_string());
+            *encoded.body_mut() = serde_json::value::to_raw_value(&body).unwrap();
         }
         Ok(encoded)
     }
@@ -379,13 +392,13 @@ impl ProtocolAdapter for CountingChat {
     fn decode_response(
         &self,
         parts: &::http::response::Parts,
-        body: &[u8],
+        body: &RawValue,
         cx: &AdapterContext,
     ) -> Result<mpx_protocol::ModelResponse> {
         self.chat.decode_response(parts, body, cx)
     }
 
-    fn decode_error(&self, parts: &::http::response::Parts, body: &[u8]) -> ApiError {
+    fn decode_error(&self, parts: &::http::response::Parts, body: &RawValue) -> ApiError {
         self.chat.decode_error(parts, body)
     }
 
@@ -394,13 +407,13 @@ impl ProtocolAdapter for CountingChat {
         response: &mpx_protocol::ModelResponse,
         client: &ClientContext,
         cx: &AdapterContext,
-    ) -> Result<::http::Response<Bytes>> {
+    ) -> Result<::http::Response<Box<RawValue>>> {
         let mut encoded = self.chat.encode_response(response, client, cx)?;
         encoded.extensions_mut().insert(AdapterResponse);
         Ok(encoded)
     }
 
-    fn encode_error(&self, error: &ApiError) -> ::http::Response<Bytes> {
+    fn encode_error(&self, error: &ApiError) -> ::http::Response<Box<RawValue>> {
         self.chat.encode_error(error)
     }
 
@@ -433,7 +446,7 @@ fn counting_chat(wrapped: bool) -> Translator {
 fn custom_count_is_encoded_from_current_model() {
     let translator = counting_chat(false);
     let mut decoded = translator
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1/chat/count_tokens",
             &json!({
                 "model": "p",
@@ -443,14 +456,14 @@ fn custom_count_is_encoded_from_current_model() {
         ))
         .unwrap();
     let original = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
         .unwrap();
     let body: Value = serde_json::from_slice(original.wire.body()).unwrap();
     assert_eq!(body["count_variant"], "canonical");
 
     decoded.body_mut().model = "routed".to_owned();
     let rerouted = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
         .unwrap();
     let body: Value = serde_json::from_slice(rerouted.wire.body()).unwrap();
     assert_eq!(body["count_variant"], "canonical");
@@ -461,14 +474,14 @@ fn custom_count_is_encoded_from_current_model() {
 async fn an_adapter_override_can_count_tokens_natively() {
     let translator = counting_chat(true);
     let decoded = translator
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1/chat/count_tokens",
             &json!({"request":{"model":"p","messages":[{"role":"user","content":"hi"}]}}),
         ))
         .unwrap();
     assert_eq!(decoded.body().model, "p");
-    let PreparedRequest { wire, reply } = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
+    let PreparedHttpRequest { wire, reply } = translator
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
         .unwrap();
     assert_eq!(wire.uri(), "/v1/count");
     let body: Value = serde_json::from_slice(wire.body()).unwrap();

@@ -3,14 +3,19 @@
 //! Use [`IngressLayer`] with [`ClientLayer`] to translate client HTTP and dispatch
 //! requests with upstream retries and turn continuation. Share the
 //! [`mpx_protocol::Translator`] so both layers use the same adapters and policies.
+//! Ingress uses the caller's configured upstream to forward unmatched HTTP
+//! requests. Hosts can reject them before ingress using
+//! [`mpx_protocol::Translator::classify_request`], or attach [`Passthrough`] to
+//! force HTTP forwarding. Use [`Upstream::passthrough`] for an upstream dedicated
+//! to opaque HTTP traffic.
 //!
 //! ```
 //! use std::convert::Infallible;
 //!
 //! use bytes::Bytes;
 //! use http_body_util::Full;
-//! use mpx_protocol::{Body, Protocol, Translator};
-//! use mpx_tower::{ClientLayer, IngressLayer, Upstream};
+//! use mpx_protocol::{Protocol, Translator};
+//! use mpx_tower::{Body, ClientLayer, IngressLayer, Upstream};
 //! use tower::{Layer, ServiceExt, service_fn};
 //!
 //! # async fn example() -> Result<(), mpx_protocol::BoxError> {
@@ -44,6 +49,7 @@ mod ingress;
 mod redaction;
 mod service;
 mod service_error;
+pub mod transport;
 mod upstream;
 
 #[cfg(feature = "store")]
@@ -53,4 +59,5 @@ pub use ingress::{Ingress, IngressLayer};
 pub use redaction::{Redaction, RedactionLayer};
 pub use service::ModelService;
 pub use service_error::ServiceError;
+pub use transport::{Body, Passthrough, UpstreamBody};
 pub use upstream::{ContinuationOrigin, Upstream, UpstreamIdentity, UpstreamService};

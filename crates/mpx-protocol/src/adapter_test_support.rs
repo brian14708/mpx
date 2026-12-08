@@ -42,5 +42,5 @@ pub(crate) fn encode_response(adapter: &impl ProtocolAdapter, response: &ModelRe
             &AdapterContext::default(),
         )
         .expect("response encodes");
-    serde_json::from_slice(encoded.body()).expect("response is JSON")
+    serde_json::from_str(encoded.body().get()).expect("response is JSON")
 }

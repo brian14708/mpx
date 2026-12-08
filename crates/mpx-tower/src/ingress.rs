@@ -1,3 +1,4 @@
+use crate::transport::{Body, HttpTranslator as _, ResponsesSocket, forward_body};
 use std::{
     fmt,
     future::{Future, poll_fn},
@@ -12,12 +13,21 @@ use http_body_util::BodyExt;
 use tower_layer::Layer;
 use tower_service::Service;
 
+#[cfg(feature = "store")]
+use mpx_protocol::ClientContext;
 use mpx_protocol::{
-    ApiError, ApiErrorKind, Body, BoxError, Endpoint, Error as ProtocolError, ModelRequest,
-    Protocol, ResponseScope, ResponsesSocket, ResponsesStore, Translator, forward_body, prelude::*,
+    ApiError, ApiErrorKind, BoxError, Endpoint, Error as ProtocolError, ModelRequest,
+    RequestContext, ResponseScope, ResponsesStore, Translator, prelude::*,
 };
 
-use crate::{ContinuationOrigin, ModelService, ServiceError, upstream::NativeUpload};
+use crate::{
+    ContinuationOrigin, ModelService, ServiceError,
+    transport::{
+        bytes_body, decode_request, encode_http_error, encode_native_response, json_bytes,
+        route_http_request,
+    },
+    upstream::NativeUpload,
+};
 
 /// Tower layer that collects client bodies and translates raw HTTP to and from model requests and responses.
 ///
@@ -210,7 +220,7 @@ where
 async fn serve_http<S, B>(
     layer: &IngressLayer,
     inner: S,
-    mut parts: http::request::Parts,
+    parts: http::request::Parts,
     body: B,
     #[cfg(feature = "store")] capture: Option<&crate::capture::RequestGuard>,
 ) -> http::Response<Body>
@@ -226,16 +236,16 @@ where
     #[cfg(feature = "store")]
     let body = crate::capture::RequestGuard::observe_request(capture, body);
     let result = async {
-        let endpoint = translator
-            .detect(&parts)
-            .map_err(|error| (Protocol::Passthrough, error.to_api_error()))?;
-        let protocol = endpoint.protocol();
+        let endpoint =
+            route_http_request(translator, &parts).map_err(|error| (None, error.to_api_error()))?;
+        let protocol = endpoint.as_ref().map(Endpoint::protocol);
         #[cfg(feature = "store")]
         if let Some(capture) = capture {
-            capture.endpoint(&endpoint);
+            capture.endpoint(endpoint.as_ref());
         }
-        if let Some(result) =
-            endpoint.local_response(&parts, layer.responses_store.as_ref(), translator)
+        if let Some(endpoint) = &endpoint
+            && let Some(result) =
+                endpoint.local_response(&parts, layer.responses_store.as_ref(), translator)
         {
             #[cfg(feature = "store")]
             if let Some(capture) = capture
@@ -244,14 +254,16 @@ where
             {
                 capture.use_session(&session_id);
             }
-            return result.map_err(|error| (protocol, error.to_api_error()));
+            return result
+                .map(|response| response.map(|json| bytes_body(json_bytes(json))))
+                .map_err(|error| (protocol, error.to_api_error()));
         }
-        parts.extensions.insert(endpoint);
         serve(
             layer,
             inner,
             parts,
             body,
+            endpoint,
             #[cfg(feature = "store")]
             capture,
         )
@@ -264,7 +276,7 @@ where
         if let Some(capture) = capture {
             capture.reject(&error);
         }
-        translator.encode_error(protocol, &error)
+        encode_http_error(translator, protocol, &error)
     })
 }
 
@@ -274,6 +286,7 @@ async fn serve<S, B>(
     mut inner: S,
     mut parts: http::request::Parts,
     body: B,
+    endpoint: Option<Endpoint>,
     #[cfg(feature = "store")] capture: Option<&crate::capture::RequestGuard>,
 ) -> Result<http::Response<Body>, ApiError>
 where
@@ -283,12 +296,8 @@ where
     B::Error: Into<BoxError>,
 {
     let translator = &layer.translator;
-    let endpoint = parts.extensions.get::<Endpoint>();
-    let native = endpoint.is_some_and(Endpoint::is_native);
-    let bytes = if layer.stream_passthrough_requests
-        && native
-        && endpoint.is_some_and(|endpoint| endpoint.protocol() == Protocol::Passthrough)
-    {
+    let native = endpoint.as_ref().is_none_or(Endpoint::is_native);
+    let bytes = if layer.stream_passthrough_requests && endpoint.is_none() {
         parts
             .extensions
             .insert(NativeUpload::new(forward_body(body)));
@@ -310,37 +319,34 @@ where
     } else {
         decode_content_encoding(&mut parts.headers, bytes, None)?
     };
-    let mut decoded = translator
-        .decode_request(http::Request::from_parts(parts, bytes))
-        .map_err(|error| error.to_api_error())?;
-    let context = decoded
+    let mut decoded =
+        decode_request(translator, parts, bytes, endpoint).map_err(|error| error.to_api_error())?;
+    let client = decoded
         .context()
-        .expect("decoded request has translation context");
-    let client = context
-        .client_context()
-        .expect("decoded request has client context")
-        .clone();
-    let diagnostics = context.diagnostics().clone();
+        .and_then(RequestContext::client_context)
+        .cloned();
+    let diagnostics = decoded.context_mut().diagnostics().clone();
     #[cfg(feature = "store")]
     if let Some(capture) = capture {
-        let state = capture.submitted(decoded.body(), client.endpoint());
+        let state = capture.submitted(decoded.body(), client.as_ref().map(ClientContext::endpoint));
         decoded.extensions_mut().insert(state);
     }
-    let retention = if let Some(store) = &layer.responses_store {
-        if ResponsesStore::supports_turn(client.endpoint())
-            && decoded.extensions().get::<ResponseScope>().is_none()
-            && let Some(scope) = layer
-                .response_scope_resolver
-                .as_ref()
-                .and_then(|resolve| resolve(&decoded))
-        {
-            decoded.extensions_mut().insert(scope);
-        }
-        let has_provider_origin = decoded.extensions().get::<ContinuationOrigin>().is_some();
-        store.prepare_turn(&client, &mut decoded, has_provider_origin)?
-    } else {
-        None
-    };
+    let retention =
+        if let Some((store, client)) = layer.responses_store.as_ref().zip(client.as_ref()) {
+            if ResponsesStore::supports_turn(client.endpoint())
+                && decoded.extensions().get::<ResponseScope>().is_none()
+                && let Some(scope) = layer
+                    .response_scope_resolver
+                    .as_ref()
+                    .and_then(|resolve| resolve(&decoded))
+            {
+                decoded.extensions_mut().insert(scope);
+            }
+            let has_provider_origin = decoded.extensions().get::<ContinuationOrigin>().is_some();
+            store.prepare_turn(client, &mut decoded, has_provider_origin)?
+        } else {
+            None
+        };
     let response = if let Some(response) = ResponsesSocket::warmup_response(&decoded) {
         response
     } else {
@@ -365,10 +371,12 @@ where
     };
     let (mut parts, body) = response.into_parts();
     parts.extensions.insert(diagnostics);
-    translator
-        .encode_response(http::Response::from_parts(parts, body), &client)
-        .await
-        .map_err(|error| error.to_api_error())
+    let response = http::Response::from_parts(parts, body);
+    match client {
+        Some(client) => translator.encode_response(response, &client).await,
+        None => encode_native_response(translator, response, None),
+    }
+    .map_err(|error| error.to_api_error())
 }
 
 fn api_error(error: &BoxError) -> ApiError {

@@ -1,11 +1,13 @@
+use crate::transport::{HttpTranslator as _, ResponseBuffer, SseFramer, is_event_stream};
 use std::time::Instant;
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, Uri, request::Parts};
 use mpx_graph::CallOutcome;
 use mpx_protocol::{
-    ApiErrorKind, DecodedResponse, Endpoint, ModelRequest, Operation, Protocol,
-    ResponseAccumulator, ResponseDecoder, StreamEvent, Translator,
+    ApiError, ApiErrorKind, Endpoint, Error, GenerationBody, ModelRequest, ModelResponse,
+    ModelResponseBody, Operation, Protocol, ResponseAccumulator, ResponseStreamDecoder,
+    StreamEvent, Translator,
 };
 use mpx_store::{Bundle, HttpHeader, RawBody, StreamEnd};
 
@@ -17,7 +19,7 @@ pub(super) struct NativeRequest {
     translator: Translator,
     method: Method,
     uri: Uri,
-    protocol: Protocol,
+    protocol: Option<Protocol>,
 }
 
 #[derive(Debug)]
@@ -27,7 +29,7 @@ pub(super) struct RequestDecodeError {
 }
 
 impl NativeRequest {
-    pub(super) fn new(parts: &Parts, translator: Translator, protocol: Protocol) -> Self {
+    pub(super) fn new(parts: &Parts, translator: Translator, protocol: Option<Protocol>) -> Self {
         Self {
             translator,
             method: parts.method.clone(),
@@ -78,7 +80,6 @@ impl NativeRequest {
     fn detect_endpoint(&self, head: &Parts) -> Option<Endpoint> {
         self.translator
             .detect(head)
-            .ok()
             .filter(|endpoint| !endpoint.is_native())
     }
 
@@ -91,7 +92,7 @@ impl NativeRequest {
         // Detect the underlying model endpoint without the passthrough override.
         let mut head = self.head(headers);
         let endpoint = self.detect_endpoint(&head);
-        let protocol = endpoint.as_ref().map_or(self.protocol, Endpoint::protocol);
+        let protocol = endpoint.as_ref().map(Endpoint::protocol).or(self.protocol);
         let header_session = || {
             self.translator
                 .session_id_from_headers(protocol, headers)
@@ -118,8 +119,14 @@ impl NativeRequest {
             session: header_session(),
         })?;
         let session_hint = || {
+            let Some(protocol) = protocol else {
+                return Ok(None);
+            };
+            let Ok(json) = serde_json::from_slice(&body) else {
+                return Ok(None);
+            };
             self.translator
-                .session_id_from_wire_hint(protocol, headers, &body)
+                .session_id_from_wire_hint(protocol, headers, json)
         };
         let Some(endpoint) =
             endpoint.filter(|endpoint| matches!(endpoint.operation(), Operation::Generate))
@@ -135,7 +142,7 @@ impl NativeRequest {
         };
         head.extensions.insert(endpoint);
         self.translator
-            .decode_request(Request::from_parts(head, body.clone()))
+            .decode_http_request(Request::from_parts(head, body.clone()))
             .map(Request::into_body)
             .map_err(|_| RequestDecodeError {
                 reason: "request_decode",
@@ -152,23 +159,174 @@ impl NativeRequest {
 /// A captured response outcome and the reservation holding it, or the reason it was omitted.
 pub(super) type CapturedResponse = Result<(CallOutcome, Reservation), &'static str>;
 
+#[derive(Debug)]
+pub(super) enum DecodedResponse {
+    Complete(Box<ModelResponse>),
+    Error(ApiError),
+    Stream,
+    Incomplete,
+}
+
+/// Separates transport sniffing and framing from translation of captured provider payloads.
+#[derive(Debug)]
+struct NativeResponse {
+    translator: Translator,
+    protocol: Protocol,
+    head: http::response::Parts,
+    state: NativeResponseState,
+}
+
+#[derive(Debug)]
+enum NativeResponseState {
+    Buffered(ResponseBuffer),
+    Stream(Box<(SseFramer, ResponseStreamDecoder)>),
+    Terminal,
+}
+
+impl NativeResponse {
+    fn new(
+        translator: Translator,
+        protocol: Protocol,
+        head: http::response::Parts,
+    ) -> mpx_protocol::Result<Self> {
+        let state = if head.status.is_success() && is_event_stream(&head.headers) {
+            Self::stream(&translator, protocol)?
+        } else {
+            NativeResponseState::Buffered(ResponseBuffer::new(head.status.is_success()))
+        };
+        Ok(Self {
+            translator,
+            protocol,
+            head,
+            state,
+        })
+    }
+
+    fn stream(
+        translator: &Translator,
+        protocol: Protocol,
+    ) -> mpx_protocol::Result<NativeResponseState> {
+        let framing = SseFramer::new(translator.adapter_options().max_sse_event_bytes);
+        let decoder = translator.response_stream_decoder(protocol)?;
+        Ok(NativeResponseState::Stream(Box::new((framing, decoder))))
+    }
+
+    const fn is_stream(&self) -> bool {
+        matches!(
+            self.state,
+            NativeResponseState::Stream(_) | NativeResponseState::Terminal
+        )
+    }
+
+    fn push(
+        &mut self,
+        mut bytes: Bytes,
+        mut observe: impl FnMut(StreamEvent),
+    ) -> mpx_protocol::Result<()> {
+        if let NativeResponseState::Buffered(buffer) = &mut self.state {
+            let Some(tail) =
+                buffer.push(bytes, self.translator.adapter_options().max_response_bytes)?
+            else {
+                return Ok(());
+            };
+            let prefix = std::mem::take(buffer).into_bytes();
+            self.state = Self::stream(&self.translator, self.protocol)?;
+            self.push_frames(prefix, &mut observe)?;
+            bytes = tail;
+        }
+        self.push_frames(bytes, observe)
+    }
+
+    fn push_frames(
+        &mut self,
+        bytes: Bytes,
+        mut observe: impl FnMut(StreamEvent),
+    ) -> mpx_protocol::Result<()> {
+        if let NativeResponseState::Stream(stream) = &mut self.state {
+            let (framing, decoder) = stream.as_mut();
+            if framing.push(bytes, |frame| decoder.push(frame, &mut observe))? {
+                self.state = NativeResponseState::Terminal;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        eof: bool,
+        mut observe: impl FnMut(StreamEvent),
+    ) -> mpx_protocol::Result<DecodedResponse> {
+        match self.state {
+            NativeResponseState::Terminal => Ok(DecodedResponse::Stream),
+            NativeResponseState::Stream(stream) => {
+                if eof {
+                    let (framing, mut decoder) = *stream;
+                    if !framing.finish(|frame| decoder.push(frame, &mut observe))? {
+                        decoder.finish(observe)?;
+                    }
+                }
+                Ok(DecodedResponse::Stream)
+            }
+            NativeResponseState::Buffered(_) if !eof => Ok(DecodedResponse::Incomplete),
+            NativeResponseState::Buffered(buffer) => {
+                let bytes = buffer.into_bytes();
+                let raw = serde_json::from_slice(&bytes)
+                    .or_else(|error| {
+                        if self.head.status.is_success() {
+                            Err(error)
+                        } else {
+                            serde_json::value::to_raw_value(&String::from_utf8_lossy(&bytes))
+                        }
+                    })
+                    .map_err(|error| Error::Protocol {
+                        protocol: self.protocol,
+                        message: error.to_string(),
+                    })?;
+                let response = Response::from_parts(self.head, GenerationBody::Json(raw));
+                match self
+                    .translator
+                    .decode_generation(response, self.protocol)?
+                    .into_body()
+                {
+                    ModelResponseBody::Complete(response) => {
+                        Ok(DecodedResponse::Complete(Box::new(response)))
+                    }
+                    ModelResponseBody::Error(error) => Ok(DecodedResponse::Error(error)),
+                    _ => Err(Error::Internal {
+                        message: "expected a buffered generation response".to_owned(),
+                    }),
+                }
+            }
+        }
+    }
+}
+
 /// Decode native bytes once, retaining only the first error and the events observed so far.
 #[derive(Debug)]
 pub(super) struct NativeDecoding {
-    decoder: ResponseDecoder,
-    failure: Option<mpx_protocol::Error>,
+    decoder: NativeResponse,
+    failure: Option<Error>,
     transcript: Result<ResponseAccumulator, &'static str>,
     allocation: Reservation,
 }
 
 impl NativeDecoding {
-    pub(super) fn new(decoder: ResponseDecoder, allocation: Reservation) -> Self {
-        Self {
-            decoder,
+    pub(super) fn new(
+        translator: Translator,
+        protocol: Protocol,
+        head: http::response::Parts,
+        allocation: Reservation,
+    ) -> mpx_protocol::Result<Self> {
+        Ok(Self {
+            decoder: NativeResponse::new(translator, protocol, head)?,
             failure: None,
             transcript: Ok(ResponseAccumulator::new()),
             allocation,
-        }
+        })
+    }
+
+    pub(super) const fn is_stream(&self) -> bool {
+        self.decoder.is_stream()
     }
 
     fn observe(
@@ -231,9 +389,9 @@ impl NativeDecoding {
         }
         let accumulator = transcript?;
         let outcome = match result {
-            Ok(DecodedResponse::Complete(response)) => CallOutcome::complete(response),
+            Ok(DecodedResponse::Complete(response)) => CallOutcome::complete(*response),
             Ok(DecodedResponse::Error(error)) => CallOutcome::Error { error },
-            Err(mpx_protocol::Error::Interrupted { .. }) => {
+            Err(Error::Interrupted { .. }) => {
                 outcome_from_accumulator(accumulator, Some(ApiErrorKind::Interrupted))
             }
             Err(_) if complete && streaming => {
@@ -283,10 +441,13 @@ fn observe_response(
         }
         Err(_) => return Err("response_decode"),
     };
-    let decoder = translator
-        .response_decoder(protocol, head.into_parts().0)
-        .map_err(|_| "response_decode")?;
-    let mut decoding = NativeDecoding::new(decoder, allocation);
+    let mut decoding = NativeDecoding::new(
+        translator.clone(),
+        protocol,
+        head.into_parts().0,
+        allocation,
+    )
+    .map_err(|_| "response_decode")?;
     decoding.push(bytes, |_| {});
     decoding.finish(
         body.complete,

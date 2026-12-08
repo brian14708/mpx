@@ -1,12 +1,10 @@
-use std::{fmt, sync::Arc};
-
-use bytes::Bytes;
-use http::Request;
+use std::fmt;
 
 use crate::{
-    ClientContext, Diagnostics, Endpoint, ModelRequest, PromptCacheProfile, Protocol, Result,
-    RouteCapabilities, UpstreamScope, prompt_cache::CacheSource,
+    ClientContext, Diagnostics, Endpoint, Result, RouteCapabilities, UpstreamScope,
+    prompt_cache::DecodedCache,
 };
+use http::Request;
 
 /// Metadata shared by request translation and model middleware.
 ///
@@ -17,12 +15,10 @@ use crate::{
 #[derive(Clone, Default)]
 pub struct RequestContext {
     pub(crate) client: Option<ClientContext>,
-    pub(crate) original: Option<OriginalRequestBody>,
     pub(crate) diagnostics: Diagnostics,
-    pub(crate) cache_source: CacheSource,
-    source_prompt_cache_profile: Option<PromptCacheProfile>,
+    pub(crate) decoded_cache: DecodedCache,
+    pub(crate) retry_effort_as_is: bool,
     source_prompt_cache_scope: Option<UpstreamScope>,
-    prompt_cache_profile: Option<PromptCacheProfile>,
     route_capabilities: Option<RouteCapabilities>,
 }
 
@@ -45,6 +41,11 @@ impl RequestContext {
             client: Some(client),
             ..Self::default()
         }
+    }
+
+    /// Replaces the client metadata from the previous request.
+    pub fn set_client_context(&mut self, client: ClientContext) {
+        self.client = Some(client);
     }
 
     /// Returns the detected client endpoint, when available.
@@ -76,19 +77,8 @@ impl RequestContext {
         self.route_capabilities = capabilities;
     }
 
-    /// Supplies the inbound provider contract before decoding an HTTP request.
-    pub const fn set_source_prompt_cache_profile(&mut self, profile: PromptCacheProfile) {
-        self.source_prompt_cache_profile = Some(profile);
-    }
-
-    /// Returns the inbound provider override, if supplied.
-    #[must_use]
-    pub const fn source_prompt_cache_profile(&self) -> Option<PromptCacheProfile> {
-        self.source_prompt_cache_profile
-    }
-
     /// Records the verified inbound cache route, including account identity when available.
-    /// Use this before decode to enable origin-scoped replay on compatible deployments.
+    /// Use this before decode to validate origin-scoped opaque cache fields.
     pub fn set_source_prompt_cache_scope(&mut self, scope: UpstreamScope) {
         self.source_prompt_cache_scope = Some(scope);
     }
@@ -97,53 +87,24 @@ impl RequestContext {
         self.source_prompt_cache_scope.as_ref()
     }
 
-    /// Supplies the verified destination cache contract after routing.
-    pub const fn set_prompt_cache_profile(&mut self, profile: PromptCacheProfile) {
-        self.prompt_cache_profile = Some(profile);
-    }
-
-    /// Returns the destination provider override, if supplied.
-    #[must_use]
-    pub const fn prompt_cache_profile(&self) -> Option<PromptCacheProfile> {
-        self.prompt_cache_profile
+    pub(crate) const fn retry_effort_as_is(&self) -> bool {
+        self.retry_effort_as_is
     }
 
     /// Discards opaque cache controls that cannot be inspected in the model body.
-    /// Typed cache policy and source routing metadata are retained. When opaque
-    /// data was discarded, raw generation replay is also disabled. A prewarm
+    /// Typed cache policy and source routing metadata are retained. A prewarm
     /// request is rejected rather than silently turned into ordinary generation.
-    pub fn scrub_opaque_cache_metadata(&mut self) -> Result<()> {
-        let protocol = self
-            .endpoint()
-            .map_or(Protocol::Passthrough, Endpoint::protocol);
-        if self.cache_source.scrub_opaque(protocol)? {
-            self.disable_replay();
+    pub fn discard_opaque_cache_metadata(&mut self) -> Result<()> {
+        if let Some(protocol) = self.endpoint().map(Endpoint::protocol) {
+            self.decoded_cache.discard_opaque(protocol)?;
         }
         Ok(())
     }
-
-    /// Forces encoding from the model body, even for unchanged native generation.
-    /// Raw passthrough keeps its original HTTP body.
-    pub fn disable_replay(&mut self) {
-        if matches!(self.original, Some(OriginalRequestBody::Model { .. })) {
-            self.original = None;
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) enum OriginalRequestBody {
-    Model {
-        body: Bytes,
-        value: Arc<ModelRequest>,
-    },
-    Passthrough(Bytes),
 }
 
 mod sealed {
     pub trait Sealed {}
     impl<B> Sealed for http::Request<B> {}
-    #[cfg(feature = "http-body")]
     impl Sealed for http::Response<crate::ModelResponseBody> {}
 }
 
@@ -167,24 +128,5 @@ impl<B> RequestExt for Request<B> {
     fn context_mut(&mut self) -> &mut RequestContext {
         self.extensions_mut()
             .get_or_insert_default::<RequestContext>()
-    }
-}
-
-/// Operations on a decoded model response.
-///
-/// Import through [`crate::prelude`].
-#[cfg(feature = "http-body")]
-pub trait ResponseExt: sealed::Sealed {
-    /// Discards the upstream wire snapshots so encoding uses the edited response
-    /// or events instead of replaying the provider's original bytes.
-    /// Use this when replacing the response or when the output must contain
-    /// only fields available to middleware through the model representation.
-    fn disable_replay(&mut self);
-}
-
-#[cfg(feature = "http-body")]
-impl ResponseExt for http::Response<crate::ModelResponseBody> {
-    fn disable_replay(&mut self) {
-        crate::translator::disable_response_replay(self);
     }
 }

@@ -2,26 +2,42 @@
 
 use std::io::Write;
 
-use bytes::Bytes;
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, value::RawValue};
 use sha2::{Digest, Sha256};
 
 use crate::{Error, Protocol, Result};
 
-/// Deserializes a wire value, attributing failures to `protocol`.
-pub(crate) fn from_slice<'de, T: serde::Deserialize<'de>>(
+/// Deserializes provider JSON text, attributing failures to `protocol`.
+pub(crate) fn from_str<'de, T: serde::Deserialize<'de>>(
     protocol: Protocol,
-    bytes: &'de [u8],
+    text: &'de str,
 ) -> Result<T> {
-    serde_json::from_slice(bytes).map_err(|error| Error::json(protocol, error))
+    serde_json::from_str(text).map_err(|error| Error::json(protocol, error))
 }
 
-/// Serializes a wire value, attributing failures to `protocol`.
-pub(crate) fn to_bytes(protocol: Protocol, value: &impl Serialize) -> Result<Bytes> {
-    serde_json::to_vec(value)
-        .map(Bytes::from)
-        .map_err(|error| Error::json(protocol, error))
+pub(crate) fn from_raw<'de, T: serde::Deserialize<'de>>(
+    protocol: Protocol,
+    raw: &'de RawValue,
+) -> Result<T> {
+    from_str(protocol, raw.get())
+}
+
+pub(crate) fn to_raw(protocol: Protocol, value: &impl Serialize) -> Result<Box<RawValue>> {
+    serde_json::value::to_raw_value(value).map_err(|error| Error::json(protocol, error))
+}
+
+pub(crate) fn raw_error_text(raw: &RawValue) -> std::borrow::Cow<'_, str> {
+    if raw.get().starts_with('"')
+        && let Ok(text) = serde_json::from_str::<String>(raw.get())
+    {
+        return std::borrow::Cow::Owned(text);
+    }
+    std::borrow::Cow::Borrowed(raw.get())
+}
+
+pub(crate) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 /// Removes `key`, stringifying non-string values.
@@ -131,6 +147,12 @@ pub fn encoded_size(value: &impl Serialize) -> std::result::Result<usize, serde_
     let mut budget = Budget(usize::MAX);
     serde_json::to_writer(&mut budget, value)?;
     Ok(usize::MAX - budget.0)
+}
+
+pub(crate) fn wire_size(value: &impl Serialize) -> Result<usize> {
+    encoded_size(value).map_err(|error| Error::Internal {
+        message: error.to_string(),
+    })
 }
 
 struct Budget(usize);

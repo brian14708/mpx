@@ -96,19 +96,19 @@ macro_rules! bom {
     };
 }
 
-/// Comment that marks a buffered response replayed as SSE.
-macro_rules! buffered_marker {
+/// An SSE comment that carries no model semantics.
+macro_rules! ignored_comment {
     () => {
-        ": mpx-buffered-response-v1 generate_content e30\n"
+        ": ignored comment\n"
     };
 }
 
 /// Prefixes that Generated stream inputs put before the fixture, picked by the first payload byte.
 pub const STREAM_PREFIXES: [&[u8]; 4] = [
     bom!().as_bytes(),
-    buffered_marker!().as_bytes(),
+    ignored_comment!().as_bytes(),
     concat!(bom!(), bom!()).as_bytes(),
-    concat!(buffered_marker!(), bom!()).as_bytes(),
+    concat!(ignored_comment!(), bom!()).as_bytes(),
 ];
 
 /// A Responses stream with two content parts and an interleaved function call.

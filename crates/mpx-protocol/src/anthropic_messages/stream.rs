@@ -167,7 +167,7 @@ impl StreamDecoder for MessagesStreamDecoder {
                     fields.remove("stop_reason");
                     if !fields.is_empty() {
                         events.push(StreamEvent::ResponseMetadata {
-                            extra: crate::Extra::with_fields(Protocol::Messages, fields),
+                            extra: crate::Extra::from_fields(Protocol::Messages, fields),
                         });
                     }
                 }

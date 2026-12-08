@@ -1,6 +1,6 @@
 use hashlink::{LinkedHashMap, LinkedHashSet, linked_hash_map::Entry};
 use mpx_graph::CallKind;
-use mpx_protocol::{Diagnostic, DiagnosticKind, DiagnosticSeverity, Protocol};
+use mpx_protocol::{Diagnostic, DiagnosticKind, DiagnosticSeverity, DiagnosticStage, Protocol};
 use mpx_store::{Event, StreamEnd};
 use serde::Deserialize;
 use topcoat::{
@@ -138,7 +138,8 @@ async fn request_links(
     Ok((Some(session), conversation, transcript))
 }
 
-type DiagnosticGroups = LinkedHashMap<(DiagnosticKind, Protocol, String), LinkedHashSet<String>>;
+type DiagnosticGroups =
+    LinkedHashMap<(DiagnosticStage, DiagnosticKind, Protocol, String), LinkedHashSet<String>>;
 
 fn translation_diagnostics(cx: &Cx, diagnostics: Vec<Diagnostic>) -> impl View + use<> {
     let mut warnings = DiagnosticGroups::new();
@@ -149,7 +150,12 @@ fn translation_diagnostics(cx: &Cx, diagnostics: Vec<Diagnostic>) -> impl View +
         } else {
             &mut notes
         };
-        let key = (diagnostic.kind, diagnostic.protocol, diagnostic.message);
+        let key = (
+            diagnostic.stage,
+            diagnostic.kind,
+            diagnostic.protocol,
+            diagnostic.message,
+        );
         // `or_insert_with` moves existing keys to the back of a LinkedHashMap.
         let paths = match groups.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -180,11 +186,11 @@ fn diagnostic_list(cx: &Cx, groups: DiagnosticGroups, class: &'static str) -> im
     let cx = cx.clone();
     view! {
         <ul class="space-y-2" role="list">
-            for ((_, protocol, message), paths) in groups {
+            for ((stage, _, protocol, message), paths) in groups {
                 <li class=(class)>
                     <p>(message)</p>
                     <p class="mt-1 text-xs">
-                        (protocol.as_str()) " · " <code>(paths.into_iter().collect::<Vec<_>>().join(", "))</code>
+                        (stage.as_str()) " · " (protocol.as_str()) " · " <code>(paths.into_iter().collect::<Vec<_>>().join(", "))</code>
                     </p>
                 </li>
             }
@@ -487,9 +493,9 @@ mod tests {
     use bytes::Bytes;
     use http::{Request, Response, StatusCode, header};
     use http_body_util::{BodyExt as _, Full};
-    use mpx_protocol::{Body, Translator};
+    use mpx_protocol::Translator;
     use mpx_store::{Bundle, Recorder, RecorderConfig, RequestQuery, Sqlite, StoreBackend};
-    use mpx_tower::{CaptureScope, ClientLayer, IngressLayer, StoreCapture, Upstream};
+    use mpx_tower::{Body, CaptureScope, ClientLayer, IngressLayer, StoreCapture, Upstream};
     use topcoat::router::{Body as ViewBody, Router, to_bytes};
     use tower::{Layer, ServiceExt as _, service_fn};
 
@@ -578,6 +584,7 @@ mod tests {
             );
             assert_eq!(html.contains("choices[1]"), has_warnings);
             if has_warnings {
+                assert!(html.contains("upstream_response_decode"));
                 assert!(
                     html.find("without its sealed thinking block")
                         < html.find("the model response can represent only one choice")

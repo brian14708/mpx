@@ -55,7 +55,7 @@ impl ModelCapabilities {
             protocol,
             reasoning_levels: ReasoningLevels::default(),
             sampling: true,
-            mid_conversation_system_messages: false,
+            mid_conversation_system_messages: protocol == Protocol::Messages,
             default_max_output_tokens: 8192,
         };
         match protocol {
@@ -161,7 +161,6 @@ impl RouteCapabilities {
             }
         };
         check("stream", request.stream, self.streaming)?;
-        check("tools", request.tool_choice.is_some(), self.function_tools)?;
         check("reasoning", request.reasoning.is_some(), self.reasoning)?;
         match request.assistant_prefill {
             Some(AssistantPrefill::Answer) => {

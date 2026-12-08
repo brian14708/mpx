@@ -290,6 +290,13 @@ pub(crate) fn protobuf_duration(delay: Duration) -> String {
     }
 }
 
+/// Formats a retry delay as whole milliseconds for token-neutral error roundtrips.
+pub(crate) fn retry_after_millis(error: &ApiError) -> Option<u64> {
+    error
+        .retry_after
+        .and_then(|delay| u64::try_from(delay.as_millis()).ok())
+}
+
 /// Protocol-independent API error data.
 ///
 /// Unlike [`Error`], this is response content: upstream non-success responses
@@ -401,6 +408,12 @@ pub enum Error {
         /// Validation detail.
         message: String,
     },
+    /// The request is invalid before selecting a model protocol.
+    #[error("invalid request: {message}")]
+    Request {
+        /// Validation detail.
+        message: String,
+    },
     /// No endpoint could be selected without guessing semantics.
     #[error("no model API endpoint matches {path}")]
     NotFound {
@@ -450,7 +463,7 @@ impl Error {
     #[must_use]
     pub fn to_api_error(&self) -> ApiError {
         let (kind, code) = match self {
-            Self::Protocol { .. } | Self::InvalidRequest { .. } => {
+            Self::Protocol { .. } | Self::InvalidRequest { .. } | Self::Request { .. } => {
                 (ApiErrorKind::InvalidRequest, "invalid_request")
             }
             Self::NotFound { .. } => (ApiErrorKind::NotFound, "not_found"),

@@ -130,11 +130,14 @@ pub struct SafetyRating {
     pub category: String,
     /// Provider probability or severity label.
     #[builder(into)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probability: Option<String>,
     /// Whether this rating blocked output.
     #[builder(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
     /// Unmodeled rating fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 
@@ -144,9 +147,11 @@ pub struct SafetyRating {
 pub struct ModelResponse {
     /// Provider response identifier.
     #[builder(into)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
     /// Model that generated the response.
     #[builder(into)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
     /// Processing tier actually used by the provider, when reported.
     #[builder(into)]
@@ -154,6 +159,7 @@ pub struct ModelResponse {
     pub service_tier: Option<String>,
     /// Ordered model output blocks.
     #[builder(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub content: Vec<ContentBlock>,
     /// Token scores keyed by the position of the scored content block.
     #[builder(default)]
@@ -168,11 +174,14 @@ pub struct ModelResponse {
     pub stop_reason: StopReason,
     /// Token accounting.
     #[builder(default)]
+    #[serde(default, skip_serializing_if = "crate::json::is_default")]
     pub usage: Usage,
     /// Provider safety ratings.
     #[builder(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub safety: Vec<SafetyRating>,
     /// Unmodeled response fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 
@@ -199,7 +208,7 @@ impl ModelResponse {
     /// Converts the response to an assistant message without losing blocks.
     ///
     /// The message keeps only the [`Extra::MESSAGE`] sub-object of the
-    /// response's extension fields; the rest describe the response itself.
+    /// response's extra fields; the rest describe the response itself.
     #[must_use]
     pub fn to_message(&self) -> Message {
         let extra = self.extra.as_ref().and_then(|extra| {
@@ -345,14 +354,13 @@ pub(crate) fn into_stream_block(block: ContentBlock) -> (ContentBlock, Option<cr
 /// The body of a decoded upstream response.
 #[derive(Debug)]
 #[non_exhaustive]
-#[cfg(feature = "http-body")]
 pub enum ModelResponseBody {
     /// A complete JSON response.
     Complete(ModelResponse),
     /// A normalized streaming response.
     Stream(crate::EventStream),
-    /// A native response from an HTTP passthrough route.
-    Passthrough(crate::Body),
+    /// An opaque payload owned by the caller for a passthrough route.
+    Passthrough(Box<dyn std::any::Any + Send>),
     /// Count of input tokens for the effective prompt.
     TokenCount(TokenCount),
     /// A non-success API response, preserved as data for retry middleware.

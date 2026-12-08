@@ -1,9 +1,10 @@
+use mpx_tower::transport::Body;
 use std::convert::Infallible;
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
-use mpx_protocol::{Body, ModelCatalog, Protocol, TokenCountPolicy, Translator, prelude::*};
+use mpx_protocol::{ModelCatalog, Protocol, TokenCountPolicy, Translator, prelude::*};
 use mpx_tower::{Client, ClientLayer, Ingress, IngressLayer, Upstream};
 use serde_json::{Value, json};
 use tower::{Layer, ServiceExt, service_fn};

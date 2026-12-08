@@ -1,3 +1,4 @@
+use mpx_tower::transport::{HttpReply as _, HttpTranslator as _};
 use std::{collections::BTreeMap, convert::Infallible, fmt::Write};
 
 use bytes::Bytes;
@@ -7,7 +8,8 @@ use http::{Response, header};
 use http_body::Frame;
 use http_body_util::{BodyDataStream, StreamBody};
 use mpx_protocol::{
-    ClientContext, DecodedResponse, DiagnosticKind, Endpoint, Protocol, RequestExt as _, Translator,
+    ClientContext, DiagnosticKind, Endpoint, GenerationBody, ModelResponseBody, Protocol,
+    RequestExt as _, Translator,
 };
 use serde_json::{Value, json};
 
@@ -71,7 +73,7 @@ async fn messages_tool_id_marks_thinking_replay_without_carrying_the_seal() {
         assert_eq!(id, "mpxrt_call_original");
 
         let missing = translator
-            .decode_request(messages_tool_request(&json!([call]), id))
+            .decode_http_request(messages_tool_request(&json!([call]), id))
             .unwrap();
         assert!(
             missing
@@ -86,7 +88,7 @@ async fn messages_tool_id_marks_thinking_replay_without_carrying_the_seal() {
                 })
         );
         let encoded = translator
-            .encode_request(&missing, Protocol::Responses)
+            .encode_http_request(&missing, Protocol::Responses)
             .unwrap();
         let encoded: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
         let items = encoded["input"].as_array().unwrap();
@@ -148,10 +150,10 @@ fn replay_messages_tool(
     protocol: Protocol,
 ) -> Value {
     let next = translator
-        .decode_request(messages_tool_request(content, id))
+        .decode_http_request(messages_tool_request(content, id))
         .unwrap();
     assert!(next.context().unwrap().diagnostics().is_empty());
-    let replay = translator.encode_request(&next, protocol).unwrap();
+    let replay = translator.encode_http_request(&next, protocol).unwrap();
     serde_json::from_slice(replay.wire.body()).unwrap()
 }
 
@@ -451,10 +453,10 @@ async fn namespaced_tools_round_trip_through_chat_streams() {
         {"type":"namespace","name":"weather","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}
     ]});
     let decoded = translator
-        .decode_request(request("/v1/responses", &input))
+        .decode_http_request(request("/v1/responses", &input))
         .unwrap();
     let prepared = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
         .unwrap();
     let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
     assert_eq!(wire["tools"][0]["function"]["name"], "weather__lookup");
@@ -479,11 +481,11 @@ async fn namespaced_tools_round_trip_through_chat_streams() {
         .unwrap()
         .push(json!({"type":"function","name":"weather__lookup"}));
     let request = translator
-        .decode_request(request("/v1/responses", &input))
+        .decode_http_request(request("/v1/responses", &input))
         .unwrap();
     assert!(
         translator
-            .encode_request(&request, Protocol::ChatCompletions)
+            .encode_http_request(&request, Protocol::ChatCompletions)
             .unwrap_err()
             .to_string()
             .contains("collide")
@@ -502,9 +504,9 @@ fn translated_tools_deduplicate_only_repeated_identities() {
     ],"tool_choice":{"type":"function","namespace":"clock","name":"lookup"}});
     let prepare = |input: &Value| {
         let decoded = translator
-            .decode_request(request("/v1/responses", input))
+            .decode_http_request(request("/v1/responses", input))
             .unwrap();
-        translator.encode_request(&decoded, Protocol::ChatCompletions)
+        translator.encode_http_request(&decoded, Protocol::ChatCompletions)
     };
     let wire: Value = serde_json::from_slice(prepare(&input).unwrap().wire.body()).unwrap();
     assert_eq!(wire["tools"].as_array().unwrap().len(), 1);
@@ -564,13 +566,13 @@ async fn gemini_restores_the_name_it_actually_received() {
     ]});
     let translator = Translator::default();
     let prepare = |input: &Value| {
-        let decoded = translator
-            .decode_request(request("/v1/responses", input))
-            .unwrap();
+        let body = serde_json::value::to_raw_value(input).unwrap();
+        let request = http::Request::post("/v1/responses").body(body).unwrap();
+        let decoded = translator.decode_request(request).unwrap();
         translator.encode_request(&decoded, Protocol::GenerateContent)
     };
     let prepared = prepare(&input).unwrap();
-    let outbound: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+    let outbound: Value = serde_json::from_str(prepared.wire.body().get()).unwrap();
     let wire_name = outbound["tools"][0]["functionDeclarations"][0]["name"]
         .as_str()
         .unwrap();
@@ -594,10 +596,15 @@ async fn gemini_restores_the_name_it_actually_received() {
         assert_eq!(item["namespace"], "_x_test");
     }
 
-    let (head, ()) = Response::new(()).into_parts();
-    let mut decoder = prepared.reply.response_decoder(head).unwrap();
-    decoder.push(reply.to_string().into(), |_| {}).unwrap();
-    let DecodedResponse::Complete(response) = decoder.finish(true, |_| {}).unwrap() else {
+    let upstream = Response::new(GenerationBody::Json(
+        serde_json::value::to_raw_value(&reply).unwrap(),
+    ));
+    let ModelResponseBody::Complete(response) = prepared
+        .reply
+        .decode_generation(upstream)
+        .unwrap()
+        .into_body()
+    else {
         panic!("expected a complete response");
     };
     assert_eq!(

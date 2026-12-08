@@ -293,9 +293,9 @@ impl ResponsesStreamDecoder {
             }
             if first_done && let Some(id) = self.message_ids.get(&output) {
                 events.push(StreamEvent::ResponseMetadata {
-                    extra: crate::Extra::with_fields(
+                    extra: crate::Extra::from_fields(
                         Protocol::Responses,
-                        std::iter::once((MESSAGE_DONE.to_owned(), json!(id))).collect(),
+                        std::iter::once((MESSAGE_DONE.to_owned(), json!(id))),
                     ),
                 });
             }
@@ -571,10 +571,9 @@ impl StreamDecoder for ResponsesStreamDecoder {
                     .filter(|value| value.is_object())
                 {
                     events.push(StreamEvent::ResponseMetadata {
-                        extra: crate::Extra::with_fields(
+                        extra: crate::Extra::from_fields(
                             Protocol::Responses,
-                            std::iter::once(("incomplete_details".to_owned(), details.clone()))
-                                .collect(),
+                            std::iter::once(("incomplete_details".to_owned(), details.clone())),
                         ),
                     });
                 }

@@ -1,5 +1,6 @@
 //! Regression tests for Chat Completions protocol conformance.
 
+use crate::test_transport::HttpTranslator as _;
 use serde_json::{Value, json};
 
 use super::{
@@ -86,16 +87,18 @@ fn encode_events(events: Vec<StreamEvent>, include_usage: bool) -> Vec<SseEvent>
 
 fn chat_wire(path: &str, input: &Value) -> Value {
     let translator = Translator::default();
-    let decoded = translator.decode_request(request(path, input)).unwrap();
+    let decoded = translator
+        .decode_http_request(request(path, input))
+        .unwrap();
     let encoded = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
         .unwrap();
     serde_json::from_slice(&encoded.wire.into_body()).unwrap()
 }
 
 fn decode_chat(input: &Value) -> crate::ModelRequest {
     Translator::default()
-        .decode_request(request(CHAT, input))
+        .decode_http_request(request(CHAT, input))
         .unwrap()
         .into_body()
 }
@@ -109,7 +112,7 @@ fn decode_response(body: &Value) -> ModelResponse {
     ChatCompletionsAdapter
         .decode_response(
             &parts,
-            body.to_string().as_bytes(),
+            &serde_json::value::to_raw_value(body).unwrap(),
             &AdapterContext::default(),
         )
         .unwrap()
@@ -129,7 +132,7 @@ fn tool_call(id: &str, name: &str, extra: Option<Extra>) -> ContentBlock {
 fn server_tool_extra() -> Extra {
     let mut fields = serde_json::Map::new();
     fields.insert("type".to_owned(), json!("server_tool_use"));
-    Extra::with_fields(Protocol::Messages, fields)
+    Extra::from_fields(Protocol::Messages, fields)
 }
 
 // 1. Keepalives are SSE comments and never follow the finish.
@@ -216,9 +219,11 @@ async fn idless_calls_in_two_turns_get_distinct_ids_that_pair() {
     assert_ne!(ids[0], ids[2]);
     // Validation would reject a duplicate identifier.
     let translator = Translator::default();
-    let request = translator.decode_request(request(CHAT, &input)).unwrap();
+    let request = translator
+        .decode_http_request(request(CHAT, &input))
+        .unwrap();
     translator
-        .encode_request(&request, Protocol::Messages)
+        .encode_http_request(&request, Protocol::Messages)
         .unwrap();
 
     let body = json!({"id":"r","model":"m","choices":[{"index":0,"finish_reason":"tool_calls",
@@ -342,7 +347,7 @@ fn retired_reasoning_request_controls_are_rejected() {
             .as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
-        let result = translator.decode_request(request(CHAT, &input));
+        let result = translator.decode_http_request(request(CHAT, &input));
         assert!(
             matches!(result, Err(Error::InvalidRequest { .. })),
             "{fields}"
@@ -389,15 +394,6 @@ fn usage_reports_cache_writes_and_vendor_cache_names() {
     );
     let copilot = decode(json!({"prompt_tokens":1,"completion_tokens":88,"reasoning_tokens":48}));
     assert_eq!(copilot.reasoning_tokens, Some(48));
-    let openrouter = decode(json!({"prompt_tokens":100,"completion_tokens":1,
-        "prompt_tokens_details":{"cached_tokens":10,"cache_write_tokens":40}}));
-    assert_eq!(
-        (
-            openrouter.input_tokens,
-            openrouter.cache_writes.first().map(|write| write.tokens)
-        ),
-        (Some(50), Some(40))
-    );
 }
 
 // 7. Prompt usage on an early chunk is reported before the end.
@@ -572,7 +568,7 @@ async fn tools_in_other_shapes_become_functions() {
         .body(request)
         .unwrap();
     let encoded = Translator::default()
-        .encode_request(&request, Protocol::ChatCompletions)
+        .encode_http_request(&request, Protocol::ChatCompletions)
         .unwrap();
     let wire: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
     assert_eq!(wire["tools"][0]["type"], "function");
@@ -677,14 +673,20 @@ fn chat_rejects_reasoning_history_and_alternate_reply_reasoning_fields() {
             {"role":"user","content":"hi"}, assistant, {"role":"user","content":"more"}
         ]});
         assert!(
-            translator.decode_request(request(CHAT, &input)).is_err(),
+            translator
+                .decode_http_request(request(CHAT, &input))
+                .is_err(),
             "{field}"
         );
         if field != "reasoning_content" {
             let body = json!({"id":"c","model":"m","choices":[{"index":0,"message":assistant}]});
             assert!(
                 ChatCompletionsAdapter
-                    .decode_response(&parts, body.to_string().as_bytes(), &cx)
+                    .decode_response(
+                        &parts,
+                        &serde_json::value::to_raw_value(&body).unwrap(),
+                        &cx
+                    )
                     .is_err(),
                 "{field}"
             );
@@ -695,7 +697,7 @@ fn chat_rejects_reasoning_history_and_alternate_reply_reasoning_fields() {
 #[test]
 fn chat_request_drops_reasoning_history_and_diagnoses_loss() {
     let translator = Translator::default();
-    let decoded = translator.decode_request(request("/v1/messages", &json!({
+    let decoded = translator.decode_http_request(request("/v1/messages", &json!({
         "model":"m","max_tokens":10,"messages":[
             {"role":"user","content":"hi"},
             {"role":"assistant","content":[{"type":"thinking","thinking":"consider","signature":"sig"},
@@ -704,7 +706,7 @@ fn chat_request_drops_reasoning_history_and_diagnoses_loss() {
         ]
     }))).unwrap();
     let prepared = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
         .unwrap();
     let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
     assert_eq!(
@@ -812,7 +814,7 @@ async fn nameless_calls_and_results_are_dropped() {
 #[test]
 fn errors_use_openai_types_and_overflow_code() {
     let body = |error: ApiError| -> Value {
-        serde_json::from_slice(ChatCompletionsAdapter.encode_error(&error).body()).unwrap()
+        serde_json::from_str(ChatCompletionsAdapter.encode_error(&error).body().get()).unwrap()
     };
     let rate = body(ApiError::new(ApiErrorKind::RateLimit, "slow down"));
     assert_eq!(rate["error"]["type"], "rate_limit_error");
@@ -833,7 +835,7 @@ fn errors_use_openai_types_and_overflow_code() {
         .0;
     let error = ChatCompletionsAdapter.decode_error(
         &parts,
-        br#"{"error":{"message":"This model's maximum context length is 128000 tokens.","type":"invalid_request_error"}}"#,
+        serde_json::from_str(r#"{"error":{"message":"This model's maximum context length is 128000 tokens.","type":"invalid_request_error"}}"#).unwrap(),
     );
     assert_eq!(error.kind, ApiErrorKind::ContextLengthExceeded);
 }
@@ -849,7 +851,7 @@ fn server_tool_calls_are_not_sent_to_chat_clients() {
             ContentBlock::WebSearchResult {
                 query: None,
                 results: Vec::new(),
-                extra: Some(Extra::with_fields(Protocol::Messages, result_fields)),
+                extra: Some(Extra::from_fields(Protocol::Messages, result_fields)),
             },
             ContentBlock::text("answer"),
         ],
@@ -894,7 +896,11 @@ fn relay_thought_signatures_are_rejected_in_chat() {
         {"role":"assistant","tool_calls":[call]},
         {"role":"tool","tool_call_id":"c1","content":"done"}
     ]});
-    assert!(translator.decode_request(request(CHAT, &input)).is_err());
+    assert!(
+        translator
+            .decode_http_request(request(CHAT, &input))
+            .is_err()
+    );
     let parts = http::Response::new(()).into_parts().0;
     let cx = AdapterContext::default();
     let body = json!({"id":"c","model":"m","choices":[{"index":0,
@@ -902,7 +908,11 @@ fn relay_thought_signatures_are_rejected_in_chat() {
     }]});
     assert!(
         ChatCompletionsAdapter
-            .decode_response(&parts, body.to_string().as_bytes(), &cx)
+            .decode_response(
+                &parts,
+                &serde_json::value::to_raw_value(&body).unwrap(),
+                &cx
+            )
             .is_err()
     );
 
@@ -919,7 +929,7 @@ fn relay_thought_signatures_are_rejected_in_chat() {
 #[test]
 fn gemini_signatures_are_native_only() {
     let translator = Translator::default();
-    let mut decoded = translator.decode_request(request("/v1beta/models/gemini-2.5-flash:generateContent", &json!({
+    let mut decoded = translator.decode_http_request(request("/v1beta/models/gemini-2.5-flash:generateContent", &json!({
         "contents":[
             {"role":"user","parts":[{"text":"hi"}]},
             {"role":"model","parts":[{"functionCall":{"id":"c1","name":"a","args":{}},"thoughtSignature":"SIG"}]},
@@ -933,13 +943,13 @@ fn gemini_signatures_are_native_only() {
         if seal.protocol == Protocol::GenerateContent && seal.value == "SIG")
     );
     let native = translator
-        .encode_request(&decoded, Protocol::GenerateContent)
+        .encode_http_request(&decoded, Protocol::GenerateContent)
         .unwrap();
     let wire: Value = serde_json::from_slice(native.wire.body()).unwrap();
     assert_eq!(wire["contents"][1]["parts"][0]["thoughtSignature"], "SIG");
 
     let chat = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
         .unwrap();
     let wire: Value = serde_json::from_slice(chat.wire.body()).unwrap();
     let chat_call = &wire["messages"][1]["tool_calls"][0];
@@ -982,7 +992,7 @@ fn gemini_signatures_are_native_only() {
 async fn chat_developer_messages_are_kept_on_same_protocol() {
     let translator = Translator::default();
     let mut request = translator
-        .decode_request(request(
+        .decode_http_request(request(
             CHAT,
             &json!({"model":"m","messages":[
                 {"role":"system","content":"sys"},
@@ -993,7 +1003,7 @@ async fn chat_developer_messages_are_kept_on_same_protocol() {
         .unwrap();
     request.body_mut().sampling.temperature = Some(0.5);
     let encoded = translator
-        .encode_request(&request, Protocol::ChatCompletions)
+        .encode_http_request(&request, Protocol::ChatCompletions)
         .unwrap();
     let wire: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
     assert_eq!(wire["messages"][0]["role"], "system");

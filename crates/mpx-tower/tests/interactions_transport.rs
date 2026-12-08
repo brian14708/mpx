@@ -4,7 +4,8 @@
 use bytes::Bytes;
 use http::{Method, Request as HttpRequest, Response as HttpResponse, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Full};
-use mpx_protocol::{Body, BoxError, Protocol, Translator, prelude::*};
+use mpx_protocol::{BoxError, Protocol, Translator, prelude::*};
+use mpx_tower::transport::{Body, HttpTranslator as _};
 use mpx_tower::{IngressLayer, Upstream, UpstreamService};
 use tower::{Layer, ServiceExt, service_fn};
 
@@ -49,7 +50,7 @@ async fn interaction_retrieval_preserves_resumed_events_through_transport() {
         .body(Bytes::new())
         .expect("resource request is valid");
     let decoded = translator
-        .decode_request(request.clone())
+        .decode_http_request(request.clone())
         .expect("resource is detected");
     let endpoint = decoded.context().unwrap().endpoint().unwrap();
     assert_eq!(endpoint.protocol(), Protocol::Interactions);
@@ -57,11 +58,11 @@ async fn interaction_retrieval_preserves_resumed_events_through_transport() {
     assert!(endpoint.stream());
     assert!(
         translator
-            .encode_request(&decoded, Protocol::Messages)
+            .encode_http_request(&decoded, Protocol::Messages)
             .is_err()
     );
     let encoded = translator
-        .encode_request(&decoded, Protocol::Interactions)
+        .encode_http_request(&decoded, Protocol::Interactions)
         .expect("resource request encodes");
     assert_eq!(encoded.wire.uri(), UPSTREAM_PATH);
 

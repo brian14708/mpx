@@ -3,8 +3,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use bytes::Bytes;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, value::RawValue};
 
 type Fields = Map<String, Value>;
 type ParseEcho = LazyLock<Fields, Box<dyn FnOnce() -> Fields + Send + Sync>>;
@@ -32,10 +31,10 @@ impl ResponseEcho {
         Self(Source::Fields(Arc::new(fields)))
     }
 
-    pub(crate) fn from_request(bytes: Bytes) -> Self {
+    pub(crate) fn from_request(body: Arc<Box<RawValue>>) -> Self {
         Self(Source::Request(Arc::new(LazyLock::new(Box::new(
             move || {
-                serde_json::from_slice::<EchoedFields>(&bytes)
+                serde_json::from_str::<EchoedFields>(body.get())
                     .map(|echoed| echoed.0)
                     .unwrap_or_default()
             },

@@ -1,6 +1,7 @@
 // Integration tests expose no library API.
 #![allow(missing_docs)]
 
+use mpx_tower::transport::{Body, HttpTranslator as _};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -9,9 +10,7 @@ use std::sync::{
 use bytes::Bytes;
 use http::{Request as HttpRequest, Response as HttpResponse, Uri};
 use http_body_util::{BodyExt, Full};
-use mpx_protocol::{
-    Body, BoxError, ContentBlock, ModelResponseBody, Protocol, StopReason, Translator,
-};
+use mpx_protocol::{BoxError, ContentBlock, ModelResponseBody, Protocol, StopReason, Translator};
 use mpx_tower::{ClientLayer, Upstream};
 use serde_json::Value;
 use tower::{Layer, ServiceExt, service_fn};
@@ -77,7 +76,7 @@ async fn generate_content_continuation_reuses_the_prompt_and_latest_token() {
         ))
         .layer(transport);
     let request = translator
-        .decode_request(
+        .decode_http_request(
             HttpRequest::post("/v1beta/models/gemini:generateContent")
                 .body(Bytes::from_static(br#"{"contents":[{"role":"user","parts":[{"text":"go"}]}],"generationConfig":{"maxOutputTokens":100,"temperature":0.5}}"#))
                 .unwrap(),

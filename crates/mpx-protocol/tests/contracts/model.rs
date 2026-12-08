@@ -2,6 +2,7 @@ use mpx_protocol::{
     BlockDelta, CacheWrite, ContentBlock, ModelResponse, ModelResponseBody, Protocol, RefusalCause,
     ResponseAccumulator, StopReason, StreamEvent, Translator, Usage,
 };
+use mpx_tower::transport::HttpTranslator as _;
 use serde_json::{Value, json};
 
 use super::body;

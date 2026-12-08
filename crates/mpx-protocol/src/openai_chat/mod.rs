@@ -4,7 +4,7 @@ mod adapter;
 mod stream;
 mod wire;
 
-pub(crate) use adapter::{INCLUDE_USAGE, detect};
+pub(crate) use adapter::detect;
 
 /// A synchronous, sans-IO adapter for `OpenAI` Chat Completions.
 ///
@@ -14,7 +14,7 @@ pub(crate) use adapter::{INCLUDE_USAGE, detect};
 #[derive(Debug, Clone)]
 pub(crate) struct ChatCompletionsAdapter;
 
-#[cfg(all(test, feature = "http-body"))]
+#[cfg(test)]
 mod conformance_tests;
-#[cfg(all(test, feature = "http-body"))]
+#[cfg(test)]
 mod tests;

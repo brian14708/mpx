@@ -61,16 +61,22 @@ fn write_call(db: &Connection, scope: &[u8], call: &CallPath) -> Result<()> {
     }
 
     let mut statement =
-        db.prepare_cached("SELECT payload FROM calls WHERE scope = ? AND id = ? AND bytes = ?")?;
-    let mut rows = statement.query(params![scope, id, bytes])?;
+        db.prepare_cached("SELECT bytes, payload FROM calls WHERE scope = ? AND id = ?")?;
+    let mut rows = statement.query(params![scope, id])?;
     let Some(row) = rows.next()? else {
         return Err(Error::Conflict(id.clone()));
     };
-    let existing = row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
-    if existing != frame
-        && TranscriptDecoder::default().payload(existing, payload.len())? != payload
-    {
-        return Err(Error::Conflict(id.clone()));
+    let size = read_size(row, 0)?;
+    let existing = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
+    if size != payload.len() || existing != frame {
+        let mut decoder = TranscriptDecoder::default();
+        let stored = decoder.payload(existing, size)?;
+        // Earlier captures include IR defaults that compact serialization omits.
+        if stored != payload
+            && serde_json::to_vec(&serde_json::from_slice::<CallPath>(stored)?)? != payload
+        {
+            return Err(Error::Conflict(id.clone()));
+        }
     }
     Ok(())
 }

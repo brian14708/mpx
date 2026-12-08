@@ -1,3 +1,4 @@
+use mpx_tower::transport::Body;
 use std::{
     convert::Infallible,
     io::Write as _,
@@ -13,7 +14,7 @@ use futures_util::stream;
 use http::{Request, Response, StatusCode, header};
 use http_body::Frame;
 use http_body_util::{Full, StreamBody};
-use mpx_protocol::{Body, BoxError, ModelResponseBody, Protocol, Translator};
+use mpx_protocol::{BoxError, ModelResponseBody, Protocol, Translator};
 use mpx_tower::{ClientConfig, ClientLayer, IngressLayer, Upstream};
 use serde_json::json;
 use tower::{Layer, ServiceExt, service_fn};

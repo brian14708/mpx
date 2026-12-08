@@ -3,12 +3,13 @@
 //! Covers same-protocol and cross-protocol routes so passthrough shortcuts and
 //! per-token encoding costs show up separately.
 
+use mpx_tower::transport::{HttpReply as _, HttpTranslator as _, PreparedHttpRequest};
 use std::fmt::Write as _;
 
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use http_body_util::{BodyExt, Full};
-use mpx_protocol::{PreparedRequest, Protocol, RequestExt as _, Translator};
+use mpx_protocol::{Protocol, RequestExt as _, Translator};
 use serde_json::json;
 
 const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -65,7 +66,7 @@ fn decoded(translator: &Translator, body: &Bytes) -> http::Request<mpx_protocol:
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(body.clone())
         .unwrap();
-    translator.decode_request(raw).unwrap()
+    translator.decode_http_request(raw).unwrap()
 }
 
 fn request_cases(criterion: &mut Criterion) {
@@ -85,7 +86,7 @@ fn request_cases(criterion: &mut Criterion) {
             group.bench_function(format!("{name}/chat_to_{target}"), |bencher| {
                 bencher.iter(|| {
                     let request = decoded(&translator, &body);
-                    translator.encode_request(&request, target).unwrap()
+                    translator.encode_http_request(&request, target).unwrap()
                 });
             });
         }
@@ -108,7 +109,7 @@ fn request_stages(criterion: &mut Criterion) {
         let request = decoded(&translator, &body);
         for target in [Protocol::ChatCompletions, Protocol::Messages] {
             group.bench_function(format!("{name}/encode_{target}"), |bencher| {
-                bencher.iter(|| translator.encode_request(&request, target).unwrap());
+                bencher.iter(|| translator.encode_http_request(&request, target).unwrap());
             });
             assert!(request.context().unwrap().diagnostics().is_empty());
         }
@@ -205,12 +206,12 @@ fn reply_cases(criterion: &mut Criterion) {
                 .header(http::header::CONTENT_TYPE, "application/json")
                 .body(client_body(client, stream))
                 .unwrap();
-            let request = translator.decode_request(raw).unwrap();
+            let request = translator.decode_http_request(raw).unwrap();
             let kind = if stream { "sse" } else { "whole" };
             group.bench_function(format!("{kind}/chat_to_{client}"), |bencher| {
                 bencher.to_async(&runtime).iter(|| async {
-                    let PreparedRequest { reply, .. } = translator
-                        .encode_request(&request, Protocol::ChatCompletions)
+                    let PreparedHttpRequest { reply, .. } = translator
+                        .encode_http_request(&request, Protocol::ChatCompletions)
                         .unwrap();
                     let mut response = http::Response::new(Full::new(upstream.clone()));
                     if stream {

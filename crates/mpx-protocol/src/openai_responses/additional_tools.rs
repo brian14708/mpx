@@ -35,19 +35,23 @@ pub(super) fn lift(input: &mut Vec<Value>, tools: &mut Vec<Tool>, extra: &mut Op
 
     let (declarations, groups) = decode_declarations(declarations, ADDITIONAL_TOOLS);
     tools.extend(declarations);
-    Extra::get_or_insert_for(extra, Protocol::Responses).insert_sub_object(
-        ADDITIONAL_TOOLS,
-        Map::from_iter([
-            ("item".to_owned(), item),
-            ("groups".to_owned(), Value::Array(groups)),
-        ]),
-    );
+    if let Some(extra) = Extra::get_or_insert_for(extra, Protocol::Responses) {
+        extra.insert_sub_object(
+            ADDITIONAL_TOOLS,
+            Map::from_iter([
+                ("item".to_owned(), item),
+                ("groups".to_owned(), Value::Array(groups)),
+            ]),
+        );
+    }
 }
 
 pub(super) fn decode_tools(declarations: Vec<Value>, extra: &mut Option<Extra>) -> Vec<Tool> {
     let (tools, groups) = decode_declarations(declarations, TOOL_NAMESPACES);
-    if !groups.is_empty() {
-        Extra::get_or_insert_for(extra, Protocol::Responses).insert_sub_object(
+    if !groups.is_empty()
+        && let Some(extra) = Extra::get_or_insert_for(extra, Protocol::Responses)
+    {
+        extra.insert_sub_object(
             TOOL_NAMESPACES,
             Map::from_iter([("groups".to_owned(), Value::Array(groups))]),
         );
@@ -87,8 +91,9 @@ pub(super) fn decode_declarations(declarations: Vec<Value>, key: &str) -> (Vec<T
 
 fn decode_labeled_tool(value: Value, key: &str, mut label: Map<String, Value>) -> Tool {
     let mut tool = decode_declaration(value, &mut label);
-    Extra::get_or_insert_for(tool.extra_slot_mut(), Protocol::Responses)
-        .insert_sub_object(key, label);
+    if let Some(extra) = Extra::get_or_insert_for(tool.extra_slot_mut(), Protocol::Responses) {
+        extra.insert_sub_object(key, label);
+    }
     tool
 }
 

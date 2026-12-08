@@ -1,3 +1,4 @@
+use crate::test_transport::HttpTranslator as _;
 use http::header;
 use serde_json::{Value, json};
 
@@ -12,8 +13,8 @@ async fn gemini_decodes_snake_case_and_reencodes_structured_multimodal_results()
     let translator = Translator::default();
     let output = json!({"output":"image attached","details":{"width":480}});
     let literal = json!({"output":"{\"key\":true}"});
-    let mut decoded = translator
-        .decode_request(request(
+    let decoded = translator
+        .decode_http_request(request(
             "/v1beta/models/gemini-3-pro-preview:generateContent",
             &json!({
                 "contents": [
@@ -52,9 +53,8 @@ async fn gemini_decodes_snake_case_and_reencodes_structured_multimodal_results()
             if media_type == "image/jpeg" && &**data == "/9j/4AAQ"
     )));
 
-    decoded.context_mut().disable_replay();
     let encoded = translator
-        .encode_request(&decoded, Protocol::GenerateContent)
+        .encode_http_request(&decoded, Protocol::GenerateContent)
         .expect("Gemini function response encodes");
     let body = encoded.wire.into_body();
     let value: Value = serde_json::from_slice(&body).expect("encoded body is JSON");
@@ -75,7 +75,7 @@ async fn gemini_decodes_snake_case_and_reencodes_structured_multimodal_results()
 async fn gemini_pairs_idless_results_by_name_and_order_without_overriding_explicit_ids() {
     let translator = Translator::default();
     let decoded = translator
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1beta/models/gemini:generateContent",
             &json!({
                 "contents":[
@@ -98,7 +98,7 @@ async fn gemini_pairs_idless_results_by_name_and_order_without_overriding_explic
         ))
         .expect("Gemini request decodes");
     let encoded = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
         .expect("tool history translates to Chat");
     let wire: Value =
         serde_json::from_slice(&encoded.wire.into_body()).expect("encoded request is JSON");
@@ -126,7 +126,7 @@ fn gemini_rejects_retired_schema_and_thinking_fields() {
         json!({"generationConfig":{"responseSchema":{"type":"OBJECT"}}}),
         json!({"generation_config":{"thinking_config":{"thinking_budget":1024}}}),
     ] {
-        let result = translator.decode_request(request(
+        let result = translator.decode_http_request(request(
             "/v1beta/models/gemini-4-argon:generateContent",
             &fields,
         ));
@@ -152,7 +152,7 @@ fn gemini_3_translates_legacy_thinking_budgets() {
             }}
         });
         let prepared = translator
-            .translate_request(request(path, &client), Protocol::GenerateContent)
+            .translate_http_request(request(path, &client), Protocol::GenerateContent)
             .unwrap();
         let diagnostics = prepared.reply.diagnostics().entries();
         assert!(diagnostics.iter().any(|diagnostic| {
@@ -177,7 +177,7 @@ fn gemini_3_rejects_invalid_or_conflicting_thinking_budgets() {
     ] {
         let client = json!({"generationConfig":{"thinkingConfig":thinking}});
         assert!(matches!(
-            translator.decode_request(request(path, &client)),
+            translator.decode_http_request(request(path, &client)),
             Err(crate::Error::InvalidRequest { .. })
         ));
     }
@@ -206,8 +206,8 @@ fn gemini_rejects_explicit_null_thinking_budgets_before_native_replay() {
                 .as_object_mut()
                 .unwrap()
                 .extend(config.as_object().unwrap().clone());
-            let Err(error) =
-                translator.translate_request(request(&path, &client), Protocol::GenerateContent)
+            let Err(error) = translator
+                .translate_http_request(request(&path, &client), Protocol::GenerateContent)
             else {
                 panic!("request unexpectedly accepted for {model}: {client}");
             };
@@ -235,7 +235,7 @@ fn gemini_mixed_model_result_turn_does_not_close_parallel_calls() {
     ]});
     let path = "/v1beta/models/gemini-4-neon:generateContent";
     let prepared = Translator::default()
-        .translate_request(request(path, &client), Protocol::ChatCompletions)
+        .translate_http_request(request(path, &client), Protocol::ChatCompletions)
         .unwrap();
     assert!(prepared.reply.diagnostics().entries().iter().any(|entry| {
         entry.path == "contents"
@@ -246,7 +246,7 @@ fn gemini_mixed_model_result_turn_does_not_close_parallel_calls() {
         .loss_policy(LossPolicy::Reject)
         .build();
     assert!(matches!(
-        strict.decode_request(request(path, &client)),
+        strict.decode_http_request(request(path, &client)),
         Err(crate::Error::LossPolicy { message }) if message.contains("moved ahead")
     ));
     let mut ordered = client;
@@ -256,7 +256,7 @@ fn gemini_mixed_model_result_turn_does_not_close_parallel_calls() {
         .as_array_mut()
         .unwrap()
         .push(json!({"role":"model","parts":[text]}));
-    strict.decode_request(request(path, &ordered)).unwrap();
+    strict.decode_http_request(request(path, &ordered)).unwrap();
 
     let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
     let messages = wire["messages"].as_array().unwrap();
@@ -285,7 +285,7 @@ fn gemini_named_model_results_pair_across_consecutive_idless_model_calls() {
         {"role":"model","parts":[{"functionResponse":{"name":"weather","response":{"output":"sunny"}}}]}
     ]});
     let prepared = Translator::default()
-        .translate_request(
+        .translate_http_request(
             request("/v1beta/models/gemini-4-neon:generateContent", &client),
             Protocol::ChatCompletions,
         )
@@ -310,7 +310,7 @@ fn gemini_model_role_tool_results_are_reencoded_for_native_translation() {
         {"role":"model","parts":[{"functionResponse":{"name":"lookup","id":"a","response":{"output":"found"}}}]}
     ]});
     let prepared = Translator::default()
-        .translate_request(
+        .translate_http_request(
             request("/v1beta/models/gemini-4-neon:generateContent", &client),
             Protocol::GenerateContent,
         )
@@ -340,7 +340,7 @@ fn gemini_model_role_tool_results_keep_responses_history_append_only() {
     let translator = Translator::default();
     let translate = |contents: &[Value]| {
         let prepared = translator
-            .translate_request(
+            .translate_http_request(
                 request(
                     "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
                     &json!({"contents":contents}),
@@ -596,7 +596,7 @@ async fn gemini_passes_translated_json_schemas_through() {
         "additionalProperties": false
     });
     let decoded = translator
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1/messages",
             &json!({
                 "model": "m", "max_tokens": 64,
@@ -610,7 +610,7 @@ async fn gemini_passes_translated_json_schemas_through() {
         ))
         .expect("request decodes");
     let encoded = translator
-        .encode_request(&decoded, Protocol::GenerateContent)
+        .encode_http_request(&decoded, Protocol::GenerateContent)
         .expect("request encodes without loss");
     let actual: Value = serde_json::from_slice(&encoded.wire.into_body()).expect("request is JSON");
     assert_eq!(
@@ -629,7 +629,7 @@ async fn gemini_keeps_native_schema_fields_when_schemas_are_edited() {
     let original = json!({"type":"object","properties":{"value":{"type":["string","null"]}}});
     let updated = json!({"type":"object","properties":{"value":{"type":"string","minLength":1}}});
     let mut decoded = translator
-            .decode_request(request(
+            .decode_http_request(request(
                 "/v1beta/models/m:generateContent",
                 &json!({
                     "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
@@ -650,7 +650,7 @@ async fn gemini_keeps_native_schema_fields_when_schemas_are_edited() {
         .schema = Some(updated.clone());
 
     let encoded = translator
-        .encode_request(&decoded, Protocol::GenerateContent)
+        .encode_http_request(&decoded, Protocol::GenerateContent)
         .expect("edited request encodes");
     let actual: Value = serde_json::from_slice(&encoded.wire.into_body()).expect("request is JSON");
     assert_eq!(
@@ -671,17 +671,16 @@ async fn gemini_nested_modeled_fields_win_over_part_extensions() {
         {"inlineData":{"mimeType":"image/png","data":"AAAA"},"mimeType":"outer-type","data":"outer-data"},
         {"fileData":{"mimeType":"image/png","fileUri":"https://example.org/image"},"mimeType":"outer-type","fileUri":"outer-uri"}
     ]}]});
-    let mut decoded = translator
-        .decode_request(request("/v1beta/models/m:generateContent", &native))
+    let decoded = translator
+        .decode_http_request(request("/v1beta/models/m:generateContent", &native))
         .unwrap();
-    decoded.context_mut().disable_replay();
     let encoded = translator
-        .encode_request(&decoded, Protocol::GenerateContent)
+        .encode_http_request(&decoded, Protocol::GenerateContent)
         .unwrap();
     let (mut parts, bytes) = encoded.wire.into_parts();
     parts.extensions.clear();
     let decoded = translator
-        .decode_request(http::Request::from_parts(parts, bytes))
+        .decode_http_request(http::Request::from_parts(parts, bytes))
         .expect("encoder emits no duplicate modeled fields");
     // Gemini histories may not open or end with a model turn, so the encoder
     // brackets this one with user turns.
@@ -757,11 +756,10 @@ async fn gemini_candidate_extensions_cannot_shadow_modeled_response_fields() {
     }]});
     for stream in [false, true] {
         let wire = http::Response::new(body(value.to_string()));
-        let mut decoded = translator
+        let decoded = translator
             .decode_response(wire, Protocol::GenerateContent)
             .await
             .expect("complete Gemini response decodes");
-        decoded.disable_replay();
         let encoded = translator
             .encode_response(
                 decoded,
@@ -799,11 +797,10 @@ async fn nested_gemini_fields_named_like_response_fields_reencode_without_duplic
             .to_string(),
         ))
         .unwrap();
-    let mut decoded = translator
+    let decoded = translator
         .decode_response(upstream, Protocol::GenerateContent)
         .await
         .expect("response decodes");
-    decoded.disable_replay();
     let encoded = translator
         .encode_response(decoded, &ClientContext::new(Protocol::GenerateContent))
         .await
@@ -871,12 +868,11 @@ async fn gemini_preserves_top_level_extension_fields_after_serialization() {
 
 fn encode_to_gemini(path: &str, client: &Value) -> Value {
     let translator = Translator::default();
-    let mut decoded = translator
-        .decode_request(request(path, client))
+    let decoded = translator
+        .decode_http_request(request(path, client))
         .expect("client request decodes");
-    decoded.context_mut().disable_replay();
     let encoded = translator
-        .encode_request(&decoded, Protocol::GenerateContent)
+        .encode_http_request(&decoded, Protocol::GenerateContent)
         .expect("request encodes for Gemini");
     serde_json::from_slice(&encoded.wire.into_body()).expect("request is JSON")
 }
@@ -938,7 +934,7 @@ async fn gemini_response_call_ids_are_unique_across_turns() {
     assert_ne!(id(&first), id(&second));
 
     let decoded = Translator::default()
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1beta/models/gemini:generateContent",
             &json!({"contents":[
                 {"role":"user","parts":[{"text":"go"}]},
@@ -1102,7 +1098,7 @@ fn gemini_thinking_levels_follow_model_capabilities() {
     let native = json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],
         "generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}});
     let decoded = Translator::default()
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1beta/models/gemini-3-pro:generateContent",
             &native,
         ))
@@ -1121,7 +1117,7 @@ fn gemini_thinking_levels_follow_model_capabilities() {
 async fn gemini_json_output_is_named_and_stated_for_openai() {
     let translator = Translator::default();
     let decoded = translator
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1beta/models/gemini:generateContent",
             &json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],
                 "generationConfig":{"responseMimeType":"application/json",
@@ -1129,7 +1125,7 @@ async fn gemini_json_output_is_named_and_stated_for_openai() {
         ))
         .expect("request decodes");
     let encoded = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
         .expect("schema output encodes for Chat");
     let chat: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
     assert_eq!(chat["response_format"]["json_schema"]["name"], "response");
@@ -1137,10 +1133,10 @@ async fn gemini_json_output_is_named_and_stated_for_openai() {
     let client = json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],
         "generationConfig":{"responseMimeType":"application/json"}});
     let decoded = translator
-        .decode_request(request("/v1beta/models/gemini:generateContent", &client))
+        .decode_http_request(request("/v1beta/models/gemini:generateContent", &client))
         .expect("request decodes");
     let encoded = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
         .expect("JSON output encodes for Chat");
     let chat: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
     assert!(
@@ -1165,7 +1161,7 @@ fn gemini_stream_pings_emit_no_frames() {
 #[tokio::test]
 async fn gemini_accepts_snake_case_request_fields() {
     let decoded = Translator::default()
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1beta/models/gemini-2.5-flash:generateContent",
             &json!({
                 "contents":[{"role":"user","parts":[{"text":"hi"}]}],
@@ -1186,7 +1182,10 @@ async fn gemini_accepts_snake_case_request_fields() {
     assert_eq!(request.tools.len(), 3);
     assert_eq!(
         request.tool_choice,
-        Some(crate::ToolChoice::Named("a".to_owned()))
+        Some(crate::ToolChoice::AllowedFunctions {
+            names: vec!["a".to_owned()],
+            required: true,
+        })
     );
     assert_eq!(request.sampling.max_output_tokens, Some(7));
     assert_eq!(request.sampling.top_p, Some(0.5));
@@ -1311,9 +1310,9 @@ async fn gemini_code_execution_renders_as_text_elsewhere() {
 }
 
 #[tokio::test]
-async fn gemini_several_allowed_functions_filter_declarations() {
+async fn gemini_preserves_declarations_and_the_function_allowlist() {
     let decoded = Translator::default()
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1beta/models/gemini:generateContent",
             &json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],
                 "tools":[{"functionDeclarations":[{"name":"a"},{"name":"b"},{"name":"c"}]}],
@@ -1329,8 +1328,14 @@ async fn gemini_several_allowed_functions_filter_declarations() {
             _ => "",
         })
         .collect();
-    assert_eq!(names, ["a", "c"]);
-    assert_eq!(request.tool_choice, Some(crate::ToolChoice::Required));
+    assert_eq!(names, ["a", "b", "c"]);
+    assert_eq!(
+        request.tool_choice,
+        Some(crate::ToolChoice::AllowedFunctions {
+            names: vec!["a".to_owned(), "c".to_owned()],
+            required: true,
+        })
+    );
 }
 
 #[tokio::test]
@@ -1484,8 +1489,6 @@ async fn gemini_streams_keep_signed_text_and_unique_call_ids() {
         )
         .await
         .unwrap();
-    let mut decoded = decoded;
-    decoded.disable_replay();
     let encoded = translator
         .encode_response(
             decoded,
@@ -1524,12 +1527,11 @@ async fn gemini_part_and_nested_extensions_return_to_their_own_objects() {
              "vendor":7}
         ]}
     ]});
-    let mut decoded = translator
-        .decode_request(request("/v1beta/models/m:generateContent", &native))
+    let decoded = translator
+        .decode_http_request(request("/v1beta/models/m:generateContent", &native))
         .unwrap();
-    decoded.context_mut().disable_replay();
     let encoded = translator
-        .encode_request(&decoded, Protocol::GenerateContent)
+        .encode_http_request(&decoded, Protocol::GenerateContent)
         .unwrap();
     let wire: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
     assert_eq!(wire["contents"], native["contents"]);
@@ -1567,7 +1569,7 @@ async fn gemini_stop_without_content_is_an_empty_reply() {
 }
 
 #[test]
-fn cached_content_requires_verified_origin_for_replay_and_reencoding() {
+fn cached_content_requires_verified_origin_for_reencoding() {
     use crate::UpstreamScope;
 
     let translator = Translator::default();
@@ -1583,49 +1585,44 @@ fn cached_content_requires_verified_origin_for_replay_and_reencoding() {
         });
         let mut raw = request("/v1beta/models/gemini-3-pro-preview:generateContent", &body);
         let unverified = translator
-            .decode_request(request(
+            .decode_http_request(request(
                 "/v1beta/models/gemini-3-pro-preview:generateContent",
                 &body,
             ))
             .unwrap();
         assert!(
             translator
-                .encode_request_for_upstream(&unverified, &origin)
+                .encode_http_request_for_upstream(&unverified, &origin)
                 .is_err()
         );
         raw.context_mut()
             .set_source_prompt_cache_scope(origin.clone());
-        let mut decoded = translator.decode_request(raw).unwrap();
-        for force_reencode in [false, true] {
-            if force_reencode {
-                decoded.context_mut().disable_replay();
-            }
-            let wire = translator
-                .encode_request_for_upstream(&decoded, &origin)
-                .unwrap()
-                .wire;
-            let outgoing: Value = serde_json::from_slice(wire.body()).unwrap();
-            assert_eq!(outgoing[key], body[key]);
-            for different in [
-                UpstreamScope {
-                    base_uri: "https://provider.example/project-b".parse().unwrap(),
-                    ..origin.clone()
-                },
-                UpstreamScope {
-                    account_id: Some("account-b".into()),
-                    ..origin.clone()
-                },
-                UpstreamScope {
-                    protocol: Protocol::Responses,
-                    ..origin.clone()
-                },
-            ] {
-                assert!(
-                    translator
-                        .encode_request_for_upstream(&decoded, &different)
-                        .is_err()
-                );
-            }
+        let decoded = translator.decode_http_request(raw).unwrap();
+        let wire = translator
+            .encode_http_request_for_upstream(&decoded, &origin)
+            .unwrap()
+            .wire;
+        let outgoing: Value = serde_json::from_slice(wire.body()).unwrap();
+        assert_eq!(outgoing[key], body[key]);
+        for different in [
+            UpstreamScope {
+                base_uri: "https://provider.example/project-b".parse().unwrap(),
+                ..origin.clone()
+            },
+            UpstreamScope {
+                account_id: Some("account-b".into()),
+                ..origin.clone()
+            },
+            UpstreamScope {
+                protocol: Protocol::Responses,
+                ..origin.clone()
+            },
+        ] {
+            assert!(
+                translator
+                    .encode_http_request_for_upstream(&decoded, &different)
+                    .is_err()
+            );
         }
     }
 }

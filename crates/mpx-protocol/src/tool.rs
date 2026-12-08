@@ -2,7 +2,7 @@ use bon::Builder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Extra, Protocol};
+use crate::{AdapterContext, Error, Extra, Protocol, Result as ProtocolResult};
 
 pub(crate) fn synthesized_tool_call_id(index: impl std::fmt::Display) -> String {
     format!("call_{index}")
@@ -90,14 +90,18 @@ pub enum Tool {
         /// Function name within its namespace, when present.
         name: String,
         /// Human- and model-readable purpose.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
         /// JSON Schema for the arguments.
         parameters: Value,
         /// Whether strict schema adherence was requested.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         strict: Option<bool>,
         /// Whether a tool-search provider may defer loading this definition.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         defer_loading: Option<bool>,
         /// Unmodeled tool fields.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// A free-form custom tool.
@@ -105,10 +109,13 @@ pub enum Tool {
         /// Tool name within its namespace, when present.
         name: String,
         /// Human- and model-readable purpose.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
         /// Origin-specific input format declaration.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         format: Option<Value>,
         /// Unmodeled tool fields.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// A provider-hosted tool preserved as opaque wire data.
@@ -275,6 +282,15 @@ pub enum ToolChoice {
     Required,
     /// One named function must be called.
     Named(String),
+    /// Only these functions may be called, optionally requiring a call.
+    AllowedFunctions {
+        /// Function names eligible for selection.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        names: Vec<String>,
+        /// Whether the model must call one of the functions.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        required: bool,
+    },
     /// An origin-specific selection policy.
     Native {
         /// Protocol that understands this value.
@@ -290,12 +306,67 @@ impl ToolChoice {
     pub fn name(&self) -> Option<&str> {
         match self {
             Self::Named(name) => Some(name),
+            Self::AllowedFunctions {
+                names,
+                required: true,
+            } => match names.as_slice() {
+                [name] => Some(name),
+                _ => None,
+            },
             Self::Native {
                 protocol: Protocol::Responses,
                 json,
             } if json["type"] != "allowed_tools" => json.get("name")?.as_str(),
             _ => None,
         }
+    }
+
+    /// Whether to declare a tool on a wire that expresses an allowlist by
+    /// limiting its declarations.
+    pub(crate) fn allows_declaration(&self, tool: &Tool) -> bool {
+        match self {
+            Self::AllowedFunctions { names, .. } => {
+                matches!(tool, Tool::Function { name, .. } if names.contains(name))
+            }
+            _ => true,
+        }
+    }
+
+    /// Validates a mandatory choice against declarations the encoder can send.
+    /// An unnamed entry is a hosted tool that can satisfy an unrestricted choice.
+    pub(crate) fn validate_callable<'a>(
+        choice: Option<&Self>,
+        offered: impl IntoIterator<Item = Option<&'a str>>,
+        protocol: Protocol,
+        cx: &AdapterContext,
+    ) -> ProtocolResult<()> {
+        if cx.counts_tokens() {
+            return Ok(());
+        }
+        let callable = match choice {
+            Some(Self::Required) => offered
+                .into_iter()
+                .any(|tool| tool.is_none_or(|name| !name.is_empty())),
+            Some(Self::Named(name)) => {
+                !name.is_empty() && offered.into_iter().any(|tool| tool == Some(name))
+            }
+            Some(Self::AllowedFunctions {
+                names,
+                required: true,
+            }) => offered
+                .into_iter()
+                .flatten()
+                .any(|name| names.iter().any(|allowed| allowed == name)),
+            _ => true,
+        };
+        if !callable {
+            return Err(Error::InvalidRequest {
+                protocol,
+                message: "required tool choice has no callable tools on the selected protocol"
+                    .to_owned(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -304,23 +375,32 @@ impl ToolChoice {
 #[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
 pub struct SamplingParams {
     /// Maximum generated tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
     /// Randomness control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     /// Nucleus-sampling probability mass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f64>,
     /// Number of highest-probability tokens considered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_k: Option<u32>,
     /// Sequences that end generation.
     #[builder(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stop_sequences: Vec<String>,
     /// Deterministic generation seed where supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
     /// `OpenAI` presence penalty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence_penalty: Option<f64>,
     /// `OpenAI` frequency penalty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frequency_penalty: Option<f64>,
     /// Unmodeled sampling controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 
@@ -328,8 +408,9 @@ pub struct SamplingParams {
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
 pub struct ReasoningParams {
-    /// Provider-neutral effort label such as `low`, `medium`, or `high`.
+    /// MPX effort label such as `low`, `medium`, or `high`.
     #[builder(into)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// Requested reasoning visibility, the portable display intent.
     ///
@@ -338,8 +419,10 @@ pub struct ReasoningParams {
     /// `includeThoughts` (`auto` or `none`) all decode here. `none` and
     /// `omitted` hide reasoning; other values show it.
     #[builder(into)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     /// Unmodeled reasoning controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 
@@ -363,13 +446,17 @@ pub struct OutputFormat {
     /// Broad output shape.
     pub kind: OutputFormatKind,
     /// Schema for [`OutputFormatKind::JsonSchema`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<Value>,
     /// Schema name required by some `OpenAI` routes.
     #[builder(into)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Whether strict schema adherence was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
     /// Unmodeled format fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 

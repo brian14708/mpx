@@ -559,7 +559,9 @@ pub(super) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use mpx_protocol::{Diagnostic, DiagnosticKind, DiagnosticSeverity, Protocol, Usage};
+    use mpx_protocol::{
+        Diagnostic, DiagnosticKind, DiagnosticSeverity, DiagnosticStage, Protocol, Usage,
+    };
     use mpx_store::{
         AttemptLog, Bundle, ConversationKey, Event, HttpMetadata, RawBody, RawExchange, RequestLog,
         Sqlite, StoreBackend,
@@ -603,6 +605,7 @@ pub(super) mod tests {
     async fn requests_page_links_warnings_to_request_details() {
         let store = Sqlite::memory().unwrap();
         let diagnostic = Diagnostic::builder()
+            .stage(DiagnosticStage::ClientResponseEncode)
             .kind(DiagnosticKind::Dropped)
             .protocol(Protocol::Messages)
             .path("content.tool_use.id")

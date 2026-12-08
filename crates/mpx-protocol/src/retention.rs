@@ -7,7 +7,7 @@ use hashlink::LinkedHashMap;
 
 use crate::{
     ApiError, ApiErrorKind, ClientContext, Message, ModelRequest, ModelResponse, ModelResponseBody,
-    Operation, PromptBoundary, Protocol, StopReason, StreamEvent, prelude::*,
+    Operation, PromptBoundary, Protocol, StopReason, StreamEvent,
 };
 
 /// Authenticated identity and conversation for retained Responses.
@@ -165,7 +165,7 @@ impl ResponsesStore {
             history.push(output);
         }
         let bytes =
-            crate::sse::serialized_size(&(&scope.caller, &scope.conversation, &history, &response))
+            crate::json::wire_size(&(&scope.caller, &scope.conversation, &history, &response))
                 .map_err(|error| error.to_api_error())?;
         let Some(remaining) = self.max_bytes.checked_sub(bytes) else {
             return Err(retention_limit_error(format!(
@@ -303,7 +303,6 @@ impl ResponsesStore {
             let previous = continuation.previous_response_id.as_str().to_owned();
             if let Some(turn) = self.get(&scope, &previous) {
                 replay(body, &turn);
-                request.context_mut().disable_replay();
             } else {
                 if has_provider_origin {
                     // The provider owns the prior turns. Keep returning provider IDs
@@ -336,7 +335,7 @@ impl ResponseRetention {
     #[must_use]
     pub fn retain(
         self,
-        mut response: http::Response<ModelResponseBody>,
+        response: http::Response<ModelResponseBody>,
     ) -> http::Response<ModelResponseBody> {
         let retainable = match response.body() {
             ModelResponseBody::Complete(reply) => eligible_stop(&reply.stop_reason),
@@ -344,7 +343,6 @@ impl ResponseRetention {
             _ => false,
         };
         if retainable {
-            response.disable_replay();
             return response.map(|body| self.wrap(body));
         }
         response
@@ -392,7 +390,7 @@ impl ResponseRetention {
                     _ => {}
                 }
                 if accumulator.is_ok() {
-                    match crate::sse::serialized_size(&event) {
+                    match crate::json::wire_size(&event) {
                         Ok(size) => {
                             bytes = bytes.saturating_add(size);
                             if bytes > self.store.max_bytes {

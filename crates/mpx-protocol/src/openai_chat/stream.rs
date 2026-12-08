@@ -509,8 +509,7 @@ impl StreamDecoder for ChatStreamDecoder {
         if frame.data.is_empty() || crate::sse::event_name(&frame) == Some("ping") {
             return Ok(vec![StreamEvent::Ping]);
         }
-        let mut chunk: ChunkWire =
-            crate::json::from_slice(Protocol::ChatCompletions, frame.data.as_bytes())?;
+        let mut chunk: ChunkWire = crate::json::from_str(Protocol::ChatCompletions, &frame.data)?;
         if let Some(error) = stream_error(&chunk) {
             self.stopped = true;
             return Ok(vec![StreamEvent::Error { error }]);

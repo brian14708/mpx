@@ -285,7 +285,7 @@ impl Provider {
             let write_pricing = match maker {
                 "anthropic" => WritePricing::Anthropic,
                 "openai" => WritePricing::OpenAi {
-                    extended: Protocol::Responses.supports_cache_breakpoints(canonical),
+                    extended: Protocol::Responses.supports_cache_breakpoints(),
                 },
                 _ => WritePricing::Generic,
             };

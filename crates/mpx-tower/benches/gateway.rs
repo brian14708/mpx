@@ -1,5 +1,6 @@
 //! Release-mode redaction benchmark with an in-process upstream.
 
+use mpx_tower::transport::{Body, ResponsesSocket};
 use std::fmt::Write as _;
 
 use bytes::Bytes;
@@ -7,7 +8,7 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use futures_util::{StreamExt, pin_mut};
 use http::{Request, Response, Uri, header};
 use http_body_util::{BodyExt, Full};
-use mpx_protocol::{Body, BoxError, Protocol, ResponsesSocket, Translator};
+use mpx_protocol::{BoxError, Protocol, Translator};
 use mpx_redact::{Matcher, Replacement, Rules};
 use mpx_tower::{IngressLayer, RedactionLayer, Upstream, UpstreamService};
 use serde_json::{Value, json};

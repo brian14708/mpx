@@ -72,7 +72,7 @@ pub(super) fn details(
     let cx = cx.clone();
     Ok(view! {
         <section class="panel inspection-panel">
-            <h2 class="section-title">"Normalized request"</h2>
+            <h2 class="section-title">"MPX request"</h2>
             (fields(cx, request_fields))
             if has_instructions {
                 <details class="disclosure">
@@ -296,6 +296,10 @@ fn tool_choice(choice: &ToolChoice) -> String {
         ToolChoice::Auto => "Auto".to_owned(),
         ToolChoice::None => "None".to_owned(),
         ToolChoice::Required => "Required".to_owned(),
+        ToolChoice::AllowedFunctions { names, required } => {
+            let mode = if *required { "Required" } else { "Optional" };
+            format!("{mode} ({})", names.join(", "))
+        }
         ToolChoice::Native { protocol, .. } => format!("Provider-defined ({protocol})"),
         _ => "Unknown".to_owned(),
     }

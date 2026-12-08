@@ -42,7 +42,7 @@ impl From<Protocol> for Endpoint {
             protocol,
             model_from_path: None,
             stream: false,
-            operation: Operation::for_protocol(protocol),
+            operation: Operation::Generate,
         }
     }
 }
@@ -94,10 +94,6 @@ impl Endpoint {
             } if !target.path.path().starts_with('/') => {
                 Some("passthrough requires an origin-relative path")
             }
-            Operation::Passthrough { .. } => None,
-            _ if self.protocol == Protocol::Passthrough => {
-                Some("the passthrough protocol requires a passthrough operation")
-            }
             Operation::GetResponse { .. } | Operation::DeleteResponse { .. }
                 if self.protocol != Protocol::Responses =>
             {
@@ -117,8 +113,8 @@ impl Endpoint {
 
     /// Creates a native route to an origin-relative upstream path and query.
     ///
-    /// The gateway forwards the body and the allowed headers to the selected
-    /// upstream. Model-specific routes require an upstream of their own protocol.
+    /// The translator reports the protocol with no action. The caller can use
+    /// this route metadata to choose an upstream and forward the body.
     pub fn passthrough(protocol: Protocol, method: Method, path: PathAndQuery) -> Result<Self> {
         Self::from(protocol).with_operation(Operation::Passthrough {
             target: Some(NativeRoute { method, path }),
@@ -137,9 +133,11 @@ impl Endpoint {
         self.operation.is_native()
     }
 
-    pub(crate) fn native_target(&self) -> Option<NativeRoute> {
+    /// Returns the explicit upstream route for caller-owned passthrough.
+    #[must_use]
+    pub const fn native_target(&self) -> Option<&NativeRoute> {
         match &self.operation {
-            Operation::Passthrough { target } => target.clone(),
+            Operation::Passthrough { target } => target.as_ref(),
             _ => None,
         }
     }

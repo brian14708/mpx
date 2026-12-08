@@ -150,33 +150,40 @@ pub(super) fn message_blocks(
     offset: usize,
     pairs: &tools::Pairs<'_>,
 ) -> Result<BoxView<'static>> {
-    let mut text = Some(
-        blocks
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
     let mut rendered = Vec::with_capacity(blocks.len());
-    for (index, block) in blocks.iter().enumerate() {
+    let mut index = 0;
+    while let Some(block) = blocks.get(index) {
         let position = (offset, index);
         if pairs.is_paired_result(position) {
+            index += 1;
             continue;
         }
         match block {
             ContentBlock::Text { .. } => {
-                if let Some(text) = text.take().filter(|text| !text.is_empty()) {
+                let mut end = index + 1;
+                while let Some(ContentBlock::Text { .. }) = blocks.get(end) {
+                    end += 1;
+                }
+                let text = blocks[index..end]
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.is_empty() {
                     rendered.push(message_text(cx, text, offset));
                 }
+                index = end;
+                continue;
             }
             ContentBlock::ToolCall { .. } => {
                 rendered.push(tools::call_view(cx, block, Some(position), pairs)?);
             }
             _ => rendered.push(block_view(cx, block)?),
         }
+        index += 1;
     }
     let cx = cx.clone();
     Ok(view! { for block in rendered { (block) } }.boxed())
@@ -256,7 +263,7 @@ pub(super) fn block_view(cx: &Cx, block: &ContentBlock) -> Result<BoxView<'stati
             content,
             *is_error,
         ),
-        ContentBlock::Json { value, .. } | ContentBlock::Native { json: value, .. } => {
+        ContentBlock::Json { value, .. } => {
             let json = serde_json::to_string_pretty(value)?;
             Ok(view! {
                 <details class="disclosure">
@@ -266,7 +273,23 @@ pub(super) fn block_view(cx: &Cx, block: &ContentBlock) -> Result<BoxView<'stati
             }
             .boxed())
         }
-        ContentBlock::Reasoning { text, summary, .. } => {
+        ContentBlock::Native { protocol, json } => {
+            let json = serde_json::to_string_pretty(json)?;
+            let protocol = protocol.as_str();
+            Ok(view! {
+                <details class="disclosure">
+                    <summary>"Native (" (protocol) ")"</summary>
+                    <pre class="payload" role="region" tabindex="0" aria-label="Native content">(json)</pre>
+                </details>
+            }
+            .boxed())
+        }
+        ContentBlock::Reasoning {
+            text,
+            summary,
+            redacted,
+            ..
+        } => {
             let text = (!text.trim().is_empty()).then(|| text_view(&cx, text));
             let summary = summary
                 .iter()
@@ -274,7 +297,12 @@ pub(super) fn block_view(cx: &Cx, block: &ContentBlock) -> Result<BoxView<'stati
                 .map(|part| text_view(&cx, part))
                 .collect::<Vec<_>>();
             if text.is_none() && summary.is_empty() {
-                return Ok(view! { <p class="notice">"Reasoning content unavailable"</p> }.boxed());
+                let notice = if *redacted {
+                    "Reasoning redacted by the provider"
+                } else {
+                    "Reasoning content unavailable"
+                };
+                return Ok(view! { <p class="notice">(notice)</p> }.boxed());
             }
             Ok(view! {
                 <details class="disclosure">

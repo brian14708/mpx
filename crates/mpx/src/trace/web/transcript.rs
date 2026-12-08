@@ -27,7 +27,7 @@ use crate::{
 };
 
 mod content;
-mod normalized;
+mod model;
 mod selection;
 mod subagents;
 #[cfg(test)]
@@ -51,7 +51,7 @@ struct ConversationQuery {
 
 enum TranscriptPage {
     Conversation(Vec<subagents::Entry>),
-    Normalized(Option<String>),
+    Model(Option<String>),
 }
 
 #[page("/transcript")]
@@ -92,7 +92,7 @@ pub(super) async fn transcript(cx: &Cx) -> Result<impl View> {
         .transpose()?;
     let notice = thread.is_none().then(|| {
         request.transcript_omission.map_or_else(
-            || "No normalized transcript was captured.".to_owned(),
+            || "No MPX transcript was captured.".to_owned(),
             |reason| format!("Transcript omitted ({reason})."),
         )
     });
@@ -104,14 +104,14 @@ pub(super) async fn transcript(cx: &Cx) -> Result<impl View> {
         thread,
         selected_timing,
         &[],
-        TranscriptPage::Normalized(notice),
+        TranscriptPage::Model(notice),
     )?;
     Ok(document(
         cx,
-        "Normalized transcript",
+        "MPX transcript",
         Some(TRANSCRIPT_SCRIPT),
         view! {
-            (detail_heading(cx, "Normalized transcript", &id, &selected).boxed())
+            (detail_heading(cx, "MPX transcript", &id, &selected).boxed())
             (transcript.boxed())
         },
     ))
@@ -232,7 +232,7 @@ fn transcript_view(
     timings: &[RequestSummary],
     page: TranscriptPage,
 ) -> Result<impl View + use<>> {
-    let (details, normalized) = if let Some((snapshot, thread)) = thread {
+    let (details, model) = if let Some((snapshot, thread)) = thread {
         let path = snapshot
             .call_path(selected)
             .ok_or(Error::Invalid("missing selected call"))?;
@@ -268,8 +268,8 @@ fn transcript_view(
                 content::message_blocks(cx, &response.content, 0, &pairs)?,
             ));
         }
-        let normalized = if matches!(page, TranscriptPage::Normalized(_)) {
-            Some(normalized::details(
+        let model = if matches!(page, TranscriptPage::Model(_)) {
+            Some(model::details(
                 cx,
                 path,
                 timing.duration.map(compact_duration),
@@ -285,7 +285,7 @@ fn transcript_view(
             response.is_some(),
             tools,
         );
-        (Some(details), normalized)
+        (Some(details), model)
     } else {
         (None, None)
     };
@@ -293,7 +293,7 @@ fn transcript_view(
         cx,
         page,
         details.map(ViewExt::boxed),
-        normalized.map(ViewExt::boxed),
+        model.map(ViewExt::boxed),
     ))
 }
 
@@ -447,11 +447,11 @@ fn conversation_layout(
     cx: &Cx,
     page: TranscriptPage,
     details: Option<BoxView<'static>>,
-    normalized: Option<BoxView<'static>>,
+    model: Option<BoxView<'static>>,
 ) -> impl View + use<> {
     let (transcripts, notice) = match page {
         TranscriptPage::Conversation(transcripts) => (transcripts, None),
-        TranscriptPage::Normalized(notice) => (Vec::new(), notice),
+        TranscriptPage::Model(notice) => (Vec::new(), notice),
     };
     let transcript_body = {
         let cx = cx.clone();
@@ -462,8 +462,8 @@ fn conversation_layout(
             if let Some(details) = details {
                 (details)
             }
-            if let Some(normalized) = normalized {
-                (normalized)
+            if let Some(model) = model {
+                (model)
             }
         }
         .boxed()

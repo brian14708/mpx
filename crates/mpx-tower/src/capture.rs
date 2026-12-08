@@ -1,3 +1,4 @@
+use crate::transport::Body;
 use std::{
     fmt,
     pin::Pin,
@@ -20,9 +21,9 @@ use http_body_util::BodyExt as _;
 use mpx_graph::{CallKind, CallOutcome, CallRecord, classify_call};
 use mpx_protocol::json::encoded_size_within as measure;
 use mpx_protocol::{
-    ApiError, ApiErrorKind, BlockDelta, Body, ContentBlock, DecodedResponse, Diagnostics, Endpoint,
-    ModelRequest, ModelResponse, ModelResponseBody, Operation, Protocol, RequestContext,
-    RequestUsageHints, ResponseAccumulator, StopReason, StreamEvent, Translator, Usage,
+    ApiError, ApiErrorKind, BlockDelta, ContentBlock, Diagnostics, Endpoint, ModelRequest,
+    ModelResponse, ModelResponseBody, Operation, Protocol, RequestContext, RequestUsageHints,
+    ResponseAccumulator, StopReason, StreamEvent, Translator, Usage,
 };
 use mpx_store::{
     AttemptLog, Bundle, ConversationKey, Event, HttpHeader, HttpMetadata, LogSource, Outcome,
@@ -33,7 +34,7 @@ use sync_wrapper::SyncWrapper;
 mod native;
 mod raw;
 
-use native::{CapturedResponse, NativeDecoding, NativeRequest};
+use native::{CapturedResponse, DecodedResponse, NativeDecoding, NativeRequest};
 use raw::{Direction, RawCapture, RawObserver};
 
 /// Capture authorization set by the host on a raw ingress request.
@@ -185,17 +186,15 @@ impl StoreCapture {
                 .and_then(parse_traceparent)
         });
         let capture_path = parts.extensions.remove::<CapturePath>();
-        let native = parts
-            .extensions
-            .get::<Endpoint>()
-            .filter(|endpoint| endpoint.is_native())
-            .map(|_| {
-                let protocol = parts
-                    .extensions
-                    .get::<CaptureProtocol>()
-                    .map_or(Protocol::Passthrough, |hint| hint.0);
-                NativeRequest::new(parts, translator.clone(), protocol)
-            });
+        let native = (parts.extensions.get::<crate::Passthrough>().is_some()
+            || parts
+                .extensions
+                .get::<Endpoint>()
+                .is_some_and(Endpoint::is_native))
+        .then(|| {
+            let protocol = parts.extensions.get::<CaptureProtocol>().map(|hint| hint.0);
+            NativeRequest::new(parts, translator.clone(), protocol)
+        });
         let path = capture_path.as_ref().map(|path| path.0.as_str());
         let mut http = request_head(&parts.method, &parts.uri, &parts.headers, path);
         if parts.uri.scheme().is_none() {
@@ -390,20 +389,14 @@ impl RequestState {
 
     pub(crate) fn dispatch(
         &self,
-        protocol: Protocol,
+        protocol: Option<Protocol>,
         native: Option<Protocol>,
         submitted: &ModelRequest,
         provider: Option<&CaptureProvider>,
         wire: &Request<Bytes>,
         streaming_upload: bool,
     ) -> AttemptGuard {
-        use mpx_protocol::PromptCacheProfile;
-        let cache_profile = wire
-            .extensions()
-            .get::<PromptCacheProfile>()
-            .copied()
-            .unwrap_or(PromptCacheProfile::Unknown);
-        let wire_protocol = native.unwrap_or(protocol);
+        let wire_protocol = native.or(protocol);
         let RequestUsageHints {
             model,
             service_tier,
@@ -412,9 +405,12 @@ impl RequestState {
             wire.extensions()
                 .get::<RequestUsageHints>()
                 .cloned()
-                .unwrap_or_else(|| {
-                    wire_protocol.request_usage_hints_for(cache_profile, wire.body())
+                .or_else(|| {
+                    let protocol = wire_protocol?;
+                    let json = serde_json::from_slice(wire.body()).ok()?;
+                    Some(protocol.request_usage_hints(json))
                 })
+                .unwrap_or_default()
         } else {
             RequestUsageHints::default()
         };
@@ -429,7 +425,7 @@ impl RequestState {
                 ..trace
             });
             let mut event = new_event(trace, request.source.clone(), http);
-            event.protocol = Some(wire_protocol.as_str().into());
+            event.protocol = wire_protocol.map(|protocol| protocol.as_str().into());
             event.operation = if native.is_some() {
                 Some(Operation::Generate.as_str().into())
             } else {
@@ -461,7 +457,6 @@ impl RequestState {
             started: Instant::now(),
             raw,
             native,
-            cache_profile,
             streaming_upload,
         }
     }
@@ -487,16 +482,26 @@ impl RequestGuard {
         RawObserver::new(body, capture.map(|guard| &guard.raw), Direction::Request)
     }
 
-    pub(crate) fn endpoint(&self, endpoint: &Endpoint) {
+    pub(crate) fn endpoint(&self, endpoint: Option<&Endpoint>) {
         self.state.edit(|pending| {
-            pending.log.event.protocol = Some(endpoint.protocol().as_str().into());
-            pending.log.event.streaming = endpoint.stream();
-            let operation = endpoint.operation();
-            pending.log.event.operation = Some(operation.as_str().into());
+            let event = &mut pending.log.event;
+            if let Some(endpoint) = endpoint {
+                event.protocol = Some(endpoint.protocol().as_str().into());
+                event.streaming = endpoint.stream();
+            }
+            event.operation = Some(
+                endpoint
+                    .map_or("passthrough", |endpoint| endpoint.operation().as_str())
+                    .into(),
+            );
         });
     }
 
-    pub(crate) fn submitted(&self, request: &ModelRequest, endpoint: &Endpoint) -> RequestState {
+    pub(crate) fn submitted(
+        &self,
+        request: &ModelRequest,
+        endpoint: Option<&Endpoint>,
+    ) -> RequestState {
         self.state.edit(|pending| {
             pending.log.event.model = label(&request.model);
             pending.log.event.streaming = request.stream;
@@ -508,7 +513,8 @@ impl RequestGuard {
                         .or(self.capture.fallback_session.as_deref()),
                 );
             }
-            if !matches!(endpoint.operation(), Operation::Generate) {
+            if !endpoint.is_some_and(|endpoint| matches!(endpoint.operation(), Operation::Generate))
+            {
                 return;
             }
             if pending.log.conversation.is_none() {
@@ -694,7 +700,7 @@ impl RequestGuard {
             request, attempts, ..
         } = &mut finished.bundle;
         request.diagnostics = self.diagnostics.entries();
-        if request.event.protocol.as_deref() == Some(Protocol::Passthrough.as_str())
+        if request.event.protocol.is_none()
             && let Some(attempt) = attempts.last()
             && attempt.event.operation.as_deref() == Some(Operation::Generate.as_str())
         {
@@ -1221,7 +1227,6 @@ pub(crate) struct AttemptGuard {
     started: Instant,
     raw: RawCapture,
     native: Option<Protocol>,
-    cache_profile: mpx_protocol::PromptCacheProfile,
     streaming_upload: bool,
 }
 
@@ -1292,17 +1297,27 @@ impl AttemptGuard {
                         .observe_result(event, observation.guard.started);
                 }))
             }
-            ModelResponseBody::Passthrough(body) if !body.is_end_stream() => {
-                let native = self.native_capture(translator, &head);
-                ModelResponseBody::Passthrough(
-                    UpstreamBody {
-                        inner: body,
-                        attempt: self,
-                        native,
-                    }
-                    .boxed(),
-                )
-            }
+            ModelResponseBody::Passthrough(body) => match body.downcast::<Body>() {
+                Ok(body) if !body.is_end_stream() => {
+                    let native = self.native_capture(translator, &head);
+                    ModelResponseBody::Passthrough(Box::new(
+                        UpstreamBody {
+                            inner: *body,
+                            attempt: self,
+                            native,
+                        }
+                        .boxed(),
+                    ))
+                }
+                Ok(body) => {
+                    self.complete();
+                    ModelResponseBody::Passthrough(body)
+                }
+                Err(body) => {
+                    self.complete();
+                    ModelResponseBody::Passthrough(body)
+                }
+            },
             other => {
                 self.complete();
                 other
@@ -1328,21 +1343,22 @@ impl AttemptGuard {
         *response.status_mut() = head.status;
         *response.version_mut() = head.version;
         response.headers_mut().clone_from(&head.headers);
-        let decoder = translator
-            .response_decoder(self.native?, response.into_parts().0)
-            .ok()?;
-        if decoder.is_stream() {
-            self.edit(|event| event.streaming = true);
-        }
         let limits = self
             .attempt
             .state
             .edit(|pending| pending.transcript_limits.clone());
+        let decoding = NativeDecoding::new(
+            translator.clone(),
+            self.native?,
+            response.into_parts().0,
+            limits.reservation(),
+        )
+        .ok()?;
+        if decoding.is_stream() {
+            self.edit(|event| event.streaming = true);
+        }
         Some(NativeCapture {
-            decoding: Some(SyncWrapper::new(NativeDecoding::new(
-                decoder,
-                limits.reservation(),
-            ))),
+            decoding: Some(SyncWrapper::new(decoding)),
             metadata: StreamMetadata::default(),
             response: None,
         })
@@ -1490,7 +1506,10 @@ impl Drop for AttemptGuard {
                     model,
                     service_tier,
                     cache_write,
-                } = protocol.request_usage_hints_for(self.cache_profile, &body.bytes);
+                } = serde_json::from_slice(&body.bytes).map_or_else(
+                    |_| RequestUsageHints::default(),
+                    |json| protocol.request_usage_hints(json),
+                );
                 attempt.event.model = model.filter(|value| valid_label(value));
                 attempt.sent_tier = service_tier.filter(|value| valid_label(value));
                 attempt.cache_write_hint = cache_write;

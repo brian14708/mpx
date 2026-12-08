@@ -1,30 +1,30 @@
+use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
 
-use bytes::Bytes;
 use serde_json::{Map, Value, json};
 
 use super::{
-    AutomaticCache, Breakpoint, Lifetime, PromptBoundary, PromptCache, PromptCacheProfile,
-    PromptGap,
-    profile::{CONTROL, Contract, MARK, OPTIONS},
+    AutomaticCache, Breakpoint, Lifetime, PromptBoundary, PromptCache, PromptGap,
+    dialect::{
+        CACHE_CONTROL, CacheDialect, PROMPT_CACHE_BREAKPOINT, PROMPT_CACHE_OPTIONS, idle_lifetime,
+    },
 };
 use crate::{
     AdapterContext, CacheWriteHint, ContentBlock, DiagnosticKind, Error, Extra, ModelRequest,
     Protocol, Result, Tool,
 };
 
+/// Cache syntax extracted from a client request before translation.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct CacheSource {
-    profile: Option<PromptCacheProfile>,
-    contract: Option<Contract>,
+pub(crate) struct DecodedCache {
+    dialect: Option<CacheDialect>,
     options: Map<String, Value>,
     automatic: Option<AutomaticCache>,
-    opaque: Vec<OpaqueMark>,
-    unverified_opt_out: bool,
+    opaque: Vec<OpaqueCacheField>,
 }
 
-impl CacheSource {
-    pub(crate) fn scrub_opaque(&mut self, protocol: Protocol) -> Result<bool> {
+impl DecodedCache {
+    pub(crate) fn discard_opaque(&mut self, protocol: Protocol) -> Result<bool> {
         if self.options.values().any(prewarms) {
             return Err(Error::InvalidRequest {
                 protocol,
@@ -39,7 +39,7 @@ impl CacheSource {
 }
 
 #[derive(Debug, Clone)]
-struct OpaqueMark {
+struct OpaqueCacheField {
     boundary: Option<PromptBoundary>,
     key: &'static str,
     value: Value,
@@ -47,13 +47,14 @@ struct OpaqueMark {
 
 /// Evidence produced by encoding a generation attempt.
 #[derive(Debug, Clone)]
-pub(crate) struct SentCache {
+pub(crate) struct SentCacheFields {
     protocol: Protocol,
-    fields: Vec<(Option<Site>, &'static str)>,
+    fields: Vec<(Option<CacheSite>, &'static str)>,
 }
 
+/// A prompt object that can carry a cache breakpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Site {
+enum CacheSite {
     Tool(usize),
     System(usize),
     Message(usize),
@@ -61,7 +62,7 @@ enum Site {
     ResultPart(usize, usize),
 }
 
-impl Site {
+impl CacheSite {
     fn value<'a>(self, body: &'a mut Value, list: &str) -> Option<&'a mut Map<String, Value>> {
         match self {
             Self::Tool(index) => body["tools"].get_mut(index),
@@ -73,20 +74,16 @@ impl Site {
         .as_object_mut()
     }
 
-    fn eligible(self, body: &Value, protocol: Protocol, contract: Contract) -> bool {
+    fn eligible(self, body: &Value, protocol: Protocol, dialect: CacheDialect) -> bool {
         let list = list_key(protocol);
         let kind = self.kind(body, list);
-        match contract {
-            Contract::Claude => match self {
+        match dialect {
+            CacheDialect::AnthropicMessages => match self {
                 Self::Tool(_) | Self::System(_) => true,
                 Self::Part(_, _) => !matches!(kind, "thinking" | "redacted_thinking"),
                 Self::Message(_) | Self::ResultPart(_, _) => false,
             },
-            Contract::OpenAi {
-                message_marks,
-                text_only,
-                ..
-            } => {
+            CacheDialect::OpenAiChatCompletions | CacheDialect::OpenAiResponses => {
                 let (Self::Part(message, _)
                 | Self::Message(message)
                 | Self::ResultPart(message, _)) = self
@@ -107,38 +104,9 @@ impl Site {
                             body[list][message]["type"].as_str(),
                             Some("function_call_output" | "custom_tool_call_output")
                         );
-                if !eligible_role {
-                    return false;
-                }
-                match self {
-                    Self::Message(_) => message_marks,
-                    _ if text_only => matches!(kind, "input_text" | "text"),
-                    _ => cacheable_content_kind(kind),
-                }
+                eligible_role && !matches!(self, Self::Message(_)) && cacheable_content_kind(kind)
             }
-            Contract::Alibaba(Protocol::Messages) => {
-                matches!(self, Self::Part(_, _) | Self::System(_)) && kind == "text"
-            }
-            Contract::Alibaba(_) => {
-                matches!(self, Self::Part(_, _))
-                    && matches!(kind, "text" | "input_text" | "input_image" | "input_file")
-            }
-            Contract::RouterClaude => matches!(self, Self::Part(_, _)) && kind == "text",
-            Contract::RouterGemini => {
-                let Self::Part(index, part) = self else {
-                    return false;
-                };
-                let messages = crate::json::array(body.get(list));
-                let system = |message: &Value| {
-                    matches!(message["role"].as_str(), Some("system" | "developer"))
-                };
-                kind == "text"
-                    && (!system(&messages[index])
-                        || index == 0
-                            && part + 1 == crate::json::array(messages[index].get("content")).len()
-                            && !messages.iter().skip(1).any(system))
-            }
-            _ => false,
+            CacheDialect::Unsupported => false,
         }
     }
 
@@ -165,17 +133,21 @@ const fn list_key(protocol: Protocol) -> &'static str {
     }
 }
 
-fn sites(body: &Value, list: &str) -> Vec<Site> {
+fn sites(body: &Value, list: &str) -> Vec<CacheSite> {
     let mut sites = Vec::new();
-    sites.extend((0..crate::json::array(body.get("tools")).len()).map(Site::Tool));
-    sites.extend((0..crate::json::array(body.get("system")).len()).map(Site::System));
+    sites.extend((0..crate::json::array(body.get("tools")).len()).map(CacheSite::Tool));
+    sites.extend((0..crate::json::array(body.get("system")).len()).map(CacheSite::System));
     for (index, message) in crate::json::array(body.get(list)).iter().enumerate() {
         sites.extend(message_sites(message, index, list));
     }
     sites
 }
 
-fn message_sites(message: &Value, index: usize, list: &str) -> impl Iterator<Item = Site> + use<> {
+fn message_sites(
+    message: &Value,
+    index: usize,
+    list: &str,
+) -> impl Iterator<Item = CacheSite> + use<> {
     let parts = crate::json::array(message.get("content")).len();
     let results = if list == "input" {
         crate::json::array(message.get("output")).len()
@@ -183,9 +155,9 @@ fn message_sites(message: &Value, index: usize, list: &str) -> impl Iterator<Ite
         0
     };
     (0..parts)
-        .map(move |part| Site::Part(index, part))
-        .chain((0..results).map(move |part| Site::ResultPart(index, part)))
-        .chain(std::iter::once(Site::Message(index)))
+        .map(move |part| CacheSite::Part(index, part))
+        .chain((0..results).map(move |part| CacheSite::ResultPart(index, part)))
+        .chain(std::iter::once(CacheSite::Message(index)))
 }
 
 fn cacheable_content_kind(kind: &str) -> bool {
@@ -195,13 +167,13 @@ fn cacheable_content_kind(kind: &str) -> bool {
     )
 }
 
-pub(super) fn strip_inspection_markers(
+pub(super) fn strip_cache_markers(
     protocol: Protocol,
     section: super::WirePromptSection,
     block: &mut Value,
 ) {
     use super::WirePromptSection::{Instructions, Messages, Settings, Tools};
-    if !supports_controls(protocol) {
+    if !supports_cache_controls(protocol) {
         return;
     }
     let fields = match section {
@@ -219,16 +191,16 @@ pub(super) fn strip_inspection_markers(
             };
             for site in message_sites(block, 0, list_key(protocol)) {
                 let value = match site {
-                    Site::Part(_, index) if message => block["content"].get_mut(index),
-                    Site::ResultPart(_, index) if result => block["output"]
+                    CacheSite::Part(_, index) if message => block["content"].get_mut(index),
+                    CacheSite::ResultPart(_, index) if result => block["output"]
                         .get_mut(index)
                         .filter(|part| part["type"].as_str().is_some_and(cacheable_content_kind)),
-                    Site::Message(_) if message => Some(&mut *block),
+                    CacheSite::Message(_) if message => Some(&mut *block),
                     _ => None,
                 };
                 if let Some(fields) = value.and_then(Value::as_object_mut) {
-                    fields.remove(CONTROL);
-                    fields.remove(MARK);
+                    fields.remove(CACHE_CONTROL);
+                    fields.remove(PROMPT_CACHE_BREAKPOINT);
                 }
             }
             return;
@@ -236,20 +208,20 @@ pub(super) fn strip_inspection_markers(
         Instructions | Settings => None,
     };
     if let Some(fields) = fields {
-        fields.remove(CONTROL);
-        fields.remove(MARK);
+        fields.remove(CACHE_CONTROL);
+        fields.remove(PROMPT_CACHE_BREAKPOINT);
     }
 }
 
-pub(crate) const fn supports_controls(protocol: Protocol) -> bool {
-    matches!(
-        protocol,
-        Protocol::Messages | Protocol::ChatCompletions | Protocol::Responses
-    )
+pub(crate) const fn supports_cache_controls(protocol: Protocol) -> bool {
+    CacheDialect::from_protocol(protocol).supports_breakpoints()
 }
 
-pub(super) fn is_cache_field(key: &str) -> bool {
-    matches!(key, CONTROL | MARK | OPTIONS)
+pub(super) fn is_cache_control_field(key: &str) -> bool {
+    matches!(
+        key,
+        CACHE_CONTROL | PROMPT_CACHE_BREAKPOINT | PROMPT_CACHE_OPTIONS
+    )
 }
 
 fn add_probe(object: &mut Map<String, Value>, key: &str, id: usize) {
@@ -299,11 +271,11 @@ fn probe_key(body: &Value) -> String {
 
 pub(crate) fn merge_message_probe(message: &mut crate::Message, key: Option<&str>) {
     let Some(key) = key else { return };
-    let Some(extra) = &mut message.extra else {
+    let Some(source) = &mut message.extra else {
         return;
     };
-    let protocol = extra.protocol;
-    let Some(ids) = extra.fields.remove(key) else {
+    let protocol = source.protocol;
+    let Some(ids) = source.fields.remove(key) else {
         return;
     };
     if let Some(
@@ -313,7 +285,11 @@ pub(crate) fn merge_message_probe(message: &mut crate::Message, key: Option<&str
         | ContentBlock::Audio { extra, .. },
     ) = message.content.last_mut()
     {
-        let fields = &mut Extra::get_or_insert_for(extra, protocol).fields;
+        let Some(extra) = Extra::get_or_insert_for(extra, protocol) else {
+            source.insert(key.to_owned(), ids);
+            return;
+        };
+        let fields = &mut extra.fields;
         let ids = ids.as_array().expect("cache probe list");
         fields
             .entry(key)
@@ -390,37 +366,34 @@ fn take_probes(request: &mut ModelRequest, key: &str) -> BTreeMap<usize, PromptG
     gaps
 }
 
-pub(crate) fn decode(
+pub(crate) fn decode_request_cache(
     protocol: Protocol,
-    profile: PromptCacheProfile,
-    body: &[u8],
-    run: impl FnOnce(&[u8], Option<&str>) -> Result<(ModelRequest, crate::adapter::ReplayPolicy)>,
-) -> Result<((ModelRequest, crate::adapter::ReplayPolicy), CacheSource)> {
-    let Some(mut value) = (supports_controls(protocol) && has_cache_field(body))
-        .then(|| serde_json::from_slice::<Value>(body).ok())
-        .flatten()
-        .filter(Value::is_object)
-    else {
-        return run(body, None).map(|result| (result, CacheSource::default()));
+    body: &RawValue,
+    run: impl FnOnce(&RawValue, Option<&str>) -> Result<ModelRequest>,
+) -> Result<(ModelRequest, DecodedCache)> {
+    let Some(mut value) = (supports_cache_controls(protocol)
+        && has_cache_field(body.get().as_bytes()))
+    .then(|| serde_json::from_str::<Value>(body.get()).ok())
+    .flatten()
+    .filter(Value::is_object) else {
+        return run(body, None).map(|request| (request, DecodedCache::default()));
     };
-    let model = value["model"].as_str().unwrap_or_default();
-    let contract = profile.contract(protocol, model);
-    let mut source = CacheSource {
-        profile: Some(profile),
-        contract: Some(contract),
-        ..CacheSource::default()
+    let dialect = CacheDialect::from_protocol(protocol);
+    let mut decoded = DecodedCache {
+        dialect: Some(dialect),
+        ..DecodedCache::default()
     };
     let mut seen = Vec::new();
     let mut has_recognized_mark = false;
     let list = list_key(protocol);
     for site in sites(&value, list) {
-        let eligible = site.eligible(&value, protocol, contract);
+        let eligible = site.eligible(&value, protocol, dialect);
         if let Some(fields) = site.value(&mut value, list) {
-            for key in [CONTROL, MARK] {
+            for key in [CACHE_CONTROL, PROMPT_CACHE_BREAKPOINT] {
                 if let Some(raw) = fields.remove(key) {
                     has_recognized_mark |= eligible
-                        && contract
-                            .decode_mark(key, &raw, contract.mark_default())
+                        && dialect
+                            .decode_breakpoint(key, &raw, dialect.default_lifetime())
                             .is_some();
                     seen.push((site, key, raw, eligible));
                 }
@@ -438,88 +411,58 @@ pub(crate) fn decode(
     });
     let mut known = None;
     let fields = value.as_object_mut().expect("request object");
-    for key in [CONTROL, OPTIONS, MARK] {
+    for key in [CACHE_CONTROL, PROMPT_CACHE_OPTIONS, PROMPT_CACHE_BREAKPOINT] {
         if let Some(mut raw) = fields.remove(key) {
-            // Preserve operation-specific and unknown options in the source scope.
-            if key == contract.option_key()
+            // Preserve operation-specific and extra options for origin checks.
+            if key == dialect.options_field()
                 && let Some(options) = raw.as_object_mut()
             {
                 let recognized = recognized_options(options);
-                if contract
-                    .decode_options(&recognized, has_recognized_mark)
-                    .is_some()
-                {
+                if dialect.decode_automatic(&recognized).is_some() {
                     for key in ["mode", "type", "ttl"] {
                         options.remove(key);
                     }
                     if !options.is_empty() {
-                        source.options.insert(key.into(), raw);
+                        decoded.options.insert(key.into(), raw);
                     }
                     known = Some(recognized);
                     continue;
                 }
             }
-            source.options.insert(key.into(), raw);
+            decoded.options.insert(key.into(), raw);
         }
     }
-    if known.is_none() && seen.is_empty() && source.options.is_empty() {
-        return run(body, None).map(|result| (result, CacheSource::default()));
+    if known.is_none() && seen.is_empty() && decoded.options.is_empty() {
+        return run(body, None).map(|request| (request, DecodedCache::default()));
     }
-    let legacy_ttl = legacy_chat_ttl(
-        contract,
-        seen.iter()
-            .rev()
-            .filter_map(|(_, key, raw, eligible)| (*key == CONTROL && *eligible).then_some(raw)),
-    );
-    let unknown_ttl = source
+    let ttl = known.as_ref().and_then(|options| options.get("ttl"));
+    let inherited = dialect.automatic_ttl(ttl);
+    let unknown_ttl = decoded
         .options
-        .get(contract.option_key())
+        .get(dialect.options_field())
         .and_then(|options| options.get("ttl"))
-        .is_some();
-    if let Some(options) = known.as_mut().and_then(Value::as_object_mut)
-        && let Some(ttl) = legacy_ttl.as_ref()
-    {
-        options.entry("ttl").or_insert_with(|| ttl.clone());
-    }
-    let ttl = known
-        .as_ref()
-        .and_then(|options| options.get("ttl"))
-        .or(legacy_ttl.as_ref());
-    let inherited = contract.options_ttl(ttl);
-    let unknown_ttl = unknown_ttl || inherited.is_none();
+        .is_some()
+        || inherited.is_none();
     let inherited = inherited.flatten();
-    let (mut request, replay) = run(
-        &serde_json::to_vec(&value).expect("JSON request"),
-        probe.as_deref(),
-    )?;
+    let mut request = run(&crate::json::to_raw(protocol, &value)?, probe.as_deref())?;
     let gaps = probe.map_or_else(BTreeMap::new, |key| take_probes(&mut request, &key));
-    let prefixes = prefixes(&request, &gaps, contract);
+    let prefixes = prefixes(&request, &gaps);
     let layouts = layouts(
         &value,
         protocol,
-        contract,
         &seen.iter().map(|(site, ..)| *site).collect(),
     );
-    let effective_gemini = if contract == Contract::RouterGemini {
-        seen.iter().rposition(|(_, key, raw, eligible)| {
-            *eligible && contract.decode_mark(key, raw, None).is_some()
-        })
-    } else {
-        None
-    };
     let mut breakpoints = Vec::new();
     for (id, (site, key, raw, eligible)) in seen.into_iter().enumerate() {
         let boundary = gaps.get(&id).and_then(|gap| {
             let mut boundary = prefixes.get(gap)?.clone();
-            boundary.message_mark = matches!(site, Site::Message(_));
+            boundary.message_mark = matches!(site, CacheSite::Message(_));
             boundary.wire_layout = layouts.get(&site).copied();
             Some(boundary)
         });
         if eligible
-            && effective_gemini.is_none_or(|effective| effective == id)
-            // Legacy Alibaba marks inherit even when they have their own TTL.
-            && (!unknown_ttl || !contract.has_shared_mark_ttl() && raw.get("ttl").is_some())
-            && let Some(lifetime) = contract.decode_mark(key, &raw, inherited)
+            && (!unknown_ttl || raw.get("ttl").is_some())
+            && let Some(lifetime) = dialect.decode_breakpoint(key, &raw, inherited)
             && let Some(after) = &boundary
         {
             breakpoints.push(Breakpoint {
@@ -527,62 +470,38 @@ pub(crate) fn decode(
                 lifetime,
             });
         } else {
-            source.opaque.push(OpaqueMark {
-                boundary: (eligible && contract != Contract::RouterGemini)
-                    .then_some(boundary)
-                    .flatten(),
+            decoded.opaque.push(OpaqueCacheField {
+                boundary: eligible.then_some(boundary).flatten(),
                 key,
                 value: raw,
             });
         }
     }
-    let explicit = source
+    let explicit = decoded
         .options
-        .get(OPTIONS)
+        .get(PROMPT_CACHE_OPTIONS)
         .and_then(|options| options.get("mode"))
         .is_some_and(|mode| mode == "explicit");
     let automatic = known
         .as_ref()
-        .and_then(|raw| contract.decode_options(raw, has_recognized_mark))
+        .and_then(|raw| dialect.decode_automatic(raw))
         .or_else(|| {
             (explicit
-                && (contract != Contract::Alibaba(Protocol::ChatCompletions)
-                    || has_recognized_mark))
-                .then_some(AutomaticCache::Off)
+                && matches!(
+                    dialect,
+                    CacheDialect::OpenAiChatCompletions | CacheDialect::OpenAiResponses
+                ))
+            .then_some(AutomaticCache::Off)
         })
-        .or_else(|| contract.default_options(has_recognized_mark));
+        .or_else(|| dialect.infer_automatic(has_recognized_mark));
     if automatic.is_some() || !breakpoints.is_empty() {
         request.prompt_cache = Some(PromptCache {
             automatic,
             breakpoints,
         });
     }
-    source.automatic = automatic;
-    source.unverified_opt_out = explicit
-        && matches!(
-            contract,
-            Contract::Kimi { .. } | Contract::Implicit | Contract::Unknown
-        );
-    Ok(((request, replay), source))
-}
-
-fn legacy_chat_ttl<'a>(
-    contract: Contract,
-    mut marks: impl Iterator<Item = &'a Value>,
-) -> Option<Value> {
-    if contract != Contract::Alibaba(Protocol::ChatCompletions) {
-        return None;
-    }
-    // Select the last *declaration*, not the last TTL: a valid mark without
-    // a TTL restores the default, whereas an invalid mark has no vote.
-    marks
-        .find(|raw| {
-            contract
-                .decode_mark(CONTROL, raw, contract.mark_default())
-                .is_some()
-        })?
-        .get("ttl")
-        .cloned()
+    decoded.automatic = automatic;
+    Ok((request, decoded))
 }
 
 fn has_cache_field(body: &[u8]) -> bool {
@@ -605,8 +524,12 @@ fn has_cache_field(body: &[u8]) -> bool {
             break;
         };
         let name = &body[start + 1..end];
-        if name.len() < CONTROL.len()
-            || name.len() > MARK.len().max(OPTIONS.len()) * 6
+        if name.len() < CACHE_CONTROL.len()
+            || name.len()
+                > PROMPT_CACHE_BREAKPOINT
+                    .len()
+                    .max(PROMPT_CACHE_OPTIONS.len())
+                    * 6
             || body[end + 1..]
                 .iter()
                 .find(|byte| !byte.is_ascii_whitespace())
@@ -614,11 +537,11 @@ fn has_cache_field(body: &[u8]) -> bool {
         {
             continue;
         }
-        if str::from_utf8(name).is_ok_and(is_cache_field)
+        if str::from_utf8(name).is_ok_and(is_cache_control_field)
             // ASCII key characters can only be escaped as \u00XX.
             || (memchr::memmem::find(name, b"\\u00").is_some()
                 && serde_json::from_slice::<String>(&body[start..=end])
-                    .is_ok_and(|name| is_cache_field(&name)))
+                    .is_ok_and(|name| is_cache_control_field(&name)))
         {
             return true;
         }
@@ -626,21 +549,23 @@ fn has_cache_field(body: &[u8]) -> bool {
     false
 }
 
-pub(crate) fn preserve_parts(request: &ModelRequest, source: &CacheSource) -> bool {
+pub(crate) fn requires_cache_sites(request: &ModelRequest, decoded: &DecodedCache) -> bool {
     request
         .prompt_cache
         .as_ref()
         .is_some_and(|cache| !cache.breakpoints.is_empty())
-        || !source.opaque.is_empty()
+        || !decoded.opaque.is_empty()
 }
 
-pub(crate) fn validate(
+pub(crate) fn validate_request_cache(
     request: &ModelRequest,
-    source: Protocol,
+    source_protocol: Protocol,
     protocol: Protocol,
     verified_origin: bool,
 ) -> Result<()> {
-    if (!verified_origin || source != Protocol::GenerateContent || protocol != source)
+    if (!verified_origin
+        || source_protocol != Protocol::GenerateContent
+        || protocol != source_protocol)
         && crate::gemini::has_cached_content(request)
     {
         return Err(Error::InvalidRequest {
@@ -649,14 +574,13 @@ pub(crate) fn validate(
         });
     }
     if let Some(cache) = &request.prompt_cache {
-        let mut gaps = [BTreeSet::new(), BTreeSet::new()];
-        for mark in &cache.breakpoints {
-            gaps[usize::from(mark.after.late_instructions)].insert(mark.after.gap());
-        }
-        let catalogs = [false, true]
-            .map(|late| PromptBoundary::catalog(request, late, &gaps[usize::from(late)]));
+        let gaps: BTreeSet<_> = cache
+            .breakpoints
+            .iter()
+            .map(|mark| mark.after.gap())
+            .collect();
+        let catalog = PromptBoundary::catalog(request, &gaps);
         for (index, mark) in cache.breakpoints.iter().enumerate() {
-            let catalog = &catalogs[usize::from(mark.after.late_instructions)];
             if catalog
                 .get(&mark.after.gap())
                 .is_none_or(|expected| expected.prefix != mark.after.prefix)
@@ -673,49 +597,15 @@ pub(crate) fn validate(
     Ok(())
 }
 
-pub(crate) fn replay_allowed(
-    source: &CacheSource,
-    destination: PromptCacheProfile,
-    narrowed: bool,
-    origin_matches: bool,
-) -> bool {
-    source.profile.is_none()
-        || (!narrowed
-            && origin_matches
-            && !source.unverified_opt_out
-            && destination != PromptCacheProfile::Unknown
-            && source.profile == Some(destination))
-}
-
-/// Raw replay must preserve the normalized opt-out, even on a verified route.
-pub(crate) fn replay_honors_opt_out(
-    protocol: Protocol,
-    profile: PromptCacheProfile,
-    request: &ModelRequest,
-    body: &[u8],
-) -> bool {
-    let Some(cache) = &request.prompt_cache else {
-        return true;
-    };
-    if cache.automatic != Some(AutomaticCache::Off) {
-        return true;
-    }
-    let contract = profile.contract(protocol, &request.model);
-    serde_json::from_slice::<Value>(body).is_ok_and(|body| {
-        // The normalized marks were collected from this exact raw request;
-        // an unrecognized or unprojectable inline declaration cannot substitute.
-        body.is_object() && honors_opt_out(contract, &body, !cache.breakpoints.is_empty())
-    })
-}
-
+/// Cache fields known to have been rejected by a routed upstream.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct CacheRestrictions {
+pub(crate) struct RejectedCacheFields {
     pub(crate) marks: bool,
     pub(crate) options: bool,
 }
 
-impl CacheRestrictions {
-    pub(crate) const fn any(self) -> bool {
+impl RejectedCacheFields {
+    pub(crate) const fn any_rejected(self) -> bool {
         self.marks || self.options
     }
 
@@ -727,17 +617,17 @@ impl CacheRestrictions {
     }
 }
 
-impl SentCache {
-    pub(crate) fn from_bytes(protocol: Protocol, body: &[u8]) -> Option<Self> {
-        if !supports_controls(protocol) || !has_cache_field(body) {
+impl SentCacheFields {
+    pub(crate) fn from_encoded_request(protocol: Protocol, body: &RawValue) -> Option<Self> {
+        if !supports_cache_controls(protocol) || !has_cache_field(body.get().as_bytes()) {
             return None;
         }
-        Self::from_body(protocol, &serde_json::from_slice(body).ok()?)
+        Self::from_encoded_body(protocol, &serde_json::from_str(body.get()).ok()?)
     }
 
-    fn from_body(protocol: Protocol, body: &Value) -> Option<Self> {
+    fn from_encoded_body(protocol: Protocol, body: &Value) -> Option<Self> {
         let mut fields = Vec::new();
-        for key in [CONTROL, OPTIONS, MARK] {
+        for key in [CACHE_CONTROL, PROMPT_CACHE_OPTIONS, PROMPT_CACHE_BREAKPOINT] {
             if body.get(key).is_some() {
                 fields.push((None, key));
             }
@@ -745,7 +635,7 @@ impl SentCache {
         let list = list_key(protocol);
         for site in sites(body, list) {
             let value = site.read(body, list);
-            for key in [CONTROL, MARK] {
+            for key in [CACHE_CONTROL, PROMPT_CACHE_BREAKPOINT] {
                 if value.get(key).is_some() {
                     fields.push((Some(site), key));
                 }
@@ -754,12 +644,12 @@ impl SentCache {
         (!fields.is_empty()).then_some(Self { protocol, fields })
     }
 
-    pub(crate) fn rejected(&self, error: &crate::ApiError) -> CacheRestrictions {
+    pub(crate) fn rejected(&self, error: &crate::ApiError) -> RejectedCacheFields {
         if !matches!(
             error.kind,
             crate::ApiErrorKind::InvalidRequest | crate::ApiErrorKind::Unsupported
         ) {
-            return CacheRestrictions::default();
+            return RejectedCacheFields::default();
         }
         let message = error.message.to_ascii_lowercase();
         if ![
@@ -773,7 +663,7 @@ impl SentCache {
         .iter()
         .any(|phrase| message.contains(phrase))
         {
-            return CacheRestrictions::default();
+            return RejectedCacheFields::default();
         }
         if let Some(param) = error
             .param
@@ -787,25 +677,25 @@ impl SentCache {
                 .filter(|part| !part.is_empty() && *part != "$")
                 .collect();
             let list = list_key(self.protocol);
-            let mut rejected = CacheRestrictions::default();
+            let mut rejected = RejectedCacheFields::default();
             for &(site, key) in &self.fields {
                 let is_key = |segment: &str| segment == key;
                 let is_index =
                     |segment: &str, expected| segment.parse::<usize>().ok() == Some(expected);
                 match (site, path.as_slice()) {
                     (None, [field, ..]) => rejected.options |= is_key(field),
-                    (Some(Site::Tool(i)), ["tools", index, field, ..])
-                    | (Some(Site::System(i)), ["system", index, field, ..]) => {
+                    (Some(CacheSite::Tool(i)), ["tools", index, field, ..])
+                    | (Some(CacheSite::System(i)), ["system", index, field, ..]) => {
                         rejected.marks |= is_index(index, i) && is_key(field);
                     }
-                    (Some(Site::Message(i)), [root, index, field, ..]) => {
+                    (Some(CacheSite::Message(i)), [root, index, field, ..]) => {
                         rejected.marks |= *root == list && is_index(index, i) && is_key(field);
                     }
                     (
-                        Some(Site::Part(i, j) | Site::ResultPart(i, j)),
+                        Some(CacheSite::Part(i, j) | CacheSite::ResultPart(i, j)),
                         [root, index, section, part, field, ..],
                     ) => {
-                        let expected = if matches!(site, Some(Site::Part(..))) {
+                        let expected = if matches!(site, Some(CacheSite::Part(..))) {
                             "content"
                         } else {
                             "output"
@@ -819,7 +709,7 @@ impl SentCache {
                     _ => {}
                 }
             }
-            if !rejected.any()
+            if !rejected.any_rejected()
                 && let [key] = path.as_slice()
                 && param.trim() == *key
             {
@@ -831,7 +721,7 @@ impl SentCache {
             }
             return rejected;
         }
-        let mut rejected = CacheRestrictions::default();
+        let mut rejected = RejectedCacheFields::default();
         for key in message.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
             for &(site, sent) in &self.fields {
                 if key == sent {
@@ -841,47 +731,43 @@ impl SentCache {
             }
         }
         if rejected.marks && rejected.options {
-            CacheRestrictions::default()
+            RejectedCacheFields::default()
         } else {
             rejected
         }
     }
 }
 
-pub(crate) struct CacheDestination<'a> {
+/// Inputs that determine how decoded cache syntax is applied to an encoded request.
+pub(crate) struct CacheEncodeContext<'a> {
     pub(crate) protocol: Protocol,
-    pub(crate) profile: PromptCacheProfile,
-    pub(crate) source: &'a CacheSource,
+    pub(crate) decoded: &'a DecodedCache,
     pub(crate) translated: bool,
     pub(crate) origin_matches: bool,
-    pub(crate) restrictions: CacheRestrictions,
+    pub(crate) rejected_fields: RejectedCacheFields,
 }
 
-impl CacheDestination<'_> {
-    pub(crate) fn can_skip_chat_cache_processing(&self, request: &ModelRequest) -> bool {
+impl CacheEncodeContext<'_> {
+    pub(crate) fn is_cache_free_chat(&self, request: &ModelRequest) -> bool {
         self.protocol == Protocol::ChatCompletions
             && request.prompt_cache.is_none()
-            && self.source.options.is_empty()
-            && self.source.opaque.is_empty()
-            && !self
-                .profile
-                .contract(self.protocol, &request.model)
-                .has_shared_mark_ttl()
+            && self.decoded.options.is_empty()
+            && self.decoded.opaque.is_empty()
     }
 }
 
-pub(crate) fn encode(
-    destination: CacheDestination<'_>,
+pub(crate) fn encode_request_cache(
+    encode_context: CacheEncodeContext<'_>,
     request: &ModelRequest,
-    wire: &mut http::Request<Bytes>,
+    wire: &mut http::Request<Box<RawValue>>,
     cx: &AdapterContext,
-    run: impl FnOnce(&[u8], &str) -> Result<ModelRequest>,
+    run: impl FnOnce(&RawValue, &str) -> Result<ModelRequest>,
 ) -> Result<()> {
-    let CacheDestination {
-        protocol, source, ..
-    } = destination;
-    if !supports_controls(protocol) {
-        if source.options.values().any(prewarms) {
+    let CacheEncodeContext {
+        protocol, decoded, ..
+    } = encode_context;
+    if !supports_cache_controls(protocol) {
+        if decoded.options.values().any(prewarms) {
             return Err(prewarm_error(protocol));
         }
         if let Some(cache) = &request.prompt_cache {
@@ -905,7 +791,7 @@ pub(crate) fn encode(
                 )?;
             }
         }
-        if !source.opaque.is_empty() || !source.options.is_empty() {
+        if !decoded.opaque.is_empty() || !decoded.options.is_empty() {
             dropped(
                 cx,
                 protocol,
@@ -917,100 +803,75 @@ pub(crate) fn encode(
     }
     // The cache-free Chat wire can be inspected directly by the encoder.
     if cx.check_unmarked_chat
-        && let Some(hints) = wire.extensions_mut().remove::<UnmarkedChatUsage>()
-        && std::ptr::eq::<[u8]>(hints.body.as_ref(), wire.body().as_ref())
+        && let Some(hints) = wire.extensions_mut().remove::<UnmarkedChatHints>()
+        && hints.body.get() == wire.body().get()
     {
         wire.extensions_mut().insert(hints.usage);
         return Ok(());
     }
-    let mut body: Value = serde_json::from_slice(wire.body()).map_err(|error| Error::Internal {
-        message: format!("invalid encoded generation JSON: {error}"),
-    })?;
+    let mut body: Value =
+        serde_json::from_str(wire.body().get()).map_err(|error| Error::Internal {
+            message: format!("invalid encoded generation JSON: {error}"),
+        })?;
     if encode_value(
-        destination,
+        encode_context,
         request,
         &mut body,
         wire.extensions_mut(),
         cx,
         run,
     )? {
-        *wire.body_mut() = crate::json::to_bytes(protocol, &body)?;
+        *wire.body_mut() = crate::json::to_raw(protocol, &body)?;
     }
     Ok(())
 }
 
-pub(crate) fn encode_json(
-    destination: CacheDestination<'_>,
-    request: &ModelRequest,
-    wire: http::Request<Value>,
-    cx: &AdapterContext,
-    run: impl FnOnce(&[u8], &str) -> Result<ModelRequest>,
-) -> Result<http::Request<Bytes>> {
-    let protocol = destination.protocol;
-    let (mut parts, mut body) = wire.into_parts();
-    encode_value(
-        destination,
-        request,
-        &mut body,
-        &mut parts.extensions,
-        cx,
-        run,
-    )?;
-    Ok(http::Request::from_parts(
-        parts,
-        crate::json::to_bytes(protocol, &body)?,
-    ))
-}
-
 /// Usage evidence supplied by the Chat encoder after checking its typed fields.
 #[derive(Clone)]
-pub(crate) struct UnmarkedChatUsage {
+pub(crate) struct UnmarkedChatHints {
     // A wrapping adapter can edit the bytes after delegating to the built-in.
-    pub(crate) body: Bytes,
+    pub(crate) body: Box<RawValue>,
     pub(crate) usage: crate::RequestUsageHints,
 }
 
-pub(crate) fn has_untyped_fields(fields: &Map<String, Value>) -> bool {
-    [CONTROL, MARK, OPTIONS]
+pub(crate) fn contains_untyped_cache_fields(fields: &Map<String, Value>) -> bool {
+    [CACHE_CONTROL, PROMPT_CACHE_BREAKPOINT, PROMPT_CACHE_OPTIONS]
         .into_iter()
         .any(|key| fields.contains_key(key))
 }
 
-pub(crate) fn unmarked_chat_write_hint(profile: PromptCacheProfile, model: &str) -> CacheWriteHint {
-    unmarked_write_hint(profile.contract(Protocol::ChatCompletions, model))
+pub(crate) fn unmarked_chat_write_hint() -> CacheWriteHint {
+    unmarked_write_hint(CacheDialect::from_protocol(Protocol::ChatCompletions))
 }
 
 fn encode_value(
-    destination: CacheDestination<'_>,
+    encode_context: CacheEncodeContext<'_>,
     request: &ModelRequest,
     wire_body: &mut Value,
     extensions: &mut http::Extensions,
     cx: &AdapterContext,
-    run: impl FnOnce(&[u8], &str) -> Result<ModelRequest>,
+    run: impl FnOnce(&RawValue, &str) -> Result<ModelRequest>,
 ) -> Result<bool> {
-    let CacheDestination {
+    let CacheEncodeContext {
         protocol,
-        profile,
-        source,
+        decoded,
         translated,
         origin_matches,
-        restrictions,
-    } = destination;
+        rejected_fields,
+    } = encode_context;
     if !wire_body.is_object() {
         return Err(Error::Internal {
             message: "encoded generation JSON must be an object".to_owned(),
         });
     }
-    let contract = profile.contract(protocol, &request.model);
+    let dialect = CacheDialect::from_protocol(protocol);
     let cache = request.prompt_cache.as_ref();
     let automatic = cache.and_then(|cache| cache.automatic);
     let marks = cache.map_or(&[][..], |cache| cache.breakpoints.as_slice());
-    let same_profile = origin_matches
-        && profile != PromptCacheProfile::Unknown
-        && source.profile == Some(profile)
-        && source.contract == Some(contract);
-    let options_key = contract.option_key();
-    let has_opaque = !source.options.is_empty() || !source.opaque.is_empty();
+    let same_dialect =
+        origin_matches && decoded.dialect == Some(dialect) && dialect != CacheDialect::Unsupported;
+    let options_key = dialect.options_field();
+    let has_opaque = !decoded.options.is_empty() || !decoded.opaque.is_empty();
     let list = list_key(protocol);
     let legacy_controls = strip_untyped_controls(wire_body, list);
     if legacy_controls {
@@ -1023,15 +884,15 @@ fn encode_value(
     }
 
     let mut expanded = Vec::new();
-    let candidates = if (!marks.is_empty() || (same_profile && !source.opaque.is_empty()))
-        && !restrictions.marks
+    let candidates = if (!marks.is_empty() || (same_dialect && !decoded.opaque.is_empty()))
+        && !rejected_fields.marks
     {
         expanded = expand_text(wire_body, protocol, list);
         project_candidates(
             wire_body,
             protocol,
-            contract,
-            same_profile && !source.opaque.is_empty(),
+            dialect,
+            same_dialect && !decoded.opaque.is_empty(),
             run,
         )
     } else {
@@ -1040,21 +901,18 @@ fn encode_value(
     let mut scheduled = BTreeSet::new();
     let mut planned = Vec::new();
     for (index, mark) in marks.iter().enumerate() {
-        let ttl = contract.encode_ttl(mark.lifetime).filter(|_| {
+        let ttl = dialect.encode_breakpoint_ttl(mark.lifetime).filter(|_| {
             mark.lifetime.is_none()
                 || mark.after.wire_layout.is_none()
-                || source.contract.is_none_or(|source| {
-                    matches!(source, Contract::Alibaba(_))
-                        == matches!(contract, Contract::Alibaba(_))
-                })
+                || decoded.dialect.is_none_or(|source| source == dialect)
         });
         let candidate = matching_site(&candidates, &mark.after, |site| {
-            site.eligible(wire_body, protocol, contract) && !scheduled.contains(&site)
+            site.eligible(wire_body, protocol, dialect) && !scheduled.contains(&site)
         });
         if let (Some(site), Some(_)) = (candidate, ttl) {
             scheduled.insert(site);
             planned.push((site, mark.lifetime));
-        } else if !restrictions.marks && contract.mark_default().is_none() {
+        } else if !rejected_fields.marks && dialect.default_lifetime().is_none() {
             cx.note(
                 DiagnosticKind::Dropped,
                 protocol,
@@ -1066,7 +924,7 @@ fn encode_value(
                 cx,
                 protocol,
                 format!("prompt_cache.breakpoints[{index}]"),
-                if restrictions.marks {
+                if rejected_fields.marks {
                     "upstream rejected the cache marker field"
                 } else if ttl.is_none() {
                     "route cannot represent the requested cache lifetime"
@@ -1079,66 +937,29 @@ fn encode_value(
     if marks.is_empty()
         && automatic.is_none()
         && !has_opaque
-        && contract == Contract::Claude
+        && dialect == CacheDialect::AnthropicMessages
         && translated
-        && !restrictions.marks
+        && !rejected_fields.marks
     {
         let hour = cx
             .options
             .default_prompt_cache_duration
             .is_some_and(|duration| duration.as_secs() >= 3600);
-        let lifetime = Some(super::profile::idle(if hour { 3600 } else { 300 }));
+        let lifetime = Some(idle_lifetime(if hour { 3600 } else { 300 }));
         planned.extend(default_claude_sites(wire_body).map(|site| (site, lifetime)));
     }
-    let mut option = automatic_value(
-        contract,
-        source.contract.filter(|_| source.automatic == automatic),
+    let mut option = encode_automatic(
+        dialect,
+        decoded.dialect.filter(|_| decoded.automatic == automatic),
         automatic,
-        !planned.is_empty(),
-        restrictions,
+        rejected_fields,
         protocol,
         cx,
     )?;
-    // Alibaba Chat and Responses use one request-wide lifetime for all marks.
-    // A representable moving selector takes precedence over inline lifetimes.
-    let shared = contract
-        .has_shared_mark_ttl()
-        .then(|| {
-            if restrictions.options {
-                contract.mark_default()
-            } else {
-                option
-                    .as_ref()
-                    .filter(|_| automatic != Some(AutomaticCache::Off))
-                    .and_then(|option| contract.options_ttl(option.get("ttl")).flatten())
-                    .or_else(|| planned.first().and_then(|(_, lifetime)| *lifetime))
-                    .or_else(|| contract.mark_default())
-            }
-        })
-        .flatten();
-    if let Some(shared) = shared {
-        let declared = planned.len();
-        planned.retain(|(_, lifetime)| lifetime.is_none_or(|ttl| ttl == shared));
-        if planned.len() != declared {
-            dropped(
-                cx,
-                protocol,
-                "prompt_cache.breakpoints",
-                if restrictions.options {
-                    "upstream rejected the request-wide cache TTL field"
-                } else {
-                    "route uses one TTL for all breakpoints"
-                },
-            )?;
-        }
-        if let Some(Some(ttl)) = contract.encode_options_ttl(Some(shared)) {
-            option.get_or_insert_with(|| json!({}))["ttl"] = json!(ttl);
-        }
-    }
     enforce_limits(
         &mut planned,
         wire_body,
-        contract,
+        dialect,
         automatic,
         &mut option,
         protocol,
@@ -1153,8 +974,8 @@ fn encode_value(
     if let Some(option) = option {
         fields.insert(options_key.into(), option);
     }
-    for (key, raw) in &source.options {
-        if same_profile && !restrictions.options {
+    for (key, raw) in &decoded.options {
+        if same_dialect && !rejected_fields.options {
             let original = fields.get(key);
             let mut candidate = raw.clone();
             if let (Some(existing), Some(raw)) =
@@ -1169,13 +990,8 @@ fn encode_value(
                 // An opaque non-object must not replace a known selector.
                 candidate = existing.clone();
             }
-            // Keep known Off semantics and the chosen shared lifetime in the
-            // actual root, not just the provisional typed options.
-            if (off && !off_option_compatible(contract, key, &candidate))
-                || (key == options_key
-                    && shared.is_some()
-                    && !planned.is_empty()
-                    && contract.options_ttl(candidate.get("ttl")) != Some(shared))
+            // Keep known Off semantics in the actual root.
+            if (off && !off_option_compatible(dialect, key, &candidate))
                 || (original.is_some() && !raw.is_object())
             {
                 if prewarms(raw) {
@@ -1201,14 +1017,10 @@ fn encode_value(
             )?;
         }
     }
-    let inherited = contract.options_ttl(wire_body[options_key].get("ttl"));
+    let inherited = dialect.automatic_ttl(wire_body[options_key].get("ttl"));
     let mut typed_marks = false;
     for (site, lifetime) in planned {
-        let ttl = if shared.is_some() {
-            Some(None)
-        } else {
-            contract.encode_inherited_ttl(lifetime, inherited)
-        };
+        let ttl = dialect.encode_inherited_ttl(lifetime, inherited);
         let Some(ttl) = ttl else {
             dropped(
                 cx,
@@ -1219,13 +1031,16 @@ fn encode_value(
             continue;
         };
         if let Some(fields) = site.value(wire_body, list) {
-            fields.insert(contract.mark_key().into(), contract.encode_mark(ttl));
+            fields.insert(
+                dialect.breakpoint_field().into(),
+                dialect.encode_breakpoint(ttl),
+            );
             typed_marks = true;
         }
     }
-    for mark in &source.opaque {
-        if same_profile
-            && !restrictions.marks
+    for mark in &decoded.opaque {
+        if same_dialect
+            && !rejected_fields.marks
             && (!off || typed_marks)
             && let Some(boundary) = &mark.boundary
             && let Some(site) = matching_site(&candidates, boundary, |_| true)
@@ -1252,28 +1067,26 @@ fn encode_value(
             *content = text.clone();
         }
     }
-    if off && !honors_opt_out(contract, wire_body, typed_marks) {
+    if off && !honors_opt_out(dialect, wire_body) {
         return Err(opt_out_error(protocol));
     }
     let cache_write = if typed_marks || has_options || has_opaque {
-        if let Some(sent) = SentCache::from_body(protocol, wire_body) {
+        if let Some(sent) = SentCacheFields::from_encoded_body(protocol, wire_body) {
             extensions.insert(sent);
         }
-        inspect(protocol, profile, wire_body)
+        request_cache_write_hint(protocol, wire_body)
     } else {
-        unmarked_write_hint(
-            profile.contract(protocol, wire_body["model"].as_str().unwrap_or_default()),
-        )
+        unmarked_write_hint(CacheDialect::from_protocol(protocol))
     };
     extensions.insert(protocol.usage_hints(wire_body, cache_write));
     Ok(legacy_controls || cache.is_some() || has_opaque || typed_marks || has_options)
 }
 
-fn default_claude_sites(body: &Value) -> impl Iterator<Item = Site> {
+fn default_claude_sites(body: &Value) -> impl Iterator<Item = CacheSite> {
     let last_index = |items| crate::json::array(items).len().checked_sub(1);
     let preamble = last_index(body.get("system"))
-        .map(Site::System)
-        .or_else(|| last_index(body.get("tools")).map(Site::Tool));
+        .map(CacheSite::System)
+        .or_else(|| last_index(body.get("tools")).map(CacheSite::Tool));
     let list = list_key(Protocol::Messages);
     let messages = crate::json::array(body.get(list));
     let user = messages
@@ -1285,27 +1098,29 @@ fn default_claude_sites(body: &Value) -> impl Iterator<Item = Site> {
                 return None;
             }
             last_index(message.get("content"))
-                .map(|part| Site::Part(index, part))
-                .filter(|site| site.eligible(body, Protocol::Messages, Contract::Claude))
+                .map(|part| CacheSite::Part(index, part))
+                .filter(|site| {
+                    site.eligible(body, Protocol::Messages, CacheDialect::AnthropicMessages)
+                })
         });
     preamble.into_iter().chain(user)
 }
 
 // Project the final adapter layout back through its decoder. Probe tags record
 // which exact emitted objects survive grouping, splitting, and role handling.
-type Candidates = BTreeMap<[u8; 32], Vec<(Site, Option<[u8; 32]>)>>;
+type Candidates = BTreeMap<[u8; 32], Vec<(CacheSite, Option<[u8; 32]>)>>;
 
 fn project_candidates(
     body: &mut Value,
     protocol: Protocol,
-    contract: Contract,
+    dialect: CacheDialect,
     include_opaque: bool,
-    run: impl FnOnce(&[u8], &str) -> Result<ModelRequest>,
+    run: impl FnOnce(&RawValue, &str) -> Result<ModelRequest>,
 ) -> Candidates {
     let list = list_key(protocol);
     let candidates: Vec<_> = sites(body, list)
         .into_iter()
-        .filter(|site| include_opaque || site.eligible(body, protocol, contract))
+        .filter(|site| include_opaque || site.eligible(body, protocol, dialect))
         .collect();
     let mut by_prefix = BTreeMap::<_, Vec<_>>::new();
     if candidates.is_empty() {
@@ -1317,22 +1132,22 @@ fn project_candidates(
             add_probe(fields, &probe, index);
         }
     }
-    let bytes = serde_json::to_vec(body).expect("JSON request");
+    let raw = serde_json::value::to_raw_value(body).expect("JSON request");
     for site in &candidates {
         if let Some(fields) = site.value(body, list) {
             fields.remove(&probe);
         }
     }
-    let Ok(mut projected) = run(&bytes, &probe) else {
+    let Ok(mut projected) = run(&raw, &probe) else {
         return by_prefix;
     };
     let gaps = take_probes(&mut projected, &probe);
-    let prefixes = prefixes(&projected, &gaps, contract);
+    let prefixes = prefixes(&projected, &gaps);
     let wanted = gaps
         .keys()
         .filter_map(|&index| candidates.get(index).copied())
         .collect();
-    let layouts = layouts(body, protocol, contract, &wanted);
+    let layouts = layouts(body, protocol, &wanted);
     for (index, gap) in gaps {
         if let (Some(&site), Some(boundary)) = (candidates.get(index), prefixes.get(&gap)) {
             by_prefix
@@ -1347,8 +1162,8 @@ fn project_candidates(
 fn matching_site(
     candidates: &Candidates,
     boundary: &PromptBoundary,
-    eligible: impl Fn(Site) -> bool,
-) -> Option<Site> {
+    eligible: impl Fn(CacheSite) -> bool,
+) -> Option<CacheSite> {
     candidates
         .get(&boundary.prefix)?
         .iter()
@@ -1358,14 +1173,14 @@ fn matching_site(
                     .required_wire_layout()
                     .is_none_or(|layout| *target == Some(layout))
         })
-        .min_by_key(|(site, _)| matches!(site, Site::Message(_)) != boundary.message_mark)
+        .min_by_key(|(site, _)| matches!(site, CacheSite::Message(_)) != boundary.message_mark)
         .map(|(site, _)| *site)
 }
 
 fn strip_untyped_controls(body: &mut Value, list: &str) -> bool {
     let remove = |fields: &mut Map<String, Value>| {
         let mut removed = false;
-        for key in [CONTROL, MARK, OPTIONS] {
+        for key in [CACHE_CONTROL, PROMPT_CACHE_BREAKPOINT, PROMPT_CACHE_OPTIONS] {
             removed |= fields.remove(key).is_some();
         }
         removed
@@ -1436,34 +1251,35 @@ fn opt_out_error(protocol: Protocol) -> Error {
     }
 }
 
-fn off_option_compatible(contract: Contract, key: &str, raw: &Value) -> bool {
+fn off_option_compatible(dialect: CacheDialect, key: &str, raw: &Value) -> bool {
     if raw.is_null() {
         return true;
     }
-    if key != contract.option_key() || prewarms(raw) {
+    if key != dialect.options_field() || prewarms(raw) {
         return false;
     }
     let Some(fields) = raw.as_object() else {
         return false;
     };
-    contract.decode_options(&recognized_options(fields), true) == Some(AutomaticCache::Off)
+    dialect.decode_automatic(&recognized_options(fields)) == Some(AutomaticCache::Off)
 }
 
-fn honors_opt_out(contract: Contract, body: &Value, typed_marks: bool) -> bool {
-    if [CONTROL, OPTIONS, MARK].iter().any(|key| {
-        body.get(key)
-            .is_some_and(|raw| !off_option_compatible(contract, key, raw))
-    }) {
+fn honors_opt_out(dialect: CacheDialect, body: &Value) -> bool {
+    if [CACHE_CONTROL, PROMPT_CACHE_OPTIONS, PROMPT_CACHE_BREAKPOINT]
+        .iter()
+        .any(|key| {
+            body.get(key)
+                .is_some_and(|raw| !off_option_compatible(dialect, key, raw))
+        })
+    {
         return false;
     }
-    match contract {
-        Contract::Claude => true,
-        Contract::RouterClaude
-        | Contract::Alibaba(Protocol::ChatCompletions | Protocol::Messages) => typed_marks,
-        Contract::OpenAi { .. } | Contract::Alibaba(Protocol::Responses) => {
-            !body[contract.option_key()].is_null()
+    match dialect {
+        CacheDialect::AnthropicMessages => true,
+        CacheDialect::OpenAiChatCompletions | CacheDialect::OpenAiResponses => {
+            !body[dialect.options_field()].is_null()
         }
-        _ => false,
+        CacheDialect::Unsupported => false,
     }
 }
 
@@ -1477,12 +1293,11 @@ fn recognized_options(fields: &Map<String, Value>) -> Value {
     )
 }
 
-fn automatic_value(
-    contract: Contract,
-    source: Option<Contract>,
+fn encode_automatic(
+    dialect: CacheDialect,
+    source_dialect: Option<CacheDialect>,
     automatic: Option<AutomaticCache>,
-    marked: bool,
-    restrictions: CacheRestrictions,
+    rejected_fields: RejectedCacheFields,
     protocol: Protocol,
     cx: &AdapterContext,
 ) -> Result<Option<Value>> {
@@ -1491,57 +1306,42 @@ fn automatic_value(
     };
     let (lifetime, selector) = match automatic {
         AutomaticCache::Off => {
-            return match contract {
-                Contract::Claude => Ok(None),
-                Contract::RouterClaude
-                | Contract::Alibaba(Protocol::ChatCompletions | Protocol::Messages)
-                    if marked =>
+            return match dialect {
+                CacheDialect::AnthropicMessages => Ok(None),
+                CacheDialect::OpenAiChatCompletions | CacheDialect::OpenAiResponses
+                    if !rejected_fields.options =>
                 {
-                    Ok(None)
-                }
-                Contract::OpenAi { .. } | Contract::Alibaba(Protocol::Responses)
-                    if !restrictions.options =>
-                {
-                    Ok(Some(contract.automatic_value("explicit", None)))
+                    Ok(Some(dialect.encode_automatic("explicit", None)))
                 }
                 _ => Err(opt_out_error(protocol)),
             };
         }
-        AutomaticCache::ProviderManaged { lifetime: None }
-            if contract == Contract::Alibaba(Protocol::ChatCompletions) && !marked =>
-        {
-            return Ok(None);
-        }
-        AutomaticCache::ProviderManaged { lifetime: None } if contract == Contract::Implicit => {
-            return Ok(None);
-        }
         AutomaticCache::ProviderManaged { lifetime } => (
             lifetime,
-            matches!(contract, Contract::Kimi { .. } | Contract::OpenAi { .. }),
+            matches!(
+                dialect,
+                CacheDialect::OpenAiChatCompletions | CacheDialect::OpenAiResponses
+            ),
         ),
         AutomaticCache::LastEligible { lifetime } => (
             lifetime,
             matches!(
-                contract,
-                Contract::Claude | Contract::OpenAi { .. } | Contract::Alibaba(_)
+                dialect,
+                CacheDialect::AnthropicMessages
+                    | CacheDialect::OpenAiChatCompletions
+                    | CacheDialect::OpenAiResponses
             ),
         ),
     };
     // Moving selectors have different eligibility on different providers even
     // when their wire controls have similar names.
-    let compatible_source = source.is_none_or(|source| {
-        source == contract
-            || matches!(
-                (source, contract),
-                (Contract::Kimi { .. }, Contract::Kimi { .. })
-            )
-    });
+    let compatible_source = source_dialect.is_none_or(|source| source == dialect);
     if selector
         && compatible_source
-        && !restrictions.options
-        && let Some(ttl) = contract.encode_options_ttl(lifetime)
+        && !rejected_fields.options
+        && let Some(ttl) = dialect.encode_automatic_ttl(lifetime)
     {
-        return Ok(Some(contract.automatic_value("implicit", ttl)));
+        return Ok(Some(dialect.encode_automatic("implicit", ttl)));
     }
     dropped(
         cx,
@@ -1553,38 +1353,32 @@ fn automatic_value(
 }
 
 fn enforce_limits(
-    planned: &mut Vec<(Site, Option<Lifetime>)>,
+    planned: &mut Vec<(CacheSite, Option<Lifetime>)>,
     body: &Value,
-    contract: Contract,
+    dialect: CacheDialect,
     automatic: Option<AutomaticCache>,
     option: &mut Option<Value>,
     protocol: Protocol,
     cx: &AdapterContext,
 ) -> Result<()> {
-    let mut remaining = match contract {
-        Contract::Claude | Contract::RouterClaude | Contract::Alibaba(_) => 4,
-        Contract::RouterGemini => 1,
+    let mut remaining = match dialect {
+        CacheDialect::AnthropicMessages => 4,
         _ => return Ok(()),
     };
     // OpenAI's write budget does not cap declarations.
     let declared = planned.len();
     planned.sort_unstable_by_key(|(site, _)| match *site {
-        Site::Tool(index) => (0, index, 0),
-        Site::System(index) => (1, index, 0),
-        Site::Part(message, part) | Site::ResultPart(message, part) => (2, message, part),
-        Site::Message(message) => (2, message, usize::MAX),
+        CacheSite::Tool(index) => (0, index, 0),
+        CacheSite::System(index) => (1, index, 0),
+        CacheSite::Part(message, part) | CacheSite::ResultPart(message, part) => (2, message, part),
+        CacheSite::Message(message) => (2, message, usize::MAX),
     });
-    if contract == Contract::RouterGemini && declared > 1 {
-        planned.drain(..declared - 1);
-    }
     let mut previous = u64::MAX;
     planned.retain(|(_, lifetime)| {
         let ttl = lifetime
-            .or_else(|| contract.mark_default())
+            .or_else(|| dialect.default_lifetime())
             .map_or(previous, seconds);
-        if remaining == 0
-            || matches!(contract, Contract::Claude | Contract::RouterClaude) && ttl > previous
-        {
+        if remaining == 0 || dialect == CacheDialect::AnthropicMessages && ttl > previous {
             return false;
         }
         remaining -= 1;
@@ -1599,15 +1393,15 @@ fn enforce_limits(
             "route declaration limit or TTL order prevents some cache marks",
         )?;
     }
-    if contract == Contract::Claude
+    if dialect == CacheDialect::AnthropicMessages
         && option.is_some()
         && let Some(AutomaticCache::LastEligible { lifetime }) = automatic
     {
         let tail = sites(body, list_key(protocol))
             .into_iter()
             .rev()
-            .find(|site| site.eligible(body, protocol, contract));
-        let ttl = lifetime.or_else(|| contract.mark_default());
+            .find(|site| site.eligible(body, protocol, dialect));
+        let ttl = lifetime.or_else(|| dialect.default_lifetime());
         let final_mark = planned.last().map(|(site, mark)| (*site, mark.or(ttl)));
         if final_mark.is_some_and(|(site, mark)| Some(site) == tail && mark != ttl)
             || (remaining == 0
@@ -1634,67 +1428,46 @@ const fn seconds(lifetime: Lifetime) -> u64 {
     }
 }
 
-fn hosted_claude(body: &Value, contract: Contract) -> bool {
-    contract == Contract::Claude
+fn hosted_claude(body: &Value, dialect: CacheDialect) -> bool {
+    dialect == CacheDialect::AnthropicMessages
         && (crate::json::array(body.get("tools"))
             .iter()
             .any(|tool| !matches!(tool["type"].as_str(), None | Some("custom")))
             || !crate::json::array(body.get("mcp_servers")).is_empty())
 }
 
-pub(crate) fn inspect(
-    protocol: Protocol,
-    profile: PromptCacheProfile,
-    body: &Value,
-) -> CacheWriteHint {
-    let contract = profile.contract(protocol, body["model"].as_str().unwrap_or_default());
-    if hosted_claude(body, contract) {
+pub(crate) fn request_cache_write_hint(protocol: Protocol, body: &Value) -> CacheWriteHint {
+    let dialect = CacheDialect::from_protocol(protocol);
+    if hosted_claude(body, dialect) {
         return CacheWriteHint::Unknown;
     }
-    let mut options = body
-        .get(contract.option_key())
+    let options = body
+        .get(dialect.options_field())
         .filter(|value| !value.is_null())
         .cloned();
     let list = list_key(protocol);
     let sites = sites(body, list);
-    let legacy_ttl = legacy_chat_ttl(
-        contract,
-        sites
-            .iter()
-            .rev()
-            .filter(|site| site.eligible(body, protocol, contract))
-            .filter_map(|site| site.read(body, list).get(CONTROL)),
-    );
-    if let Some(value) = options.as_mut().and_then(Value::as_object_mut)
-        && let Some(ttl) = legacy_ttl.as_ref()
-    {
-        value.entry("ttl").or_insert_with(|| ttl.clone());
-    }
     let options = options.as_ref();
-    let Some(default) = contract.options_ttl(
-        options
-            .and_then(|options| options.get("ttl"))
-            .or(legacy_ttl.as_ref()),
-    ) else {
+    let Some(default) = dialect.automatic_ttl(options.and_then(|options| options.get("ttl")))
+    else {
         return CacheWriteHint::Unknown;
     };
     let mut lifetimes = Vec::new();
     for site in sites
         .into_iter()
-        .filter(|site| site.eligible(body, protocol, contract))
+        .filter(|site| site.eligible(body, protocol, dialect))
     {
         let fields = site.read(body, list);
-        for key in [CONTROL, MARK] {
+        for key in [CACHE_CONTROL, PROMPT_CACHE_BREAKPOINT] {
             if let Some(value) = fields.get(key).filter(|value| !value.is_null()) {
-                let Some(ttl) = contract.decode_mark(key, value, default) else {
+                let Some(ttl) = dialect.decode_breakpoint(key, value, default) else {
                     return CacheWriteHint::Unknown;
                 };
                 lifetimes.push(ttl);
             }
         }
     }
-    let automatic =
-        options.and_then(|options| contract.decode_options(options, !lifetimes.is_empty()));
+    let automatic = options.and_then(|options| dialect.decode_automatic(options));
     match automatic {
         Some(
             AutomaticCache::LastEligible { lifetime }
@@ -1702,8 +1475,10 @@ pub(crate) fn inspect(
         ) => lifetimes.push(lifetime),
         Some(AutomaticCache::Off) => (),
         None if options.is_some() => return CacheWriteHint::Unknown,
-        None if matches!(contract, Contract::OpenAi { .. } | Contract::Kimi { .. })
-            || matches!(contract, Contract::Alibaba(_)) && lifetimes.is_empty() =>
+        None if matches!(
+            dialect,
+            CacheDialect::OpenAiChatCompletions | CacheDialect::OpenAiResponses
+        ) =>
         {
             lifetimes.push(default);
         }
@@ -1712,12 +1487,12 @@ pub(crate) fn inspect(
     CacheWriteHint::from_lifetimes(lifetimes.into_iter().map(|ttl| ttl.map(seconds)))
 }
 
-fn unmarked_write_hint(contract: Contract) -> CacheWriteHint {
+fn unmarked_write_hint(dialect: CacheDialect) -> CacheWriteHint {
     if matches!(
-        contract,
-        Contract::OpenAi { .. } | Contract::Kimi { .. } | Contract::Alibaba(_)
+        dialect,
+        CacheDialect::OpenAiChatCompletions | CacheDialect::OpenAiResponses
     ) {
-        CacheWriteHint::from_lifetimes([contract.options_ttl(None).flatten().map(seconds)])
+        CacheWriteHint::from_lifetimes([dialect.automatic_ttl(None).flatten().map(seconds)])
     } else {
         CacheWriteHint::Unknown
     }
@@ -1727,18 +1502,16 @@ fn unmarked_write_hint(contract: Contract) -> CacheWriteHint {
 fn prefixes(
     request: &ModelRequest,
     gaps: &BTreeMap<usize, PromptGap>,
-    contract: Contract,
 ) -> BTreeMap<PromptGap, PromptBoundary> {
     let wanted: BTreeSet<_> = gaps.values().copied().collect();
-    PromptBoundary::catalog(request, contract.late_instructions(), &wanted)
+    PromptBoundary::catalog(request, &wanted)
 }
 
 fn layouts(
     body: &Value,
     protocol: Protocol,
-    contract: Contract,
-    wanted: &BTreeSet<Site>,
-) -> BTreeMap<Site, [u8; 32]> {
+    wanted: &BTreeSet<CacheSite>,
+) -> BTreeMap<CacheSite, [u8; 32]> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     let mut layouts = BTreeMap::new();
@@ -1759,24 +1532,22 @@ fn layouts(
                 .unwrap_or("")
                 .as_bytes(),
         );
-        record(Site::Tool(index), &hash);
+        record(CacheSite::Tool(index), &hash);
     }
-    if !contract.late_instructions() {
-        let instructions = if protocol == Protocol::Responses {
-            "instructions"
+    let instructions = if protocol == Protocol::Responses {
+        "instructions"
+    } else {
+        "system"
+    };
+    if let Some(content) = body.get(instructions) {
+        if content.is_string() {
+            hash.update(b"instruction:text\0");
         } else {
-            "system"
-        };
-        if let Some(content) = body.get(instructions) {
-            if content.is_string() {
-                hash.update(b"instruction:text\0");
-            } else {
-                for (index, part) in crate::json::array(Some(content)).iter().enumerate() {
-                    hash.update(b"instruction:");
-                    hash.update(shape(part).as_bytes());
-                    hash.update(b"\0");
-                    record(Site::System(index), &hash);
-                }
+            for (index, part) in crate::json::array(Some(content)).iter().enumerate() {
+                hash.update(b"instruction:");
+                hash.update(shape(part).as_bytes());
+                hash.update(b"\0");
+                record(CacheSite::System(index), &hash);
             }
         }
     }
@@ -1808,7 +1579,7 @@ fn layouts(
         {
             hash.update(shape(part).as_bytes());
             hash.update(b"\0");
-            record(Site::Part(index, part_index), &hash);
+            record(CacheSite::Part(index, part_index), &hash);
         }
         if protocol == Protocol::Responses {
             if message["output"].is_string() {
@@ -1818,7 +1589,7 @@ fn layouts(
                 hash.update(b"result:");
                 hash.update(shape(part).as_bytes());
                 hash.update(b"\0");
-                record(Site::ResultPart(index, part_index), &hash);
+                record(CacheSite::ResultPart(index, part_index), &hash);
             }
         }
         for field in ["tool_calls", "refusal", "audio"] {
@@ -1827,7 +1598,7 @@ fn layouts(
                 hash.update(b"\0");
             }
         }
-        record(Site::Message(index), &hash);
+        record(CacheSite::Message(index), &hash);
     }
     layouts
 }
@@ -1842,13 +1613,13 @@ fn shape(part: &Value) -> &str {
 }
 
 #[cfg(test)]
-mod sent_cache_tests {
+mod sent_cache_fields_tests {
     use super::*;
     use crate::{ApiError, ApiErrorKind};
 
     #[test]
     fn rejection_requires_a_sent_site_or_unambiguous_key() {
-        let sent = SentCache::from_body(
+        let sent = SentCacheFields::from_encoded_body(
             Protocol::Messages,
             &json!({
                 "cache_control":{"type":"ephemeral"},
@@ -1859,15 +1630,15 @@ mod sent_cache_tests {
         )
         .unwrap();
         let mut error = ApiError::new(ApiErrorKind::InvalidRequest, "Unknown cache_control field");
-        assert!(!sent.rejected(&error).any());
+        assert!(!sent.rejected(&error).any_rejected());
         error.param = Some("messages[0].content[1].cache_control".into());
-        assert!(!sent.rejected(&error).any());
+        assert!(!sent.rejected(&error).any_rejected());
         error.param = Some("$.messages[0].content[0].prompt_cache_breakpoint".into());
         assert!(sent.rejected(&error).marks);
         assert!(!sent.rejected(&error).options);
         error.param = None;
         error.message = "Unknown my_prompt_cache_breakpoint field".into();
-        assert!(!sent.rejected(&error).any());
+        assert!(!sent.rejected(&error).any_rejected());
         error.message = "Unsupported `prompt_cache_breakpoint`".into();
         assert!(sent.rejected(&error).marks);
     }

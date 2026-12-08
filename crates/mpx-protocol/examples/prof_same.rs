@@ -1,5 +1,6 @@
 //! Measures request decoding and encoding with a large inline image.
 
+use mpx_tower::transport::HttpTranslator as _;
 use std::{
     hint::black_box,
     time::{Duration, Instant},
@@ -36,11 +37,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let request = Request::post("/v1/chat/completions")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(body.clone())?;
-            let decoded = translator.decode_request(request)?;
+            let decoded = translator.decode_http_request(request)?;
             decode_time += start.elapsed();
 
             let start = Instant::now();
-            black_box(translator.encode_request(&decoded, target)?);
+            black_box(translator.encode_http_request(&decoded, target)?);
             encode_time += start.elapsed();
         }
         println!(

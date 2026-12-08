@@ -123,12 +123,12 @@ impl Target {
                     Protocol::GenerateContent | Protocol::Interactions => Provider::Gemini,
                     _ => Provider::OpenAi,
                 };
-                (provider, Protocol::Passthrough, None)
+                (provider, None, None)
             },
             |selection| {
                 (
                     selection.provider,
-                    selection.protocol,
+                    Some(selection.protocol),
                     Some(selection.model),
                 )
             },
@@ -144,7 +144,10 @@ impl Target {
         let key_env = key_env.unwrap_or_else(|| provider.key_env().to_owned());
         let credential = provider.credential(&key_env)?;
         Ok(Self {
-            upstream: Upstream::new(protocol, base_uri),
+            upstream: match protocol {
+                Some(protocol) => Upstream::new(protocol, base_uri),
+                None => Upstream::passthrough(base_uri),
+            },
             provider: provider.name(),
             model,
             key_env,

@@ -8,16 +8,15 @@ mod conversion;
 mod stream;
 mod wire;
 
-use bytes::Bytes;
 pub(crate) use conversion::{CONTINUATION_TOKEN_FIELD, prepare_continuation};
-use http::{Method, StatusCode};
+use http::StatusCode;
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::{
     AdapterContext, ApiError, ClientContext, Endpoint, Error, ModelRequest, ModelResponse,
     Protocol, ProtocolAdapter, Result, StreamDecoder, StreamEncoder,
-    protocol_adapter::ReplayPolicy,
 };
 
 pub(crate) fn has_cached_content(request: &ModelRequest) -> bool {
@@ -59,12 +58,12 @@ impl ProtocolAdapter for GenerateContentAdapter {
         Protocol::GenerateContent
     }
 
-    fn body_session_hint(&self, bytes: &[u8]) -> Option<String> {
+    fn body_session_hint(&self, body: &RawValue) -> Option<String> {
         #[derive(serde::Deserialize)]
         struct SessionLabels {
             labels: serde_json::Map<String, Value>,
         }
-        let metadata: SessionLabels = serde_json::from_slice(bytes).ok()?;
+        let metadata: SessionLabels = serde_json::from_str(body.get()).ok()?;
         crate::request::session_id_field(&metadata.labels)
     }
 
@@ -72,28 +71,10 @@ impl ProtocolAdapter for GenerateContentAdapter {
         &self,
         endpoint: &Endpoint,
         _parts: &http::request::Parts,
-        body: &[u8],
+        body: &RawValue,
         cx: &AdapterContext,
     ) -> Result<ModelRequest> {
-        conversion::decode_request(endpoint, body, cx).map(|(request, _)| request)
-    }
-
-    fn decode_request_with_replay(
-        &self,
-        endpoint: &Endpoint,
-        _parts: &http::request::Parts,
-        body: &[u8],
-        cx: &AdapterContext,
-    ) -> Result<(ModelRequest, ReplayPolicy)> {
         conversion::decode_request(endpoint, body, cx)
-    }
-
-    fn replay_request(
-        &self,
-        req: &ModelRequest,
-        body: Bytes,
-    ) -> Option<Result<http::Request<Bytes>>> {
-        Some(generate_content_request(req, body))
     }
 
     fn encode_request(
@@ -101,7 +82,7 @@ impl ProtocolAdapter for GenerateContentAdapter {
         req: &ModelRequest,
         client: Option<&ClientContext>,
         cx: &AdapterContext,
-    ) -> Result<http::Request<Bytes>> {
+    ) -> Result<http::Request<Box<RawValue>>> {
         require_model(req)?;
         let portable = crate::media::portable_files(req, Protocol::GenerateContent, cx)?;
         let body = conversion::encode_request(
@@ -109,20 +90,20 @@ impl ProtocolAdapter for GenerateContentAdapter {
             client.is_some_and(|client| client.endpoint().protocol() != Protocol::GenerateContent),
             cx,
         )?;
-        let body = crate::json::to_bytes(Protocol::GenerateContent, &body)?;
+        let body = crate::json::to_raw(Protocol::GenerateContent, &body)?;
         generate_content_request(req, body)
     }
 
     fn decode_response(
         &self,
         _parts: &http::response::Parts,
-        body: &[u8],
+        body: &RawValue,
         cx: &AdapterContext,
     ) -> Result<ModelResponse> {
         conversion::decode_response(body, cx)
     }
 
-    fn decode_error(&self, parts: &http::response::Parts, body: &[u8]) -> ApiError {
+    fn decode_error(&self, parts: &http::response::Parts, body: &RawValue) -> ApiError {
         conversion::decode_error(parts, body)
     }
 
@@ -131,19 +112,22 @@ impl ProtocolAdapter for GenerateContentAdapter {
         response: &ModelResponse,
         _client: &ClientContext,
         cx: &AdapterContext,
-    ) -> Result<http::Response<Bytes>> {
+    ) -> Result<http::Response<Box<RawValue>>> {
         let body = conversion::encode_response(response, cx)?;
-        let body = crate::json::to_bytes(Protocol::GenerateContent, &body)?;
+        let body = crate::json::to_raw(Protocol::GenerateContent, &body)?;
         Ok(crate::translator::json_response(StatusCode::OK, body))
     }
 
-    fn encode_error(&self, error: &ApiError) -> http::Response<Bytes> {
-        let body = conversion::encode_error_value(error);
-        let body = serde_json::to_string(&body).unwrap_or_else(|_| {
-            "{\"error\":{\"code\":500,\"message\":\"internal error\",\"status\":\"INTERNAL\"}}"
-                .to_owned()
-        });
-        crate::translator::json_response(error.status(), Bytes::from(body))
+    fn encode_error(&self, error: &ApiError) -> http::Response<Box<RawValue>> {
+        let body = serde_json::value::to_raw_value(&conversion::encode_error_value(error))
+            .unwrap_or_else(|_| {
+                RawValue::from_string(
+                    r#"{"error":{"code":500,"message":"internal error","status":"INTERNAL"}}"#
+                        .to_owned(),
+                )
+                .expect("static JSON")
+            });
+        crate::translator::json_response(error.status(), body)
     }
 
     fn stream_decoder(&self) -> Box<dyn StreamDecoder> {
@@ -155,11 +139,7 @@ impl ProtocolAdapter for GenerateContentAdapter {
     }
 }
 
-pub(crate) fn detect(parts: &http::request::Parts) -> Option<Endpoint> {
-    if parts.method != Method::POST {
-        return None;
-    }
-    let path = parts.uri.path();
+pub(crate) fn detect(path: &str) -> Option<Endpoint> {
     let (stream, operation) = if path.ends_with(":streamGenerateContent") {
         (true, ":streamGenerateContent")
     } else if path.ends_with(":generateContent") {
@@ -192,22 +172,22 @@ pub(crate) fn model_from_path(path: &str, operation: &str) -> Option<String> {
 pub(crate) const COUNT_TOKENS_FIELD: &str = "totalTokens";
 
 /// Unwraps a `countTokens` body's `generateContentRequest`, when present.
-pub(crate) fn count_tokens_generation_body(body: &[u8]) -> Option<Bytes> {
-    let mut body = serde_json::from_slice::<serde_json::Map<String, Value>>(body).ok()?;
-    match body.remove("generateContentRequest") {
-        Some(Value::Object(request)) => Some(Bytes::from(Value::Object(request).to_string())),
-        _ => None,
-    }
+pub(crate) fn count_tokens_generation_body(body: &RawValue) -> Option<&RawValue> {
+    let body =
+        serde_json::from_str::<std::collections::BTreeMap<&str, &RawValue>>(body.get()).ok()?;
+    body.get("generateContentRequest")
+        .copied()
+        .filter(|value| value.get().starts_with('{'))
 }
 
 /// Rewrites an encoded generation request as a `countTokens` request for `model`.
 pub(crate) fn count_tokens_request(
-    generation: http::Request<Bytes>,
+    generation: http::Request<Box<RawValue>>,
     model: &str,
-) -> Result<http::Request<Bytes>> {
+) -> Result<http::Request<Box<RawValue>>> {
     let (mut parts, body) = generation.into_parts();
     let mut body: serde_json::Map<String, Value> =
-        crate::json::from_slice(Protocol::GenerateContent, &body)?;
+        crate::json::from_raw(Protocol::GenerateContent, &body)?;
     let path = parts.uri.path();
     let path = path
         .strip_suffix(":generateContent")
@@ -223,11 +203,11 @@ pub(crate) fn count_tokens_request(
     let wrapped = serde_json::json!({"generateContentRequest": body});
     Ok(http::Request::from_parts(
         parts,
-        Bytes::from(wrapped.to_string()),
+        crate::json::to_raw(Protocol::GenerateContent, &wrapped)?,
     ))
 }
 
-#[cfg(all(test, feature = "http-body"))]
+#[cfg(test)]
 mod tests;
 
 /// Rejects a request whose model cannot form the Gemini request path.
@@ -242,7 +222,7 @@ fn require_model(req: &ModelRequest) -> Result<()> {
 }
 
 /// Wraps a `generateContent` body in its model-specific request head.
-fn generate_content_request(req: &ModelRequest, body: Bytes) -> Result<http::Request<Bytes>> {
+fn generate_content_request<B>(req: &ModelRequest, body: B) -> Result<http::Request<B>> {
     require_model(req)?;
     let model = utf8_percent_encode(&req.model, PATH_SEGMENT);
     let operation = if req.stream {
@@ -254,8 +234,9 @@ fn generate_content_request(req: &ModelRequest, body: Bytes) -> Result<http::Req
     crate::translator::json_request(&uri, req.stream, body)
 }
 
-#[cfg(all(test, feature = "http-body"))]
+#[cfg(test)]
 mod regression_tests {
+    use crate::test_transport::HttpTranslator as _;
     use bytes::Bytes;
     use serde_json::{Value, json};
 
@@ -283,7 +264,7 @@ mod regression_tests {
             ))
             .unwrap();
         let prepared = Translator::default()
-            .translate_request(request, Protocol::GenerateContent)
+            .translate_http_request(request, Protocol::GenerateContent)
             .unwrap();
         let body: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
         assert_eq!(

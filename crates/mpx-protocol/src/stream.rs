@@ -1,19 +1,15 @@
-#[cfg(feature = "http-body")]
 use core::{
     pin::Pin,
     task::{Context, Poll},
 };
 
-#[cfg(feature = "http-body")]
 use futures_util::{Stream, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "http-body")]
 use std::{collections::VecDeque, iter::FromIterator};
 
 use crate::{ApiError, ContentBlock, Extra, ReasoningSeal, StopReason, Usage};
 
-#[cfg(feature = "http-body")]
-use crate::{Result, sse::StreamSnapshot};
+use crate::Result;
 
 /// An annotation attached to a text block by a provider.
 #[non_exhaustive]
@@ -22,6 +18,7 @@ pub struct TextAnnotation {
     /// Protocol that supplied the annotation.
     pub protocol: crate::Protocol,
     /// Position in the text block's annotation list, when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
     /// Annotation fields from the provider.
     pub fields: serde_json::Map<String, serde_json::Value>,
@@ -73,6 +70,7 @@ pub enum BlockDelta {
         /// Visible text carried by this delta.
         text: String,
         /// Whether the text is a refusal.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         refusal: bool,
         /// Token scores in generation order.
         logprobs: Vec<crate::TokenLogprob>,
@@ -139,6 +137,7 @@ pub enum StreamEvent {
         /// Upstream model identifier.
         model: String,
         /// Unmodeled initial response fields.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// Opens a content block at a segment-local index.
@@ -178,6 +177,7 @@ pub enum StreamEvent {
     /// Reports or clears the served tier for the current upstream segment.
     ServiceTier {
         /// Served tier for the current segment, if reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         service_tier: Option<String>,
     },
     /// Supplements response metadata learned after the stream began.
@@ -250,17 +250,14 @@ impl StreamEvent {
 ///
 /// Middleware can map or collect this stream without depending on an async
 /// runtime. Use [`EventStream::from_stream`] to wrap any compatible stream.
-#[cfg(feature = "http-body")]
 pub struct EventStream {
     inner: Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send + 'static>>,
-    snapshot: Option<StreamSnapshot>,
     /// Items read ahead by an inspection, yielded before `inner`.
     held: VecDeque<Result<StreamEvent>>,
     /// `inner` has ended.
     ended: bool,
 }
 
-#[cfg(feature = "http-body")]
 impl EventStream {
     /// Wraps any `Send` stream of normalized events.
     pub fn from_stream<S>(stream: S) -> Self
@@ -269,7 +266,6 @@ impl EventStream {
     {
         Self {
             inner: Box::pin(stream),
-            snapshot: None,
             held: VecDeque::new(),
             ended: false,
         }
@@ -301,20 +297,15 @@ impl EventStream {
         Self::from_stream(self.map_ok(map))
     }
 
-    /// Observes events without removing the wire replay snapshot.
-    /// The observer runs as the stream is polled, including during read-ahead.
+    /// Observes events as the stream is polled, including during read-ahead.
     #[must_use]
-    pub fn observe<F>(mut self, observer: F) -> Self
+    pub fn observe<F>(self, observer: F) -> Self
     where
         F: FnMut(&Result<StreamEvent>) + Send + 'static,
     {
-        #[cfg(feature = "http-body")]
         use futures_util::StreamExt as _;
 
-        let snapshot = self.snapshot.take();
-        let mut stream = Self::from_stream(self.inspect(observer));
-        stream.snapshot = snapshot;
-        stream
+        Self::from_stream(self.inspect(observer))
     }
 
     /// Collects all events into a vector.
@@ -322,20 +313,7 @@ impl EventStream {
         self.try_collect().await
     }
 
-    pub(crate) fn with_snapshot(mut self, snapshot: StreamSnapshot) -> Self {
-        self.snapshot = Some(snapshot);
-        self
-    }
-
-    pub(crate) const fn snapshot(&self) -> Option<&StreamSnapshot> {
-        self.snapshot.as_ref()
-    }
-
-    pub(crate) fn disable_replay(&mut self) {
-        self.snapshot = None;
-    }
-
-    /// Inspects the next item without consuming it or disabling wire replay.
+    /// Inspects the next item without consuming it.
     pub async fn inspect_first<T>(
         &mut self,
         inspect: impl FnOnce(Option<&Result<StreamEvent>>) -> T,
@@ -371,7 +349,6 @@ impl EventStream {
 
     /// Moves the next item of the underlying stream into `held`.
     async fn read_ahead(&mut self) {
-        #[cfg(feature = "http-body")]
         use futures_util::StreamExt as _;
         if self.ended {
             return;
@@ -383,41 +360,32 @@ impl EventStream {
     }
 }
 
-#[cfg(feature = "http-body")]
 impl Default for EventStream {
     fn default() -> Self {
         Self::empty()
     }
 }
 
-#[cfg(feature = "http-body")]
 impl FromIterator<StreamEvent> for EventStream {
     fn from_iter<T: IntoIterator<Item = StreamEvent>>(iter: T) -> Self {
         Self::from_events(iter.into_iter().collect())
     }
 }
 
-#[cfg(feature = "http-body")]
 impl Stream for EventStream {
     type Item = Result<StreamEvent>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if let Some(item) = self.held.pop_front() {
-            self.snapshot = None;
             return Poll::Ready(Some(item));
         }
         if self.ended {
             return Poll::Ready(None);
         }
-        let item = self.inner.as_mut().poll_next(cx);
-        if matches!(item, Poll::Ready(Some(_))) {
-            self.snapshot = None;
-        }
-        item
+        self.inner.as_mut().poll_next(cx)
     }
 }
 
-#[cfg(feature = "http-body")]
 impl core::fmt::Debug for EventStream {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("EventStream").finish_non_exhaustive()

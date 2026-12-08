@@ -1,12 +1,12 @@
 //! End-to-end redaction contracts for the Tower gateway.
 
+use mpx_tower::transport::Body;
 use std::fmt::Write as _;
 
-use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Full};
-use mpx_protocol::{Body, Endpoint, Protocol, Translator, UpstreamScope, prelude::*};
+use mpx_protocol::{Endpoint, Protocol, Translator, UpstreamScope, prelude::*};
 use mpx_redact::{Matcher, RedactionSession, Replacement, ReplacementMap, Rules, Slot};
 use mpx_tower::{Ingress, IngressLayer, Upstream, UpstreamService};
 use mpx_tower::{Redaction, RedactionLayer};
@@ -80,7 +80,6 @@ async fn redaction_scrubs_opaque_cache_metadata_even_without_visible_matches() {
         base_uri: Uri::from_static("https://upstream.example"),
         account_id: None,
     });
-    context.set_prompt_cache_profile(mpx_protocol::PromptCacheProfile::OpenAi);
     let response = service.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 }
@@ -136,12 +135,9 @@ async fn redaction_keeps_typed_cache_marks_on_the_masked_blocks() {
     let input = json!({"model":"claude-test","max_tokens":32,"messages":[{"role":"user","content":[
         {"type":"text","text":SECRET,"cache_control":{"type":"ephemeral","ttl":"1h"}},
         {"type":"text","text":"suffix"}]}]});
-    let mut request = Request::post("/v1/messages")
+    let request = Request::post("/v1/messages")
         .body(Full::new(Bytes::from(input.to_string())))
         .unwrap();
-    request
-        .context_mut()
-        .set_prompt_cache_profile(mpx_protocol::PromptCacheProfile::Anthropic);
     let response = service.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 }
@@ -451,14 +447,18 @@ async fn redacts_structured_tool_fields_and_restores_streamed_arguments() {
 }
 
 #[tokio::test]
-async fn zero_hit_redaction_preserves_gemini_request_replay() {
+async fn zero_hit_redaction_preserves_gemini_request_contents() {
     let transport = service_fn(|request: Request<Body>| async move {
         let bytes = request.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            body["contents"][1]["parts"][0]["functionResponse"]["response"]["sibling"],
-            "keep"
-        );
+        let result = body["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|content| content["parts"].as_array().into_iter().flatten())
+            .find_map(|part| part.get("functionResponse"))
+            .expect("function result reaches upstream");
+        assert_eq!(result["response"]["sibling"], "keep");
         Ok::<_, mpx_protocol::BoxError>(
             Response::builder()
                 .header(header::CONTENT_TYPE, "application/json")
@@ -980,7 +980,7 @@ fn streamed_tool_arguments(body: &str) -> String {
 }
 
 fn echo(replacement: &str, stream: bool) -> Response<Full<Bytes>> {
-    let id = if stream { "snapshot" } else { "echo" };
+    let id = if stream { "stream" } else { "echo" };
     let complete = json!({
         "id": id, "object": "chat.completion", "created": 0, "model": "gpt-5",
         "choices": [{"index": 0, "message": {"role": "assistant", "content": format!("echo {replacement}")}, "finish_reason": "stop"}]
@@ -991,10 +991,8 @@ fn echo(replacement: &str, stream: bool) -> Response<Full<Bytes>> {
             .body(Full::new(Bytes::from(complete)))
             .unwrap();
     }
-    // A same-protocol client requesting JSON would normally replay this snapshot.
-    let snapshot = STANDARD_NO_PAD.encode(complete);
-    let protocol = Protocol::ChatCompletions;
-    let mut sse = format!(": mpx-buffered-response-v1 {protocol} {snapshot}\n");
+    // Provider comments carry no model semantics.
+    let mut sse = ": ignored comment\n".to_owned();
     let (first, rest) = replacement.split_at(10);
     for (delta, reason) in [
         (
@@ -1043,7 +1041,17 @@ async fn rejects_passthrough_before_dispatch() {
         .body(Full::new(Bytes::from_static(b"native")))
         .unwrap();
     assert_eq!(
-        gateway.oneshot(request).await.unwrap().status(),
+        gateway.clone().oneshot(request).await.unwrap().status(),
         StatusCode::BAD_REQUEST
+    );
+    let opaque = Request::post("/v1/chat/completions")
+        .extension(mpx_tower::Passthrough)
+        .body(Full::new(Bytes::from_static(b"native")))
+        .unwrap();
+    let response = gateway.oneshot(opaque).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "invalid request: redaction requires a normalized model endpoint"
     );
 }

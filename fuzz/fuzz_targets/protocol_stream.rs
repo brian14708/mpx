@@ -1,7 +1,7 @@
 //! Checks SSE partition invariance, truncated streams, and transport failures.
 #![no_main]
 
-use std::io;
+use std::{collections::HashMap, io};
 
 use bytes::Bytes;
 use futures_util::stream;
@@ -14,12 +14,13 @@ use mpx_fuzz::{
     split_offsets, translator_from_flags,
 };
 use mpx_protocol::{
-    ClientContext, ContentBlock, Endpoint, EventStream, ModelResponseBody, Protocol,
-    ResponseAccumulator, StopReason, StreamEvent, Translator,
+    ClientContext, ContentBlock, Endpoint, EventStream, GenerationBody, ModelResponseBody,
+    Protocol, ResponseAccumulator, StopReason, StreamEvent, ToolCallId, Translator,
 };
+use mpx_tower::transport::{HttpTranslator as _, SseFramer};
 use serde_json::Value;
 
-fn decode(
+fn decode_http(
     translator: &Translator,
     upstream: Protocol,
     chunks: Vec<Result<Bytes, io::Error>>,
@@ -31,16 +32,47 @@ fn decode(
         .unwrap();
     let decoded =
         block_on(translator.decode_response(raw, upstream)).expect("SSE headers are valid");
-    let ModelResponseBody::Stream(events) = decoded.into_body() else {
+    into_events(decoded)
+}
+
+fn decode_parsed(
+    translator: &Translator,
+    upstream: Protocol,
+    chunks: impl IntoIterator<Item = Bytes>,
+) -> Vec<StreamEvent> {
+    let mut framer = SseFramer::new(translator.adapter_options().max_sse_event_bytes);
+    let mut frames = Vec::new();
+    let mut observe = |event| {
+        frames.push(Ok(event));
+        Ok(false)
+    };
+    let result = chunks
+        .into_iter()
+        .try_for_each(|chunk| framer.push(chunk, &mut observe).map(|_| ()))
+        .and_then(|()| framer.finish(observe).map(|_| ()));
+    if let Err(error) = result {
+        frames.push(Err(error.into()));
+    }
+    let payload = GenerationBody::sse(stream::iter(frames));
+    into_events(
+        translator
+            .decode_generation(http::Response::new(payload), upstream)
+            .expect("parsed SSE headers are valid"),
+    )
+}
+
+fn into_events(response: http::Response<ModelResponseBody>) -> Vec<StreamEvent> {
+    let ModelResponseBody::Stream(events) = response.into_body() else {
         panic!("expected a decoded stream");
     };
     block_on(events.into_events()).expect("decoder reports SSE errors as events")
 }
 
 fn first_event_end(body: &[u8]) -> Option<usize> {
-    find(body, b"\n\n")
-        .map(|index| index + 2)
-        .or_else(|| find(body, b"\r\n\r\n").map(|index| index + 4))
+    [b"\n\n".as_slice(), b"\r\n\r\n", b"\r\r", b"\n\r"]
+        .into_iter()
+        .filter_map(|boundary| find(body, boundary).map(|index| index + boundary.len()))
+        .min()
 }
 
 fn stopped(events: &[StreamEvent]) -> bool {
@@ -49,16 +81,31 @@ fn stopped(events: &[StreamEvent]) -> bool {
         .any(|event| matches!(event, StreamEvent::MessageStop { .. }))
 }
 
-fn started(events: &[StreamEvent]) -> bool {
-    events
-        .iter()
-        .any(|event| matches!(event, StreamEvent::MessageStart { .. }))
-}
-
 fn errored(events: &[StreamEvent]) -> bool {
     events
         .iter()
         .any(|event| matches!(event, StreamEvent::Error { .. }))
+}
+
+fn normalize_synthesized_ids(events: &mut [StreamEvent], wire: &[u8]) {
+    let mut names: HashMap<ToolCallId, ToolCallId> = HashMap::new();
+    for event in events {
+        if let StreamEvent::BlockStart {
+            block: ContentBlock::ToolCall { id, .. },
+            ..
+        } = event
+            && let Some(suffix) = id.as_str().strip_prefix("call_")
+            && suffix.len() == 24
+            && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && find(wire, id.as_str().as_bytes()).is_none()
+        {
+            let next = names.len();
+            *id = names
+                .entry(id.clone())
+                .or_insert_with(|| format!("fuzz-synthesized-{next}").into())
+                .clone();
+        }
+    }
 }
 
 fn assert_responses_items(
@@ -145,27 +192,32 @@ fuzz_target!(|input: StreamInput| {
     ]);
     let translator = translator_from_flags(input.flags);
     let upstream = protocol(input.upstream);
-    let expected = decode(&translator, upstream, vec![Ok(bytes.clone())]);
+    let expected = decode_http(&translator, upstream, vec![Ok(bytes.clone())]);
     let chunks = split_offsets(body, &offsets)
         .into_iter()
-        .map(|chunk| Ok(bytes.slice_ref(chunk)))
-        .collect();
-    let partitioned = decode(&translator, upstream, chunks);
-    assert_eq!(partitioned, expected, "SSE chunk boundaries changed events");
+        .map(|chunk| bytes.slice_ref(chunk));
+    let mut partitioned = decode_parsed(&translator, upstream, chunks);
+    if partitioned != expected {
+        // Missing provider IDs are synthesized independently for each decode.
+        let mut expected = expected.clone();
+        normalize_synthesized_ids(&mut expected, body);
+        normalize_synthesized_ids(&mut partitioned, body);
+        assert_eq!(partitioned, expected, "caller framing changed model events");
+    }
     if input.kind == CaseKind::Fixture {
         assert!(stopped(&expected));
     }
 
     let cut = first_event_end(body).filter(|end| *end < body.len());
-    for at in [offsets.first().copied(), cut].into_iter().flatten() {
-        let prefix = bytes.slice(..at.min(body.len()));
-        let truncated = decode(&translator, upstream, vec![Ok(prefix.clone())]);
-        let failed = decode(
+    for at in [Some(body.len() / 2), cut].into_iter().flatten() {
+        let prefix = bytes.slice(..at);
+        let truncated = decode_http(&translator, upstream, vec![Ok(prefix.clone())]);
+        let failed = decode_http(
             &translator,
             upstream,
             vec![Ok(prefix), Err(io::Error::other("fuzz transport failure"))],
         );
-        if started(&truncated) && !stopped(&truncated) {
+        if !stopped(&truncated) {
             assert!(errored(&truncated), "early EOF must fail");
             assert!(errored(&failed), "transport failure must fail");
             assert!(!stopped(&failed), "failed stream completed");

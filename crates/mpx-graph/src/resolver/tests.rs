@@ -77,13 +77,7 @@ fn observation(id: &str, parent: Option<&str>) -> ThreadMetadata {
 }
 
 fn responses_extra<const N: usize>(fields: [(&str, serde_json::Value); N]) -> Extra {
-    Extra::with_fields(
-        Protocol::Responses,
-        fields
-            .into_iter()
-            .map(|(key, value)| (key.to_owned(), value))
-            .collect(),
-    )
+    Extra::from_fields(Protocol::Responses, fields)
 }
 
 fn responses_message(replayed: bool) -> Message {
@@ -558,11 +552,11 @@ fn deepest_observed_reply_wins_and_incomplete_calls_stay_visible() {
 #[test]
 fn replay_matching_keeps_extension_fields_significant() {
     let question = Message::text(Role::User, "question");
-    let first_extra = Extra::with_fields(
+    let first_extra = Extra::from_fields(
         Protocol::Messages,
         serde_json::Map::from_iter([("cache".into(), serde_json::json!("first"))]),
     );
-    let second_extra = Extra::with_fields(
+    let second_extra = Extra::from_fields(
         Protocol::Messages,
         serde_json::Map::from_iter([("cache".into(), serde_json::json!("second"))]),
     );

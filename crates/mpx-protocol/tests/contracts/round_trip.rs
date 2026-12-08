@@ -1,3 +1,4 @@
+use mpx_tower::transport::{HttpReply as _, HttpTranslator as _};
 use std::convert::Infallible;
 
 use bytes::Bytes;
@@ -11,7 +12,7 @@ use mpx_protocol::{
 };
 use serde_json::{Value, json};
 
-use super::{body, collect_body, request, sse_data};
+use super::{body, collect_body, request, semantic_model, sse_data};
 
 struct WireFixture {
     protocol: Protocol,
@@ -54,22 +55,61 @@ const WIRE_FIXTURES: [WireFixture; 5] = [
 ];
 
 #[tokio::test]
-async fn native_request_preserves_every_field() {
+async fn native_requests_round_trip_semantically() {
     let translator = Translator::default();
     for fixture in WIRE_FIXTURES {
         let protocol = fixture.protocol;
         let expected = Bytes::from_static(fixture.request);
         let wire = http::Request::post(fixture.path)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(expected.clone())
+            .body(expected)
             .expect("fixture request is valid");
         let decoded = translator
-            .decode_request(wire)
+            .decode_http_request(wire)
             .unwrap_or_else(|error| panic!("{protocol} request fails to decode: {error}"));
-        let replayed = translator
-            .encode_request(&decoded, protocol)
-            .unwrap_or_else(|error| panic!("{protocol} request fails to replay: {error}"));
-        assert_eq!(replayed.wire.into_body(), expected, "{protocol}");
+        let expected = decoded.body().clone();
+        let reencoded = translator
+            .encode_http_request(&decoded, protocol)
+            .unwrap_or_else(|error| panic!("{protocol} request fails to reencode: {error}"));
+        let actual = translator
+            .decode_http_request(reencoded.wire)
+            .unwrap_or_else(|error| panic!("{protocol} request fails to round trip: {error}"));
+        assert_eq!(
+            semantic_model(actual.body()),
+            semantic_model(&expected),
+            "{protocol}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reencoded_float_extensions_keep_their_value_bits() {
+    let translator = Translator::default();
+    let original = Bytes::from_static(
+        br#"{"model":"m","input":"hi","vendor_float":9696E63,"vendor_precise":0.9993960348052411,"vendor_subnormal":4.9406564584124654e-324,"vendor_negative_zero":-0.0}"#,
+    );
+    let expected: Value = serde_json::from_slice(&original).unwrap();
+    let wire = http::Request::post("/v1/responses")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(original)
+        .unwrap();
+    let decoded = translator
+        .decode_http_request(wire)
+        .expect("request decodes");
+    let encoded = translator
+        .encode_http_request(&decoded, Protocol::Responses)
+        .expect("request reencodes");
+    let actual: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
+
+    for key in [
+        "vendor_float",
+        "vendor_precise",
+        "vendor_subnormal",
+        "vendor_negative_zero",
+    ] {
+        let expected = expected[key].as_f64().unwrap();
+        let actual = actual[key].as_f64().unwrap();
+        assert_eq!(actual.to_bits(), expected.to_bits(), "{key}");
     }
 }
 
@@ -84,16 +124,28 @@ async fn complete_native_response_survives_streaming_and_buffering() {
             .decode_response(HttpResponse::new(body(expected.clone())), protocol)
             .await
             .unwrap_or_else(|error| panic!("{protocol} response fails to decode: {error}"));
-        let replayed = translator
+        let ModelResponseBody::Complete(expected) = decoded.body() else {
+            panic!("{protocol} fixture is not complete")
+        };
+        let expected = expected.clone();
+        let reencoded = translator
             .encode_response(decoded, &client)
             .await
-            .unwrap_or_else(|error| panic!("{protocol} response fails to replay: {error}"));
+            .unwrap_or_else(|error| panic!("{protocol} response fails to reencode: {error}"));
+        let actual = translator
+            .decode_response(reencoded, protocol)
+            .await
+            .unwrap_or_else(|error| panic!("{protocol} response fails to round trip: {error}"));
+        let ModelResponseBody::Complete(actual) = actual.into_body() else {
+            panic!("{protocol} round trip is not complete")
+        };
         assert_eq!(
-            collect_body(replayed.into_body()).await,
-            expected,
+            semantic_model(&actual),
+            semantic_model(&expected),
             "{protocol}"
         );
 
+        let expected = Bytes::from_static(fixture.response);
         let decoded = translator
             .decode_response(HttpResponse::new(body(expected.clone())), protocol)
             .await
@@ -112,7 +164,7 @@ async fn complete_native_response_survives_streaming_and_buffering() {
         );
         let streamed_bytes = collect_body(streamed_body).await;
         assert!(!sse_data(&streamed_bytes).await.is_empty(), "{protocol}");
-        // Internal replay data must never reach a client as an SSE comment.
+        // Internal bookkeeping must not leak into the SSE stream.
         assert!(
             !streamed_bytes.windows(4).any(|window| window == b"mpx-"),
             "{protocol}"
@@ -172,7 +224,7 @@ fn complete_ir_survives_its_event_sequence() {
 }
 
 #[tokio::test]
-async fn native_http_error_preserves_status_and_all_provider_fields() {
+async fn native_http_error_preserves_status_and_semantics() {
     let translator = Translator::default();
     let expected = Bytes::from_static(br#"{"error":{"message":"try again","type":"rate_limit_error","code":"slow","param":"model"},"retry_after_ms":300}"#);
     let wire = HttpResponse::builder()
@@ -185,13 +237,24 @@ async fn native_http_error_preserves_status_and_all_provider_fields() {
         .decode_response(wire, protocol)
         .await
         .expect("error decodes");
+    let ModelResponseBody::Error(expected) = decoded.body() else {
+        panic!("expected an error")
+    };
+    let expected = expected.clone();
     let client = ClientContext::new(protocol);
     let response = translator
         .encode_response(decoded, &client)
         .await
         .expect("error encodes");
     assert_eq!(response.status(), http::StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(collect_body(response.into_body()).await, expected);
+    let actual = translator
+        .decode_response(response, protocol)
+        .await
+        .expect("encoded error decodes");
+    let ModelResponseBody::Error(actual) = actual.body() else {
+        panic!("expected an encoded error")
+    };
+    assert_eq!(actual, &expected);
 }
 
 #[tokio::test]
@@ -202,11 +265,11 @@ async fn edits_keep_unmodeled_native_fields_and_apply_the_ir_change() {
         "stream":false,"vendor":[null, 1]
     });
     let mut decoded = translator
-        .decode_request(request("/v1/responses", &original))
+        .decode_http_request(request("/v1/responses", &original))
         .expect("request decodes");
     decoded.body_mut().model = "new".to_owned();
     let output = translator
-        .encode_request(&decoded, Protocol::Responses)
+        .encode_http_request(&decoded, Protocol::Responses)
         .expect("request encodes");
     let actual: Value = serde_json::from_slice(&output.wire.into_body()).expect("request is JSON");
     let mut expected = original;
@@ -227,7 +290,7 @@ async fn editing_a_responses_text_part_retains_its_modeled_provider_fields() {
     });
     let translator = Translator::default();
     let prepared = translator
-        .translate_request(
+        .translate_http_request(
             request("/v1/responses", &json!({"model":"m","input":"hello"})),
             Protocol::Responses,
         )
@@ -262,7 +325,7 @@ async fn reordering_response_parts_does_not_reassign_wire_item_metadata() {
     });
     let translator = Translator::default();
     let prepared = translator
-        .translate_request(
+        .translate_http_request(
             request("/v1/responses", &json!({"model":"m","input":"hello"})),
             Protocol::Responses,
         )

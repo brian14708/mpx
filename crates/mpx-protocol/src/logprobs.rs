@@ -9,8 +9,10 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
 pub struct Logprobs {
     /// Explicitly enable or disable log probabilities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     /// Number of alternatives to report for each token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top: Option<u32>,
 }
 

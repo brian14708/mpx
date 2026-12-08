@@ -1,8 +1,8 @@
 use std::{borrow::Cow, collections::HashMap};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use bytes::Bytes;
 use http::StatusCode;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use crate::json::{insert_option, take_object};
@@ -67,10 +67,10 @@ pub(crate) fn body_session_ids(request: &ModelRequest) -> Vec<String> {
 
 /// Rewrites an encoded Messages request as a `count_tokens` request.
 pub(crate) fn count_tokens_request(
-    generation: http::Request<Bytes>,
-) -> Result<http::Request<Bytes>> {
+    generation: http::Request<Box<RawValue>>,
+) -> Result<http::Request<Box<RawValue>>> {
     let (mut parts, body) = generation.into_parts();
-    let mut body: Map<String, Value> = crate::json::from_slice(Protocol::Messages, &body)?;
+    let mut body: Map<String, Value> = crate::json::from_raw(Protocol::Messages, &body)?;
     parts.uri = http::Uri::from_static("/v1/messages/count_tokens");
     for field in [
         "max_tokens",
@@ -84,7 +84,7 @@ pub(crate) fn count_tokens_request(
     }
     Ok(http::Request::from_parts(
         parts,
-        Bytes::from(Value::Object(body).to_string()),
+        crate::json::to_raw(Protocol::Messages, &Value::Object(body))?,
     ))
 }
 
@@ -105,36 +105,14 @@ impl ProtocolAdapter for MessagesAdapter {
         Protocol::Messages
     }
 
-    fn decode_request_with_replay(
-        &self,
-        endpoint: &Endpoint,
-        parts: &http::request::Parts,
-        body: &[u8],
-        cx: &AdapterContext,
-    ) -> Result<(ModelRequest, crate::adapter::ReplayPolicy)> {
-        use crate::adapter::ReplayPolicy;
-        let request = self.decode_request(endpoint, parts, body, cx)?;
-        let wrapped_seal = contains_foreign_seal(&request.instructions)
-            || request
-                .messages
-                .iter()
-                .any(|message| contains_foreign_seal(&message.content));
-        let replay = if request.sampling.max_output_tokens.is_some() && !wrapped_seal {
-            ReplayPolicy::Unchanged
-        } else {
-            ReplayPolicy::Reencode
-        };
-        Ok((request, replay))
-    }
-
     fn decode_request(
         &self,
         _endpoint: &Endpoint,
         _parts: &http::request::Parts,
-        body: &[u8],
+        body: &RawValue,
         cx: &AdapterContext,
     ) -> Result<ModelRequest> {
-        let wire: MessagesRequest = crate::json::from_slice(Protocol::Messages, body)?;
+        let wire: MessagesRequest = crate::json::from_raw(Protocol::Messages, body)?;
         let instructions = match wire.system {
             Some(value) => decode_content(value, cx)?,
             None => Vec::new(),
@@ -176,9 +154,13 @@ impl ProtocolAdapter for MessagesAdapter {
                     reasoning.effort = Some(effort);
                 } else if let Some(effort) = turn_effort(&messages) {
                     reasoning.effort = Some(effort);
-                    Extra::get_or_insert_for(&mut reasoning.extra, Protocol::Messages)
-                        .fields
-                        .insert(TURN_EFFORT.to_owned(), Value::Bool(true));
+                    if let Some(extra) =
+                        Extra::get_or_insert_for(&mut reasoning.extra, Protocol::Messages)
+                    {
+                        extra
+                            .fields
+                            .insert(TURN_EFFORT.to_owned(), Value::Bool(true));
+                    }
                 }
             }
             // Effort without thinking (Claude Code's title requests) does not
@@ -230,43 +212,26 @@ impl ProtocolAdapter for MessagesAdapter {
         })
     }
 
-    fn replay_request(
-        &self,
-        req: &ModelRequest,
-        body: Bytes,
-    ) -> Option<Result<http::Request<Bytes>>> {
-        Some(messages_request(req.stream, body))
-    }
-
     fn encode_request(
         &self,
         req: &ModelRequest,
         client: Option<&ClientContext>,
         cx: &AdapterContext,
-    ) -> Result<http::Request<Bytes>> {
+    ) -> Result<http::Request<Box<RawValue>>> {
         let (parts, body) = encode_messages_request(req, client, cx)?.into_parts();
         Ok(http::Request::from_parts(
             parts,
-            crate::json::to_bytes(Protocol::Messages, &body)?,
+            crate::json::to_raw(Protocol::Messages, &body)?,
         ))
-    }
-
-    fn encode_request_json(
-        &self,
-        req: &ModelRequest,
-        client: Option<&ClientContext>,
-        cx: &AdapterContext,
-    ) -> Option<Result<http::Request<Value>>> {
-        Some(encode_messages_request(req, client, cx))
     }
 
     fn decode_response(
         &self,
         _parts: &http::response::Parts,
-        body: &[u8],
+        body: &RawValue,
         cx: &AdapterContext,
     ) -> Result<ModelResponse> {
-        let mut wire: MessagesResponse = crate::json::from_slice(Protocol::Messages, body)?;
+        let mut wire: MessagesResponse = crate::json::from_raw(Protocol::Messages, body)?;
         let service_tier = wire
             .usage
             .as_mut()
@@ -293,8 +258,8 @@ impl ProtocolAdapter for MessagesAdapter {
         })
     }
 
-    fn decode_error(&self, parts: &http::response::Parts, body: &[u8]) -> ApiError {
-        let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    fn decode_error(&self, parts: &http::response::Parts, body: &RawValue) -> ApiError {
+        let value: Value = serde_json::from_str(body.get()).unwrap_or(Value::Null);
         let error = value.get("error").unwrap_or(&value);
         let message = error
             .get("message")
@@ -312,7 +277,7 @@ impl ProtocolAdapter for MessagesAdapter {
         response: &ModelResponse,
         _client: &ClientContext,
         cx: &AdapterContext,
-    ) -> Result<http::Response<Bytes>> {
+    ) -> Result<http::Response<Box<RawValue>>> {
         let mut content = Vec::new();
         let mut expects_thinking = false;
         for block in &response.content {
@@ -356,14 +321,14 @@ impl ProtocolAdapter for MessagesAdapter {
         );
         Ok(json_response(
             StatusCode::OK,
-            Bytes::from(Value::Object(object).to_string()),
+            crate::json::to_raw(Protocol::Messages, &Value::Object(object))?,
         ))
     }
 
-    fn encode_error(&self, error: &ApiError) -> http::Response<Bytes> {
+    fn encode_error(&self, error: &ApiError) -> http::Response<Box<RawValue>> {
         json_response(
             error.status(),
-            Bytes::from(policy::error_body(error).to_string()),
+            serde_json::value::to_raw_value(&policy::error_body(error)).expect("JSON value"),
         )
     }
 
@@ -429,13 +394,23 @@ fn encode_messages_request(
             json!(req.sampling.stop_sequences),
         );
     }
-    if let Some(metadata) = encode_metadata(&req.metadata, cx)? {
+    let native_session =
+        client.is_none_or(|client| client.endpoint().protocol() == Protocol::Messages);
+    let session_id = native_session
+        .then_some(req.session_id.as_deref())
+        .flatten();
+    if let Some(metadata) = encode_metadata(&req.metadata, session_id, cx)? {
         object.insert("metadata".to_owned(), Value::Object(metadata));
     }
 
     let mut encoded_tools: Vec<Value> = Vec::new();
     for tool in &req.tools {
-        if let Some(tool) = encode_tool(tool, cx)? {
+        if req
+            .tool_choice
+            .as_ref()
+            .is_none_or(|choice| choice.allows_declaration(tool))
+            && let Some(tool) = encode_tool(tool, cx)?
+        {
             let duplicate_search =
                 is_web_search_tool(&tool) && encoded_tools.iter().any(is_web_search_tool);
             if !duplicate_search {
@@ -443,6 +418,12 @@ fn encode_messages_request(
             }
         }
     }
+    ToolChoice::validate_callable(
+        req.tool_choice.as_ref(),
+        encoded_tools.iter().map(|tool| tool["name"].as_str()),
+        Protocol::Messages,
+        cx,
+    )?;
     let stubbed = encoded_tools.is_empty() && {
         let names = history_tool_names(req);
         if !names.is_empty() {
@@ -541,7 +522,13 @@ fn encode_messages_request(
     if !system.is_empty() {
         object.insert("system".to_owned(), Value::Array(system));
     }
-    let messages = encode_messages(messages, translated, cx)?;
+    let messages = encode_messages(
+        messages,
+        translated,
+        profile.mid_conversation_system_messages,
+        req.messages.len() - messages.len(),
+        cx,
+    )?;
     object.insert("messages".to_owned(), Value::Array(messages));
     messages_request(req.stream, Value::Object(object))
 }
@@ -599,9 +586,10 @@ fn encode_sampling(
     Ok(())
 }
 
-/// Returns the metadata fields Anthropic accepts: only `user_id`.
+/// Returns the metadata fields Anthropic accepts, including MPX's session marker.
 fn encode_metadata(
     metadata: &Map<String, Value>,
+    session_id: Option<&str>,
     cx: &AdapterContext,
 ) -> Result<Option<Map<String, Value>>> {
     let mut encoded = Map::new();
@@ -615,8 +603,21 @@ fn encode_metadata(
             ("user_id", value) => {
                 encoded.insert(key.clone(), Value::String(value.to_string()));
             }
+            ("session_id", Value::String(_) | Value::Null) => {}
             _ => dropped = true,
         }
+    }
+    if let Some(session_id) = session_id.filter(|session_id| !session_id.is_empty())
+        && encoded
+            .get("user_id")
+            .and_then(claude_session_id)
+            .as_deref()
+            != Some(session_id)
+    {
+        encoded.insert(
+            "session_id".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
     }
     if dropped {
         cx.diagnose(
@@ -1398,16 +1399,6 @@ fn encode_reasoning_block(
     Ok(Some(with_extra(value, extra, cx, "content.thinking")?))
 }
 
-fn contains_foreign_seal(blocks: &[ContentBlock]) -> bool {
-    blocks.iter().any(|block| match block {
-        ContentBlock::Reasoning {
-            seal: Some(seal), ..
-        } => signature::is_foreign_seal(seal),
-        ContentBlock::ToolResult { content, .. } => contains_foreign_seal(content),
-        _ => false,
-    })
-}
-
 pub(super) fn encode_tool_use(
     id: &ToolCallId,
     name: &str,
@@ -1524,6 +1515,8 @@ fn encode_document_source(
 fn encode_messages(
     history: &[Message],
     translated: bool,
+    inline_instructions: bool,
+    first_turn: usize,
     cx: &AdapterContext,
 ) -> Result<Vec<Value>> {
     let mut seals = HashMap::new();
@@ -1540,7 +1533,18 @@ fn encode_messages(
         }
     }
     let mut messages: Vec<WireMessage> = Vec::new();
-    for message in history {
+    for (index, message) in history.iter().enumerate() {
+        let reminder;
+        let message = if !inline_instructions && message.role.is_instruction() {
+            reminder = message.instruction_reminder(
+                Protocol::Messages,
+                format!("messages[{}].role", first_turn + index),
+                cx,
+            )?;
+            &reminder
+        } else {
+            message
+        };
         let role = match message.role {
             Role::Assistant => wire::WireRole::Assistant,
             Role::System | Role::Developer => wire::WireRole::System,
@@ -1823,6 +1827,9 @@ fn encode_tool_choice(
         Some(ToolChoice::Auto) => json!({"type":"auto"}),
         Some(ToolChoice::None) => json!({"type":"none"}),
         Some(ToolChoice::Required) => json!({"type":"any"}),
+        Some(ToolChoice::AllowedFunctions { required, .. }) => {
+            json!({"type": if *required { "any" } else { "auto" }})
+        }
         Some(ToolChoice::Named(name)) => json!({"type":"tool","name":name}),
         Some(ToolChoice::Native { protocol, json }) if *protocol == Protocol::Messages => {
             json.clone()
@@ -1949,7 +1956,7 @@ fn encode_reasoning(
             DiagnosticKind::Dropped,
             Protocol::Messages,
             "output_config.effort",
-            format!("unknown effort `{label}` was omitted"),
+            format!("extra effort `{label}` was omitted"),
         )?;
     }
     let off = effort == Some("none")

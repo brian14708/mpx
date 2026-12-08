@@ -1,3 +1,4 @@
+use mpx_tower::transport::HttpTranslator as _;
 use std::io;
 
 use bytes::Bytes;
@@ -92,7 +93,7 @@ async fn sse_decoding_tolerates_a_bom_after_the_stream_start() {
     let event = json!({"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}]});
     let data = format!("data: {event}\n\n");
     let bom = "\u{feff}";
-    let comment = ": mpx-buffered-response-v1 generate_content e30\n";
+    let comment = ": ignored comment\n";
     let cases: [(Vec<Vec<u8>>, bool); 6] = [
         (vec![format!("{bom}{data}").into()], true),
         (
@@ -248,60 +249,46 @@ async fn mislabeled_sse_probe_limit_is_independent_of_transport_and_chunk_size()
     );
     let padded = format!(":{}\r\r{fixture}", "x".repeat(LIMIT));
 
+    let mut parsed = Vec::new();
+    let mut decoder = translator.response_stream_decoder(protocol).unwrap();
+    let mut framer = mpx_tower::transport::SseFramer::new(1024);
+    framer
+        .push(Bytes::copy_from_slice(fixture.as_bytes()), |frame| {
+            decoder.push(frame, |event| parsed.push(event))
+        })
+        .unwrap();
+    framer
+        .finish(|frame| decoder.push(frame, |event| parsed.push(event)))
+        .unwrap();
+    decoder.finish(|event| parsed.push(event)).unwrap();
+    assert!(matches!(
+        parsed.last(),
+        Some(StreamEvent::MessageStop { .. })
+    ));
+
     for (payload, within_limit) in [(fixture, true), (padded, false)] {
         for chunk_size in [1, 17, LIMIT, payload.len()] {
-            let chunks: Vec<_> = payload
+            let chunks = payload
                 .as_bytes()
                 .chunks(chunk_size)
-                .map(Bytes::copy_from_slice)
+                .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
                 .collect();
-            let mut upstream = wire_stream(chunks.iter().cloned().map(Ok).collect());
+            let mut upstream = wire_stream(chunks);
             upstream
                 .headers_mut()
                 .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
-            let mut head = Response::new(());
-            head.headers_mut().clone_from(upstream.headers());
-            let mut byte_decoder = translator
-                .response_decoder(protocol, head.into_parts().0)
-                .unwrap();
-            let mut byte_events = Vec::new();
-            let pushed = chunks
-                .into_iter()
-                .try_for_each(|chunk| byte_decoder.push(chunk, |event| byte_events.push(event)));
-            let http_response = translator.decode_response(upstream, protocol).await;
-
+            let response = translator.decode_response(upstream, protocol).await;
             if within_limit {
-                pushed.unwrap_or_else(|error| {
-                    panic!("byte decoder with chunk size {chunk_size}: {error}")
-                });
-                let decoded = byte_decoder
-                    .finish(true, |event| byte_events.push(event))
-                    .unwrap();
-                assert!(matches!(decoded, mpx_protocol::DecodedResponse::Stream));
-                let response = http_response.unwrap_or_else(|error| {
-                    panic!("HTTP decoder with chunk size {chunk_size}: {error}")
-                });
-                let ModelResponseBody::Stream(events) = response.into_body() else {
+                let ModelResponseBody::Stream(events) = response.unwrap().into_body() else {
                     panic!("expected HTTP stream with chunk size {chunk_size}");
                 };
                 assert_eq!(
                     events.into_events().await.unwrap(),
-                    byte_events,
+                    parsed,
                     "chunk size {chunk_size}"
                 );
-                assert!(
-                    matches!(byte_events.last(), Some(StreamEvent::MessageStop { .. })),
-                    "{byte_events:?}"
-                );
             } else {
-                assert!(
-                    matches!(
-                        pushed,
-                        Err(mpx_protocol::Error::BodyTooLarge { limit: LIMIT })
-                    ),
-                    "chunk size {chunk_size}: {pushed:?}"
-                );
-                let error = http_response.unwrap_err();
+                let error = response.unwrap_err();
                 assert!(
                     error.to_string().contains(&format!("{LIMIT}-byte limit")),
                     "chunk size {chunk_size}: {error}"

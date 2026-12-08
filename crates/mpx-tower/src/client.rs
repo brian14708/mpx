@@ -1,3 +1,4 @@
+use crate::transport::{Body, UpstreamBody, is_passthrough_request};
 use std::{
     collections::HashMap,
     future::poll_fn,
@@ -13,9 +14,8 @@ use tower_layer::Layer;
 use tower_service::Service;
 
 use mpx_protocol::{
-    ApiError, ApiErrorKind, Body, BoxError, Endpoint, EventStream, ModelRequest, ModelResponse,
-    ModelResponseBody, Protocol, RequestContext, ResponseAccumulator, StreamEvent, Translator,
-    UpstreamBody, Usage, adapter::ProtocolAdapter, prelude::*,
+    ApiError, ApiErrorKind, BoxError, EventStream, ModelRequest, ModelResponse, ModelResponseBody,
+    ResponseAccumulator, StreamEvent, Translator, Usage, adapter::ProtocolAdapter,
 };
 
 use crate::{ServiceError, Upstream, UpstreamService, upstream::ResponseFuture};
@@ -169,14 +169,11 @@ where
     }
 
     fn call(&mut self, mut request: HttpRequest<ModelRequest>) -> Self::Future {
-        if request
-            .context()
-            .and_then(RequestContext::endpoint)
-            .is_some_and(Endpoint::is_native)
+        if is_passthrough_request(&request)
             || self
                 .upstream
                 .upstream_for(&request)
-                .is_some_and(|upstream| upstream.protocol == Protocol::Passthrough)
+                .is_some_and(|upstream| upstream.protocol.is_none())
         {
             return self.upstream.call(request);
         }
@@ -377,7 +374,6 @@ where
             } else {
                 None
             };
-            let continued = merged.is_some();
             let combined = match merged.take() {
                 Some(mut combined) => {
                     if use_final_id && !current.id.is_empty() {
@@ -404,11 +400,8 @@ where
                 merged = Some(combined);
                 response = next;
             } else {
-                let mut response =
+                let response =
                     HttpResponse::from_parts(parts, ModelResponseBody::Complete(combined));
-                if continued {
-                    response.disable_replay();
-                }
                 return Ok(response);
             }
         }
@@ -478,7 +471,7 @@ where
                             if let Some(field) = token_field
                                 && let Some(extra) = extra
                             {
-                                extra.fields.remove(field);
+                                extra.remove(field);
                             }
                         }
                         StreamEvent::ServiceTier { service_tier } => {

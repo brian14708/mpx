@@ -6,7 +6,7 @@ use std::{
 
 use serde_json::{Map, Value, json};
 
-#[cfg(feature = "http-body")]
+#[cfg(test)]
 use crate::EventStream;
 
 use crate::{
@@ -195,6 +195,17 @@ impl ToolAliases {
             Some(ToolChoice::Named(name)) => Some(ToolChoice::Named(
                 aliases.reference(None, &name)?.into_owned(),
             )),
+            Some(ToolChoice::AllowedFunctions {
+                mut names,
+                required,
+            }) => {
+                for name in &mut names {
+                    if let Cow::Owned(alias) = aliases.reference(None, name)? {
+                        *name = alias;
+                    }
+                }
+                Some(ToolChoice::AllowedFunctions { names, required })
+            }
             other => other,
         };
         // Gemini can rewrite even a plain name. Other adapters can return it as is.
@@ -362,25 +373,43 @@ impl ToolAliases {
                     Some("auto") | None => false,
                     Some(_) => return Err(invalid(self.protocol, "invalid allowed_tools mode")),
                 };
-                let mut allowed = HashSet::new();
+                let mut functions = HashSet::new();
+                let mut custom = HashSet::new();
                 let mut hosted = HashSet::new();
                 for tool in array(json.get("tools")) {
                     let kind = tool.get("type").and_then(Value::as_str).unwrap_or_default();
                     match (
+                        kind,
                         tool.get("name").and_then(Value::as_str),
                         tool.get("namespace").and_then(Value::as_str),
                     ) {
-                        (Some(name), namespace) => {
-                            allowed.insert(self.reference(namespace, name)?.into_owned());
+                        ("function" | "custom", Some(name), namespace) => {
+                            let names = if kind == "function" {
+                                &mut functions
+                            } else {
+                                &mut custom
+                            };
+                            names.insert(self.reference(namespace, name)?);
                         }
                         _ => {
-                            hosted.insert(kind.to_owned());
+                            hosted.insert(kind);
                         }
                     }
                 }
                 tools.retain(|tool| match tool {
                     Tool::Function { name, .. } | Tool::Custom { name, .. } => {
-                        allowed.contains(name)
+                        match self
+                            .by_wire_name
+                            .get(wire_alias(name, self.protocol).as_ref())
+                        {
+                            Some(tool) if tool.kind == ToolKind::Custom => {
+                                custom.contains(name.as_str())
+                            }
+                            Some(tool) if tool.kind == ToolKind::Search => {
+                                functions.contains(name.as_str()) || hosted.contains(TOOL_SEARCH)
+                            }
+                            _ => functions.contains(name.as_str()),
+                        }
                     }
                     Tool::Hosted { json, .. } => json
                         .get("type")
@@ -412,7 +441,7 @@ impl ToolAliases {
         self.restore_call(block, None);
     }
 
-    #[cfg(feature = "http-body")]
+    #[cfg(test)]
     pub(crate) fn restore_stream(self: &Arc<Self>, stream: EventStream) -> EventStream {
         let mut restore = ToolCallRestorer::new(Arc::clone(self));
         EventStream::from_stream(async_stream::try_stream! {
@@ -482,7 +511,7 @@ impl ToolAliases {
             fields.insert("execution".to_owned(), json!("client"));
         }
         if !fields.is_empty() {
-            *extra = Some(Extra::with_fields(Protocol::Responses, fields));
+            *extra = Some(Extra::from_fields(Protocol::Responses, fields));
         }
         custom
     }
@@ -504,10 +533,6 @@ impl ToolCallRestorer {
             aliases,
             inputs: HashMap::new(),
         }
-    }
-
-    pub(crate) fn complete(&self, response: &mut crate::ModelResponse) {
-        response.visit_blocks_mut(&mut |block| self.aliases.restore(block));
     }
 
     pub(crate) fn push(&mut self, mut event: StreamEvent, observe: &mut impl FnMut(StreamEvent)) {

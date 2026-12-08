@@ -1,3 +1,4 @@
+use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -9,7 +10,7 @@ use crate::{
     Endpoint, Error, Extra, MediaSource, Message, ModelRequest, ModelResponse, OutputFormat,
     OutputFormatKind, Protocol, ReasoningParams, ReasoningSeal, RefusalCause, Result, Role,
     SafetyRating, SamplingParams, SearchResult, StopReason, Tool, ToolArguments, ToolCallId,
-    ToolChoice, Usage, protocol_adapter::ReplayPolicy, request::take_session_id,
+    ToolChoice, Usage, request::take_session_id,
 };
 
 use super::compat;
@@ -58,7 +59,9 @@ pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelR
         return false;
     };
 
-    let extra = Extra::get_or_insert_for(&mut request.extra, PROTOCOL);
+    let Some(extra) = Extra::get_or_insert_for(&mut request.extra, PROTOCOL) else {
+        return false;
+    };
     extra.fields.remove("continuation_token");
     extra
         .fields
@@ -70,10 +73,10 @@ pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelR
 
 pub(super) fn decode_request(
     endpoint: &Endpoint,
-    body: &[u8],
+    body: &RawValue,
     cx: &AdapterContext,
-) -> Result<(ModelRequest, ReplayPolicy)> {
-    let wire: GenerateContentRequest = crate::json::from_slice(PROTOCOL, body)?;
+) -> Result<ModelRequest> {
+    let wire: GenerateContentRequest = crate::json::from_raw(PROTOCOL, body)?;
     let mut messages = Vec::with_capacity(wire.contents.len());
     for (message_index, content) in wire.contents.into_iter().enumerate() {
         messages.push(decode_message(
@@ -83,7 +86,7 @@ pub(super) fn decode_request(
             cx,
         )?);
     }
-    let (messages, replay) = normalize_tool_history(messages, cx)?;
+    let messages = normalize_tool_history(messages, cx)?;
     let mut instructions = match wire.system_instruction {
         Some(content) => decode_blocks(
             content.parts,
@@ -93,9 +96,9 @@ pub(super) fn decode_request(
         )?,
         None => Vec::new(),
     };
-    let mut tools = decode_tools(wire.tools)?;
+    let tools = decode_tools(wire.tools)?;
     let tool_choice = match wire.tool_config {
-        Some(config) => Some(decode_tool_config(config, &mut tools)?),
+        Some(config) => Some(decode_tool_config(config)?),
         None => None,
     };
     if let Some(config) = &wire.generation_config {
@@ -146,21 +149,16 @@ pub(super) fn decode_request(
         extra: make_extra(extra),
         ..ModelRequest::default()
     };
-    Ok((request, replay))
+    Ok(request)
 }
 
-fn normalize_tool_history(
-    messages: Vec<Message>,
-    cx: &AdapterContext,
-) -> Result<(Vec<Message>, ReplayPolicy)> {
+fn normalize_tool_history(messages: Vec<Message>, cx: &AdapterContext) -> Result<Vec<Message>> {
     let mut split = Vec::with_capacity(messages.len());
     let mut soft_boundaries = HashSet::new();
-    let mut replay = ReplayPolicy::Unchanged;
     for message in messages {
         if message.role == Role::Assistant && message.content.iter().any(is_tool_result) {
             // Some Gemini clients put function responses in model turns. Text in
             // such a turn does not start another exchange unless it includes a call.
-            replay = ReplayPolicy::Reencode;
             let start = split.len();
             message.split_tool_results(Role::Assistant, &mut split);
             for (offset, fragment) in split[start..].iter().enumerate() {
@@ -173,10 +171,7 @@ fn normalize_tool_history(
         }
     }
     link_tool_results(&mut split, &soft_boundaries)?;
-    Ok((
-        defer_interrupted_model_text(split, &soft_boundaries, cx)?,
-        replay,
-    ))
+    defer_interrupted_model_text(split, &soft_boundaries, cx)
 }
 
 const fn is_tool_result(block: &ContentBlock) -> bool {
@@ -350,7 +345,8 @@ pub(super) fn encode_request(
         )?;
     }
 
-    let contents = encode_contents(req, cx)?;
+    let (leading, history) = Message::split_instruction_prefix(&req.messages);
+    let contents = encode_contents(history, leading.len(), cx)?;
     let mut instructions = req.instructions.as_slice();
     if req
         .output_format
@@ -362,7 +358,27 @@ pub(super) fn encode_request(
         // The JSON instruction decode added is implied by responseMimeType.
         instructions = rest;
     }
-    let parts = encode_blocks(instructions, "systemInstruction.parts", Target::Request, cx)?;
+    let mut parts = encode_blocks(instructions, "systemInstruction.parts", Target::Request, cx)?;
+    for message in leading {
+        if message
+            .extra
+            .as_ref()
+            .is_some_and(|extra| !extra.is_empty())
+        {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                PROTOCOL,
+                "systemInstruction",
+                "system instructions do not support message metadata",
+            )?;
+        }
+        parts.extend(encode_blocks(
+            &message.content,
+            "systemInstruction.parts",
+            Target::Request,
+            cx,
+        )?);
+    }
     let system_instruction = (!parts.is_empty()).then_some(Content {
         role: None,
         parts,
@@ -400,14 +416,31 @@ pub(super) fn encode_request(
             None
         }
     });
+    let choice = req.tool_choice.as_ref();
+    let tools = encode_tools(
+        req.tools.iter().filter(|tool| {
+            !matches!(
+                choice,
+                Some(ToolChoice::AllowedFunctions {
+                    required: false,
+                    ..
+                })
+            ) || matches!(tool, Tool::Hosted { .. })
+                || choice.is_some_and(|choice| choice.allows_declaration(tool))
+        }),
+        cx,
+    )?;
+    let declared = req.tools.iter().filter_map(|tool| match tool {
+        Tool::Function { name, .. } if !name.is_empty() => Some(name.as_str()),
+        _ => None,
+    });
+    ToolChoice::validate_callable(choice, declared.clone().map(Some), PROTOCOL, cx)?;
     Ok(GenerateContentRequest {
         contents,
         system_instruction,
-        tools: encode_tools(&req.tools, cx)?,
-        tool_config: req
-            .tool_choice
-            .as_ref()
-            .map(|choice| encode_tool_choice(choice, cx))
+        tools,
+        tool_config: choice
+            .map(|choice| encode_tool_choice(choice, declared, cx))
             .transpose()?,
         generation_config,
         model,
@@ -429,8 +462,8 @@ fn endpoint_model_is_useful(value: &Value) -> bool {
     value.as_str().is_some_and(|model| !model.is_empty())
 }
 
-pub(super) fn decode_response(body: &[u8], cx: &AdapterContext) -> Result<ModelResponse> {
-    let mut value: Value = crate::json::from_slice(PROTOCOL, body)?;
+pub(super) fn decode_response(body: &RawValue, cx: &AdapterContext) -> Result<ModelResponse> {
+    let mut value: Value = crate::json::from_raw(PROTOCOL, body)?;
     // Code Assist and some Vertex routes wrap the response as `{response}`.
     if let Some(object) = value.as_object_mut()
         && object.len() == 1
@@ -515,7 +548,7 @@ pub(super) fn response_extras(
     candidate: Map<String, Value>,
     feedback: Map<String, Value>,
 ) -> Option<Extra> {
-    let mut extra = Extra::with_fields(PROTOCOL, fields);
+    let mut extra = Extra::from_fields(PROTOCOL, fields);
     if !candidate.is_empty() {
         extra.insert_sub_object(CANDIDATE, candidate);
     }
@@ -726,10 +759,26 @@ fn decode_message(
 /// in call order, apart from what the user said; consecutive turns of one
 /// role merged; one response per call; and a history that neither starts
 /// nor ends with a model turn.
-fn encode_contents(req: &ModelRequest, cx: &AdapterContext) -> Result<Vec<Content>> {
-    let mut contents: Vec<Content> = Vec::with_capacity(req.messages.len());
+fn encode_contents(
+    history: &[Message],
+    first_turn: usize,
+    cx: &AdapterContext,
+) -> Result<Vec<Content>> {
+    let mut contents: Vec<Content> = Vec::with_capacity(history.len());
     let mut answered = HashSet::new();
-    for (message_index, message) in req.messages.iter().enumerate() {
+    for (offset, message) in history.iter().enumerate() {
+        let message_index = first_turn + offset;
+        let reminder;
+        let message = if message.role.is_instruction() {
+            reminder = message.instruction_reminder(
+                PROTOCOL,
+                format!("messages[{message_index}].role"),
+                cx,
+            )?;
+            &reminder
+        } else {
+            message
+        };
         let message = drop_second_answers(message, message_index, &mut answered, cx)?;
         let content = encode_message(&message, message_index, cx)?;
         push_content(&mut contents, content);
@@ -931,16 +980,7 @@ fn sign_function_calls(contents: &mut [Content]) {
 fn encode_message(message: &Message, message_index: usize, cx: &AdapterContext) -> Result<Content> {
     let role = match message.role {
         Role::Assistant => WireRole::Model,
-        Role::User | Role::Tool => WireRole::User,
-        Role::System | Role::Developer => {
-            cx.diagnose(
-                DiagnosticKind::Approximated,
-                PROTOCOL,
-                format!("messages[{message_index}].role"),
-                "an in-conversation system role was encoded as Gemini user",
-            )?;
-            WireRole::User
-        }
+        _ => WireRole::User,
     };
     Ok(Content {
         role: Some(role),
@@ -1123,7 +1163,7 @@ pub(super) fn decode_part(
         }
     } else if let Some(text) = code_execution_text(&part_extra) {
         // Code Gemini ran is text to other protocols; the original part
-        // returns to Gemini from the extension fields.
+        // returns to Gemini from the extra fields.
         ContentBlock::Text {
             text,
             extra: make_extra(part_extra),
@@ -1618,7 +1658,10 @@ fn decode_tools(tools: Vec<WireTool>) -> Result<Vec<Tool>> {
     Ok(decoded)
 }
 
-fn encode_tools(tools: &[Tool], cx: &AdapterContext) -> Result<Vec<WireTool>> {
+fn encode_tools<'a>(
+    tools: impl IntoIterator<Item = &'a Tool>,
+    cx: &AdapterContext,
+) -> Result<Vec<WireTool>> {
     let mut wire = Vec::new();
     let mut declarations = Vec::new();
     let mut search_added = false;
@@ -1630,7 +1673,7 @@ fn encode_tools(tools: &[Tool], cx: &AdapterContext) -> Result<Vec<WireTool>> {
             });
         }
     };
-    for (index, tool) in tools.iter().enumerate() {
+    for (index, tool) in tools.into_iter().enumerate() {
         match tool {
             Tool::Function {
                 name,
@@ -1722,7 +1765,7 @@ fn wire_function_name(name: &str, cx: &AdapterContext, path: &str) -> Result<Str
     Ok(wire.into_owned())
 }
 
-fn decode_tool_config(config: ToolConfig, tools: &mut Vec<Tool>) -> Result<ToolChoice> {
+fn decode_tool_config(config: ToolConfig) -> Result<ToolChoice> {
     if !config.extra.is_empty() {
         return native_tool_choice(config);
     }
@@ -1743,16 +1786,10 @@ fn decode_tool_config(config: ToolConfig, tools: &mut Vec<Tool>) -> Result<ToolC
         ("AUTO", []) => Ok(ToolChoice::Auto),
         ("NONE", []) => Ok(ToolChoice::None),
         ("ANY", []) => Ok(ToolChoice::Required),
-        ("ANY", [name]) => Ok(ToolChoice::Named(name.clone())),
-        ("ANY", names) => {
-            // Several allowed names restrict the declarations offered, and
-            // ANY still requires one of them to be called.
-            tools.retain(|tool| match tool {
-                Tool::Function { name, .. } => names.contains(name),
-                _ => true,
-            });
-            Ok(ToolChoice::Required)
-        }
+        ("ANY" | "AUTO", names) => Ok(ToolChoice::AllowedFunctions {
+            names: names.to_vec(),
+            required: mode == "ANY",
+        }),
         _ => native_tool_choice(ToolConfig {
             function_calling_config: Some(calling),
             extra: Map::new(),
@@ -1768,12 +1805,29 @@ fn native_tool_choice(config: ToolConfig) -> Result<ToolChoice> {
     })
 }
 
-fn encode_tool_choice(choice: &ToolChoice, cx: &AdapterContext) -> Result<ToolConfig> {
+fn encode_tool_choice<'a>(
+    choice: &ToolChoice,
+    declared: impl Iterator<Item = &'a str>,
+    cx: &AdapterContext,
+) -> Result<ToolConfig> {
     let (mode, names) = match choice {
         ToolChoice::Auto => ("AUTO", Vec::new()),
         ToolChoice::None => ("NONE", Vec::new()),
         ToolChoice::Required => ("ANY", Vec::new()),
         ToolChoice::Named(name) => ("ANY", vec![wire_function_name(name, cx, "tool_choice")?]),
+        ToolChoice::AllowedFunctions {
+            names,
+            required: true,
+        } => {
+            let names = declared
+                .filter(|name| names.iter().any(|allowed| allowed == name))
+                .map(|name| wire_function_name(name, cx, "tool_choice"))
+                .collect::<Result<Vec<_>>>()?;
+            ("ANY", names)
+        }
+        ToolChoice::AllowedFunctions {
+            required: false, ..
+        } => ("AUTO", Vec::new()),
         ToolChoice::Native {
             protocol: PROTOCOL,
             json,
@@ -2153,12 +2207,12 @@ pub(super) fn decode_error_from_value(value: Value) -> Result<crate::StreamEvent
     })
 }
 
-pub(super) fn decode_error(parts: &http::response::Parts, body: &[u8]) -> ApiError {
-    match serde_json::from_slice::<ErrorEnvelope>(body) {
+pub(super) fn decode_error(parts: &http::response::Parts, body: &RawValue) -> ApiError {
+    match serde_json::from_str::<ErrorEnvelope>(body.get()) {
         Ok(envelope) => api_error_from_provider(envelope.error, Some(parts.status)),
         Err(_) => ApiError::new(
             ApiErrorKind::from_status(parts.status),
-            String::from_utf8_lossy(body).into_owned(),
+            crate::json::raw_error_text(body).into_owned(),
         ),
     }
 }
@@ -2318,7 +2372,7 @@ fn extras_with<const N: usize>(
     fields: Map<String, Value>,
     sub_objects: [(&str, Map<String, Value>); N],
 ) -> Option<Extra> {
-    let mut extra = Extra::with_fields(PROTOCOL, fields);
+    let mut extra = Extra::from_fields(PROTOCOL, fields);
     for (key, fields) in sub_objects {
         if !fields.is_empty() {
             extra.insert_sub_object(key, fields);

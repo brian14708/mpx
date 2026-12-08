@@ -1,6 +1,7 @@
 // Integration tests expose no library API.
 #![allow(missing_docs)]
 
+use mpx_tower::transport::Body;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -17,8 +18,8 @@ use http_body::Frame;
 use http_body_util::{BodyExt, Full, StreamBody};
 use tower::{Layer, ServiceExt, service_fn};
 
-use mpx_protocol::{Body, BoxError, Endpoint, Protocol, Route, Translator};
-use mpx_tower::{Client, ClientLayer, IngressLayer, Upstream, UpstreamService};
+use mpx_protocol::{BoxError, Endpoint, Protocol, Route, Translator};
+use mpx_tower::{Client, ClientLayer, IngressLayer, Passthrough, Upstream, UpstreamService};
 
 #[tokio::test]
 async fn unmatched_routes_forward_raw_http_to_the_selected_upstream() {
@@ -109,6 +110,7 @@ async fn unmatched_routes_forward_raw_http_to_the_selected_upstream() {
 #[tokio::test]
 async fn native_upload_can_receive_a_response_before_the_client_finishes_sending() {
     let transport = service_fn(|mut request: HttpRequest<Body>| async move {
+        assert_eq!(request.uri().path(), "/v1/chat/completions");
         let first = request.body_mut().frame().await.unwrap().unwrap();
         assert_eq!(first.into_data().unwrap(), "upload prefix");
         Ok::<_, BoxError>(
@@ -119,10 +121,9 @@ async fn native_upload_can_receive_a_response_before_the_client_finishes_sending
         )
     });
     let client = ClientLayer::new()
-        .default_upstream(Upstream::new(
-            Protocol::Passthrough,
-            Uri::from_static("https://upstream.example"),
-        ))
+        .default_upstream(Upstream::passthrough(Uri::from_static(
+            "https://upstream.example",
+        )))
         .layer(transport);
     let frames = futures_util::StreamExt::chain(
         stream::iter([Ok::<_, BoxError>(Frame::data(Bytes::from_static(
@@ -130,7 +131,8 @@ async fn native_upload_can_receive_a_response_before_the_client_finishes_sending
         )))]),
         stream::pending(),
     );
-    let request = HttpRequest::post("/v1/files")
+    let request = HttpRequest::post("/v1/chat/completions")
+        .extension(Passthrough)
         .body(StreamBody::new(frames))
         .unwrap();
     let response = tokio::time::timeout(
@@ -173,6 +175,31 @@ async fn unmatched_routes_use_http_errors_for_gateway_failures() {
         response.into_body().collect().await.unwrap().to_bytes(),
         "request has no upstream target"
     );
+}
+
+#[tokio::test]
+async fn passthrough_only_upstream_requires_an_opaque_request() {
+    let transport = service_fn(
+        async |_: HttpRequest<Body>| -> Result<HttpResponse<Full<Bytes>>, BoxError> {
+            panic!("a model request requires a model upstream");
+        },
+    );
+    let translator = Translator::default();
+    let client = UpstreamService::new(transport, translator.clone()).default_upstream(
+        Upstream::passthrough(Uri::from_static("https://upstream.example")),
+    );
+    let request = HttpRequest::post("/v1/chat/completions")
+        .body(Full::new(Bytes::from_static(
+            br#"{"model":"m","messages":[{"role":"user","content":"hello"}]}"#,
+        )))
+        .unwrap();
+    let response = IngressLayer::new(translator)
+        .layer(client)
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
 }
 
 #[tokio::test]

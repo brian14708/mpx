@@ -1,29 +1,18 @@
-//! Generates model requests and responses and checks protocol translation, replay, and SSE semantics.
+//! Generates model requests and responses and checks protocol translation and SSE semantics.
 #![no_main]
 
-use bytes::Bytes;
-use http_body_util::Full;
 use libfuzzer_sys::fuzz_target;
 use mpx_fuzz::{
-    block_on, collect, flags, protocol, protocol_input::RoundtripInput, translator_from_flags,
+    block_on, clear_response_extra, flags, protocol, protocol_input::RoundtripInput,
+    translator_from_flags,
 };
 use mpx_protocol::{
-    ClientContext, ContentBlock, Endpoint, Message, ModelRequest, ModelResponse, ModelResponseBody,
-    Protocol, RequestContext, ResponseAccumulator, Role, StopReason, Usage, prelude::*,
+    ClientContext, ContentBlock, Endpoint, GenerationBody, Message, ModelRequest, ModelResponse,
+    ModelResponseBody, Protocol, RequestContext, ResponseAccumulator, Role, StopReason, Usage,
 };
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::to_raw_value};
 
-fn text(blocks: &[ContentBlock]) -> String {
-    blocks
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn assert_response(actual: &ModelResponse, expected: &ModelResponse, native: bool) {
+fn assert_response(actual: &ModelResponse, expected: &ModelResponse) {
     // Messages rewrites foreign response ids to its `msg_` form.
     let bare = |id: &str| id.strip_prefix("msg_").unwrap_or(id).to_owned();
     assert_eq!(bare(&actual.id), bare(&expected.id));
@@ -49,19 +38,6 @@ fn assert_response(actual: &ModelResponse, expected: &ModelResponse, native: boo
             .collect()
     };
     assert_eq!(blocks(actual), blocks(expected));
-    if native {
-        let tool_ids = |response: &ModelResponse| -> Vec<String> {
-            response
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::ToolCall { id, .. } => Some(id.as_str().to_owned()),
-                    _ => None,
-                })
-                .collect()
-        };
-        assert_eq!(tool_ids(actual), tool_ids(expected));
-    }
 }
 
 fuzz_target!(|input: RoundtripInput| {
@@ -72,6 +48,7 @@ fuzz_target!(|input: RoundtripInput| {
     let value = String::from_utf8_lossy(&input.text);
     let mut request = ModelRequest::builder()
         .model("fuzz-model")
+        .session_id("fuzz-session")
         .instructions(vec![ContentBlock::text(format!("instruction {value}"))])
         .messages(vec![
             Message::text(Role::User, format!("question {value}")),
@@ -90,19 +67,36 @@ fuzz_target!(|input: RoundtripInput| {
         .expect("model request encodes");
     let (mut parts, body) = encoded.wire.into_parts();
     parts.extensions.clear();
-    let mut wire: Value = serde_json::from_slice(&body).unwrap();
-    wire["fuzz_vendor_field"] = json!({"text": value});
-    let wire = Bytes::from(wire.to_string());
+    let wire: Value = serde_json::from_str(body.get()).unwrap();
+    let mut vendor_wire = wire.clone();
+    vendor_wire["fuzz_vendor_field"] = json!({"text": value});
+    let vendor_wire = to_raw_value(&vendor_wire).unwrap();
+    let vendor_decoded = translator
+        .decode_request(http::Request::from_parts(parts.clone(), vendor_wire))
+        .expect("generated request with vendor fields decodes");
+    assert_eq!(
+        vendor_decoded
+            .body()
+            .extra
+            .as_ref()
+            .map(|extra| extra.protocol()),
+        Some(origin)
+    );
+    let wire = to_raw_value(&wire).unwrap();
     let mut decoded = translator
-        .decode_request(http::Request::from_parts(parts, wire.clone()))
+        .decode_request(http::Request::from_parts(parts, wire))
         .expect("generated wire request decodes");
-    let replay = translator
+    let expected = decoded.body().clone();
+    let reencoded = translator
         .encode_request(&decoded, origin)
-        .expect("native request replays");
-    assert_eq!(replay.wire.into_body(), wire);
-    decoded.context_mut().disable_replay();
+        .expect("native request reencodes");
+    let actual = translator
+        .decode_request(reencoded.wire)
+        .expect("re-encoded native request decodes");
+    assert_eq!(expected, *actual.body());
     // Unknown native fields are intentionally omitted from this supported-subset test.
     decoded.body_mut().extra = None;
+    decoded.body_mut().metadata.clear();
     let encoded = translator
         .encode_request(&decoded, target)
         .expect("supported request translates");
@@ -111,18 +105,17 @@ fuzz_target!(|input: RoundtripInput| {
     let decoded = translator
         .decode_request(http::Request::from_parts(parts, body))
         .expect("translated request decodes");
-    assert_eq!(decoded.body().model, request.model);
-    assert_eq!(decoded.body().stream, request.stream);
-    assert_eq!(
-        text(&decoded.body().instructions),
-        text(&request.instructions)
-    );
-    assert_eq!(decoded.body().messages.len(), request.messages.len());
-    for (actual, expected) in decoded.body().messages.iter().zip(&request.messages) {
-        assert_eq!(actual.role, expected.role);
-        assert_eq!(text(&actual.content), text(&expected.content));
-    }
-    assert_eq!(decoded.body().sampling.max_output_tokens, Some(128));
+    // Typed extensions are protocol-specific and outside the portable request subset.
+    let mut portable_request = request.clone();
+    portable_request.metadata.clear();
+    portable_request.extensions.clear();
+    let mut portable_decoded = decoded.body().clone();
+    portable_decoded.extensions.clear();
+    portable_decoded.metadata = request.metadata.clone();
+    // Translation may synthesize provider cache controls.
+    portable_decoded.prompt_cache = None;
+    portable_decoded.extra = None;
+    assert_eq!(portable_request, portable_decoded);
 
     let mut response = ModelResponse::builder()
         .id("fuzz-response")
@@ -139,7 +132,13 @@ fuzz_target!(|input: RoundtripInput| {
         let tool = ContentBlock::tool_call(
             "call-fuzz",
             "lookup",
-            json!({"value": value, "nested": [null, true, 42]}).to_string(),
+            json!({
+                "value": value,
+                "nested": [null, true, 42],
+                "large": 9696E63,
+                "precise": 0.9993960348052411
+            })
+            .to_string(),
         );
         if !roundtrip_flags.contains(flags::RoundtripFlags::TOOL_BEFORE_TEXT)
             || origin == Protocol::ChatCompletions
@@ -155,41 +154,36 @@ fuzz_target!(|input: RoundtripInput| {
     accumulator.extend(response.to_stream_events());
     assert_eq!(accumulator.finish(), response);
 
-    let native = block_on(translator.encode_response(
+    let native = block_on(translator.encode_generation(
         http::Response::new(ModelResponseBody::Complete(response.clone())),
         &ClientContext::new(origin),
     ))
     .expect("supported response encodes");
-    let (parts, body) = native.into_parts();
-    let bytes = collect(body).unwrap();
+    let (parts, GenerationBody::Json(raw)) = native.into_parts() else {
+        panic!("expected JSON for a buffered response");
+    };
     for streaming in [false, true] {
-        let mut decoded = block_on(translator.decode_response(
-            http::Response::from_parts(parts.clone(), Full::new(bytes.clone())),
-            origin,
-        ))
-        .expect("generated response decodes");
-        decoded.disable_replay();
+        let mut decoded = translator
+            .decode_generation(
+                http::Response::from_parts(parts.clone(), GenerationBody::Json(raw.clone())),
+                origin,
+            )
+            .expect("generated response decodes");
+        let native_expected = match decoded.body() {
+            ModelResponseBody::Complete(response) => Some(response.clone()),
+            _ => None,
+        };
         // Native envelope extensions are outside the shared supported subset.
         if let ModelResponseBody::Complete(response) = decoded.body_mut() {
-            response.extra = None;
-            response.usage.extra = None;
-            response.visit_blocks_mut(&mut |block| match block {
-                ContentBlock::Text { extra, .. } | ContentBlock::ToolCall { extra, .. } => {
-                    *extra = None
-                }
-                _ => {}
-            });
+            clear_response_extra(response);
         }
         let client = ClientContext::new(Endpoint::from(target).with_stream(streaming))
             .with_include_usage(true);
-        let encoded = block_on(translator.encode_response(decoded, &client))
+        let encoded = block_on(translator.encode_generation(decoded, &client))
             .expect("supported response translates");
-        let (parts, body) = encoded.into_parts();
-        let decoded = block_on(translator.decode_response(
-            http::Response::from_parts(parts, Full::new(collect(body).unwrap())),
-            target,
-        ))
-        .expect("translated response decodes");
+        let decoded = translator
+            .decode_generation(encoded, target)
+            .expect("translated response decodes");
         let actual = match decoded.into_body() {
             ModelResponseBody::Complete(response) => response,
             ModelResponseBody::Stream(events) => {
@@ -205,6 +199,14 @@ fuzz_target!(|input: RoundtripInput| {
             }
             body => panic!("generated response failed: {body:?}"),
         };
-        assert_response(&actual, &response, origin == target);
+        if origin == target {
+            let mut expected = native_expected.expect("complete native response");
+            clear_response_extra(&mut expected);
+            let mut actual = actual;
+            clear_response_extra(&mut actual);
+            assert_eq!(expected, actual);
+        } else {
+            assert_response(&actual, &response);
+        }
     }
 });

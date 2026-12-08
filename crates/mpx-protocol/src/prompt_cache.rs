@@ -116,8 +116,6 @@ impl PromptGap {
 pub struct PromptBoundary {
     gap: PromptGap,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    late_instructions: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     message_mark: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wire_layout: Option<[u8; 32]>,
@@ -132,7 +130,7 @@ impl PromptBoundary {
     /// Binds an existing gap in an editable request's canonical prompt order.
     #[must_use]
     pub fn bind(request: &ModelRequest, gap: PromptGap) -> Option<Self> {
-        Self::in_layout(request, gap, false)
+        Self::in_layout(request, gap)
     }
 
     /// Returns the gap in the request that this boundary was bound to.
@@ -144,15 +142,13 @@ impl PromptBoundary {
     /// Checks that the request still has the original prefix at this gap.
     #[must_use]
     pub fn matches(&self, request: &ModelRequest) -> bool {
-        Self::in_layout(request, self.gap, self.late_instructions)
-            .is_some_and(|boundary| self.matches_bound(&boundary))
+        Self::in_layout(request, self.gap).is_some_and(|boundary| self.matches_bound(&boundary))
     }
 
     /// Binds the same gap to the current prompt after an intentional prefix edit.
     #[must_use]
     pub fn rebind(&self, request: &ModelRequest) -> Option<Self> {
-        Self::in_layout(request, self.gap, self.late_instructions)
-            .map(|bound| self.rebind_to(bound))
+        Self::in_layout(request, self.gap).map(|bound| self.rebind_to(bound))
     }
 
     /// Applies a trusted edit that preserves prompt sites, such as masking text.
@@ -178,28 +174,26 @@ impl PromptBoundary {
         else {
             return edit(request);
         };
-        let mut old_gaps = [BTreeSet::new(), BTreeSet::new()];
-        for mark in &cache.breakpoints {
-            old_gaps[usize::from(mark.after.late_instructions)].insert(mark.after.gap);
-        }
-        let before =
-            [false, true].map(|late| Self::catalog(request, late, &old_gaps[usize::from(late)]));
-        let mut new_gaps = [BTreeSet::new(), BTreeSet::new()];
+        let old_gaps: BTreeSet<_> = cache
+            .breakpoints
+            .iter()
+            .map(|mark| mark.after.gap)
+            .collect();
+        let before = Self::catalog(request, &old_gaps);
+        let mut new_gaps = BTreeSet::new();
         let valid = |boundary: &Self| {
-            before[usize::from(boundary.late_instructions)]
+            before
                 .get(&boundary.gap)
                 .is_some_and(|bound| boundary.matches_bound(bound))
         };
         for mark in &cache.breakpoints {
             let boundary = &mark.after;
             if valid(boundary) {
-                new_gaps[usize::from(boundary.late_instructions)]
-                    .insert(boundary.gap.shift_messages(prepended_messages));
+                new_gaps.insert(boundary.gap.shift_messages(prepended_messages));
             }
         }
         let result = edit(request);
-        let after =
-            [false, true].map(|late| Self::catalog(request, late, &new_gaps[usize::from(late)]));
+        let after = Self::catalog(request, &new_gaps);
         if let Some(cache) = &mut request.prompt_cache {
             cache.breakpoints.retain_mut(|mark| {
                 let boundary = &mut mark.after;
@@ -207,7 +201,7 @@ impl PromptBoundary {
                     return true;
                 }
                 let gap = boundary.gap.shift_messages(prepended_messages);
-                let Some(bound) = after[usize::from(boundary.late_instructions)].get(&gap) else {
+                let Some(bound) = after.get(&gap) else {
                     return false;
                 };
                 let mut rebound = boundary.rebind_to(bound.clone());
@@ -234,14 +228,13 @@ impl PromptBoundary {
         bound
     }
 
-    pub(crate) fn in_layout(request: &ModelRequest, gap: PromptGap, late: bool) -> Option<Self> {
-        Self::catalog(request, late, &BTreeSet::from([gap])).remove(&gap)
+    pub(crate) fn in_layout(request: &ModelRequest, gap: PromptGap) -> Option<Self> {
+        Self::catalog(request, &BTreeSet::from([gap])).remove(&gap)
     }
 
     // Hash each prompt element once, even when the request has many historical marks.
     pub(crate) fn catalog(
         request: &ModelRequest,
-        late: bool,
         wanted: &BTreeSet<PromptGap>,
     ) -> BTreeMap<PromptGap, Self> {
         let mut boundaries = BTreeMap::new();
@@ -268,7 +261,6 @@ impl PromptBoundary {
                     gap,
                     Self {
                         gap,
-                        late_instructions: late,
                         message_mark: matches!(gap, PromptGap::Message(_)),
                         wire_layout: None,
                         shifted: false,
@@ -284,12 +276,10 @@ impl PromptBoundary {
                 return boundaries;
             }
         }
-        if !late {
-            for (index, block) in request.instructions.iter().enumerate() {
-                hash_element(&mut hash, &mut buffer, "instruction", block);
-                if record(PromptGap::Instruction(index), &hash) {
-                    return boundaries;
-                }
+        for (index, block) in request.instructions.iter().enumerate() {
+            hash_element(&mut hash, &mut buffer, "instruction", block);
+            if record(PromptGap::Instruction(index), &hash) {
+                return boundaries;
             }
         }
         for (message_index, message) in request.messages.iter().enumerate() {
@@ -372,16 +362,19 @@ fn hash_element(hash: &mut Sha256, buffer: &mut Vec<u8>, kind: &str, value: &imp
     hash.update(buffer);
 }
 
-mod profile;
-pub use profile::PromptCacheProfile;
+mod codec;
+mod dialect;
 mod inspection;
-mod wire;
 
 pub use inspection::{WirePrompt, WirePromptSection};
-pub(crate) use wire::{
-    CacheDestination, CacheRestrictions, CacheSource, SentCache, UnmarkedChatUsage, decode, encode,
-    encode_json, has_untyped_fields, inspect, merge_message_probe, preserve_parts, replay_allowed,
-    replay_honors_opt_out, supports_controls, unmarked_chat_write_hint, validate,
+pub(crate) const fn supports_breakpoints(protocol: crate::Protocol) -> bool {
+    dialect::CacheDialect::from_protocol(protocol).supports_breakpoints()
+}
+pub(crate) use codec::{
+    CacheEncodeContext, DecodedCache, RejectedCacheFields, SentCacheFields, UnmarkedChatHints,
+    contains_untyped_cache_fields, decode_request_cache, encode_request_cache, merge_message_probe,
+    request_cache_write_hint, requires_cache_sites, unmarked_chat_write_hint,
+    validate_request_cache,
 };
 
 #[cfg(test)]

@@ -1,9 +1,9 @@
 use bytes::Bytes;
 use http::{Response, StatusCode, header};
-use mpx_protocol::prelude::*;
 use mpx_protocol::{
     ApiErrorKind, Diagnostics, LossPolicy, ModelResponseBody, Protocol, StreamEvent, Translator,
 };
+use mpx_tower::transport::{HttpReply as _, HttpTranslator as _};
 use serde_json::{Value, json};
 
 use super::{STREAMS, assert_successful_stream, client, wire_stream};
@@ -30,11 +30,10 @@ async fn synthesized_streams_never_emit_internal_extra_keys() {
     ];
     for (protocol, value) in cases {
         let wire = Response::new(body(value.to_string()));
-        let mut decoded = translator
+        let decoded = translator
             .decode_response(wire, protocol)
             .await
             .expect("complete response decodes");
-        decoded.disable_replay();
         let encoded = translator
             .encode_response(decoded, &client(protocol, true))
             .await
@@ -290,7 +289,7 @@ async fn chat_stream_requires_a_finish_reason_or_done_even_with_usage() {
         );
         let upstream = wire_stream(vec![Ok(Bytes::copy_from_slice(frames.as_bytes()))]);
         let prepared = translator
-            .translate_request(request, Protocol::ChatCompletions)
+            .translate_http_request(request, Protocol::ChatCompletions)
             .unwrap();
         let response = prepared.reply.translate(upstream).await.unwrap();
         let status = response.status();

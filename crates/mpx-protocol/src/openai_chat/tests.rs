@@ -1,16 +1,18 @@
+use crate::test_transport::HttpTranslator as _;
 use bytes::Bytes;
 use serde_json::{Value, json};
 
 use crate::test_support::{body, collect_body, request};
 use crate::{
-    ClientContext, ContentBlock, Extra, ModelResponse, ModelResponseBody, Protocol, Translator,
+    ClientContext, ContentBlock, Extra, ModelResponse, ModelResponseBody, Operation, Protocol,
+    Translator,
 };
 
 #[test]
 fn chat_empty_tool_ids_are_stable_and_pair_results() {
     let translator = Translator::default();
     let decoded = translator
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1/chat/completions",
             &json!({
                 "model":"gpt-5",
@@ -48,7 +50,7 @@ fn chat_rejects_max_tokens_even_when_null_escaped_or_paired_with_the_current_fie
         let raw = http::Request::post("/v1/chat/completions")
             .body(body)
             .unwrap();
-        let result = translator.decode_request(raw);
+        let result = translator.decode_http_request(raw);
         assert!(
             matches!(result, Err(crate::Error::InvalidRequest { message, .. })
             if message.contains("max_completion_tokens")),
@@ -60,19 +62,18 @@ fn chat_rejects_max_tokens_even_when_null_escaped_or_paired_with_the_current_fie
 #[test]
 fn old_azure_deployment_route_is_not_chat() {
     let translator = Translator::default();
-    for (uri, protocol) in [
-        ("/v1/chat/completions", Protocol::ChatCompletions),
+    for (uri, classification) in [
+        (
+            "/v1/chat/completions",
+            Some((Protocol::ChatCompletions, Some(Operation::Generate))),
+        ),
         (
             "/openai/deployments/my-model/chat/completions?api-version=2024-10-21",
-            Protocol::Passthrough,
+            None,
         ),
     ] {
         let (parts, ()) = http::Request::post(uri).body(()).unwrap().into_parts();
-        assert_eq!(
-            translator.detect(&parts).unwrap().protocol(),
-            protocol,
-            "{uri}"
-        );
+        assert_eq!(translator.classify_request(&parts), classification, "{uri}");
     }
 }
 
@@ -122,7 +123,7 @@ fn chat_rejects_retired_tool_fields() {
         json!({"model":"m","messages":[{"role":"assistant","function_call":{"name":"lookup"}}]}),
         json!({"model":"m","messages":[{"role":"function","name":"lookup","content":"hi"}]}),
     ] {
-        let decoded = translator.decode_request(request("/v1/chat/completions", &input));
+        let decoded = translator.decode_http_request(request("/v1/chat/completions", &input));
         assert!(matches!(decoded, Err(crate::Error::InvalidRequest { .. })));
     }
 }
@@ -141,13 +142,13 @@ async fn flattened_request_extras_cannot_shadow_modeled_fields() {
         let request = crate::ModelRequest::builder()
             .model("m")
             .messages(vec![crate::Message::text(crate::Role::User, "hi")])
-            .extra(Extra::with_fields(protocol, fields))
+            .extra(Extra::from_fields(protocol, fields))
             .build();
         let request = http::Request::builder()
             .extension(crate::RequestContext::new(ClientContext::new(protocol)))
             .body(request)
             .unwrap();
-        let encoded = translator.encode_request(&request, protocol).unwrap();
+        let encoded = translator.encode_http_request(&request, protocol).unwrap();
         let bytes = encoded.wire.into_body();
         let output: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(output[shadowed].is_array());
@@ -167,13 +168,13 @@ fn reencoding_chat_filters_retired_nested_extras_but_keeps_siblings() {
     let request = crate::ModelRequest::builder()
         .model("m")
         .messages(vec![crate::Message::text(crate::Role::User, "hi")])
-        .extra(Extra::with_fields(
+        .extra(Extra::from_fields(
             Protocol::ChatCompletions,
             fields.as_object().unwrap().clone(),
         ))
         .build();
     let encoded = Translator::default()
-        .encode_request(&http::Request::new(request), Protocol::ChatCompletions)
+        .encode_http_request(&http::Request::new(request), Protocol::ChatCompletions)
         .unwrap();
     let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
     assert!(wire.get("max_tokens").is_none());
@@ -212,9 +213,12 @@ async fn response_messages_keep_only_message_level_extensions() {
     let response = ModelResponse::builder()
         .id("r")
         .model("m")
-        .extra(Extra::with_fields(
+        .extra(Extra::from_fields(
             Protocol::Interactions,
-            serde_json::from_value(json!({"created":"2026-01-01T00:00:00Z"})).unwrap(),
+            serde_json::from_value::<serde_json::Map<String, Value>>(json!({
+                "created":"2026-01-01T00:00:00Z"
+            }))
+            .unwrap(),
         ))
         .build();
     assert_eq!(response.to_message().extra, None);

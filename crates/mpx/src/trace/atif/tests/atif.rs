@@ -1,8 +1,10 @@
 use mpx_graph::{CallOutcome, MessageGraph, Result, snapshot::Snapshot};
 use mpx_protocol::{
-    ApiError, ApiErrorKind, CacheWrite, ContentBlock, DecodedResponse, Extra, MediaSource, Message,
-    ModelResponse, Protocol, ReasoningSeal, Role, SearchResult, StopReason, Translator, Usage,
+    ApiError, ApiErrorKind, CacheWrite, ContentBlock, Extra, GenerationBody, MediaSource, Message,
+    ModelResponse, ModelResponseBody, Protocol, ReasoningSeal, Role, SearchResult, StopReason,
+    Translator, Usage,
 };
+use mpx_tower::transport::HttpTranslator as _;
 use serde_json::{Value, json};
 
 use super::support::{atif_branches, record, request, response};
@@ -369,9 +371,9 @@ fn atif_renders_readable_and_opaque_provider_compaction() -> Result<()> {
 
 #[test]
 fn atif_projects_visible_content_without_mpx_metadata() -> Result<()> {
-    let extra = Extra::with_fields(
+    let extra = Extra::from_fields(
         Protocol::Messages,
-        serde_json::Map::from_iter([("cache_control".into(), json!({"type": "ephemeral"}))]),
+        [("cache_control", json!({"type": "ephemeral"}))],
     );
     let native = json!({"type": "future_block", "payload": [1, 2, 3]});
     let user = Message::builder()
@@ -479,7 +481,7 @@ fn atif_exports_stored_tool_names_and_definitions() -> Result<()> {
     let wire = ::http::Request::post("/v1/responses")
         .body(wire.to_string().into())
         .unwrap();
-    let mut input = translator.decode_request(wire).unwrap().into_body();
+    let mut input = translator.decode_http_request(wire).unwrap().into_body();
     input.tools.push(
         serde_json::from_value(json!({
             "type": "hosted", "protocol": "responses", "json": {
@@ -501,13 +503,14 @@ fn atif_exports_stored_tool_names_and_definitions() -> Result<()> {
             {"type": "function_call", "name": "legacy", "namespace": "old", "call_id": "legacy", "arguments": "{}"}
         ]
     });
-    let mut decoder = translator
-        .response_decoder(Protocol::Responses, http::Response::new(()).into_parts().0)
-        .unwrap();
-    decoder
-        .push(wire_response.to_string().into(), |_| ())
-        .unwrap();
-    let DecodedResponse::Complete(reply) = decoder.finish(true, |_| ()).unwrap() else {
+    let upstream = http::Response::new(GenerationBody::Json(serde_json::value::to_raw_value(
+        &wire_response,
+    )?));
+    let ModelResponseBody::Complete(reply) = translator
+        .decode_generation(upstream, Protocol::Responses)
+        .unwrap()
+        .into_body()
+    else {
         panic!("expected a complete Responses reply");
     };
     let mut transcript = Snapshot::empty("conversation");
@@ -570,7 +573,7 @@ fn atif_includes_definitions_from_tool_search_results() -> Result<()> {
         .body(wire.to_string().into())
         .unwrap();
     let input = Translator::default()
-        .decode_request(wire)
+        .decode_http_request(wire)
         .unwrap()
         .into_body();
     let mut reply = response("reply", "Found it");

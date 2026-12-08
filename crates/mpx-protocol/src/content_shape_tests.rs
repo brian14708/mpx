@@ -1,5 +1,6 @@
 //! Cross-protocol request content shapes: media, files, and citations.
 
+use crate::test_transport::HttpTranslator as _;
 use serde_json::{Value, json};
 
 use crate::test_support::request;
@@ -14,8 +15,8 @@ fn try_translate(
     target: Protocol,
 ) -> crate::Result<(Value, Vec<Diagnostic>)> {
     let translator = Translator::default();
-    let decoded = translator.decode_request(request(path, body))?;
-    let encoded = translator.encode_request(&decoded, target)?;
+    let decoded = translator.decode_http_request(request(path, body))?;
+    let encoded = translator.encode_http_request(&decoded, target)?;
     let diagnostics = encoded.reply.diagnostics().entries();
     let wire = serde_json::from_slice(&encoded.wire.into_body()).expect("JSON body");
     Ok((wire, diagnostics))
@@ -222,7 +223,7 @@ fn chat_rejects_legacy_relay_video_parts() {
             {"type":"text","text":"what happens?"},
             {"type":"video_url","video_url":{"url":url}}
         ]));
-        let result = translator.decode_request(request("/v1/chat/completions", &body));
+        let result = translator.decode_http_request(request("/v1/chat/completions", &body));
         assert!(matches!(result, Err(Error::InvalidRequest { .. })), "{url}");
     }
 }
@@ -236,10 +237,12 @@ fn gemini_video_stays_native_and_falls_back_to_text_in_chat() {
     ]);
     let body = json!({"contents":[{"role":"user","parts":video}]});
     let translator = Translator::default();
-    let mut decoded = translator.decode_request(request(path, &body)).unwrap();
+    let mut decoded = translator
+        .decode_http_request(request(path, &body))
+        .unwrap();
     decoded.body_mut().sampling.temperature = Some(0.5);
     let native = translator
-        .encode_request(&decoded, Protocol::GenerateContent)
+        .encode_http_request(&decoded, Protocol::GenerateContent)
         .unwrap();
     let native: Value = serde_json::from_slice(native.wire.body()).unwrap();
     assert_eq!(native["contents"][0]["parts"], video);
@@ -264,9 +267,9 @@ fn gemini_video_stays_native_and_falls_back_to_text_in_chat() {
     let strict = Translator::builder()
         .loss_policy(LossPolicy::Reject)
         .build();
-    let decoded = strict.decode_request(request(path, &body)).unwrap();
+    let decoded = strict.decode_http_request(request(path, &body)).unwrap();
     assert!(matches!(
-        strict.encode_request(&decoded, Protocol::ChatCompletions),
+        strict.encode_http_request(&decoded, Protocol::ChatCompletions),
         Err(Error::LossPolicy { .. })
     ));
 }
@@ -295,7 +298,7 @@ fn missing_media_types_are_detected_from_bytes_and_urls() {
 }
 
 #[test]
-fn translated_system_turns_leave_responses_input() {
+fn translated_system_turns_use_responses_instructions() {
     let body = json!({"model":"m","messages":[
         {"role":"system","content":"You are a harness."},
         {"role":"developer","content":"env: /home/me"},
@@ -305,19 +308,13 @@ fn translated_system_turns_leave_responses_input() {
     ]});
     let (wire, diagnostics) =
         try_translate("/v1/chat/completions", &body, Protocol::Responses).expect("translates");
-    let instructions = wire["instructions"].as_str().expect("instructions");
-    assert!(instructions.contains("You are a harness.") && instructions.contains("env: /home/me"));
+    assert_eq!(wire["instructions"], "You are a harness.\nenv: /home/me");
     let input = wire["input"].as_array().expect("input");
-    assert!(
-        input
-            .iter()
-            .all(|item| !matches!(item["role"].as_str(), Some("system" | "developer"))),
-        "{wire}"
-    );
-    let reminder = &input[2];
-    assert_eq!(reminder["role"], "user");
+    assert_eq!(input[0]["role"], "user");
+    assert_eq!(input[1]["role"], "assistant");
+    assert_eq!(input[2]["role"], "user");
     assert_eq!(
-        reminder["content"][0]["text"],
+        input[2]["content"][0]["text"],
         "<system-reminder>\nthe user switched rooms\n</system-reminder>"
     );
     assert!(diagnostics.iter().any(|d| d.path.starts_with("input[")));
@@ -329,11 +326,11 @@ fn translated_system_turns_leave_responses_input() {
     ]});
     let translator = Translator::default();
     let mut decoded = translator
-        .decode_request(request("/v1/responses", &native))
+        .decode_http_request(request("/v1/responses", &native))
         .expect("decodes");
     decoded.body_mut().model = "edited".to_owned();
     let encoded = translator
-        .encode_request(&decoded, Protocol::Responses)
+        .encode_http_request(&decoded, Protocol::Responses)
         .expect("encodes");
     let wire: Value = serde_json::from_slice(encoded.wire.body()).expect("JSON");
     assert_eq!(wire["instructions"], "Be brief.");
@@ -380,7 +377,7 @@ fn shared_openai_fields_cross_between_chat_and_responses() {
     }
     let translator = Translator::default();
     let decoded = translator
-        .decode_request(request("/v1/responses", &responses))
+        .decode_http_request(request("/v1/responses", &responses))
         .expect("decodes");
     assert_eq!(decoded.body().prompt_cache_key.as_deref(), Some("thread-7"));
     assert_eq!(
@@ -416,37 +413,16 @@ fn anthropic_default_max_tokens_follow_the_model() {
     }
     let translator = Translator::builder().default_max_tokens(100).build();
     let decoded = translator
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1/chat/completions",
             &json!({"model":"claude-opus-4-6","messages":[{"role":"user","content":"hi"}]}),
         ))
         .expect("decodes");
     let encoded = translator
-        .encode_request(&decoded, Protocol::Messages)
+        .encode_http_request(&decoded, Protocol::Messages)
         .expect("encodes");
     let wire: Value = serde_json::from_slice(encoded.wire.body()).expect("JSON");
     assert_eq!(wire["max_tokens"], 100);
-}
-
-#[test]
-fn scoped_chat_cache_control_reaches_anthropic() {
-    use crate::prelude::*;
-    let body = json!({"model":"claude-sonnet-4-5","messages":[{"role":"user","content":[
-        {"type":"text","text":"Big document","cache_control":{"type":"ephemeral"}},
-        {"type":"text","text":"Question"}]}]});
-    let mut request = request("/v1/chat/completions", &body);
-    request
-        .context_mut()
-        .set_source_prompt_cache_profile(crate::PromptCacheProfile::OpenRouterClaude);
-    let wire = Translator::default()
-        .translate_request(request, Protocol::Messages)
-        .unwrap()
-        .wire;
-    let wire: Value = serde_json::from_slice(wire.body()).unwrap();
-    assert_eq!(
-        wire["messages"][0]["content"][0]["cache_control"],
-        json!({"type":"ephemeral"})
-    );
 }
 
 #[test]
@@ -471,7 +447,7 @@ fn responses_drops_url_citations_without_offsets() {
         model: "m".to_owned(),
         content: vec![crate::ContentBlock::Text {
             text: "Done".to_owned(),
-            extra: Some(crate::Extra::with_fields(
+            extra: Some(crate::Extra::from_fields(
                 Protocol::Responses,
                 json!({"annotations":[offsetless, kept]})
                     .as_object()

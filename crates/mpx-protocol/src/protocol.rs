@@ -18,8 +18,6 @@ pub enum Protocol {
     GenerateContent,
     /// Gemini Interactions.
     Interactions,
-    /// Raw HTTP forwarding for endpoints outside the recognized model APIs.
-    Passthrough,
 }
 
 /// A protocol name did not identify a supported protocol.
@@ -32,7 +30,6 @@ impl Protocol {
     /// the registered adapter, which may override them.
     #[must_use]
     pub(crate) const fn capabilities(self) -> crate::adapter::Capabilities {
-        let model_api = !matches!(self, Self::Passthrough);
         let logprobs = matches!(self, Self::ChatCompletions | Self::Responses);
         crate::adapter::Capabilities {
             assistant_prefill: matches!(self, Self::Messages),
@@ -44,8 +41,8 @@ impl Protocol {
             ),
             count_tokens: matches!(self, Self::Messages | Self::GenerateContent),
             streaming: true,
-            tool_calls: model_api,
-            reasoning: model_api,
+            tool_calls: true,
+            reasoning: true,
             logprob_requests: logprobs,
             buffered_logprobs: logprobs,
         }
@@ -60,23 +57,15 @@ impl Protocol {
             Self::Messages => "messages",
             Self::GenerateContent => "generate_content",
             Self::Interactions => "interactions",
-            Self::Passthrough => "passthrough",
         }
     }
 
     /// Reads usage-related options from the encoded upstream request.
     /// Unsupported formats and invalid bodies yield empty hints.
     #[must_use]
-    pub fn request_usage_hints(self, body: &[u8]) -> crate::RequestUsageHints {
-        self.request_usage_hints_for(crate::PromptCacheProfile::for_protocol(self), body)
-    }
-
-    /// Reads native request hints using the selected endpoint's cache profile.
-    #[must_use]
-    pub fn request_usage_hints_for(
+    pub fn request_usage_hints(
         self,
-        profile: crate::PromptCacheProfile,
-        body: &[u8],
+        body: &serde_json::value::RawValue,
     ) -> crate::RequestUsageHints {
         if !matches!(
             self,
@@ -84,7 +73,7 @@ impl Protocol {
         ) {
             return crate::RequestUsageHints::default();
         }
-        let Some(fields) = serde_json::from_slice::<serde_json::Value>(body)
+        let Some(fields) = serde_json::from_str::<serde_json::Value>(body.get())
             .ok()
             .filter(serde_json::Value::is_object)
         else {
@@ -92,7 +81,7 @@ impl Protocol {
         };
         self.usage_hints(
             &fields,
-            crate::prompt_cache::inspect(self, profile, &fields),
+            crate::prompt_cache::request_cache_write_hint(self, &fields),
         )
     }
 
@@ -115,10 +104,10 @@ impl Protocol {
         }
     }
 
-    /// Whether the built-in wire format supports explicit prompt-cache breakpoints for this model.
+    /// Whether the built-in wire format supports explicit prompt-cache breakpoints.
     #[must_use]
-    pub fn supports_cache_breakpoints(self, model: &str) -> bool {
-        crate::PromptCacheProfile::for_protocol(self).supports_breakpoints(self, model)
+    pub const fn supports_cache_breakpoints(self) -> bool {
+        crate::prompt_cache::supports_breakpoints(self)
     }
 }
 
@@ -130,15 +119,43 @@ impl Protocol {
         if parts.method != http::Method::POST {
             return None;
         }
+        self.detect_generation_path(parts.uri.path())
+    }
+
+    fn detect_generation_path(self, path: &str) -> Option<crate::Endpoint> {
         let suffix = match self {
-            Self::ChatCompletions => return crate::openai_chat::detect(parts),
-            Self::GenerateContent => return crate::gemini::detect(parts),
+            Self::ChatCompletions => return crate::openai_chat::detect(path),
+            Self::GenerateContent => return crate::gemini::detect(path),
             Self::Messages => "/messages",
             Self::Responses => "/responses",
             Self::Interactions => "/interactions",
-            _ => return None,
         };
-        parts.uri.path().ends_with(suffix).then(|| (self).into())
+        path.ends_with(suffix).then(|| self.into())
+    }
+
+    pub(crate) fn hint(parts: &http::request::Parts) -> Option<Self> {
+        let path = parts.uri.path();
+        if path.contains("/interactions/") {
+            return Some(Self::Interactions);
+        }
+        if path.starts_with("/v1/responses/") {
+            return Some(Self::Responses);
+        }
+        if path.starts_with("/v1beta/models/") || path == "/v1beta/models" {
+            return Some(Self::GenerateContent);
+        }
+        if path.ends_with("/messages/count_tokens") {
+            return Some(Self::Messages);
+        }
+        [
+            Self::ChatCompletions,
+            Self::Responses,
+            Self::Messages,
+            Self::GenerateContent,
+            Self::Interactions,
+        ]
+        .into_iter()
+        .find(|protocol| protocol.detect_generation_path(path).is_some())
     }
 
     /// Lists the family's primary session headers.
@@ -195,7 +212,10 @@ impl Protocol {
     }
 
     /// Returns the generation request a token-count body wraps, when it wraps one.
-    pub(crate) fn count_tokens_generation_body(self, body: &[u8]) -> Option<bytes::Bytes> {
+    pub(crate) fn count_tokens_generation_body(
+        self,
+        body: &serde_json::value::RawValue,
+    ) -> Option<&serde_json::value::RawValue> {
         match self {
             Self::GenerateContent => crate::gemini::count_tokens_generation_body(body),
             _ => None,
@@ -205,9 +225,9 @@ impl Protocol {
     /// Rewrites an encoded generation request as the family's token-count request.
     pub(crate) fn encode_count_tokens_request(
         self,
-        generation: http::Request<bytes::Bytes>,
+        generation: http::Request<Box<serde_json::value::RawValue>>,
         request: &crate::ModelRequest,
-    ) -> crate::Result<http::Request<bytes::Bytes>> {
+    ) -> crate::Result<http::Request<Box<serde_json::value::RawValue>>> {
         match self {
             Self::Messages => crate::anthropic_messages::count_tokens_request(generation),
             Self::GenerateContent => {
@@ -241,7 +261,6 @@ impl FromStr for Protocol {
             "messages" => Ok(Self::Messages),
             "generate_content" => Ok(Self::GenerateContent),
             "interactions" => Ok(Self::Interactions),
-            "passthrough" => Ok(Self::Passthrough),
             _ => Err(InvalidProtocolName),
         }
     }
@@ -279,13 +298,21 @@ mod tests {
     use crate::CacheWriteHint;
 
     #[test]
+    fn protocol_names_only_accept_model_families() {
+        for name in ["unknown", "passthrough"] {
+            assert!(name.parse::<Protocol>().is_err());
+        }
+    }
+
+    #[test]
     fn explicit_responses_cache_ignores_the_unused_default_lifetime() {
-        let hints = Protocol::Responses.request_usage_hints(
-            br#"{
+        let raw = serde_json::value::RawValue::from_string(
+            r#"{
             "model":"gpt-6.2-sol", "prompt_cache_options":{"mode":"explicit","ttl":"12h"},
             "input":[{"role":"user","content":[{"type":"input_text","text":"hello","prompt_cache_breakpoint":{"mode":"explicit","ttl":"30m"}}]}]
-        }"#,
-        );
+        }"#.to_owned(),
+        ).unwrap();
+        let hints = Protocol::Responses.request_usage_hints(&raw);
         assert_eq!(hints.cache_write, CacheWriteHint::Uniform { seconds: 1800 });
     }
 }

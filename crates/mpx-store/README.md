@@ -3,9 +3,9 @@
 Use `mpx-store` to record gateway traffic from Rust and read or export saved
 traces. For command-line usage, see the [MPX CLI guide](../mpx/README.md).
 
-`mpx-protocol` defines normalized model requests and responses. `mpx-graph`
-resolves captured thread histories. `mpx-store` handles persistence and archive
-I/O. The MPX CLI projects histories to ATIF.
+`mpx-protocol` defines MPX, the canonical model request and response format.
+`mpx-graph` resolves captured thread histories. `mpx-store` handles persistence
+and archive I/O. The MPX CLI projects histories to ATIF.
 
 ## Record traffic
 
@@ -39,7 +39,7 @@ requests finish, call `recorder.shutdown().await` to save queued traces.
 | Browse requests or inspect one request with its attempts and captured bodies | `requests`, `request` |
 | Page through requests or summarize usage | `Sqlite::request_summaries`, `Sqlite::usage_summary` |
 | Read submitted calls or a complete conversation | `call`, `conversation` |
-| Read request bundles with upstream attempts and normalized calls | `bundles` |
+| Read request bundles with upstream attempts and decoded model calls | `bundles` |
 | Read resolved thread histories and messages | `mpx_graph::MessageGraph` |
 
 The conversation returned by the store contains a `key` and a `transcript`.

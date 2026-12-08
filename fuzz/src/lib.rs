@@ -4,7 +4,8 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use mpx_protocol::{Body, ClientContext, Endpoint, LossPolicy, Protocol, Translator};
+use mpx_protocol::{ClientContext, ContentBlock, Endpoint, LossPolicy, ModelResponse, Protocol, Translator};
+use mpx_tower::transport::Body;
 
 pub mod protocol_input;
 pub mod redact;
@@ -35,7 +36,6 @@ pub mod flags {
 
         #[derive(Clone, Copy)]
         pub struct SelectorFlags: u8 {
-            const DISABLE_RESPONSE_REPLAY = 0x40;
             const STREAM = 0x80;
         }
 
@@ -159,6 +159,28 @@ pub fn data_ok<T>(result: mpx_protocol::Result<T>) -> Option<T> {
     result.inspect_err(assert_data_error).ok()
 }
 
+/// Clears unmodeled provider fields before checking the portable response object.
+pub fn clear_response_extra(response: &mut ModelResponse) {
+    response.extra = None;
+    response.usage.extra = None;
+    for rating in &mut response.safety {
+        rating.extra = None;
+    }
+    response.visit_blocks_mut(&mut |block| match block {
+        ContentBlock::Text { extra, .. }
+        | ContentBlock::Json { extra, .. }
+        | ContentBlock::Image { extra, .. }
+        | ContentBlock::File { extra, .. }
+        | ContentBlock::Audio { extra, .. }
+        | ContentBlock::Reasoning { extra, .. }
+        | ContentBlock::ToolCall { extra, .. }
+        | ContentBlock::ToolResult { extra, .. }
+        | ContentBlock::WebSearchResult { extra, .. }
+        | ContentBlock::Refusal { extra, .. } => *extra = None,
+        _ => {}
+    });
+}
+
 /// Splits bytes at offsets spanning the entire input, including empty chunks.
 #[must_use]
 pub fn split_offsets<'a>(data: &'a [u8], cuts: &[usize]) -> Vec<&'a [u8]> {
@@ -201,7 +223,6 @@ pub fn cuts_from_pairs(bytes: &[u8]) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn selector_keeps_protocol_and_high_bits() {
         for (index, expected) in PROTOCOLS.into_iter().enumerate() {

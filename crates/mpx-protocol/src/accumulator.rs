@@ -57,7 +57,7 @@ impl ResponseAccumulator {
                 if let Some(current) = self.response.extra.as_mut()
                     && current.protocol == extra.protocol
                 {
-                    current.extend(extra);
+                    current.extend_same_protocol(extra);
                 } else {
                     self.response.extra = Some(extra);
                 }

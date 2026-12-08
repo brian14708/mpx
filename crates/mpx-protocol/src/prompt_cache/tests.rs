@@ -1,3 +1,4 @@
+use crate::test_transport::HttpTranslator as _;
 use serde_json::{Value, json};
 
 use super::*;
@@ -10,15 +11,8 @@ const CHAT: &str = "/v1/chat/completions";
 const MESSAGES: &str = "/v1/messages";
 const RESPONSES: &str = "/v1/responses";
 
-fn decoded(
-    translator: &Translator,
-    path: &str,
-    body: &Value,
-    profile: PromptCacheProfile,
-) -> http::Request<ModelRequest> {
-    let mut raw = request(path, body);
-    raw.context_mut().set_source_prompt_cache_profile(profile);
-    translator.decode_request(raw).unwrap()
+fn decoded(translator: &Translator, path: &str, body: &Value) -> http::Request<ModelRequest> {
+    translator.decode_http_request(request(path, body)).unwrap()
 }
 
 fn wire(
@@ -28,7 +22,7 @@ fn wire(
 ) -> Value {
     serde_json::from_slice(
         &translator
-            .encode_request(request, protocol)
+            .encode_http_request(request, protocol)
             .unwrap()
             .wire
             .into_body(),
@@ -38,6 +32,33 @@ fn wire(
 
 fn minimum(seconds: u64) -> Lifetime {
     Lifetime::Minimum(seconds.try_into().unwrap())
+}
+
+#[test]
+fn openai_cache_dialect_comes_from_the_protocol() {
+    let translator = Translator::default();
+    for model in ["gpt-6.2-sol", "provider/chat-model"] {
+        let body = json!({"model":model,
+            "prompt_cache_options":{"mode":"explicit"},
+            "messages":[{"role":"user","content":[
+                {"type":"text","text":"prefix",
+                 "prompt_cache_breakpoint":{"mode":"explicit","ttl":"30m"}}]}]});
+        let decoded = decoded(&translator, CHAT, &body);
+        let cache = decoded.body().prompt_cache.as_ref().unwrap();
+        assert_eq!(cache.automatic, Some(AutomaticCache::Off));
+        assert_eq!(cache.breakpoints.len(), 1);
+        assert_eq!(cache.breakpoints[0].lifetime, Some(minimum(1_800)));
+        let encoded = wire(&translator, &decoded, Protocol::ChatCompletions);
+        assert_eq!(
+            encoded["messages"][0]["content"][0]["prompt_cache_breakpoint"]["mode"],
+            "explicit"
+        );
+        assert!(
+            encoded["messages"][0]["content"][0]["prompt_cache_breakpoint"]
+                .get("ttl")
+                .is_none()
+        );
+    }
 }
 
 #[test]
@@ -54,7 +75,7 @@ fn escaped_cache_keys_keep_their_meaning_beside_escaped_prompt_text() {
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(bytes::Bytes::from_static(body.as_bytes()))
         .unwrap();
-    let mut request = translator.decode_request(raw).unwrap();
+    let mut request = translator.decode_http_request(raw).unwrap();
     let cache = request.body().prompt_cache.as_ref().unwrap();
     assert_eq!(cache.automatic, Some(AutomaticCache::Off));
     assert_eq!(cache.breakpoints.len(), 1);
@@ -88,7 +109,7 @@ fn responses_applies_inheritance_and_preserves_historical_declarations() {
     let body = json!({"model":"gpt-6.2-sol","instructions":"per-turn",
         "prompt_cache_options":{"mode":"explicit","ttl":"12h"},
         "input":[{"role":"user","content":input}]});
-    let mut decoded = decoded(&translator, RESPONSES, &body, PromptCacheProfile::OpenAi);
+    let mut decoded = decoded(&translator, RESPONSES, &body);
     let request = decoded.body_mut();
     let marks = &request.prompt_cache.as_ref().unwrap().breakpoints;
     assert_eq!(marks.len(), 6);
@@ -101,10 +122,9 @@ fn responses_applies_inheritance_and_preserves_historical_declarations() {
             part: 0
         }
     );
-    request.instructions[0] = ContentBlock::text("new per-turn guidance outside the prefix");
     request.messages.push(Message::text(Role::User, "suffix"));
     let prepared = translator
-        .encode_request(&decoded, Protocol::Responses)
+        .encode_http_request(&decoded, Protocol::Responses)
         .unwrap();
     assert_eq!(
         prepared
@@ -118,7 +138,7 @@ fn responses_applies_inheritance_and_preserves_historical_declarations() {
     let encoded: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
     let reparsed = decoded.body().prompt_cache.as_ref().unwrap();
     let decoded_again = translator
-        .decode_request(crate::test_support::request(RESPONSES, &encoded))
+        .decode_http_request(crate::test_support::request(RESPONSES, &encoded))
         .unwrap();
     assert_eq!(
         decoded_again.body().prompt_cache.as_ref().unwrap(),
@@ -132,10 +152,9 @@ fn responses_emits_literal_default_mark_ttl_under_longer_inheritance() {
     let body = json!({"model":"gpt-6.2-sol", "prompt_cache_options":{"mode":"implicit","ttl":"12h"},
         "input":[{"role":"user","content":[{"type":"input_text","text":"prefix",
             "prompt_cache_breakpoint":{"mode":"explicit","ttl":"30m"}}]}]});
-    let mut decoded = decoded(&translator, RESPONSES, &body, PromptCacheProfile::OpenAi);
-    decoded.context_mut().disable_replay();
+    let decoded = decoded(&translator, RESPONSES, &body);
     let prepared = translator
-        .encode_request(&decoded, Protocol::Responses)
+        .encode_http_request(&decoded, Protocol::Responses)
         .unwrap();
     let encoded: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
     assert_eq!(encoded["prompt_cache_options"]["ttl"], "12h");
@@ -154,40 +173,10 @@ fn responses_emits_literal_default_mark_ttl_under_longer_inheritance() {
     );
     assert_eq!(
         Protocol::Responses
-            .request_usage_hints(prepared.wire.body())
+            .request_usage_hints(serde_json::from_slice(prepared.wire.body()).unwrap())
             .cache_write,
         CacheWriteHint::Mixed
     );
-}
-
-#[test]
-fn chat_message_and_part_marks_keep_distinct_wire_positions() {
-    let translator = Translator::default();
-    let body = json!({"model":"gpt-5.6-sol","prompt_cache_options":{"mode":"explicit"},
-        "messages":[{"role":"system","content":"system",
-            "prompt_cache_breakpoint":{"mode":"explicit","ttl":"12h"}},
-        {"role":"user","content":[{"type":"text","text":"prefix","prompt_cache_breakpoint":{"mode":"explicit"}},
-            {"type":"text","text":"suffix"}]}]});
-    let profile = PromptCacheProfile::OpenAiDeployment {
-        late_instructions: false,
-        chat_message_breakpoints: true,
-    };
-    let mut decoded = decoded(&translator, CHAT, &body, profile);
-    decoded.context_mut().set_prompt_cache_profile(profile);
-    let marks = &decoded.body().prompt_cache.as_ref().unwrap().breakpoints;
-    assert_eq!(marks.len(), 2);
-    assert_eq!(marks[0].lifetime, Some(minimum(43_200)));
-    decoded
-        .body_mut()
-        .messages
-        .push(Message::text(Role::Assistant, "history"));
-    let body = wire(&translator, &decoded, Protocol::ChatCompletions);
-    assert_eq!(body["messages"][0]["prompt_cache_breakpoint"]["ttl"], "12h");
-    assert_eq!(
-        body["messages"][1]["content"][0]["prompt_cache_breakpoint"]["mode"],
-        "explicit"
-    );
-    assert!(body["messages"][1].get("prompt_cache_breakpoint").is_none());
 }
 
 #[test]
@@ -198,7 +187,7 @@ fn claude_round_trips_tool_instruction_and_moving_marks() {
             "cache_control":{"type":"ephemeral","ttl":"1h"}}],
         "system":[{"type":"text","text":"policy","cache_control":{"type":"ephemeral"}}],
         "messages":[{"role":"user","content":"question"}], "cache_control":{"type":"ephemeral"}});
-    let mut decoded = decoded(&translator, MESSAGES, &body, PromptCacheProfile::Anthropic);
+    let mut decoded = decoded(&translator, MESSAGES, &body);
     let cache = decoded.body().prompt_cache.as_ref().unwrap();
     assert_eq!(cache.breakpoints[0].after.gap(), PromptGap::Tool(0));
     assert_eq!(cache.breakpoints[1].after.gap(), PromptGap::Instruction(0));
@@ -221,7 +210,7 @@ fn appends_preserve_marks_and_prefix_edits_require_rebinding() {
     let translator = Translator::default();
     let body = json!({"model":"claude-sonnet-4-6","max_tokens":32,
         "messages":[{"role":"user","content":[{"type":"text","text":"prefix","cache_control":{"type":"ephemeral"}}]}]});
-    let mut decoded = decoded(&translator, MESSAGES, &body, PromptCacheProfile::Anthropic);
+    let mut decoded = decoded(&translator, MESSAGES, &body);
     let after = decoded.body().prompt_cache.as_ref().unwrap().breakpoints[0]
         .after
         .clone();
@@ -236,7 +225,7 @@ fn appends_preserve_marks_and_prefix_edits_require_rebinding() {
         .push(Tool::function("new", "Tool", json!({"type":"object"})));
     assert!(
         translator
-            .encode_request(&decoded, Protocol::Messages)
+            .encode_http_request(&decoded, Protocol::Messages)
             .unwrap_err()
             .to_string()
             .contains("stale")
@@ -264,9 +253,8 @@ fn merging_instruction_messages_loses_the_old_prefix_under_both_policies() {
             {"role":"user","content":"question"}]});
     for policy in [LossPolicy::Warn, LossPolicy::Reject] {
         let translator = Translator::builder().loss_policy(policy).build();
-        let mut decoded = decoded(&translator, CHAT, &body, PromptCacheProfile::OpenAi);
-        decoded.context_mut().disable_replay();
-        let result = translator.encode_request(&decoded, Protocol::ChatCompletions);
+        let decoded = decoded(&translator, CHAT, &body);
+        let result = translator.encode_http_request(&decoded, Protocol::ChatCompletions);
         if policy == LossPolicy::Reject {
             assert!(result.unwrap_err().to_string().contains("same prefix"));
         } else {
@@ -292,363 +280,6 @@ fn merging_instruction_messages_loses_the_old_prefix_under_both_policies() {
 }
 
 #[test]
-fn provider_contracts_preserve_an_explicit_opt_out() {
-    let translator = Translator::default();
-    let explicit = json!({"mode":"explicit"});
-    let mut decoded = decoded(
-        &translator,
-        CHAT,
-        &json!({"model":"gpt-5.6-sol",
-        "prompt_cache_options":explicit, "messages":[{"role":"user","content":"hi"}]}),
-        PromptCacheProfile::OpenAi,
-    );
-    assert_eq!(
-        wire(&translator, &decoded, Protocol::ChatCompletions)["prompt_cache_options"],
-        explicit
-    );
-    for profile in [
-        PromptCacheProfile::Alibaba,
-        PromptCacheProfile::Kimi,
-        PromptCacheProfile::Unknown,
-    ] {
-        decoded.context_mut().set_prompt_cache_profile(profile);
-        assert!(
-            translator
-                .encode_request(&decoded, Protocol::ChatCompletions)
-                .unwrap_err()
-                .to_string()
-                .contains("opt-out")
-        );
-    }
-}
-
-#[test]
-fn kimi_default_is_idle_while_openai_default_is_a_minimum() {
-    let translator = Translator::default();
-    let body = json!({"model":"gpt-5.6-sol","prompt_cache_options":{},"input":"hi"});
-    for (profile, policy, seconds) in [
-        (
-            PromptCacheProfile::OpenAi,
-            AutomaticCache::LastEligible {
-                lifetime: Some(minimum(1800)),
-            },
-            1800,
-        ),
-        (
-            PromptCacheProfile::Kimi,
-            AutomaticCache::ProviderManaged {
-                lifetime: Some(Lifetime::IdleTimeout(300.try_into().unwrap())),
-            },
-            300,
-        ),
-    ] {
-        let mut decoded = decoded(&translator, RESPONSES, &body, profile);
-        assert_eq!(
-            decoded.body().prompt_cache.as_ref().unwrap().automatic,
-            Some(policy)
-        );
-        decoded.context_mut().set_prompt_cache_profile(profile);
-        decoded.context_mut().disable_replay();
-        let wire = translator
-            .encode_request(&decoded, Protocol::Responses)
-            .unwrap()
-            .wire;
-        assert_eq!(
-            wire.extensions()
-                .get::<RequestUsageHints>()
-                .unwrap()
-                .cache_write,
-            CacheWriteHint::Uniform { seconds }
-        );
-    }
-}
-
-#[test]
-fn openrouter_cache_controls_require_the_verified_provider_profile() {
-    let translator = Translator::default();
-    let body = json!({"model":"google/gemini","messages":[{"role":"user","content":[
-        {"type":"text","text":"a","cache_control":{"type":"ephemeral"}},
-        {"type":"text","text":"b","cache_control":{"type":"ephemeral"}},
-        {"type":"text","text":"c"}]}]});
-    let mut decoded = decoded(
-        &translator,
-        CHAT,
-        &body,
-        PromptCacheProfile::OpenRouterGemini,
-    );
-    let cache = decoded.body().prompt_cache.as_ref().unwrap();
-    assert_eq!(cache.breakpoints.len(), 1);
-    assert_eq!(
-        cache.breakpoints[0].after.gap(),
-        PromptGap::Part {
-            message: 0,
-            part: 1
-        }
-    );
-    assert_eq!(
-        cache.breakpoints[0].lifetime,
-        Some(Lifetime::Fixed(300.try_into().unwrap()))
-    );
-    decoded
-        .context_mut()
-        .set_prompt_cache_profile(PromptCacheProfile::OpenRouterGemini);
-    assert_eq!(wire(&translator, &decoded, Protocol::ChatCompletions), body);
-    decoded
-        .context_mut()
-        .set_prompt_cache_profile(PromptCacheProfile::Unknown);
-    let wire = wire(&translator, &decoded, Protocol::ChatCompletions);
-    assert!(
-        wire["messages"][0]["content"][0]
-            .get("cache_control")
-            .is_none()
-    );
-    assert!(
-        wire["messages"][0]["content"][1]
-            .get("cache_control")
-            .is_none()
-    );
-}
-
-#[test]
-fn alibaba_chat_inherits_from_the_last_valid_eligible_legacy_declaration() {
-    let translator = Translator::default();
-    for (trailing, seconds, count, raw_hint) in [
-        (
-            json!({"type":"ephemeral","ttl":"unsupported"}),
-            3600,
-            1,
-            CacheWriteHint::Unknown,
-        ),
-        (
-            json!({"type":"anything_else","ttl":"5m"}),
-            3600,
-            1,
-            CacheWriteHint::Unknown,
-        ),
-        (
-            json!({"type":"ephemeral"}),
-            300,
-            2,
-            CacheWriteHint::Uniform { seconds: 300 },
-        ),
-        (
-            json!({"type":"ephemeral","ttl":"5m"}),
-            300,
-            2,
-            CacheWriteHint::Uniform { seconds: 300 },
-        ),
-    ] {
-        let profile = PromptCacheProfile::Alibaba;
-        let body = json!({"model":"qwen4-max", "messages":[{"role":"user", "content":[
-            {"type":"text","text":"first", "cache_control":{"type":"ephemeral","ttl":"1h"}},
-            {"type":"text","text":"second", "cache_control":trailing}
-        ], "cache_control":{"type":"ephemeral","ttl":"5m"}}]});
-        let scope = crate::UpstreamScope {
-            protocol: Protocol::ChatCompletions,
-            base_uri: "https://relay.test".parse().unwrap(),
-            account_id: Some("original".into()),
-        };
-        let mut raw = request(CHAT, &body);
-        raw.context_mut()
-            .set_source_prompt_cache_scope(scope.clone());
-        raw.context_mut().set_source_prompt_cache_profile(profile);
-        let mut decoded = translator.decode_request(raw).unwrap();
-        let cache = decoded.body().prompt_cache.as_ref().unwrap();
-        assert_eq!(cache.automatic, Some(AutomaticCache::Off));
-        assert_eq!(cache.breakpoints.len(), count);
-        assert!(
-            cache
-                .breakpoints
-                .iter()
-                .all(|mark| mark.lifetime
-                    == Some(Lifetime::IdleTimeout(seconds.try_into().unwrap())))
-        );
-        assert_eq!(
-            Protocol::ChatCompletions
-                .request_usage_hints_for(profile, body.to_string().as_bytes())
-                .cache_write,
-            raw_hint
-        );
-        decoded.context_mut().set_prompt_cache_profile(profile);
-        let destination = crate::UpstreamScope {
-            account_id: Some("other".into()),
-            ..scope
-        };
-        let prepared = translator
-            .encode_request_for_upstream(&decoded, &destination)
-            .unwrap();
-        let encoded: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
-        assert_eq!(
-            encoded["messages"][0]["content"][0]["prompt_cache_breakpoint"],
-            json!({"mode":"explicit"})
-        );
-        assert_eq!(
-            encoded["prompt_cache_options"]["ttl"],
-            if seconds == 3600 {
-                json!("1h")
-            } else {
-                Value::Null
-            }
-        );
-        assert_eq!(
-            prepared
-                .wire
-                .extensions()
-                .get::<RequestUsageHints>()
-                .unwrap()
-                .cache_write,
-            CacheWriteHint::Uniform { seconds }
-        );
-    }
-}
-
-#[test]
-fn alibaba_chat_does_not_treat_invalid_legacy_mark_as_opt_out() {
-    let translator = Translator::default();
-    let body = json!({"model":"qwen4-max", "prompt_cache_options":{"mode":"explicit"},
-        "messages":[{"role":"user","content":[{"type":"text","text":"hello",
-            "cache_control":{"type":"ephemeral","ttl":123}}]}]});
-    let request = decoded(&translator, CHAT, &body, PromptCacheProfile::Alibaba);
-    let cache = request.body().prompt_cache.as_ref().unwrap();
-    assert_eq!(
-        cache.automatic,
-        Some(AutomaticCache::ProviderManaged { lifetime: None })
-    );
-    assert_eq!(cache.breakpoints, [] as [Breakpoint; 0]);
-}
-
-#[test]
-fn opaque_root_selector_cannot_conflict_with_off_on_same_origin() {
-    let scope = crate::UpstreamScope {
-        protocol: Protocol::Responses,
-        base_uri: "https://relay.test".parse().unwrap(),
-        account_id: Some("original".into()),
-    };
-    for policy in [LossPolicy::Warn, LossPolicy::Reject] {
-        for disable_replay in [false, true] {
-            let translator = Translator::builder().loss_policy(policy).build();
-            let body = json!({"model":"gpt-6.2-sol", "input":"hello",
-                "prompt_cache_options":{"mode":"explicit"},
-                "cache_control":{"type":"ephemeral"}});
-            let mut raw = request(RESPONSES, &body);
-            raw.context_mut()
-                .set_source_prompt_cache_scope(scope.clone());
-            let mut decoded = translator.decode_request(raw).unwrap();
-            decoded
-                .context_mut()
-                .set_prompt_cache_profile(PromptCacheProfile::OpenAi);
-            assert_eq!(
-                decoded.body().prompt_cache.as_ref().unwrap().automatic,
-                Some(AutomaticCache::Off)
-            );
-            if disable_replay {
-                decoded.context_mut().disable_replay();
-            }
-            let result = translator.encode_request_for_upstream(&decoded, &scope);
-            if policy == LossPolicy::Reject {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("opaque cache options conflict")
-                );
-            } else {
-                let value: Value = serde_json::from_slice(result.unwrap().wire.body()).unwrap();
-                assert_eq!(value["prompt_cache_options"], json!({"mode":"explicit"}));
-                assert!(value.get("cache_control").is_none());
-            }
-        }
-    }
-}
-
-#[test]
-fn alibaba_opaque_selector_cannot_enable_automatic_caching_during_merge() {
-    let translator = Translator::default();
-    let profile = PromptCacheProfile::Alibaba;
-    let scope = crate::UpstreamScope {
-        protocol: Protocol::ChatCompletions,
-        base_uri: "https://relay.test".parse().unwrap(),
-        account_id: Some("original".into()),
-    };
-    let body = json!({"model":"qwen4-max",
-        "prompt_cache_options":{"mode":"implicit","type":"unknown"},
-        "messages":[{"role":"user","content":[{"type":"text","text":"hello",
-            "cache_control":{"type":"ephemeral","ttl":"1h"}}]}]});
-    let mut raw = request(CHAT, &body);
-    raw.context_mut()
-        .set_source_prompt_cache_scope(scope.clone());
-    raw.context_mut().set_source_prompt_cache_profile(profile);
-    let mut decoded = translator.decode_request(raw).unwrap();
-    decoded.context_mut().set_prompt_cache_profile(profile);
-    let cache = decoded.body().prompt_cache.as_ref().unwrap();
-    assert_eq!(cache.automatic, Some(AutomaticCache::Off));
-    assert_eq!(cache.breakpoints.len(), 1);
-    let prepared = translator
-        .encode_request_for_upstream(&decoded, &scope)
-        .unwrap();
-    let encoded: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
-    assert_eq!(encoded["prompt_cache_options"], json!({"ttl":"1h"}));
-    assert_eq!(
-        encoded["messages"][0]["content"][0]["prompt_cache_breakpoint"],
-        json!({"mode":"explicit"})
-    );
-}
-
-#[test]
-fn alibaba_off_cannot_be_satisfied_by_opaque_marks_after_invalid_inheritance() {
-    let translator = Translator::default();
-    let scope = crate::UpstreamScope {
-        protocol: Protocol::ChatCompletions,
-        base_uri: "https://relay.test".parse().unwrap(),
-        account_id: Some("original".into()),
-    };
-    let body = json!({"model":"qwen4-max", "prompt_cache_options":{"ttl":"unsupported"},
-        "messages":[{"role":"user","content":[{"type":"text","text":"hello",
-            "cache_control":{"type":"ephemeral","ttl":"1h"}}]}]});
-    let mut raw = request(CHAT, &body);
-    raw.context_mut()
-        .set_source_prompt_cache_scope(scope.clone());
-    raw.context_mut()
-        .set_source_prompt_cache_profile(PromptCacheProfile::Alibaba);
-    let mut decoded = translator.decode_request(raw).unwrap();
-    decoded
-        .context_mut()
-        .set_prompt_cache_profile(PromptCacheProfile::Alibaba);
-    let cache = decoded.body().prompt_cache.as_ref().unwrap();
-    assert_eq!(cache.automatic, Some(AutomaticCache::Off));
-    assert_eq!(cache.breakpoints, [] as [Breakpoint; 0]);
-    assert!(
-        translator
-            .encode_request_for_upstream(&decoded, &scope)
-            .unwrap_err()
-            .to_string()
-            .contains("opt-out")
-    );
-}
-
-#[test]
-fn removing_the_last_alibaba_mark_fails_under_warn() {
-    let translator = Translator::default();
-    let body = json!({"model":"qwen4-max", "prompt_cache_options":{"mode":"explicit","ttl":"1h"},
-        "messages":[{"role":"system","content":"first"}, {"role":"system","content":[
-            {"type":"text","text":"second","prompt_cache_breakpoint":{"mode":"explicit"}}]},
-            {"role":"user","content":"question"}]});
-    let mut decoded = decoded(&translator, CHAT, &body, PromptCacheProfile::Alibaba);
-    assert_eq!(
-        decoded.body().prompt_cache.as_ref().unwrap().breakpoints[0].lifetime,
-        Some(Lifetime::IdleTimeout(3600.try_into().unwrap()))
-    );
-    decoded
-        .context_mut()
-        .set_prompt_cache_profile(PromptCacheProfile::Alibaba);
-    decoded.context_mut().disable_replay();
-    let error = translator
-        .encode_request(&decoded, Protocol::ChatCompletions)
-        .unwrap_err();
-    assert!(error.to_string().contains("opt-out"));
-}
-
-#[test]
 fn claude_automatic_checkpoint_shares_its_declaration_budget() {
     let translator = Translator::default();
     let mark = json!({"type":"ephemeral"});
@@ -657,8 +288,7 @@ fn claude_automatic_checkpoint_shares_its_declaration_budget() {
         .collect::<Vec<_>>();
     let body = json!({"model":"claude-sonnet-4-6","max_tokens":32,"system":system,"cache_control":mark,
         "messages":[{"role":"user","content":[{"type":"text","text":"question","cache_control":mark}]}]});
-    let mut decoded = decoded(&translator, MESSAGES, &body, PromptCacheProfile::Anthropic);
-    decoded.context_mut().disable_replay();
+    let mut decoded = decoded(&translator, MESSAGES, &body);
     assert_eq!(
         wire(&translator, &decoded, Protocol::Messages)["cache_control"],
         mark
@@ -690,7 +320,7 @@ fn responses_tool_result_parts_use_the_openai_default_mode() {
             {"type":"input_text","text":"result prefix","prompt_cache_breakpoint":{"ttl":"12h"}},
             {"type":"input_text","text":"result tail"}]},
         {"role":"user","content":"finish the task"}]});
-    let mut decoded = decoded(&translator, RESPONSES, &body, PromptCacheProfile::OpenAi);
+    let decoded = decoded(&translator, RESPONSES, &body);
     let mark = &decoded.body().prompt_cache.as_ref().unwrap().breakpoints[0];
     assert_eq!(
         mark.after.gap(),
@@ -701,7 +331,6 @@ fn responses_tool_result_parts_use_the_openai_default_mode() {
         }
     );
     assert_eq!(mark.lifetime, Some(minimum(43_200)));
-    decoded.context_mut().disable_replay();
     let body = wire(&translator, &decoded, Protocol::Responses);
     assert_eq!(
         body["input"][2]["output"][0]["prompt_cache_breakpoint"]["ttl"],
@@ -710,7 +339,7 @@ fn responses_tool_result_parts_use_the_openai_default_mode() {
 }
 
 #[test]
-fn opaque_options_replay_only_on_the_verified_origin_account() {
+fn opaque_options_reencode_only_on_the_verified_origin_account() {
     let translator = Translator::default();
     let scope = crate::UpstreamScope {
         protocol: Protocol::Responses,
@@ -722,18 +351,21 @@ fn opaque_options_replay_only_on_the_verified_origin_account() {
     let mut raw = request(RESPONSES, &body);
     raw.context_mut()
         .set_source_prompt_cache_scope(scope.clone());
-    let mut decoded = translator.decode_request(raw).unwrap();
-    decoded
-        .context_mut()
-        .set_prompt_cache_profile(PromptCacheProfile::OpenAi);
+    let decoded = translator.decode_http_request(raw).unwrap();
     let send = |scope: &crate::UpstreamScope| -> Value {
         let wire = translator
-            .encode_request_for_upstream(&decoded, scope)
+            .encode_http_request_for_upstream(&decoded, scope)
             .unwrap()
             .wire;
         serde_json::from_slice(wire.body()).unwrap()
     };
-    assert_eq!(send(&scope), body);
+    let encoded_origin = send(&scope);
+    assert_eq!(encoded_origin["model"], body["model"]);
+    assert_eq!(encoded_origin["input"][0]["content"][0]["text"], "question");
+    assert_eq!(
+        encoded_origin["prompt_cache_options"],
+        body["prompt_cache_options"]
+    );
     let other = crate::UpstreamScope {
         account_id: Some("other".into()),
         ..scope
@@ -742,6 +374,15 @@ fn opaque_options_replay_only_on_the_verified_origin_account() {
     assert_eq!(changed["prompt_cache_options"]["mode"], "implicit");
     assert!(
         changed["prompt_cache_options"]
+            .get("provider_flag")
+            .is_none()
+    );
+    let other_host = crate::UpstreamScope {
+        base_uri: "https://other.test".parse().unwrap(),
+        ..scope
+    };
+    assert!(
+        send(&other_host)["prompt_cache_options"]
             .get("provider_flag")
             .is_none()
     );

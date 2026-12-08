@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
-    ContentBlock, Extra, Message, ModelResponse, OutputFormat, ReasoningParams, Role,
+    ContentBlock, Extensions, Extra, Message, ModelResponse, OutputFormat, ReasoningParams, Role,
     SamplingParams, Tool, ToolChoice, json::nonempty,
 };
 
@@ -137,6 +137,7 @@ pub struct Continuation {
     /// Previous provider response to continue.
     pub previous_response_id: ResponseId,
     /// Provider-side storage preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<bool>,
 }
 
@@ -194,35 +195,49 @@ pub struct ModelRequest {
     pub session_id: Option<String>,
     /// Leading system/developer content in canonical order.
     #[builder(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instructions: Vec<ContentBlock>,
     /// Conversation history and current input.
     #[builder(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<Message>,
     /// Extend the final assistant message as part of the next generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_prefill: Option<AssistantPrefill>,
     /// Tools available to the model.
     #[builder(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<Tool>,
     /// Tool-selection policy, if explicitly supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
     /// Generation controls.
     #[builder(default)]
+    #[serde(default, skip_serializing_if = "crate::json::is_default")]
     pub sampling: SamplingParams,
     /// Reasoning controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningParams>,
     /// Structured-output requirements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_format: Option<OutputFormat>,
     /// Requested token log probabilities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<crate::Logprobs>,
     /// Whether parallel calls are permitted, if explicitly supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
     /// Whether the client requested a stream.
     #[builder(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stream: bool,
+    /// Typed provider-specific semantics carried alongside the normalized model.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
     /// Client metadata retained for the origin protocol.
     #[builder(default)]
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub metadata: Map<String, Value>,
     /// Automatic placement and checked explicit prompt-cache breakpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,8 +260,10 @@ pub struct ModelRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
     /// Optional server-side continuation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<Continuation>,
-    /// Unmodeled request fields.
+    /// Unknown request fields retained for same-protocol replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 
@@ -278,7 +295,7 @@ impl ModelRequest {
     }
 
     /// Moves the string fields Chat Completions and Responses share out of
-    /// a decoded body's unmodeled fields.
+    /// a decoded body's unknown fields.
     pub(crate) fn take_openai_shared(&mut self, fields: &mut Map<String, Value>) {
         if let Some(Value::String(value)) = fields.get("prompt_cache_retention") {
             self.prompt_cache_retention = Some(value.clone().into());

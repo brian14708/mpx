@@ -4,7 +4,7 @@ use serde_json::{Value, value::RawValue};
 
 use crate::Protocol;
 
-use super::wire;
+use super::codec;
 
 /// One wire-level prompt section, in fingerprint order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -22,7 +22,7 @@ pub enum WirePromptSection {
 impl WirePromptSection {
     /// Remove cache annotations at known wire sites while preserving schemas and payload data.
     pub fn strip_cache_annotations(self, protocol: Protocol, block: &mut Value) {
-        wire::strip_inspection_markers(protocol, self, block);
+        codec::strip_cache_markers(protocol, self, block);
     }
 }
 
@@ -42,16 +42,15 @@ pub struct WirePrompt<'a> {
 impl<'a> WirePrompt<'a> {
     /// Read the prompt-bearing fields from the original provider JSON.
     #[must_use]
-    pub fn parse(protocol: Protocol, body: &'a [u8]) -> Option<Self> {
+    pub fn parse(protocol: Protocol, body: &'a RawValue) -> Option<Self> {
         let (instruction_fields, message_field): (&[&str], &str) = match protocol {
             Protocol::Messages => (&["system"], "messages"),
             Protocol::ChatCompletions => (&[], "messages"),
             Protocol::Responses => (&["instructions"], "input"),
             Protocol::GenerateContent => (&["systemInstruction", "system_instruction"], "contents"),
             Protocol::Interactions => (&["system_instruction"], "input"),
-            _ => return None,
         };
-        let mut fields: BTreeMap<String, &RawValue> = serde_json::from_slice(body).ok()?;
+        let mut fields: BTreeMap<String, &RawValue> = serde_json::from_str(body.get()).ok()?;
         let key = fields
             .remove("prompt_cache_key")
             .map(|value| serde_json::from_str::<Option<String>>(value.get()))
@@ -91,8 +90,8 @@ impl<'a> WirePrompt<'a> {
             fields.remove("client_metadata");
             fields.remove("max_output_tokens");
         }
-        if wire::supports_controls(protocol) {
-            fields.retain(|name, _| !wire::is_cache_field(name));
+        if codec::supports_cache_controls(protocol) {
+            fields.retain(|name, _| !codec::is_cache_control_field(name));
         }
         let settings = if fields.is_empty() {
             None

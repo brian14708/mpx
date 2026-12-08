@@ -1,8 +1,12 @@
+use crate::test_transport::HttpTranslator as _;
 use http::{Response as HttpResponse, header};
 use serde_json::{Value, json};
 
 use crate::test_support::{body, collect_body, request};
-use crate::{ClientContext, ContentBlock, Endpoint, Protocol, Translator, prelude::*};
+use crate::{
+    AdapterContext, ClientContext, ContentBlock, DiagnosticKind, Endpoint, MediaSource, Protocol,
+    Translator,
+};
 
 #[tokio::test]
 async fn interactions_continuation_uses_native_id_and_preserves_tool_results() {
@@ -14,7 +18,7 @@ async fn interactions_continuation_uses_native_id_and_preserves_tool_results() {
         "input": { "type": "function_result", "call_id": "fc_1", "result": "52°F" }
     });
     let mut decoded = translator
-        .decode_request(request("/v1/interactions", &native))
+        .decode_http_request(request("/v1/interactions", &native))
         .expect("tool continuation decodes");
     let continuation = decoded.body().continuation.as_ref().expect("continuation");
     assert_eq!(continuation.previous_response_id.as_str(), "int_1");
@@ -25,12 +29,12 @@ async fn interactions_continuation_uses_native_id_and_preserves_tool_results() {
     ));
     assert!(
         translator
-            .encode_request(&decoded, Protocol::Responses)
+            .encode_http_request(&decoded, Protocol::Responses)
             .is_err()
     );
     decoded.body_mut().stream = true;
     let encoded = translator
-        .encode_request(&decoded, Protocol::Interactions)
+        .encode_http_request(&decoded, Protocol::Interactions)
         .expect("native continuation encodes");
     assert_eq!(encoded.wire.headers()[header::ACCEPT], "text/event-stream");
     let bytes = encoded.wire.into_body();
@@ -119,12 +123,11 @@ async fn complete_responses_reject_lossy_streams_before_the_body_starts() {
 
 fn interactions_request_body(path: &str, client: &Value) -> Value {
     let translator = Translator::default();
-    let mut decoded = translator
-        .decode_request(request(path, client))
+    let decoded = translator
+        .decode_http_request(request(path, client))
         .expect("client request decodes");
-    decoded.context_mut().disable_replay();
     let encoded = translator
-        .encode_request(&decoded, Protocol::Interactions)
+        .encode_http_request(&decoded, Protocol::Interactions)
         .expect("request encodes for Interactions");
     serde_json::from_slice(&encoded.wire.into_body()).expect("request is JSON")
 }
@@ -208,7 +211,7 @@ async fn interactions_thinking_controls_send_only_allowed_values() {
     assert!(wire["generation_config"].get("thinking_budget").is_none());
 
     let decoded = Translator::default()
-        .decode_request(request(
+        .decode_http_request(request(
             "/v1/interactions",
             &json!({"model":"m","input":"hi","generation_config":{"thinking_level":"HIGH"}}),
         ))
@@ -236,6 +239,66 @@ async fn interactions_accept_gemini_signatures_and_hosted_search() {
     );
     assert_eq!(wire["input"][1]["signature"], "sig");
     assert_eq!(wire["tools"], json!([{"type":"google_search"}]));
+}
+
+#[test]
+fn interactions_report_semantic_losses_in_shared_content_blocks() {
+    let cx = AdapterContext::default();
+    for block in [
+        ContentBlock::Json {
+            value: json!({"answer":42}),
+            extra: None,
+        },
+        ContentBlock::Refusal {
+            text: "I cannot help with that".to_owned(),
+            extra: None,
+        },
+        ContentBlock::Image {
+            source: MediaSource::Url {
+                url: "https://example.test/image.png".to_owned(),
+                media_type: Some("image/png".to_owned()),
+            },
+            detail: Some(crate::ImageDetail::High),
+            extra: None,
+        },
+        ContentBlock::File {
+            source: MediaSource::Url {
+                url: "https://example.test/report.pdf".to_owned(),
+                media_type: Some("application/pdf".to_owned()),
+            },
+            filename: Some("report.pdf".to_owned()),
+            extra: None,
+        },
+    ] {
+        super::content::encode_content(&block, &cx).unwrap();
+    }
+    super::content::encode_step(
+        &ContentBlock::Reasoning {
+            text: "private reasoning".to_owned(),
+            summary: Vec::new(),
+            seal: None,
+            redacted: true,
+            extra: None,
+        },
+        &cx,
+    )
+    .unwrap();
+
+    let diagnostics = cx.diagnostics.entries();
+    for (path, kind) in [
+        ("content.json", DiagnosticKind::Approximated),
+        ("content.refusal", DiagnosticKind::Approximated),
+        ("content.image.detail", DiagnosticKind::Dropped),
+        ("content.file.filename", DiagnosticKind::Dropped),
+        ("step.thought.redacted", DiagnosticKind::Approximated),
+    ] {
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.path == path && diagnostic.kind == kind),
+            "missing {path}: {diagnostics:?}"
+        );
+    }
 }
 
 #[tokio::test]

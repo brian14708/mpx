@@ -20,7 +20,7 @@ use tower_service::Service;
 
 use mpx_redact::{Error as RedactionError, RedactionSession, Replacement, Restorer, Rules};
 
-use crate::{ModelService, ServiceError};
+use crate::{ModelService, ServiceError, transport::is_passthrough_request};
 
 const DEFAULT_HMAC_KEY: &str = "mpx-redact-static-key-v1";
 
@@ -187,14 +187,16 @@ fn mask_request(
     layer: &RedactionLayer,
     request: &mut http::Request<ModelRequest>,
 ) -> Result<RedactionSession, BoxError> {
-    if let Some(endpoint) = request.context().and_then(RequestContext::endpoint)
-        && endpoint.is_native()
-    {
-        return Err(Error::InvalidRequest {
-            protocol: endpoint.protocol(),
-            message: "redaction requires a normalized model endpoint".to_owned(),
-        }
-        .into());
+    if is_passthrough_request(request) {
+        let message = "redaction requires a normalized model endpoint".to_owned();
+        let error = match request.context().and_then(RequestContext::endpoint) {
+            Some(endpoint) => Error::InvalidRequest {
+                protocol: endpoint.protocol(),
+                message,
+            },
+            None => Error::Request { message },
+        };
+        return Err(error.into());
     }
     let mut session = RedactionSession::new().with_hmac_key(layer.hmac_key.as_ref());
     if let Some(session_id) = request.body().session_id.as_deref()
@@ -214,13 +216,10 @@ fn mask_request(
     };
     visitor.request(request.body_mut())?;
     visitor.pass = RequestPass::Mask;
-    let changed = PromptBoundary::edit_request(request.body_mut(), |body| visitor.request(body))?;
+    PromptBoundary::edit_request(request.body_mut(), |body| visitor.request(body))?;
     session.clear_reserved_replacements();
     if let Some(context) = request.extensions_mut().get_mut::<RequestContext>() {
-        context.scrub_opaque_cache_metadata()?;
-        if changed {
-            context.disable_replay();
-        }
+        context.discard_opaque_cache_metadata()?;
     }
     Ok(session)
 }
@@ -558,31 +557,25 @@ fn restore_response(
     let replacements = session.replacement_map();
     let has_replacements = !replacements.is_empty();
     let (parts, body) = response.into_parts();
-    let (body, changed) = match body {
+    let body = match body {
         ModelResponseBody::Complete(mut response) if has_replacements => {
             let mut restore = restoring(&session);
-            let mut changed = restore.blocks(&mut response.content)?;
-            changed |= restore.optional_string(&mut response.service_tier)?;
-            changed |= restore.extra(response.extra.as_mut())?;
-            changed |= restore.extra(response.usage.extra.as_mut())?;
-            changed |= restore_safety_extras(&session, &mut response.safety)?;
-            changed |= !response.logprobs.is_empty();
+            restore.blocks(&mut response.content)?;
+            restore.optional_string(&mut response.service_tier)?;
+            restore.extra(response.extra.as_mut())?;
+            restore.extra(response.usage.extra.as_mut())?;
+            restore_safety_extras(&session, &mut response.safety)?;
             response.logprobs.clear();
-            (ModelResponseBody::Complete(response), changed)
+            ModelResponseBody::Complete(response)
         }
-        ModelResponseBody::Stream(events) if has_replacements => (
-            ModelResponseBody::Stream(restore_stream(session, events)),
-            true,
-        ),
-        body => (body, false),
+        ModelResponseBody::Stream(events) if has_replacements => {
+            ModelResponseBody::Stream(restore_stream(session, events))
+        }
+        body => body,
     };
     let mut response = http::Response::from_parts(parts, body);
     if attach_replacement_map {
         response.extensions_mut().insert(replacements);
-    }
-    if changed {
-        // Keep native replay when response restoration had no effect.
-        response.disable_replay();
     }
     Ok(response)
 }
@@ -955,6 +948,7 @@ fn restore_stream(session: RedactionSession, mut events: EventStream) -> EventSt
 
 #[cfg(test)]
 mod tests {
+    use crate::transport::HttpTranslator as _;
     use futures_util::FutureExt;
 
     use super::*;
@@ -986,7 +980,7 @@ mod tests {
             let request = http::Request::post("/v1/responses")
                 .body(wire.to_string().into())
                 .unwrap();
-            let mut request = translator.decode_request(request).unwrap();
+            let mut request = translator.decode_http_request(request).unwrap();
             let layer = RedactionLayer::new(Rules::new([
                 (Matcher::literal("hidden_ns"), Replacement::mask("safe_ns")),
                 (
@@ -1000,7 +994,7 @@ mod tests {
             assert_eq!(tool.namespace(), Some("safe_ns"));
 
             let encoded = translator
-                .encode_request(&request, mpx_protocol::Protocol::Responses)
+                .encode_http_request(&request, mpx_protocol::Protocol::Responses)
                 .unwrap();
             let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
             assert_eq!(wire["tools"][0]["name"], "safe_ns");

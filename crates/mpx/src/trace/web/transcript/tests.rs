@@ -1,10 +1,11 @@
 use http::{Request, StatusCode, header};
 use mpx_graph::{CallKind, CallOutcome, CallRecord, ThreadMetadata};
 use mpx_protocol::{
-    ContentBlock, Message, ModelRequest, ModelResponse, ModelResponseBody, Protocol, Role,
-    Translator,
+    ContentBlock, MediaSource, Message, ModelRequest, ModelResponse, ModelResponseBody, Protocol,
+    Role, Translator,
 };
 use mpx_store::{Bundle, ConversationKey, Sqlite, StoreBackend as _};
+use mpx_tower::transport::HttpTranslator as _;
 use serde_json::{Value, json};
 use topcoat::router::{Body, Router, to_bytes};
 
@@ -304,6 +305,73 @@ async fn requests_link_to_their_conversation_or_individual_transcript() {
             .await
             .contains(">Conversation branch</h1>")
     );
+}
+
+#[tokio::test]
+async fn protocol_neutral_transcript_preserves_block_order_and_origin_labels() {
+    let store = Sqlite::memory().unwrap();
+    let protocols = [
+        Protocol::ChatCompletions,
+        Protocol::Responses,
+        Protocol::Messages,
+        Protocol::GenerateContent,
+        Protocol::Interactions,
+    ];
+    let mut content = vec![
+        ContentBlock::text("before media"),
+        ContentBlock::Image {
+            source: MediaSource::Url {
+                url: "https://example.test/image.png".to_owned(),
+                media_type: Some("image/png".to_owned()),
+            },
+            detail: None,
+            extra: None,
+        },
+        ContentBlock::text("between media and reasoning"),
+        ContentBlock::Reasoning {
+            text: String::new(),
+            summary: Vec::new(),
+            seal: None,
+            redacted: true,
+            extra: None,
+        },
+    ];
+    content.extend(protocols.into_iter().map(|protocol| ContentBlock::Native {
+        protocol,
+        json: json!({"type":"future_item","origin":protocol.as_str()}),
+    }));
+    store
+        .ingest(vec![bundle(
+            "mixed-content",
+            1,
+            vec![Message::builder().role(Role::User).content(content).build()],
+        )])
+        .await
+        .unwrap();
+    let router = viewer_router(&store);
+    let html = page(&router, "/transcript?id=mixed-content").await;
+
+    let ordered = [
+        "before media",
+        "Image",
+        "between media and reasoning",
+        "Reasoning redacted by the provider",
+        "Native (chat_completions)",
+        "Native (responses)",
+        "Native (messages)",
+        "Native (generate_content)",
+        "Native (interactions)",
+    ];
+    let mut cursor = 0;
+    for text in ordered {
+        let index = html[cursor..]
+            .find(text)
+            .unwrap_or_else(|| panic!("missing {text:?} after byte {cursor}"));
+        cursor += index + text.len();
+    }
+    assert!(html.contains("MPX transcript"));
+    assert!(html.contains("MPX request"));
+    assert!(!html.contains("Normalized"));
 }
 
 #[tokio::test]
@@ -634,21 +702,21 @@ fn assert_conversation_renders(html: &str) {
     let tool = html.find(r#"data-role="Tool""#).unwrap();
     let user = html.find(r#"data-role="User""#).unwrap();
     assert!(system < developer && developer < tool && tool < user);
-    let json_block = concat!(
-        r#"<details class="disclosure"><summary>JSON</summary>"#,
-        r#"<pre class="payload" role="region" tabindex="0" aria-label="JSON content">"#,
+    let native_block = concat!(
+        r#"<details class="disclosure"><summary>Native (responses)</summary>"#,
+        r#"<pre class="payload" role="region" tabindex="0" aria-label="Native content">"#,
     );
-    assert!(html[developer..tool].contains(json_block));
+    assert!(html[developer..tool].contains(native_block));
     assert!(html[developer..tool].contains(r#""type": "future_item""#));
     assert!(html[developer..tool].contains("future-native-payload"));
-    assert!(html[tool..user].contains(json_block));
+    assert!(html[tool..user].contains(native_block));
     assert!(html[tool..user].contains(r#""type": "future_tool_item""#));
     assert!(html[tool..user].contains("native-only-payload"));
     assert!(html.contains("Tool definitions (2)"));
     assert!(html.contains("Look up a value"));
     assert!(html.contains("Inspect nested content"));
     assert!(html.contains(r#"<code class="tool-name">inspect</code>"#));
-    assert!(!html.contains(" (responses)</summary>"));
+    assert!(!html.contains(r#"<code class="tool-name">inspect (responses)</code>"#));
     assert!(!html.contains(r#""type": "additional_tools""#));
     let (_, reply) = html
         .split_once(r#"<details id="conversation-reply""#)
@@ -661,7 +729,7 @@ fn assert_conversation_renders(html: &str) {
     assert!(content.contains(r#"aria-label="Arguments for lookup""#));
     assert!(content.contains(r#"aria-label="Arguments for inspect""#));
     assert!(content.contains("call_lookup"));
-    assert!(content.contains(json_block));
+    assert!(content.contains(native_block));
     assert!(content.contains(r#""type": "mcp_call""#));
     assert!(content.contains("native-reply-payload &lt;example&gt;"));
 }
@@ -692,7 +760,7 @@ async fn conversation_reply_is_an_open_disclosure_without_a_header_link() {
     });
     let translator = Translator::default();
     let model_request = translator
-        .decode_request(
+        .decode_http_request(
             Request::post("/v1/responses")
                 .body(bytes::Bytes::from(wire_request.to_string()))
                 .unwrap(),

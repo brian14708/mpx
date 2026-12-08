@@ -1,5 +1,6 @@
 //! Capture flows through the public Tower integration.
 
+use mpx_tower::transport::Body;
 use std::{
     convert::Infallible,
     sync::{
@@ -13,7 +14,7 @@ use http::{Method, Request, Response, StatusCode, header, uri::PathAndQuery};
 use http_body_util::{BodyExt as _, Full};
 use mpx_graph::{CallKind, CallOutcome};
 use mpx_protocol::{
-    ApiErrorKind, Body, CacheWrite, CacheWriteHint, ContentBlock, Endpoint, EventStream, Message,
+    ApiErrorKind, CacheWrite, CacheWriteHint, ContentBlock, Endpoint, EventStream, Message,
     ModelRequest, ModelResponse, ModelResponseBody, Protocol, Role, Route, StopReason, StreamEvent,
     Translator,
 };
@@ -262,14 +263,14 @@ fn scope() -> ConversationKey {
     }
 }
 
-fn request(raw: &'static [u8]) -> Request<Full<Bytes>> {
+fn request(raw: &[u8]) -> Request<Full<Bytes>> {
     let mut request = Request::post("/v1/chat/completions")
         .header(header::AUTHORIZATION, "outside-allowlist")
         .header(
             "traceparent",
             "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
         )
-        .body(Full::new(Bytes::from_static(raw)))
+        .body(Full::new(Bytes::copy_from_slice(raw)))
         .unwrap();
     request.extensions_mut().insert(CaptureScope {
         owner: "owner".into(),
@@ -421,7 +422,7 @@ async fn retried_requests_preserve_capture_metadata_and_round_trip()
     let response = gateway.oneshot(request(REQUEST)).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let response_bytes = response.into_body().collect().await?.to_bytes();
-    assert_eq!(response_bytes.as_ref(), REPLY);
+    assert_chat_reply_semantics(&response_bytes, REPLY);
     assert_eq!(recorder.shutdown().await.committed, 1);
 
     let query = RequestQuery::default();
@@ -452,13 +453,18 @@ async fn retried_requests_preserve_capture_metadata_and_round_trip()
     assert_eq!(raw.response.unwrap().bytes, response_bytes.as_ref());
     let dispatches = dispatches.lock().unwrap().clone();
     assert_eq!(dispatches.len(), 2);
-    for ((attempt, dispatch), reply) in attempts.iter().zip(dispatches).zip([RETRY_REPLY, REPLY]) {
+    for (ordinal, (attempt, dispatch)) in attempts.iter().zip(dispatches).enumerate() {
         let raw = attempt.raw.as_ref().unwrap();
         let request = raw.request.as_ref().unwrap();
         assert_eq!(request.bytes, dispatch.as_ref());
         assert!(request.complete);
         let response = raw.response.as_ref().unwrap();
-        assert_eq!(response.bytes, reply);
+        if ordinal == 0 {
+            let error: serde_json::Value = serde_json::from_slice(&response.bytes)?;
+            assert_eq!(error["error"]["message"], "provider-private");
+        } else {
+            assert_chat_reply_semantics(&response.bytes, REPLY);
+        }
         assert!(response.complete);
     }
     assert_eq!(
@@ -802,7 +808,8 @@ async fn concurrent_exchanges_share_the_capture_budget() -> Result<(), mpx_proto
     )?;
     for response in <[_; 2]>::from(responses) {
         assert_eq!(response.status(), StatusCode::OK);
-        response.into_body().collect().await?;
+        let body = response.into_body().collect().await?.to_bytes();
+        assert_chat_reply_semantics(&body, REPLY);
     }
     assert_eq!(recorder.shutdown().await.committed, 2);
     let bundles = db.bundles("owner", RequestQuery::default()).await?;
@@ -812,7 +819,7 @@ async fn concurrent_exchanges_share_the_capture_budget() -> Result<(), mpx_proto
         for raw in [bundle.request.raw.as_ref(), bundle.attempts[0].raw.as_ref()] {
             let exchange = raw.unwrap();
             assert_eq!(exchange.request.as_ref().unwrap().bytes, REQUEST);
-            assert_eq!(exchange.response.as_ref().unwrap().bytes, REPLY);
+            assert_chat_reply_semantics(&exchange.response.as_ref().unwrap().bytes, REPLY);
         }
     }
     let count = db
@@ -834,9 +841,7 @@ async fn raw_size_limit_keeps_attempt_metadata_and_normalized_call()
     let db = Sqlite::memory()?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let transport = service_fn(|_: Request<Body>| async {
-        let mut response = vec![b' '; 4096];
-        response.extend_from_slice(REPLY);
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(response))))
+        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(REPLY))))
     });
     let client = ClientLayer::new()
         .default_upstream(Upstream::new(
@@ -848,10 +853,12 @@ async fn raw_size_limit_keeps_attempt_metadata_and_normalized_call()
         .with_store_capture(StoreCapture::new(recorder.clone()).with_limits(2048, 4096))
         .layer(client);
 
-    let reply = gateway.oneshot(request(REQUEST)).await?;
+    let mut large_request = vec![b' '; 4096];
+    large_request.extend_from_slice(REQUEST);
+    let reply = gateway.oneshot(request(&large_request)).await?;
     assert_eq!(reply.status(), StatusCode::OK);
     let body = reply.into_body().collect().await?.to_bytes();
-    assert_eq!(&body[4096..], REPLY);
+    assert_chat_reply_semantics(&body, REPLY);
     assert_eq!(recorder.shutdown().await.committed, 1);
     let bundles = db.bundles("owner", RequestQuery::default()).await?;
     let bundle = &bundles[0];
@@ -860,9 +867,21 @@ async fn raw_size_limit_keeps_attempt_metadata_and_normalized_call()
     assert_eq!(bundle.request.raw_omission.as_deref(), Some("size_limit"));
     let attempt = &bundle.attempts[0];
     assert_eq!(attempt.event.outcome, Outcome::Complete);
-    assert!(attempt.raw.is_none());
-    assert_eq!(attempt.raw_omission.as_deref(), Some("size_limit"));
+    assert!(attempt.raw.is_some());
+    assert!(attempt.raw_omission.is_none());
     Ok(())
+}
+
+fn assert_chat_reply_semantics(actual: &[u8], expected: &[u8]) {
+    let mut actual: serde_json::Value = serde_json::from_slice(actual).expect("reply is JSON");
+    let expected: serde_json::Value =
+        serde_json::from_slice(expected).expect("expected reply is JSON");
+    // `created` is generated when the provider omitted it during normalization.
+    actual
+        .as_object_mut()
+        .expect("reply is an object")
+        .remove("created");
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test]

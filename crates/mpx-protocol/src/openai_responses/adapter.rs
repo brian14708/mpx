@@ -4,18 +4,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
 use http::StatusCode;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use crate::json::{insert_option, take_array, take_object};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, CacheWrite, ClientContext, ContentBlock, Continuation,
-    Diagnostic, DiagnosticKind, DiagnosticSeverity, Endpoint, Error, Extra, MediaSource, Message,
-    ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, PromptBoundary, Protocol,
-    ProtocolAdapter, ReasoningParams, ReasoningSeal, RefusalCause, RequestExt, ResponseId, Result,
-    Role, SamplingParams, SearchResult, StopReason, StreamDecoder, StreamEncoder, Tool,
-    ToolArguments, ToolCallId, ToolChoice, UpstreamScope, Usage,
+    Diagnostic, DiagnosticKind, DiagnosticSeverity, DiagnosticStage, Endpoint, Error, Extra,
+    MediaSource, Message, ModelRequest, ModelResponse, OutputFormat, OutputFormatKind,
+    PromptBoundary, Protocol, ProtocolAdapter, ReasoningParams, ReasoningSeal, RefusalCause,
+    RequestContext, RequestExt, ResponseId, Result, Role, SamplingParams, SearchResult, StopReason,
+    StreamDecoder, StreamEncoder, Tool, ToolArguments, ToolCallId, ToolChoice, UpstreamScope,
+    Usage,
     openai_responses::{
         ResponseEcho, additional_tools,
         stream::{ResponsesStreamDecoder, ResponsesStreamEncoder},
@@ -30,8 +31,6 @@ use crate::{
     translator::{json_response, unix_now},
     upstream_cache::UpstreamCache,
 };
-
-const RETRY_EFFORT: &str = "retry_effort";
 
 /// Lists the session identifiers a decoded request carries in its extension
 /// fields: a top-level `session_id` and `client_metadata.session_id`.
@@ -106,10 +105,10 @@ impl ProtocolAdapter for ResponsesAdapter {
         &self,
         _endpoint: &Endpoint,
         _parts: &http::request::Parts,
-        body: &[u8],
+        body: &RawValue,
         _cx: &AdapterContext,
     ) -> Result<ModelRequest> {
-        let wire: ResponsesRequest = crate::json::from_slice(Protocol::Responses, body)?;
+        let wire: ResponsesRequest = crate::json::from_raw(Protocol::Responses, body)?;
         if wire.extra.contains_key("user") {
             return Err(Error::InvalidRequest {
                 protocol: Protocol::Responses,
@@ -202,82 +201,26 @@ impl ProtocolAdapter for ResponsesAdapter {
         })
     }
 
-    fn decode_request_with_replay(
-        &self,
-        endpoint: &Endpoint,
-        parts: &http::request::Parts,
-        body: &[u8],
-        cx: &AdapterContext,
-    ) -> Result<(ModelRequest, crate::adapter::ReplayPolicy)> {
-        use crate::adapter::ReplayPolicy;
-        let request = self.decode_request(endpoint, parts, body, cx)?;
-        let replay = if request
-            .messages
-            .iter()
-            .flat_map(|message| &message.content)
-            .chain(&request.instructions)
-            .any(|block| match block {
-                ContentBlock::Reasoning {
-                    seal: Some(seal), ..
-                } => {
-                    // The client can replay a wrapper, but an upstream cannot read it.
-                    seal.protocol != Protocol::Responses
-                }
-                ContentBlock::Text { extra, .. } => {
-                    Extra::field_for(extra.as_ref(), Protocol::Responses, "annotations")
-                        .and_then(Value::as_array)
-                        .is_some_and(|annotations| annotations.iter().any(is_offsetless_citation))
-                }
-                _ => false,
-            }) {
-            ReplayPolicy::Reencode
-        } else {
-            ReplayPolicy::Unchanged
-        };
-        Ok((request, replay))
-    }
-
-    fn replay_request(
-        &self,
-        req: &ModelRequest,
-        body: Bytes,
-    ) -> Option<Result<http::Request<Bytes>>> {
-        Some(crate::translator::json_request(
-            "/v1/responses",
-            req.stream,
-            body,
-        ))
-    }
-
     fn encode_request(
         &self,
         req: &ModelRequest,
         client: Option<&ClientContext>,
         cx: &AdapterContext,
-    ) -> Result<http::Request<Bytes>> {
+    ) -> Result<http::Request<Box<RawValue>>> {
         let (parts, body) = encode_responses_request(req, client, cx)?.into_parts();
         Ok(http::Request::from_parts(
             parts,
-            crate::json::to_bytes(Protocol::Responses, &body)?,
+            crate::json::to_raw(Protocol::Responses, &body)?,
         ))
-    }
-
-    fn encode_request_json(
-        &self,
-        req: &ModelRequest,
-        client: Option<&ClientContext>,
-        cx: &AdapterContext,
-    ) -> Option<Result<http::Request<Value>>> {
-        Some(encode_responses_request(req, client, cx))
     }
 
     fn decode_response(
         &self,
         _parts: &http::response::Parts,
-        body: &[u8],
+        body: &RawValue,
         _cx: &AdapterContext,
     ) -> Result<ModelResponse> {
-        let Value::Object(mut map) = crate::json::from_slice(Protocol::Responses, body)? else {
+        let Value::Object(mut map) = crate::json::from_raw(Protocol::Responses, body)? else {
             return Err(Error::Protocol {
                 protocol: Protocol::Responses,
                 message: "response must be a JSON object".to_owned(),
@@ -336,7 +279,7 @@ impl ProtocolAdapter for ResponsesAdapter {
         })
     }
 
-    fn decode_error(&self, parts: &http::response::Parts, body: &[u8]) -> ApiError {
+    fn decode_error(&self, parts: &http::response::Parts, body: &RawValue) -> ApiError {
         decode_openai_error(parts.status, body)
     }
 
@@ -345,15 +288,15 @@ impl ProtocolAdapter for ResponsesAdapter {
         response: &ModelResponse,
         client: &ClientContext,
         cx: &AdapterContext,
-    ) -> Result<http::Response<Bytes>> {
+    ) -> Result<http::Response<Box<RawValue>>> {
         let object = response_object(response, client, cx)?;
         Ok(json_response(
             StatusCode::OK,
-            Bytes::from(Value::Object(object).to_string()),
+            crate::json::to_raw(Protocol::Responses, &Value::Object(object))?,
         ))
     }
 
-    fn encode_error(&self, error: &ApiError) -> http::Response<Bytes> {
+    fn encode_error(&self, error: &ApiError) -> http::Response<Box<RawValue>> {
         let (kind, code) = error_type_code(error);
         let param = error.param.as_deref().or_else(|| {
             (code.as_deref() == Some("previous_response_not_found"))
@@ -361,10 +304,16 @@ impl ProtocolAdapter for ResponsesAdapter {
         });
         json_response(
             error.status(),
-            Bytes::from(
-                json!({"error":{"message":error.message,"type":kind,"param":param,"code":code}})
-                    .to_string(),
-            ),
+            serde_json::value::to_raw_value(
+                &{
+                    let mut body = json!({"error":{"message":error.message,"type":kind,"param":param,"code":code}});
+                    if let Some(millis) = crate::error::retry_after_millis(error) {
+                        body["retry_after_ms"] = json!(millis);
+                    }
+                    body
+                },
+            )
+            .expect("JSON value"),
         )
     }
 
@@ -428,32 +377,52 @@ fn encode_responses_request(
     object.insert("stream".to_owned(), Value::Bool(req.stream));
     let source = client.map(|client| client.endpoint().protocol());
     let translated = source.is_some_and(|protocol| protocol != Protocol::Responses);
-    let instructions_in_input = source != Some(Protocol::Responses)
-        && req.continuation.is_none()
-        && cx
-            .cache_profile
-            .unwrap_or(crate::PromptCacheProfile::OpenAi)
-            .prefers_responses_input_instructions(&req.model);
     let (instructions, messages) = if translated {
-        translate_instruction_turns(req, instructions_in_input, cx)?
+        translate_instruction_turns(req, cx)?
     } else {
         (
             Cow::Borrowed(req.instructions.as_slice()),
             Cow::Borrowed(req.messages.as_slice()),
         )
     };
-    let mut input = encode_instructions(&instructions, instructions_in_input, &mut object, cx)?;
+    let mut input = encode_instructions(&instructions, &mut object, cx)?;
     input.extend(encode_input(&messages, cx)?);
     let (tools, additional_tools) = additional_tools::encode(req, cx)?;
+    let declared = tools
+        .iter()
+        .flatten()
+        .chain(
+            additional_tools
+                .iter()
+                .flat_map(|item| crate::json::array(item.get("tools"))),
+        )
+        .filter(|tool| tool.is_object());
+    ToolChoice::validate_callable(
+        req.tool_choice.as_ref(),
+        declared.clone().map(|tool| {
+            if matches!(req.tool_choice, Some(ToolChoice::AllowedFunctions { .. }))
+                && tool["type"] != "function"
+            {
+                None
+            } else {
+                tool["name"].as_str()
+            }
+        }),
+        Protocol::Responses,
+        cx,
+    )?;
+    if let Some(choice) = &req.tool_choice {
+        object.insert(
+            "tool_choice".to_owned(),
+            encode_tool_choice(choice, declared, cx)?,
+        );
+    }
     if let Some(item) = additional_tools {
         input.insert(0, item);
     }
     object.insert("input".to_owned(), Value::Array(input));
     if let Some(tools) = tools {
         object.insert("tools".to_owned(), Value::Array(tools));
-    }
-    if let Some(choice) = &req.tool_choice {
-        object.insert("tool_choice".to_owned(), encode_tool_choice(choice, cx)?);
     }
     diagnose_unsupported_sampling(req, cx)?;
     insert_option(
@@ -1584,12 +1553,32 @@ fn decode_tool_choice(value: Value) -> ToolChoice {
     }
 }
 
-fn encode_tool_choice(choice: &ToolChoice, cx: &AdapterContext) -> Result<Value> {
+fn encode_tool_choice<'a>(
+    choice: &ToolChoice,
+    declared: impl Iterator<Item = &'a Value>,
+    cx: &AdapterContext,
+) -> Result<Value> {
     match choice {
         ToolChoice::Auto => Ok(Value::String("auto".to_owned())),
         ToolChoice::None => Ok(Value::String("none".to_owned())),
         ToolChoice::Required => Ok(Value::String("required".to_owned())),
         ToolChoice::Named(name) => Ok(json!({"type":"function","name":name})),
+        ToolChoice::AllowedFunctions { names, required } => {
+            let tools: Vec<_> = declared
+                .filter_map(|tool| {
+                    let name = tool["name"].as_str()?;
+                    (tool["type"] == "function" && names.iter().any(|allowed| allowed == name))
+                        .then(|| json!({"type":"function","name":name}))
+                })
+                .collect();
+            if tools.is_empty() {
+                Ok(json!("none"))
+            } else {
+                Ok(
+                    json!({"type":"allowed_tools","mode":if *required {"required"} else {"auto"},"tools":tools}),
+                )
+            }
+        }
         ToolChoice::Native { protocol, json } if *protocol == Protocol::Responses => {
             Ok(json.clone())
         }
@@ -1651,10 +1640,10 @@ fn encode_reasoning(
             DiagnosticKind::Dropped,
             Protocol::Responses,
             "reasoning.effort",
-            format!("unknown effort `{label}` was omitted"),
+            format!("extra effort `{label}` was omitted"),
         )?;
     }
-    let effort = wire_effort(reasoning, native);
+    let effort = wire_effort(reasoning, native, cx.retry_effort_as_is);
     if let Some(effort) = effort {
         map.insert("effort".to_owned(), Value::String(effort.to_owned()));
     }
@@ -1675,13 +1664,8 @@ fn encode_reasoning(
     Ok(Value::Object(map))
 }
 
-fn wire_effort(reasoning: &ReasoningParams, native: bool) -> Option<&str> {
-    if native
-        || reasoning
-            .extra
-            .as_ref()
-            .is_some_and(|extra| extra.nested.contains_key(RETRY_EFFORT))
-    {
+fn wire_effort(reasoning: &ReasoningParams, native: bool, retry_as_is: bool) -> Option<&str> {
+    if native || retry_as_is {
         return reasoning.effort.as_deref();
     }
     match requested_effort(reasoning) {
@@ -1732,13 +1716,16 @@ fn request_wire_effort(request: &http::Request<ModelRequest>) -> Option<&str> {
     wire_effort(
         request.body().reasoning.as_ref()?,
         responses_source(request),
+        request
+            .context()
+            .is_some_and(RequestContext::retry_effort_as_is),
     )
 }
 
 fn responses_source(request: &http::Request<ModelRequest>) -> bool {
     request
         .context()
-        .and_then(crate::RequestContext::endpoint)
+        .and_then(RequestContext::endpoint)
         .is_some_and(|endpoint| endpoint.protocol() == Protocol::Responses)
 }
 
@@ -1778,17 +1765,14 @@ fn repair_effort(
             reasoning.summary = Some("none".to_owned());
         }
         reasoning.effort = Some(replacement.to_owned());
-        if replacement == "max" && !native {
-            // The provider explicitly advertised max, so send it verbatim.
-            let protocol = reasoning
-                .extra
-                .as_ref()
-                .map_or(Protocol::Responses, |extra| extra.protocol);
-            Extra::mark(&mut reasoning.extra, protocol, RETRY_EFFORT);
-        }
     });
+    if replacement == "max" && !native {
+        // The provider explicitly advertised max, so retry it verbatim.
+        request.context_mut().retry_effort_as_is = true;
+    }
     request.context_mut().diagnostics().push(
         Diagnostic::builder()
+            .stage(DiagnosticStage::UpstreamRequestEncode)
             .kind(DiagnosticKind::Approximated)
             .protocol(Protocol::Responses)
             .path("reasoning.effort")
@@ -2175,7 +2159,7 @@ fn is_offsetless_citation(annotation: &Value) -> bool {
             && annotation.get("end_index").is_some_and(Value::is_u64))
 }
 
-/// Prefix of extension fields this adapter keeps for itself.
+/// Prefix of extra fields this adapter keeps for itself.
 pub(crate) const INTERNAL: &str = "_mpx_";
 
 /// Gives an `output_text` part the lists typed clients require.
@@ -2236,11 +2220,9 @@ const fn is_instruction_text(block: &ContentBlock) -> bool {
 
 type InstructionTurns<'a> = (Cow<'a, [ContentBlock]>, Cow<'a, [Message]>);
 
-/// Keeps instructions in history on routes that use developer input items.
-/// Other routes fold leading instructions and translate later ones as reminders.
+/// Folds leading instructions and translates later instruction turns as reminders.
 fn translate_instruction_turns<'a>(
     req: &'a ModelRequest,
-    instructions_in_input: bool,
     cx: &AdapterContext,
 ) -> Result<InstructionTurns<'a>> {
     if !req
@@ -2257,26 +2239,13 @@ fn translate_instruction_turns<'a>(
     let mut messages = Vec::with_capacity(req.messages.len());
     let (prefix, _) = Message::split_instruction_prefix(&req.messages);
     for (index, message) in req.messages.iter().enumerate() {
-        if !message.role.is_instruction()
-            || instructions_in_input && message.role == Role::Developer
-        {
+        if !message.role.is_instruction() {
             messages.push(message.clone());
             continue;
         }
         let leading = index < prefix.len();
         let path = format!("input[{index}].role");
-        if instructions_in_input {
-            cx.note(
-                DiagnosticKind::Approximated,
-                Protocol::Responses,
-                path,
-                "a system message was sent as a developer instruction at the same position",
-            )?;
-            messages.push(Message {
-                role: Role::Developer,
-                ..message.clone()
-            });
-        } else if leading && message.content.iter().all(is_instruction_text) {
+        if leading && message.content.iter().all(is_instruction_text) {
             let severity = if message.content.iter().all(|block| {
                 matches!(block, ContentBlock::Text { extra, .. } if extra.as_ref().is_none_or(Extra::is_empty))
             }) && message.extra.as_ref().is_none_or(Extra::is_empty)
@@ -2301,27 +2270,7 @@ fn translate_instruction_turns<'a>(
                 ..message.clone()
             });
         } else {
-            cx.diagnose(
-                DiagnosticKind::Approximated,
-                Protocol::Responses,
-                path,
-                "a system message after the conversation began was sent as a user reminder",
-            )?;
-            let (text, rest): (Vec<_>, Vec<_>) = message
-                .content
-                .iter()
-                .cloned()
-                .partition(is_instruction_text);
-            let mut content = vec![ContentBlock::text(format!(
-                "<system-reminder>\n{}\n</system-reminder>",
-                blocks_text(&text)
-            ))];
-            content.extend(rest);
-            messages.push(Message {
-                role: Role::User,
-                content,
-                extra: None,
-            });
+            messages.push(message.instruction_reminder(Protocol::Responses, path, cx)?);
         }
     }
     Ok((instructions, Cow::Owned(messages)))
@@ -2345,7 +2294,6 @@ fn blocks_text(blocks: &[ContentBlock]) -> String {
 
 fn encode_instructions(
     instructions: &[ContentBlock],
-    instructions_in_input: bool,
     body: &mut Map<String, Value>,
     cx: &AdapterContext,
 ) -> Result<Vec<Value>> {
@@ -2369,18 +2317,11 @@ fn encode_instructions(
             ItemTarget::Request,
         );
     }
-    if !instructions_in_input {
-        body.insert(
-            "instructions".to_owned(),
-            Value::String(blocks_text(instructions)),
-        );
-        return Ok(Vec::new());
-    }
-    encode_message_items(
-        &Message::text(Role::Developer, blocks_text(instructions)),
-        cx,
-        ItemTarget::Request,
-    )
+    body.insert(
+        "instructions".to_owned(),
+        Value::String(blocks_text(instructions)),
+    );
+    Ok(Vec::new())
 }
 
 fn diagnose_unsupported_sampling(req: &ModelRequest, cx: &AdapterContext) -> Result<()> {
@@ -2413,8 +2354,8 @@ fn diagnose_unsupported_sampling(req: &ModelRequest, cx: &AdapterContext) -> Res
     Ok(())
 }
 
-pub(crate) fn decode_openai_error(status: StatusCode, body: &[u8]) -> ApiError {
-    let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+pub(crate) fn decode_openai_error(status: StatusCode, body: &RawValue) -> ApiError {
+    let value: Value = serde_json::from_str(body.get()).unwrap_or(Value::Null);
     let error = value.get("error").unwrap_or(&value);
     let code = error
         .get("code")

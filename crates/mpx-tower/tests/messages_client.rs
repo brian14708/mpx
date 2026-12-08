@@ -1,6 +1,7 @@
 // Integration tests expose no library API.
 #![allow(missing_docs)]
 
+use mpx_tower::transport::{Body, HttpTranslator as _};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -13,8 +14,8 @@ use http_body_util::{BodyExt, Full};
 use tower::{Layer, ServiceExt, limit::ConcurrencyLimit, service_fn};
 
 use mpx_protocol::{
-    Body, BoxError, CacheWrite, ContentBlock, ModelRequest, ModelResponseBody, Protocol,
-    StopReason, StreamEvent, Translator,
+    BoxError, CacheWrite, ContentBlock, ModelRequest, ModelResponseBody, Protocol, StopReason,
+    StreamEvent, Translator,
 };
 use mpx_tower::{ClientConfig, ClientLayer, Upstream};
 
@@ -75,7 +76,7 @@ async fn client_replays_hosted_tool_blocks_when_resuming_a_buffered_pause() {
         .with_translator(translator.clone())
         .layer(transport);
     let mut request = translator
-        .decode_request(
+        .decode_http_request(
             HttpRequest::post("/v1/chat/completions")
                 .body(Bytes::from_static(
                     br#"{"model":"claude","messages":[{"role":"user","content":"go"}]}"#,
@@ -167,7 +168,7 @@ data: {"type":"message_stop"}
             ..ClientConfig::default()
         })
         .layer(ConcurrencyLimit::new(transport, 1));
-    let request = translator.decode_request(HttpRequest::post("/v1/messages")
+    let request = translator.decode_http_request(HttpRequest::post("/v1/messages")
         .body(Bytes::from_static(br#"{"model":"claude","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"go"}]}"#))
         .unwrap()).unwrap();
     let response = client.oneshot(request).await.unwrap();

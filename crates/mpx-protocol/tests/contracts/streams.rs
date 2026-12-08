@@ -1,6 +1,7 @@
 mod adapters;
 mod framing;
 
+use mpx_tower::transport::HttpTranslator as _;
 use std::io;
 
 use bytes::Bytes;

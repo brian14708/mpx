@@ -16,7 +16,7 @@ use mpx_protocol::{
 };
 use mpx_redact::{Matcher, RedactionSession, Replacement, ReplacementMap, Rules};
 use mpx_tower::RedactionLayer;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tower::{Layer, ServiceExt, service_fn};
 
 /// A request field that carries the secret.
@@ -118,9 +118,7 @@ fn structured(secret: &str) -> Value {
 }
 
 fn extra(secret: &str) -> Option<Extra> {
-    let mut fields = Map::new();
-    fields.insert("hint".to_owned(), structured(secret));
-    Some(Extra::with_fields(Protocol::Responses, fields))
+    Some(Extra::new(Protocol::Responses).with_field("hint", structured(secret)))
 }
 
 fn build_request(input: &Input, secret: &str) -> ModelRequest {

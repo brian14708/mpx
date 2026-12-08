@@ -1,3 +1,4 @@
+use mpx_tower::transport::{Body, HttpTranslator as _};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use http::{HeaderValue, Method, Request, Response, Uri, header, uri::Scheme};
@@ -9,14 +10,13 @@ use hyper_util::{
     server::graceful::GracefulShutdown,
 };
 use mpx_protocol::{
-    ApiError, ApiErrorKind, Body, BoxError, Endpoint, ModelCatalog, ModelRequest,
-    ModelResponseBody, Operation, Protocol, RequestExt, ResponseScope, ResponsesStore,
-    TokenCountPolicy, Translator,
+    ApiError, ApiErrorKind, BoxError, Endpoint, ModelCatalog, ModelRequest, ModelResponseBody,
+    Operation, Protocol, ResponseScope, ResponsesStore, TokenCountPolicy, Translator,
 };
 use mpx_store::Recorder;
 use mpx_tower::{
     CapturePath, CaptureProtocol, CaptureProvider, CaptureScope, ClientLayer, IngressLayer,
-    StoreCapture,
+    Passthrough, StoreCapture,
 };
 use serde_json::json;
 use subtle::ConstantTimeEq;
@@ -78,7 +78,6 @@ pub(crate) fn build(
             && request.body().model != **model
         {
             model.as_ref().clone_into(&mut request.body_mut().model);
-            request.context_mut().disable_replay();
         }
         let response = client.clone().oneshot(request);
         let session = Arc::clone(&redirect_session);
@@ -233,9 +232,7 @@ fn prepare<B>(
         .extensions
         .insert(CaptureProvider(provider.to_owned()));
     if let Some(catalog) = catalog {
-        let endpoint = translator
-            .detect(&parts)
-            .map_err(|error| error.to_api_error())?;
+        let endpoint = translator.detect(&parts).ok_or_else(unsupported_route)?;
         let endpoint = match endpoint.operation() {
             Operation::ListModels | Operation::GetModel { .. } => {
                 parts.extensions.insert(catalog);
@@ -265,9 +262,7 @@ fn prepare<B>(
         parts.extensions.insert(endpoint);
     } else {
         parts.extensions.insert(CaptureProtocol(protocol));
-        parts
-            .extensions
-            .insert(Endpoint::from(Protocol::Passthrough));
+        parts.extensions.insert(Passthrough);
     }
     Ok(Request::from_parts(parts, body))
 }
@@ -393,8 +388,7 @@ mod tests {
         let (_pricing, prices) = watch::channel(crate::pricing::Pricing::default());
         let gateway = build(
             Target {
-                upstream: Upstream::new(
-                    Protocol::Passthrough,
+                upstream: Upstream::passthrough(
                     format!("http://{upstream_address}").parse().unwrap(),
                 ),
                 provider: "openai",
@@ -497,10 +491,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(request.uri().path(), path);
-            assert_eq!(
-                request.extensions().get::<Endpoint>().unwrap().protocol(),
-                Protocol::Passthrough
-            );
+            assert!(request.extensions().get::<Passthrough>().is_some());
         }
     }
 

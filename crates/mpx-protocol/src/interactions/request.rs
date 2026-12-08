@@ -51,7 +51,9 @@ pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelR
         return false;
     };
 
-    let extra = Extra::get_or_insert_for(&mut request.extra, PROTOCOL);
+    let Some(extra) = Extra::get_or_insert_for(&mut request.extra, PROTOCOL) else {
+        return false;
+    };
     extra
         .fields
         .insert(CONTINUATION_TOKEN_FIELD.to_owned(), json!(token));
@@ -66,8 +68,11 @@ pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelR
     true
 }
 
-pub(super) fn decode(endpoint: &Endpoint, body: &[u8]) -> Result<ModelRequest> {
-    let mut fields: Map<String, Value> = crate::json::from_slice(PROTOCOL, body)?;
+pub(super) fn decode(
+    endpoint: &Endpoint,
+    body: &serde_json::value::RawValue,
+) -> Result<ModelRequest> {
+    let mut fields: Map<String, Value> = crate::json::from_raw(PROTOCOL, body)?;
     let model = string(&mut fields, "model")
         .or_else(|| endpoint.model_from_path().map(str::to_owned))
         .or_else(|| {
@@ -220,14 +225,21 @@ fn decode_choice(value: Value) -> ToolChoice {
     if let Some(allowed) = value.get("allowed_tools").and_then(Value::as_object)
         && value.as_object().is_some_and(|fields| fields.len() == 1)
         && allowed.len() == 2
-        && allowed.get("mode").and_then(Value::as_str) == Some("any")
-        && let Some([tool]) = allowed
+        && let Some(mode @ ("any" | "auto")) = allowed.get("mode").and_then(Value::as_str)
+        && let Some(names) = allowed
             .get("tools")
             .and_then(Value::as_array)
-            .map(Vec::as_slice)
-        && let Some(name) = tool.as_str()
+            .and_then(|tools| {
+                tools
+                    .iter()
+                    .map(|tool| tool.as_str().map(str::to_owned))
+                    .collect()
+            })
     {
-        return ToolChoice::Named(name.to_owned());
+        return ToolChoice::AllowedFunctions {
+            names,
+            required: mode == "any",
+        };
     }
     let mode = value.as_str().or_else(|| value["mode"].as_str());
     match mode {
@@ -308,7 +320,23 @@ pub(super) fn encode(req: &ModelRequest, cx: &AdapterContext) -> Result<Map<Stri
     }
     let mut instructions = Vec::new();
     append_instructions(&req.instructions, &mut instructions, cx)?;
-    let input = encode_input(&req.messages, &mut instructions, cx)?;
+    let (leading, history) = Message::split_instruction_prefix(&req.messages);
+    for message in leading {
+        if message
+            .extra
+            .as_ref()
+            .is_some_and(|extra| !extra.is_empty())
+        {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                PROTOCOL,
+                "system_instruction",
+                "system instructions do not support message metadata",
+            )?;
+        }
+        append_instructions(&message.content, &mut instructions, cx)?;
+    }
+    let input = encode_input(history, leading.len(), cx)?;
     insert_option(&mut wire, "input", input);
     if !instructions.is_empty() {
         wire.insert(
@@ -321,13 +349,24 @@ pub(super) fn encode(req: &ModelRequest, cx: &AdapterContext) -> Result<Map<Stri
         .iter()
         .filter_map(|tool| encode_tool(tool, cx).transpose())
         .collect::<Result<_>>()?;
+    ToolChoice::validate_callable(
+        req.tool_choice.as_ref(),
+        tools.iter().map(|tool| {
+            tool.get("type")
+                .filter(|kind| *kind == "function")
+                .and_then(|_| tool["name"].as_str())
+        }),
+        PROTOCOL,
+        cx,
+    )?;
+    let generation_config = encode_config(req, &tools, cx)?;
     if !tools.is_empty() {
         wire.insert("tools".to_owned(), json!(tools));
     }
     if let Some(format) = &req.output_format {
         wire.insert("response_format".to_owned(), encode_format(format, cx)?);
     }
-    insert_option(&mut wire, "generation_config", encode_config(req, cx)?);
+    insert_option(&mut wire, "generation_config", generation_config);
     Ok(wire)
 }
 
@@ -361,15 +400,22 @@ fn append_instructions(
 
 fn encode_input(
     messages: &[Message],
-    instructions: &mut Vec<String>,
+    first_turn: usize,
     cx: &AdapterContext,
 ) -> Result<Option<Value>> {
     let mut steps = Vec::new();
-    for message in messages {
-        if matches!(message.role, Role::System | Role::Developer) {
-            append_instructions(&message.content, instructions, cx)?;
-            continue;
-        }
+    for (index, message) in messages.iter().enumerate() {
+        let reminder;
+        let message = if message.role.is_instruction() {
+            reminder = message.instruction_reminder(
+                PROTOCOL,
+                format!("messages[{}].role", first_turn + index),
+                cx,
+            )?;
+            &reminder
+        } else {
+            message
+        };
         let kind = if message.role == Role::Assistant {
             "model_output"
         } else {
@@ -481,12 +527,31 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
     }
 }
 
-fn encode_choice(choice: &ToolChoice, cx: &AdapterContext) -> Result<Option<Value>> {
+fn encode_choice(
+    choice: &ToolChoice,
+    tools: &[Value],
+    cx: &AdapterContext,
+) -> Result<Option<Value>> {
     let value = match choice {
         ToolChoice::Auto => json!("auto"),
         ToolChoice::None => json!("none"),
         ToolChoice::Required => json!("any"),
         ToolChoice::Named(name) => json!({"allowed_tools": {"mode": "any", "tools": [name]}}),
+        ToolChoice::AllowedFunctions { names, required } => {
+            let names: Vec<_> = names
+                .iter()
+                .filter(|name| {
+                    tools.iter().any(|tool| {
+                        tool["type"] == "function" && tool["name"].as_str() == Some(name)
+                    })
+                })
+                .collect();
+            if names.is_empty() {
+                json!("none")
+            } else {
+                json!({"allowed_tools": {"mode": if *required { "any" } else { "auto" }, "tools": names}})
+            }
+        }
         ToolChoice::Native {
             protocol: PROTOCOL,
             json,
@@ -560,7 +625,11 @@ fn encode_thinking_level(
     ))
 }
 
-fn encode_config(req: &ModelRequest, cx: &AdapterContext) -> Result<Option<Value>> {
+fn encode_config(
+    req: &ModelRequest,
+    tools: &[Value],
+    cx: &AdapterContext,
+) -> Result<Option<Value>> {
     let sampling = &req.sampling;
     for (present, name) in [
         (sampling.top_k.is_some(), "top_k"),
@@ -612,7 +681,7 @@ fn encode_config(req: &ModelRequest, cx: &AdapterContext) -> Result<Option<Value
         tool_choice: req
             .tool_choice
             .as_ref()
-            .map(|choice| encode_choice(choice, cx))
+            .map(|choice| encode_choice(choice, tools, cx))
             .transpose()?
             .flatten(),
         extra: extension,

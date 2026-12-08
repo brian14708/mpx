@@ -165,7 +165,7 @@ impl StreamDecoder for Decoder {
         if crate::sse::is_done(&frame) {
             return self.finish(cx);
         }
-        let mut value: Value = crate::json::from_slice(PROTOCOL, frame.data.as_bytes())?;
+        let mut value: Value = crate::json::from_str(PROTOCOL, &frame.data)?;
         match value["event_type"]
             .as_str()
             .or_else(|| crate::sse::event_name(&frame))
@@ -434,7 +434,7 @@ impl StreamEncoder for Encoder {
                 if let Some(current) = self.metadata.as_mut()
                     && current.protocol == extra.protocol
                 {
-                    current.extend(extra);
+                    current.extend_same_protocol(extra);
                 } else {
                     self.metadata = Some(extra);
                 }

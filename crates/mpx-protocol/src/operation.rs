@@ -3,15 +3,13 @@ use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[cfg(feature = "http-body")]
-use {bytes::Bytes, http::StatusCode, serde_json::json};
-
-#[cfg(feature = "http-body")]
-use crate::{
-    Body, ResponseScope, ResponsesStore,
-    translator::{bytes_body, json_response},
+use {
+    http::StatusCode,
+    serde_json::{json, value::RawValue},
 };
+
 use crate::{Endpoint, NativeRoute, Protocol};
+use crate::{ResponseScope, ResponsesStore, translator::json_response};
 
 /// Model entries authorized for the caller of a model discovery request.
 ///
@@ -46,7 +44,7 @@ pub enum Operation {
         /// Response identifier.
         id: String,
     },
-    /// Forward the HTTP payload using the original or overridden route.
+    /// Caller-supplied routing metadata for opaque HTTP forwarding.
     Passthrough {
         /// Explicit method and path override.
         target: Option<NativeRoute>,
@@ -54,13 +52,6 @@ pub enum Operation {
 }
 
 impl Operation {
-    pub(crate) const fn for_protocol(protocol: Protocol) -> Self {
-        match protocol {
-            Protocol::Passthrough => Self::Passthrough { target: None },
-            _ => Self::Generate,
-        }
-    }
-
     /// Stable machine-readable operation name.
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
@@ -99,14 +90,7 @@ impl Operation {
         matches!(self, Self::CountTokens)
     }
 
-    pub(crate) fn detect_endpoint(parts: &Parts) -> crate::Result<Option<Endpoint>> {
-        if let Some(endpoint) = crate::interactions::detect_resource(parts)? {
-            return Ok(Some(endpoint));
-        }
-        Ok(Self::detect_standard_endpoint(parts))
-    }
-
-    fn detect_standard_endpoint(parts: &Parts) -> Option<Endpoint> {
+    pub(crate) fn detect_endpoint(parts: &Parts) -> Option<Endpoint> {
         let path = parts.uri.path();
         let models_protocol = if is_anthropic_client(parts) {
             Protocol::Messages
@@ -160,13 +144,12 @@ impl Endpoint {
     ///
     /// Returns `None` if the operation should be dispatched upstream.
     #[must_use]
-    #[cfg(feature = "http-body")]
     pub fn local_response(
         &self,
         parts: &Parts,
         store: Option<&ResponsesStore>,
         translator: &crate::Translator,
-    ) -> Option<crate::Result<http::Response<Body>>> {
+    ) -> Option<crate::Result<http::Response<Box<RawValue>>>> {
         let protocol = self.protocol();
         let response = match self.operation() {
             Operation::ListModels => {
@@ -174,7 +157,7 @@ impl Endpoint {
                     .extensions
                     .get::<ModelCatalog>()
                     .map_or(&[][..], |catalog| catalog.0.as_slice());
-                Ok(json_bytes(&model_list(protocol, catalog)))
+                Ok(raw_json(&model_list(protocol, catalog)))
             }
             Operation::GetModel { id } => {
                 let id = if protocol == Protocol::GenerateContent {
@@ -186,7 +169,7 @@ impl Endpoint {
                     .extensions
                     .get::<ModelCatalog>()
                     .and_then(|catalog| catalog.0.iter().find(|model| model["id"] == id))
-                    .map(|model| json_bytes(&model_entry(protocol, model)))
+                    .map(|model| raw_json(&model_entry(protocol, model)))
                     .ok_or_else(|| not_found(parts))
             }
             Operation::GetResponse { id } => store
@@ -199,20 +182,18 @@ impl Endpoint {
             Operation::DeleteResponse { id } => store
                 .zip(parts.extensions.get::<ResponseScope>())
                 .is_some_and(|(store, scope)| store.delete(scope, id))
-                .then(|| json_bytes(&json!({"id":id,"object":"response","deleted":true})))
+                .then(|| raw_json(&json!({"id":id,"object":"response","deleted":true})))
                 .ok_or_else(|| not_found(parts)),
             _ => return None,
         };
-        Some(response.map(|body| json_response(StatusCode::OK, bytes_body(body))))
+        Some(response.map(|body| json_response(StatusCode::OK, body)))
     }
 }
 
-#[cfg(feature = "http-body")]
-fn json_bytes(value: &Value) -> Bytes {
-    Bytes::from(value.to_string())
+fn raw_json(value: &Value) -> Box<RawValue> {
+    serde_json::value::to_raw_value(value).expect("JSON value")
 }
 
-#[cfg(feature = "http-body")]
 fn not_found(parts: &Parts) -> crate::Error {
     crate::Error::NotFound {
         path: parts.uri.path().to_owned(),
@@ -225,7 +206,6 @@ fn is_anthropic_client(parts: &Parts) -> bool {
 }
 
 /// Encodes the model catalog as the client protocol's model list.
-#[cfg(feature = "http-body")]
 fn model_list(protocol: Protocol, catalog: &[Value]) -> Value {
     let data = catalog
         .iter()
@@ -245,7 +225,6 @@ fn model_list(protocol: Protocol, catalog: &[Value]) -> Value {
 }
 
 /// Encodes one `OpenAI`-shaped catalog entry in the client protocol's shape.
-#[cfg(feature = "http-body")]
 fn model_entry(protocol: Protocol, model: &Value) -> Value {
     let id = model["id"].as_str().unwrap_or_default();
     let display_name = model
@@ -271,7 +250,6 @@ fn model_entry(protocol: Protocol, model: &Value) -> Value {
 }
 
 /// Formats Unix seconds as an RFC 3339 UTC timestamp.
-#[cfg(feature = "http-body")]
 fn rfc3339(seconds: u64) -> String {
     let days = seconds / 86_400;
     let rem = seconds % 86_400;

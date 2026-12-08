@@ -73,3 +73,16 @@ pub(crate) fn apply(target: &mut HeaderMap, forwarded: &HeaderMap) {
         }
     }
 }
+
+/// Filters a passthrough reply's headers for forwarding across an HTTP hop.
+pub fn passthrough_response_headers(headers: &mut HeaderMap) {
+    crate::strip_connection_headers(headers);
+    let blocked = headers
+        .keys()
+        .filter(|name| never_forwarded(name.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    for name in blocked {
+        headers.remove(name);
+    }
+}

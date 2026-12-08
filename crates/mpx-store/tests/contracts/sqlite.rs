@@ -765,6 +765,20 @@ async fn sqlite_stores_jsonb_metadata_and_zstd_transcripts() -> mpx_store::Resul
     let reencoded = compressor.compress(&payload)?;
     assert_ne!(frame, reencoded);
     inspector.execute("UPDATE calls SET payload = ?", [&reencoded])?;
+    reopened.restore(snapshot.clone()).await?;
+
+    let mut legacy: serde_json::Value = serde_json::from_slice(&payload)?;
+    legacy["envelope"]["request"]["messages"] = serde_json::json!([]);
+    legacy["envelope"]["request"]["extra"] = serde_json::Value::Null;
+    let legacy = serde_json::to_vec(&legacy)?;
+    inspector.execute(
+        "UPDATE calls SET payload = ?, bytes = ?",
+        rusqlite::params![
+            compressor.compress(&legacy)?,
+            i64::try_from(legacy.len()).unwrap()
+        ],
+    )?;
+    assert_eq!(reopened.conversation(&scope).await?, snapshot);
     reopened.restore(snapshot).await?;
     assert_eq!(
         reopened
@@ -1134,6 +1148,7 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
     let estimate = archive_price_estimate();
     selected.attempts[0].estimate = Some(estimate.clone());
     let diagnostic = mpx_protocol::Diagnostic::builder()
+        .stage(mpx_protocol::DiagnosticStage::ClientResponseEncode)
         .kind(mpx_protocol::DiagnosticKind::Dropped)
         .protocol(mpx_protocol::Protocol::Responses)
         .path("response.logprobs")

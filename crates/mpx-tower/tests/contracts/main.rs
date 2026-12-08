@@ -11,7 +11,8 @@ mod test_support;
 use bytes::Bytes;
 use http::Request;
 use http_body_util::Full;
-use mpx_protocol::Body;
+use mpx_tower::transport::Body;
+
 use serde_json::Value;
 use test_support::{body, collect_json, request, sse_frames, sse_json};
 

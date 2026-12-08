@@ -23,8 +23,8 @@ pub(crate) fn connection_headers(headers: &HeaderMap) -> Vec<HeaderName> {
         .collect()
 }
 
-#[cfg(feature = "http-body")]
-pub(crate) fn strip_connection_headers(headers: &mut HeaderMap) {
+/// Removes hop-by-hop headers and headers named by the Connection field.
+pub fn strip_connection_headers(headers: &mut HeaderMap) {
     for name in connection_headers(headers) {
         headers.remove(name);
     }
@@ -47,6 +47,14 @@ pub(crate) fn copy_headers(source: &HeaderMap, keep: impl Fn(&str) -> bool) -> H
 
 pub(crate) fn request_headers(inbound: &HeaderMap) -> HeaderMap {
     copy_headers(inbound, |name| !is_forbidden_request_header(name))
+}
+
+/// Copies request headers after filtering credentials, OAuth flags, and transport headers.
+#[must_use]
+pub fn filtered_request_headers(inbound: &HeaderMap) -> HeaderMap {
+    let mut headers = request_headers(inbound);
+    strip_oauth_betas(&mut headers);
+    headers
 }
 
 /// Drops beta flags associated with the inbound client's OAuth credentials.
