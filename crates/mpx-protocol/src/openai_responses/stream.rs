@@ -96,7 +96,10 @@ impl ResponsesStreamDecoder {
         cx: &AdapterContext,
     ) -> Result<Vec<StreamEvent>> {
         let mut sent = self.arguments.remove(&index).unwrap_or_default();
-        let held = self.held.remove(&index).map_or_default(|(held, _)| held);
+        let held = self
+            .held
+            .remove(&index)
+            .map_or_else(String::new, |(held, _)| held);
         let streamed = format!("{sent}{held}");
         let chosen = if custom {
             done
@@ -382,7 +385,7 @@ impl StreamDecoder for ResponsesStreamDecoder {
                 .collect()),
             "response.output_item.added" => {
                 let index = self.index(output, None);
-                let item = value.get_mut("item").map_or_default(Value::take);
+                let item = value.get_mut("item").map_or(Value::Null, Value::take);
                 if item.get("type").and_then(Value::as_str) == Some("message") {
                     if let Some(id) = item.get("id").and_then(Value::as_str) {
                         self.message_ids
@@ -418,7 +421,7 @@ impl StreamDecoder for ResponsesStreamDecoder {
                         .entry(output)
                         .or_insert_with(|| id.to_owned());
                 }
-                let part = value.get_mut("part").map_or_default(Value::take);
+                let part = value.get_mut("part").map_or(Value::Null, Value::take);
                 let block = self.decode_part(output, content, part);
                 self.started.insert(index);
                 match &block {
@@ -525,16 +528,16 @@ impl StreamDecoder for ResponsesStreamDecoder {
             "response.content_part.done" => self.finish_part(
                 output,
                 content.unwrap_or_default(),
-                value.get_mut("part").map_or_default(Value::take),
+                value.get_mut("part").map_or(Value::Null, Value::take),
                 cx,
             ),
             "response.output_item.done" => {
-                let item = value.get_mut("item").map_or_default(Value::take);
+                let item = value.get_mut("item").map_or(Value::Null, Value::take);
                 self.finish_output_item(output, item, cx)
             }
             "response.completed" | "response.incomplete" => {
                 let incomplete = kind == "response.incomplete";
-                let mut response = value.get_mut("response").map_or_default(Value::take);
+                let mut response = value.get_mut("response").map_or(Value::Null, Value::take);
                 // Moved out so starting the response and finishing items need no copy.
                 let output_items = response
                     .as_object_mut()
@@ -547,7 +550,8 @@ impl StreamDecoder for ResponsesStreamDecoder {
                         serde_json::from_value::<ResponsesUsage>(usage).map_err(wire::json_error)
                     })
                     .transpose()?
-                    .map_or_default(adapter::decode_usage);
+                    .map(adapter::decode_usage)
+                    .unwrap_or_default();
                 let mut events = Vec::new();
                 if !self.response_started
                     && let Some(response) = response.as_object()
@@ -1315,7 +1319,9 @@ impl ResponsesStreamEncoder {
             ItemKind::Function | ItemKind::Custom | ItemKind::Search => {
                 // IDs and names are captured at item start, so parallel calls
                 // cannot accidentally reuse the first call's identity.
-                let call_id = item.call_id.map_or_default(crate::ToolCallId::into_string);
+                let call_id = item
+                    .call_id
+                    .map_or_else(String::new, crate::ToolCallId::into_string);
                 let name = item.name.unwrap_or_default();
                 let mut value = adapter::tool_call_item(
                     item.kind.tool_call_type(),

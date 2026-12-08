@@ -9,25 +9,27 @@
 
   outputs =
     {
-      self,
       nixpkgs,
       rust-overlay,
       ...
     }:
     let
-      forEachSystem = nixpkgs.lib.genAttrs [
+      systems = [
         "x86_64-linux"
         "aarch64-linux"
         "aarch64-darwin"
       ];
-
-      pkgsFor = forEachSystem (
+      forEachSystem = nixpkgs.lib.genAttrs systems;
+      pkgsFor = forEachSystem (system: nixpkgs.legacyPackages.${system});
+      devPkgsFor = forEachSystem (
         system:
         import nixpkgs {
           inherit system;
           overlays = [ rust-overlay.overlays.default ];
         }
       );
+
+      manifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
     in
     {
       formatter = forEachSystem (system: nixpkgs.legacyPackages.${system}.nixfmt-tree);
@@ -36,14 +38,7 @@
         system:
         let
           pkgs = pkgsFor.${system};
-          toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = toolchain;
-            rustc = toolchain;
-          };
-          manifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
-
-          mpx = rustPlatform.buildRustPackage (
+          mpx = pkgs.rustPlatform.buildRustPackage (
             finalAttrs:
             {
               pname = "mpx";
@@ -86,14 +81,25 @@
       devShells = forEachSystem (
         system:
         let
-          pkgs = pkgsFor.${system};
-          mpx = self.packages.${system}.mpx;
+          pkgs = devPkgsFor.${system};
+          toolchain = pkgs.rust-bin.fromRustupToolchain {
+            channel = "nightly-2026-12-07";
+            profile = "minimal";
+            components = [
+              "clippy"
+              "rust-analyzer"
+              "rustfmt"
+            ];
+          };
         in
         {
           default = pkgs.mkShell {
-            inputsFrom = [ mpx ];
-            inherit (mpx) MPX_TAILWINDCSS;
-            packages = [ pkgs.cargo-fuzz ];
+            packages = [
+              toolchain
+              pkgs.cargo-fuzz
+              pkgs.tailwindcss_4
+            ];
+            MPX_TAILWINDCSS = pkgs.lib.getExe pkgs.tailwindcss_4;
           };
         }
       );

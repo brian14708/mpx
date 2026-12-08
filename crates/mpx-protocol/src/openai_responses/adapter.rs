@@ -316,7 +316,8 @@ impl ProtocolAdapter for ResponsesAdapter {
             .filter(|value| !value.is_null())
             .map(|value| serde_json::from_value::<ResponsesUsage>(value).map_err(wire::json_error))
             .transpose()?
-            .map_or_default(decode_usage);
+            .map(decode_usage)
+            .unwrap_or_default();
         let mut stop_reason = stop_reason(
             status.as_deref() == Some("incomplete"),
             map.get("incomplete_details"),
@@ -719,7 +720,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
             let results = action
                 .get("sources")
                 .and_then(Value::as_array)
-                .map_or_default(|sources| {
+                .map(|sources| {
                     sources
                         .iter()
                         .map(|source| SearchResult {
@@ -732,7 +733,8 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                             extra: None,
                         })
                         .collect()
-                });
+                })
+                .unwrap_or_default();
             DecodedItem(
                 Role::Assistant,
                 vec![ContentBlock::WebSearchResult {

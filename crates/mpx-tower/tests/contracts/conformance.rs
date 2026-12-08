@@ -165,7 +165,7 @@ async fn echo(request: Request<Full<Bytes>>) -> Response<Body> {
                     .messages
                     .first()
                     .and_then(|message| message.content.first())
-                    .map_or_default(|block| match block {
+                    .map_or_else(String::new, |block| match block {
                         mpx_protocol::ContentBlock::Text { text, .. } => text.clone(),
                         _ => String::new(),
                     });

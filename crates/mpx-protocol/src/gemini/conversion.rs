@@ -2194,7 +2194,7 @@ pub(super) fn encode_error_value(error: &ApiError) -> ErrorEnvelope {
                     .unwrap_or_else(|| error_status(error.kind))
                     .to_owned(),
             ),
-            extra: error.retry_after.map_or_default(|delay| {
+            extra: error.retry_after.map_or_else(Map::new, |delay| {
                 let detail = serde_json::json!({
                     "@type": "type.googleapis.com/google.rpc.RetryInfo",
                     "retryDelay": crate::error::protobuf_duration(delay),

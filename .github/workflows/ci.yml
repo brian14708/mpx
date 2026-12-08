@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+        with:
+          toolchain: stable
+          build-warnings: warn
+          cache: false
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Run workspace tests
+        run: cargo +stable test --locked --workspace --all-features

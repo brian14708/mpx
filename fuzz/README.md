@@ -1,7 +1,7 @@
 # Fuzzing
 
-Use Python 3, cargo-fuzz, and the Rust toolchain listed in `rust-toolchain.toml`.
-`nix develop` provides cargo-fuzz and the toolchain.
+Run `nix develop` to use the pinned Rust nightly and `cargo-fuzz`.
+The fuzzing script requires Python 3.
 
 Run these commands from the repository root.
 

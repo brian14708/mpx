@@ -35,7 +35,9 @@ impl ResponseEcho {
     pub(crate) fn from_request(bytes: Bytes) -> Self {
         Self(Source::Request(Arc::new(LazyLock::new(Box::new(
             move || {
-                serde_json::from_slice::<EchoedFields>(&bytes).map_or_default(|echoed| echoed.0)
+                serde_json::from_slice::<EchoedFields>(&bytes)
+                    .map(|echoed| echoed.0)
+                    .unwrap_or_default()
             },
         )))))
     }

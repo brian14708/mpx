@@ -82,7 +82,9 @@ impl Rules {
     /// succeed for every rule, such as when selecting spans to redact.
     #[must_use]
     pub fn find(&self, text: &str) -> Vec<Range<usize>> {
-        self.try_find_matches(text, false).map_or_default(spans_of)
+        self.try_find_matches(text, false)
+            .map(spans_of)
+            .unwrap_or_default()
     }
 
     /// Finds UTF-8 byte ranges, ordered by start and then end.

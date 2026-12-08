@@ -273,7 +273,11 @@ impl ProtocolAdapter for MessagesAdapter {
             .and_then(|usage| crate::json::take_str(&mut usage.extra, "service_tier"));
         let mut content = Vec::new();
         decode_blocks(wire.content, &mut content, cx)?;
-        let mut stop_reason = wire.stop_reason.as_ref().map_or_default(StopReason::from);
+        let mut stop_reason = wire
+            .stop_reason
+            .as_ref()
+            .map(StopReason::from)
+            .unwrap_or_default();
         stop_reason =
             normalize_tool_stop_reason(stop_reason, crate::response::has_tool_calls(&content));
         Ok(ModelResponse {
