@@ -302,6 +302,7 @@ pub(crate) fn retry_after_millis(error: &ApiError) -> Option<u64> {
 /// Unlike [`Error`], this is response content: upstream non-success responses
 /// remain values so middleware can inspect, retry, or translate them.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Builder, Serialize, Deserialize)]
 pub struct ApiError {
     /// Broad error category.
@@ -313,18 +314,14 @@ pub struct ApiError {
     #[builder(into)]
     pub code: Option<String>,
     /// Upstream HTTP status, or the numeric status an in-stream error reported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     /// Provider request identifier, when reported.
     #[builder(into)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     /// Request parameter the provider blamed, when reported.
     #[builder(into)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub param: Option<String>,
     /// How long the provider asked callers to wait before retrying.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after: Option<Duration>,
 }
 

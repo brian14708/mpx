@@ -1,6 +1,8 @@
 use bon::Builder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_with::{DeserializeFromStr, SerializeDisplay};
+use strum::{AsRefStr, Display, EnumString};
 
 use crate::{AdapterContext, Error, Extra, Protocol, Result as ProtocolResult};
 
@@ -33,75 +35,102 @@ pub(crate) fn unique_tool_call_id() -> String {
     format!("call_{high:016x}{low:08x}")
 }
 
-/// Normalizes a provider effort label to a canonical lowercase level.
-///
-/// Canonical levels are `none`, `minimal`, `low`, `medium`, `high`,
-/// `xhigh`, and `max`. Codex's `ultra` maps to `max`. Unknown labels return
-/// `None` so encoders can drop them instead of forwarding an invalid value.
-pub(crate) fn normalize_effort(effort: &str) -> Option<&'static str> {
-    let effort = effort.trim().to_ascii_lowercase();
-    Some(match effort.as_str() {
-        "none" | "off" | "disabled" => "none",
-        "minimal" => "minimal",
-        "low" => "low",
-        "medium" => "medium",
-        "high" => "high",
-        "xhigh" | "extra_high" => "xhigh",
-        "max" | "ultra" => "max",
-        _ => return None,
-    })
+/// Requested amount of model reasoning.
+#[non_exhaustive]
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum ReasoningEffort {
+    /// Disable reasoning where supported.
+    Off,
+    /// Use the least reasoning the model supports.
+    Minimal,
+    /// Use a small amount of reasoning.
+    Low,
+    /// Use a moderate amount of reasoning.
+    Medium,
+    /// Use a large amount of reasoning.
+    High,
+    /// Use extra-high reasoning.
+    #[strum(to_string = "xhigh")]
+    XHigh,
+    /// Use the highest reasoning level.
+    Max,
+    /// An unknown provider effort preserved for native re-encoding.
+    #[strum(default, transparent)]
+    Other(String),
 }
 
-/// Returns the normalized requested effort.
-pub(crate) fn requested_effort(reasoning: &ReasoningParams) -> Option<&'static str> {
-    reasoning.effort.as_deref().and_then(normalize_effort)
+impl ReasoningEffort {
+    pub(crate) const fn is_known(&self) -> bool {
+        !matches!(self, Self::Other(_))
+    }
 }
 
-/// Whether a [`ReasoningParams::summary`] value asks to see the reasoning.
-///
-/// `none` and Anthropic's `omitted` hide it; Responses' `auto`, `concise`,
-/// and `detailed` and Anthropic's `summarized` show it. Unknown values
-/// return `None`.
-pub(crate) fn summary_visible(summary: &str) -> Option<bool> {
-    match summary.trim().to_ascii_lowercase().as_str() {
-        "none" | "omitted" | "off" | "hidden" => Some(false),
-        "auto" | "concise" | "detailed" | "summarized" => Some(true),
-        _ => None,
+/// Requested presentation of model reasoning.
+#[non_exhaustive]
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum ReasoningSummary {
+    /// Let the provider choose the presentation.
+    Auto,
+    /// Request a concise summary.
+    Concise,
+    /// Request a detailed summary.
+    Detailed,
+    /// Request Anthropic's summarized thinking.
+    Summarized,
+    /// Request Anthropic's progress updates.
+    Updates,
+    /// Omit displayed thinking while preserving its signature when available.
+    Omitted,
+    /// Disable reasoning summaries.
+    None,
+    /// An unknown provider display setting preserved for native re-encoding.
+    #[strum(default, transparent)]
+    Other(String),
+}
+
+impl ReasoningSummary {
+    /// Whether this setting asks to show reasoning.
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        !matches!(self, Self::None | Self::Omitted)
     }
 }
 
 /// Whether a request asks for reasoning without hiding it, so a translated
 /// request should ask the target to show it.
 pub(crate) fn wants_visible_reasoning(reasoning: &ReasoningParams) -> bool {
-    requested_effort(reasoning) != Some("none")
+    reasoning.effort != Some(ReasoningEffort::Off)
         && reasoning
             .summary
-            .as_deref()
-            .is_none_or(|summary| summary_visible(summary) != Some(false))
+            .as_ref()
+            .is_none_or(ReasoningSummary::is_visible)
 }
 
 /// A client- or provider-hosted tool declaration.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Tool {
     /// A JSON-schema function tool.
     Function {
         /// Function name within its namespace, when present.
         name: String,
         /// Human- and model-readable purpose.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
         /// JSON Schema for the arguments.
         parameters: Value,
         /// Whether strict schema adherence was requested.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         strict: Option<bool>,
         /// Whether a tool-search provider may defer loading this definition.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         defer_loading: Option<bool>,
         /// Unmodeled tool fields.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// A free-form custom tool.
@@ -109,13 +138,10 @@ pub enum Tool {
         /// Tool name within its namespace, when present.
         name: String,
         /// Human- and model-readable purpose.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
         /// Origin-specific input format declaration.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         format: Option<Value>,
         /// Unmodeled tool fields.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// A provider-hosted tool preserved as opaque wire data.
@@ -125,23 +151,8 @@ pub enum Tool {
         /// Complete original tool declaration.
         json: Value,
         /// Metadata about where the declaration appeared on the wire.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
-}
-
-impl Serialize for Tool {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(self, serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for Tool {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut tool = Self::deserialize(deserializer)?;
-        crate::openai_responses::upgrade_tool_name(&mut tool);
-        Ok(tool)
-    }
 }
 
 impl Tool {
@@ -372,46 +383,39 @@ impl ToolChoice {
 
 /// Normalized sampling controls.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
 pub struct SamplingParams {
     /// Maximum generated tokens.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
     /// Randomness control.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     /// Nucleus-sampling probability mass.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f64>,
     /// Number of highest-probability tokens considered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_k: Option<u32>,
     /// Sequences that end generation.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stop_sequences: Vec<String>,
     /// Deterministic generation seed where supported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
     /// `OpenAI` presence penalty.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence_penalty: Option<f64>,
     /// `OpenAI` frequency penalty.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frequency_penalty: Option<f64>,
     /// Unmodeled sampling controls.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 
 /// Reasoning controls shared by the model APIs.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
 pub struct ReasoningParams {
-    /// MPX effort label such as `low`, `medium`, or `high`.
+    /// How much reasoning to request from the model.
     #[builder(into)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
+    pub effort: Option<ReasoningEffort>,
     /// Requested reasoning visibility, the portable display intent.
     ///
     /// Responses `reasoning.summary` (`auto`, `concise`, `detailed`),
@@ -419,10 +423,8 @@ pub struct ReasoningParams {
     /// `includeThoughts` (`auto` or `none`) all decode here. `none` and
     /// `omitted` hide reasoning; other values show it.
     #[builder(into)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
+    pub summary: Option<ReasoningSummary>,
     /// Unmodeled reasoning controls.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 
@@ -441,22 +443,19 @@ pub enum OutputFormatKind {
 
 /// Structured-output requirements.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Builder, Serialize, Deserialize)]
 pub struct OutputFormat {
     /// Broad output shape.
     pub kind: OutputFormatKind,
     /// Schema for [`OutputFormatKind::JsonSchema`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<Value>,
     /// Schema name required by some `OpenAI` routes.
     #[builder(into)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Whether strict schema adherence was requested.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
     /// Unmodeled format fields.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 

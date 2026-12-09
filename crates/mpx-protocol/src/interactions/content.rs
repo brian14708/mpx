@@ -1,4 +1,6 @@
 use serde_json::{Map, Value, json};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
+use strum::{AsRefStr, Display, EnumString};
 
 use crate::{
     AdapterContext, ContentBlock, DiagnosticKind, Error, Extra, MediaSource, ReasoningSeal, Result,
@@ -15,6 +17,27 @@ pub(super) fn items(value: Value) -> Vec<Value> {
     }
 }
 
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    AsRefStr,
+    Display,
+    EnumString,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
+enum ContentKind {
+    Text,
+    Image,
+    Audio,
+    Document,
+    Video,
+}
+
 pub(super) fn decode_content(value: Value) -> Result<ContentBlock> {
     let mut fields = match value {
         Value::String(text) => return Ok(ContentBlock::text(text)),
@@ -22,12 +45,14 @@ pub(super) fn decode_content(value: Value) -> Result<ContentBlock> {
         _ => return Err(invalid("expected a content object or string")),
     };
     let kind = string(&mut fields, "type").unwrap_or_default();
-    let block = match kind.as_str() {
-        "text" => ContentBlock::Text {
+    let block = match kind.parse::<ContentKind>().ok() {
+        Some(ContentKind::Text) => ContentBlock::Text {
             text: required_string(&mut fields, "text")?,
             extra: extra(fields),
         },
-        "image" | "audio" | "document" | "video" => {
+        Some(
+            ContentKind::Image | ContentKind::Audio | ContentKind::Document | ContentKind::Video,
+        ) => {
             let mime_type = string(&mut fields, "mime_type");
             if kind == "video" && mime_type.is_none() {
                 fields.insert("type".to_owned(), json!("video"));
@@ -63,6 +88,25 @@ pub(super) fn decode_content(value: Value) -> Result<ContentBlock> {
     Ok(block)
 }
 
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    AsRefStr,
+    Display,
+    EnumString,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
+enum StepKind {
+    FunctionCall,
+    FunctionResult,
+    Thought,
+}
+
 pub(super) fn decode_step(value: Value) -> Result<Vec<ContentBlock>> {
     let Value::Object(mut fields) = value else {
         return Err(invalid("expected an interaction step object"));
@@ -74,8 +118,8 @@ pub(super) fn decode_step(value: Value) -> Result<Vec<ContentBlock>> {
             .map(decode_content)
             .collect();
     }
-    let block = match kind.as_str() {
-        "function_call" => {
+    let block = match kind.parse::<StepKind>().ok() {
+        Some(StepKind::FunctionCall) => {
             let id = required_string(&mut fields, "id")?.into();
             let name = required_string(&mut fields, "name")?;
             let arguments = fields
@@ -94,7 +138,7 @@ pub(super) fn decode_step(value: Value) -> Result<Vec<ContentBlock>> {
                 extra: extra(fields),
             }
         }
-        "function_result" => {
+        Some(StepKind::FunctionResult) => {
             let call_id = required_string(&mut fields, "call_id")?.into();
             let name = string(&mut fields, "name");
             let is_error = crate::json::take_bool(&mut fields, "is_error").unwrap_or_default();
@@ -120,7 +164,7 @@ pub(super) fn decode_step(value: Value) -> Result<Vec<ContentBlock>> {
                 extra: extra(fields),
             }
         }
-        "thought" => {
+        Some(StepKind::Thought) => {
             let seal =
                 string(&mut fields, "signature").map(|value| ReasoningSeal::new(PROTOCOL, value));
             let mut summary = Vec::new();
@@ -247,6 +291,7 @@ pub(super) fn encode_content(block: &ContentBlock, cx: &AdapterContext) -> Resul
         ContentBlock::Native {
             protocol: PROTOCOL,
             json,
+            ..
         } => return Ok(Some(json.clone())),
         _ => {
             cx.diagnose(
@@ -362,6 +407,7 @@ pub(super) fn encode_step(block: &ContentBlock, cx: &AdapterContext) -> Result<O
         ContentBlock::Native {
             protocol: PROTOCOL,
             json,
+            ..
         } => return Ok(Some(json.clone())),
         _ => return Ok(None),
     };
@@ -389,6 +435,7 @@ pub(super) fn is_step(block: &ContentBlock) -> bool {
         ContentBlock::Native {
             protocol: PROTOCOL,
             json,
+            ..
         } => json["type"].as_str().is_some_and(|kind| {
             kind.ends_with("_call")
                 || kind.ends_with("_result")
@@ -435,10 +482,7 @@ fn required_string(fields: &mut Map<String, Value>, key: &str) -> Result<String>
 
 fn native(kind: String, mut fields: Map<String, Value>) -> ContentBlock {
     insert_option(&mut fields, "type", Some(Value::String(kind)));
-    ContentBlock::Native {
-        protocol: PROTOCOL,
-        json: Value::Object(fields),
-    }
+    ContentBlock::native(PROTOCOL, Value::Object(fields), None)
 }
 
 const fn default_mime(kind: &str) -> &'static str {

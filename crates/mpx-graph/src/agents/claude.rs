@@ -22,12 +22,7 @@ fn thread<'a>(
     if header(SESSION_ID)? != session_id {
         return None;
     }
-    Some(ThreadMetadata {
-        id: header(AGENT_ID)?.to_owned(),
-        label: None,
-        parent_thread_id: None,
-        user_thread_matches_session: None,
-    })
+    Some(ThreadMetadata::new(header(AGENT_ID)?))
 }
 
 fn request_kind<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>) -> Option<CallKind> {

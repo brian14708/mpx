@@ -34,8 +34,6 @@ mod subagents;
 mod tests;
 mod tools;
 
-const ATIF_FILENAME: &str = "session.atif.jsonl";
-
 #[derive(Debug, Deserialize)]
 struct TranscriptQuery {
     id: String,
@@ -176,7 +174,7 @@ pub(super) async fn conversation_page(cx: &Cx) -> Result<impl View> {
                     <p class="page-identifier">(key.conversation)</p>
                 </div>
                 <div class="heading-actions">
-                    <a class="button" href=(atif) download=(ATIF_FILENAME)>"Download session ATIF"</a>
+                    <a class="button" href=(atif)>"Download session ATIF"</a>
                 </div>
             </header>
             (details.boxed())
@@ -196,22 +194,23 @@ pub(super) async fn download_atif(cx: &Cx) -> Result<([(header::HeaderName, Stri
     let session = AtifSession::load(&context::<Viewer>(cx).store, &id)
         .await?
         .ok_or_else(not_found)?;
-    let (file, size) = tokio::task::spawn_blocking(move || -> mpx_store::Result<_> {
+    let (file, size, documents) = tokio::task::spawn_blocking(move || -> mpx_store::Result<_> {
         let mut staged = atif_output()?;
-        session.write_jsonl(&mut staged)?;
+        let documents = session.write_jsonl(&mut staged)?;
         let file = finish_atif_output(staged)?;
         let size = file.metadata()?.len();
-        Ok((file, size))
+        Ok((file, size, documents))
     })
     .await??;
+    let extension = if documents == 1 { "json" } else { "jsonl" };
     let chunks = ReaderStream::new(tokio::fs::File::from_std(file)).map_ok(Frame::data);
     Ok((
         [
-            (header::CONTENT_TYPE, "application/jsonl".to_owned()),
+            (header::CONTENT_TYPE, format!("application/{extension}")),
             (header::CONTENT_LENGTH, size.to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{ATIF_FILENAME}\""),
+                format!("attachment; filename=\"session.atif.{extension}\""),
             ),
         ],
         Body::new(StreamBody::new(chunks)),
@@ -244,6 +243,12 @@ fn transcript_view(
         let response_model = response
             .map(|response| response.model.as_str())
             .filter(|model| !model.is_empty());
+        let labels = thread.labels().map_or_else(Vec::new, |labels| {
+            labels
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        });
         let pairs = tools::Pairs::new(
             messages
                 .iter()
@@ -263,7 +268,7 @@ fn transcript_view(
             rendered.push(content::message_view(
                 cx,
                 (messages.len(), 0),
-                Role::Assistant,
+                &Role::Assistant,
                 timing.outcome.map(elapsed_time),
                 content::message_blocks(cx, &response.content, 0, &pairs)?,
             ));
@@ -280,6 +285,7 @@ fn transcript_view(
         let details = message_list(
             cx,
             response_model,
+            labels,
             rendered,
             external,
             response.is_some(),
@@ -353,10 +359,11 @@ fn rendered_messages(
         let offset = messages.len() - index;
         let elapsed = timing.replies.get(&index).copied().map(elapsed_time);
         let blocks = content::message_blocks(cx, &node.message.content, offset, pairs)?;
+        let role = content::message_role(&node.message);
         Ok(content::message_view(
             cx,
             (index, offset),
-            content::message_role(&node.message),
+            &role,
             elapsed,
             blocks,
         ))
@@ -488,6 +495,7 @@ fn conversation_layout(
 fn message_list(
     cx: &Cx,
     model: Option<&str>,
+    labels: Vec<(String, String)>,
     messages: Vec<BoxView<'static>>,
     external: Option<String>,
     has_reply: bool,
@@ -506,6 +514,19 @@ fn message_list(
                         " · " (model)
                     }
                 </p>
+                if !labels.is_empty() {
+                    <div class="thread-label-group">
+                        <h3 class="field-label">"Thread labels"</h3>
+                        <dl class="thread-labels" data-thread-labels="true">
+                            for (key, value) in labels {
+                                <div class="thread-label">
+                                    <dt class="thread-label-key">(key)</dt>
+                                    <dd class="thread-label-value">(value)</dd>
+                                </div>
+                            }
+                        </dl>
+                    </div>
+                }
             </header>
             <div class="transcript-body">
                 if let Some(external) = external {

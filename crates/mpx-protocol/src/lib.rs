@@ -150,14 +150,14 @@ pub use diagnostic::{
     Diagnostic, DiagnosticKind, DiagnosticSeverity, DiagnosticStage, Diagnostics, LossPolicy,
 };
 pub use error::{ApiError, ApiErrorKind, BoxError, Error, Result};
-pub use extensions::{ChatExtension, Extension, Extensions};
+pub use extensions::{ChatExtension, Extensions};
 pub use extra::{Extra, ExtraProtocolMismatch, ReasoningSeal};
 pub use generation::GenerationBody;
 pub use http_headers::{filtered_request_headers, strip_connection_headers};
 pub use logprobs::{Logprobs, TokenAlternative, TokenLogprob};
 pub use message::{
-    ContentBlock, ImageDetail, MediaSource, Message, NativeCompaction, Role, SearchResult,
-    ToolArguments, ToolCallId, ToolExecutor,
+    ContentBlock, ImageDetail, MediaSource, Message, MessageOrigin, NativeCompaction, Role,
+    SearchResult, ToolArguments, ToolCallId, ToolExecutor,
 };
 pub use openai_responses::SocketTurn;
 pub use operation::{ModelCatalog, Operation};
@@ -167,7 +167,10 @@ pub use reasoning::{invalid_signature_position, strip_reasoning_from};
 pub use request::{AssistantPrefill, Continuation, ModelRequest, PromptCacheRetention, ResponseId};
 pub use request_context::{RequestContext, RequestExt};
 pub use response::ModelResponseBody;
-pub use response::{ModelResponse, RefusalCause, SafetyRating, StopReason, TokenCount};
+pub use response::{
+    ModelResponse, RefusalCause, SafetyCategory, SafetyProbability, SafetyRating, StopReason,
+    TokenCount,
+};
 pub use response_headers::passthrough_response_headers;
 pub use sse::{ResponseStreamDecoder, SseEvent, SseEvents};
 
@@ -175,12 +178,15 @@ pub use retention::{ResponseRetention, ResponseScope, ResponsesStore};
 pub use route::{Endpoint, NativeRoute, Route};
 pub use stream::EventStream;
 pub use stream::{BlockDelta, StreamEvent, TextAnnotation};
-pub use tool::{OutputFormat, OutputFormatKind, ReasoningParams, SamplingParams, Tool, ToolChoice};
+pub use tool::{
+    OutputFormat, OutputFormatKind, ReasoningEffort, ReasoningParams, ReasoningSummary,
+    SamplingParams, Tool, ToolChoice,
+};
 pub use translator::{
     PreparedRequest, ReplyTranslator, TokenCountPolicy, Translator, TranslatorBuilder,
 };
 pub use upstream_cache::UpstreamScope;
-pub use usage::{CacheWrite, CacheWriteHint, RequestUsageHints, Usage};
+pub use usage::{CacheWrite, CacheWriteHint, RequestUsageHints, ServiceTier, Usage};
 
 pub(crate) use adapter::{AdapterContext, ProtocolAdapter, StreamDecoder, StreamEncoder};
 

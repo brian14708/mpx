@@ -2,7 +2,7 @@ use crate::test_transport::HttpTranslator as _;
 use http::{Response as HttpResponse, header};
 use serde_json::{Value, json};
 
-use crate::test_support::{body, collect_body, request};
+use crate::test_support::{body, collect_body, request, sse_json};
 use crate::{
     AdapterContext, ClientContext, ContentBlock, DiagnosticKind, Endpoint, MediaSource, Protocol,
     Translator,
@@ -94,7 +94,7 @@ async fn interactions_reasoning_and_function_argument_deltas_survive_buffering()
 }
 
 #[tokio::test]
-async fn complete_responses_reject_lossy_streams_before_the_body_starts() {
+async fn native_streams_keep_an_unknown_completion_status() {
     let translator = Translator::builder()
         .loss_policy(crate::LossPolicy::Reject)
         .build();
@@ -110,15 +110,16 @@ async fn complete_responses_reject_lossy_streams_before_the_body_starts() {
         .await
         .expect("response decodes");
     let client = ClientContext::new(Endpoint::from(Protocol::Interactions).with_stream(true));
-    // The streamed status is approximated, so encoding fails instead of the body.
-    let error = translator
+    let encoded = translator
         .encode_response(decoded, &client)
         .await
-        .unwrap_err();
-    assert!(
-        matches!(error, crate::Error::LossPolicy { .. }),
-        "{error:?}"
-    );
+        .expect("native status survives strict encoding");
+    let frames = sse_json(&collect_body(encoded.into_body()).await).await;
+    let completed = frames
+        .iter()
+        .find(|frame| frame["event_type"] == "interaction.completed")
+        .expect("stream includes completion");
+    assert_eq!(completed["interaction"]["status"], "unknown_status");
 }
 
 fn interactions_request_body(path: &str, client: &Value) -> Value {
@@ -221,7 +222,8 @@ async fn interactions_thinking_controls_send_only_allowed_values() {
             .body()
             .reasoning
             .as_ref()
-            .and_then(|reasoning| reasoning.effort.as_deref()),
+            .and_then(|reasoning| reasoning.effort.as_ref())
+            .map(AsRef::<str>::as_ref),
         Some("high")
     );
 }

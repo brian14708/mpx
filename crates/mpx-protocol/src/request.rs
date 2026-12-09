@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     ContentBlock, Extensions, Extra, Message, ModelResponse, OutputFormat, ReasoningParams, Role,
-    SamplingParams, Tool, ToolChoice, json::nonempty,
+    SamplingParams, ServiceTier, Tool, ToolChoice, json::nonempty,
 };
 
 pub(crate) fn session_id_field(fields: &Map<String, Value>) -> Option<String> {
@@ -132,12 +132,12 @@ impl fmt::Display for ResponseId {
 
 /// Server-side continuation state supplied by a model API client.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Builder, Serialize, Deserialize)]
 pub struct Continuation {
     /// Previous provider response to continue.
     pub previous_response_id: ResponseId,
     /// Provider-side storage preference.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<bool>,
 }
 
@@ -182,8 +182,8 @@ impl AssistantPrefill {
 
 /// An editable, protocol-independent model request.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
-#[serde(remote = "Self")]
 pub struct ModelRequest {
     /// Provider model identifier.
     #[builder(into)]
@@ -191,7 +191,6 @@ pub struct ModelRequest {
     /// Client session identifier, extracted from recognized headers or provider fields.
     /// Recognized nonempty values must agree across headers and body fields.
     #[builder(into)]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// Leading system/developer content in canonical order.
     #[builder(default)]
@@ -202,30 +201,24 @@ pub struct ModelRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<Message>,
     /// Extend the final assistant message as part of the next generation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_prefill: Option<AssistantPrefill>,
     /// Tools available to the model.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<Tool>,
     /// Tool-selection policy, if explicitly supplied.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
     /// Generation controls.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "crate::json::is_default")]
     pub sampling: SamplingParams,
     /// Reasoning controls.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningParams>,
     /// Structured-output requirements.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_format: Option<OutputFormat>,
     /// Requested token log probabilities.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<crate::Logprobs>,
     /// Whether parallel calls are permitted, if explicitly supplied.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
     /// Whether the client requested a stream.
     #[builder(default)]
@@ -240,60 +233,27 @@ pub struct ModelRequest {
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub metadata: Map<String, Value>,
     /// Automatic placement and checked explicit prompt-cache breakpoints.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache: Option<crate::PromptCache>,
     /// Key grouping requests that share a prompt cache (`prompt_cache_key`).
     #[builder(into)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
     /// How long a provider keeps the prompt cache, such as `in_memory` or
     /// `24h` (`prompt_cache_retention`).
     #[builder(into)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_retention: Option<PromptCacheRetention>,
     /// Stable, hashed end-user identifier for abuse detection (`safety_identifier`).
     #[builder(into)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safety_identifier: Option<String>,
     /// Requested processing tier, such as `auto`, `default`, `flex`, or `priority`.
     #[builder(into)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<String>,
+    pub service_tier: Option<ServiceTier>,
     /// Optional server-side continuation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<Continuation>,
     /// Unknown request fields retained for same-protocol replay.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 
-impl Serialize for ModelRequest {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(self, serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for ModelRequest {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut request = Self::deserialize(deserializer)?;
-        crate::openai_responses::upgrade_tool_choice(&mut request);
-        Ok(request)
-    }
-}
-
 impl ModelRequest {
-    /// Fields shared by Chat Completions and Responses, by wire name.
-    const OPENAI_SHARED: [&'static str; 3] =
-        ["prompt_cache_key", "safety_identifier", "service_tier"];
-
-    const fn openai_shared_mut(&mut self) -> [&mut Option<String>; 3] {
-        [
-            &mut self.prompt_cache_key,
-            &mut self.safety_identifier,
-            &mut self.service_tier,
-        ]
-    }
-
     /// Moves the string fields Chat Completions and Responses share out of
     /// a decoded body's unknown fields.
     pub(crate) fn take_openai_shared(&mut self, fields: &mut Map<String, Value>) {
@@ -301,28 +261,30 @@ impl ModelRequest {
             self.prompt_cache_retention = Some(value.clone().into());
             fields.remove("prompt_cache_retention");
         }
-        for (name, slot) in Self::OPENAI_SHARED
-            .into_iter()
-            .zip(self.openai_shared_mut())
-        {
-            if let Some(Value::String(value)) = fields.get(name) {
-                *slot = Some(value.clone());
-                fields.remove(name);
-            }
+        if let Some(Value::String(value)) = fields.get("service_tier") {
+            self.service_tier = value.parse().ok();
+            fields.remove("service_tier");
+        }
+        if let Some(Value::String(value)) = fields.get("prompt_cache_key") {
+            self.prompt_cache_key = Some(value.clone());
+            fields.remove("prompt_cache_key");
+        }
+        if let Some(Value::String(value)) = fields.get("safety_identifier") {
+            self.safety_identifier = Some(value.clone());
+            fields.remove("safety_identifier");
         }
     }
 
     /// Writes the fields Chat Completions and Responses share into a body.
     pub(crate) fn put_openai_shared(&self, fields: &mut Map<String, Value>) {
-        let values = [
-            &self.prompt_cache_key,
-            &self.safety_identifier,
-            &self.service_tier,
-        ];
-        for (name, value) in Self::OPENAI_SHARED.into_iter().zip(values) {
-            if let Some(value) = value {
-                fields.insert(name.to_owned(), Value::String(value.clone()));
-            }
+        if let Some(value) = &self.prompt_cache_key {
+            fields.insert("prompt_cache_key".to_owned(), Value::String(value.clone()));
+        }
+        if let Some(value) = &self.safety_identifier {
+            fields.insert("safety_identifier".to_owned(), Value::String(value.clone()));
+        }
+        if let Some(tier) = &self.service_tier {
+            fields.insert("service_tier".to_owned(), serde_json::json!(tier));
         }
         if let Some(retention) = &self.prompt_cache_retention {
             fields.insert(

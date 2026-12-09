@@ -16,15 +16,15 @@ use super::{
         stream_error, strip_thought_signature, take_custom_call,
     },
     wire::{
-        ChunkWire, DeltaToolCallWire, DeltaWire, FinishReason, FunctionCallWire, StreamChoiceWire,
-        ToolCallKind, UsageWire, WireRole,
+        ChatObject, ChunkWire, DeltaToolCallWire, DeltaWire, FinishReason, FunctionCallWire,
+        StreamChoiceWire, ToolCallKind, UsageWire, WireRole,
     },
 };
 
 #[derive(Debug, Default)]
 pub(crate) struct ChatStreamDecoder {
     started: bool,
-    service_tier: Option<String>,
+    service_tier: Option<crate::ServiceTier>,
     stopped: bool,
     next_block: u32,
     ordinary: Option<OrdinaryBlock>,
@@ -163,12 +163,13 @@ impl ChatStreamDecoder {
     }
 
     fn ensure_started(&mut self, chunk: &mut ChunkWire, events: &mut Vec<StreamEvent>) {
-        let service_tier = crate::json::take_str(&mut chunk.extra, "service_tier");
+        let service_tier = crate::json::take_str(&mut chunk.extra, "service_tier")
+            .and_then(|value| value.parse::<crate::ServiceTier>().ok());
         if !self.started {
             self.started = true;
             let mut extra = chunk.extra.clone();
             if let Some(object) = &chunk.object {
-                extra.insert("object".to_owned(), Value::String(object.clone()));
+                extra.insert("object".to_owned(), Value::String(object.to_string()));
             }
             extra.insert("created".to_owned(), Value::from(chunk.created));
             events.push(StreamEvent::MessageStart {
@@ -564,7 +565,7 @@ impl StreamDecoder for ChatStreamDecoder {
             // Some vendors send `"finish_reason": ""` on every unfinished chunk.
             if let Some(finish) = choice
                 .finish_reason
-                .filter(|finish| !finish.as_str().is_empty())
+                .filter(|finish| !finish.as_ref().is_empty())
             {
                 self.pending_stop = Some(StopReason::from(&finish));
                 self.close_all(&mut events);
@@ -618,7 +619,8 @@ pub(crate) struct ChatStreamEncoder {
     include_usage: bool,
     id: String,
     model: String,
-    service_tier: Option<String>,
+    service_tier: Option<crate::ServiceTier>,
+    object: ChatObject,
     created: u64,
     started: bool,
     stop_emitted: bool,
@@ -637,6 +639,7 @@ impl ChatStreamEncoder {
             id: "chatcmpl-0".to_owned(),
             model: String::new(),
             service_tier: None,
+            object: ChatObject::Chunk,
             created: 0,
             started: false,
             stop_emitted: false,
@@ -665,6 +668,9 @@ impl ChatStreamEncoder {
         }
         self.model = model;
         let mut extra = split_response_extra(extra, cx)?;
+        if let Some(object @ ChatObject::Other(_)) = extra.object.take() {
+            self.object = object;
+        }
         let mut message = extra.message.take().unwrap_or_default();
         scrub_stream_fields(&mut message, "stream.delta", cx)?;
         scrub_stream_fields(&mut extra.choice, "stream.choice", cx)?;
@@ -705,12 +711,12 @@ impl ChatStreamEncoder {
         choice_extra: Map<String, Value>,
     ) -> Result<SseEvent> {
         if let Some(tier) = &self.service_tier {
-            extra.insert("service_tier".to_owned(), Value::String(tier.clone()));
+            extra.insert("service_tier".to_owned(), Value::String(tier.to_string()));
         }
         let has_finish = finish_reason.is_some();
         let chunk = ChunkWire {
             id: self.id.clone(),
-            object: Some("chat.completion.chunk".to_owned()),
+            object: Some(self.object.clone()),
             created: self.created,
             model: self.model.clone(),
             choices: if has_finish || usage.is_none() {

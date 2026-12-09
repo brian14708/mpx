@@ -6,9 +6,9 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use crate::{
-    ApiError, ChatExtension, Diagnostic, DiagnosticKind, DiagnosticSeverity, DiagnosticStage,
-    Diagnostics, Endpoint, Error, LossPolicy, ModelCapabilities, ModelRequest, ModelResponse,
-    Protocol, Result, StreamDecoder, StreamEncoder,
+    ApiError, Diagnostic, DiagnosticKind, DiagnosticSeverity, DiagnosticStage, Diagnostics,
+    Endpoint, Error, LossPolicy, ModelCapabilities, ModelRequest, ModelResponse, Protocol, Result,
+    StreamDecoder, StreamEncoder,
     http_headers::{filtered_request_headers, forward_header},
     openai_responses::ResponseEcho,
 };
@@ -144,7 +144,7 @@ impl ClientContext {
             include_usage: endpoint.protocol() == Protocol::ChatCompletions
                 && request
                     .extensions
-                    .get::<ChatExtension>()
+                    .chat
                     .is_some_and(|extension| extension.include_usage),
             model: request.model.clone(),
             response_echo: wire

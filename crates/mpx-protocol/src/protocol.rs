@@ -1,11 +1,12 @@
 use core::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 /// A supported model API family.
 #[non_exhaustive]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Protocol {
     /// `OpenAI` Chat Completions.
     #[default]
@@ -99,7 +100,9 @@ impl Protocol {
         let speed = (self == Self::Messages).then(|| string("speed")).flatten();
         crate::RequestUsageHints {
             model: string("model"),
-            service_tier: speed.or_else(|| string("service_tier")),
+            service_tier: speed
+                .or_else(|| string("service_tier"))
+                .and_then(|value| value.parse::<crate::ServiceTier>().ok()),
             cache_write,
         }
     }
@@ -263,20 +266,6 @@ impl FromStr for Protocol {
             "interactions" => Ok(Self::Interactions),
             _ => Err(InvalidProtocolName),
         }
-    }
-}
-
-impl Serialize for Protocol {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for Protocol {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(serde::de::Error::custom)
     }
 }
 

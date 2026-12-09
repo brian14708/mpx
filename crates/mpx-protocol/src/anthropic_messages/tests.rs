@@ -8,7 +8,6 @@ mod conformance {
         Protocol, ProtocolAdapter, ReasoningParams, ReasoningSeal, RefusalCause, Role,
         SearchResult, SseEvent, StopReason, StreamEvent, Tool, ToolCallId, ToolChoice, Usage,
         anthropic_messages::{MessagesAdapter, adapter::decode_block, wire},
-        tool::requested_effort,
     };
 
     fn user(text: &str) -> Message {
@@ -50,7 +49,9 @@ mod conformance {
     }
 
     fn reasoning(effort: &str) -> ReasoningParams {
-        ReasoningParams::builder().effort(effort).build()
+        ReasoningParams::builder()
+            .effort(effort.parse::<crate::ReasoningEffort>().unwrap())
+            .build()
     }
 
     fn signed(text: &str) -> ContentBlock {
@@ -115,7 +116,7 @@ mod conformance {
         req.reasoning = Some(reasoning("xhigh"));
         assert_eq!(encode(&req)["output_config"]["effort"], "max");
 
-        req.reasoning = Some(reasoning("none"));
+        req.reasoning = Some(reasoning("off"));
         let body = encode(&req);
         assert_eq!(body["thinking"], json!({"type":"disabled"}));
         assert!(body.get("output_config").is_none());
@@ -133,7 +134,10 @@ mod conformance {
             "thinking":{"type":"disabled"},
             "messages":[{"role":"user","content":"hi"}]
         }));
-        assert_eq!(requested_effort(&req.reasoning.unwrap()), Some("none"));
+        assert_eq!(
+            req.reasoning.unwrap().effort,
+            Some(crate::ReasoningEffort::Off)
+        );
     }
 
     #[test]
@@ -345,7 +349,7 @@ mod conformance {
 
     #[test]
     fn stop_reasons_map_to_the_documented_set() {
-        let decode = |reason: &str| StopReason::from(&wire::StopReason::from(reason.to_owned()));
+        let decode = |reason: &str| StopReason::from(&reason.parse::<wire::StopReason>().unwrap());
         assert_eq!(
             decode("model_context_window_exceeded"),
             StopReason::MaxTokens
@@ -355,11 +359,11 @@ mod conformance {
             StopReason::Refusal(RefusalCause::Unspecified)
         );
         assert_eq!(
-            wire::StopReason::from(&StopReason::Refusal(RefusalCause::ContentFilter)).as_str(),
+            wire::StopReason::from(&StopReason::Refusal(RefusalCause::ContentFilter)).as_ref(),
             "refusal"
         );
         assert_eq!(
-            wire::StopReason::from(&StopReason::Other("RECITATION".to_owned())).as_str(),
+            wire::StopReason::from(&StopReason::Other("RECITATION".to_owned())).as_ref(),
             "end_turn"
         );
     }
@@ -466,10 +470,7 @@ mod conformance {
             },
             StreamEvent::BlockStart {
                 index: 3,
-                block: ContentBlock::Native {
-                    protocol: Protocol::Responses,
-                    json: json!({"type":"foreign"}),
-                },
+                block: ContentBlock::native(Protocol::Responses, json!({"type":"foreign"}), None),
             },
             StreamEvent::BlockDelta {
                 index: 3,
@@ -751,8 +752,8 @@ mod conformance {
         assert_eq!(
             req.reasoning
                 .as_ref()
-                .and_then(|reasoning| reasoning.effort.as_deref()),
-            Some("low")
+                .and_then(|reasoning| reasoning.effort.as_ref()),
+            Some(&crate::ReasoningEffort::Low)
         );
         let body = encode(&req);
         assert!(body.get("output_config").is_none());
@@ -909,7 +910,7 @@ mod conformance {
         });
         let req = decode(&hidden);
         let reasoning = req.reasoning.as_ref().unwrap();
-        assert_eq!(reasoning.summary.as_deref(), Some("omitted"));
+        assert_eq!(reasoning.summary, Some(crate::ReasoningSummary::Omitted));
         // The client's own display returns unchanged.
         assert_eq!(
             encode_with(&req, Some(Protocol::Messages), &AdapterContext::default())["thinking"],

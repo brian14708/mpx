@@ -8,9 +8,9 @@ use crate::json::{merge_missing, nonempty};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, ContentBlock, DiagnosticKind, DiagnosticSeverity,
     Endpoint, Error, Extra, MediaSource, Message, ModelRequest, ModelResponse, OutputFormat,
-    OutputFormatKind, Protocol, ReasoningParams, ReasoningSeal, RefusalCause, Result, Role,
-    SafetyRating, SamplingParams, SearchResult, StopReason, Tool, ToolArguments, ToolCallId,
-    ToolChoice, Usage, request::take_session_id,
+    OutputFormatKind, Protocol, ReasoningEffort, ReasoningParams, ReasoningSeal, ReasoningSummary,
+    RefusalCause, Result, Role, SafetyRating, SamplingParams, SearchResult, StopReason, Tool,
+    ToolArguments, ToolCallId, ToolChoice, Usage, request::take_session_id,
 };
 
 use super::compat;
@@ -18,8 +18,8 @@ use super::wire::{
     Blob, Candidate, Content, ErrorEnvelope, FileData, FinishReason, FunctionCall,
     FunctionCallingConfig, FunctionCallingMode, FunctionDeclaration, FunctionResponse,
     GenerateContentRequest, GenerateContentResponse, GenerationConfig, Part, PromptFeedback,
-    ProviderError, ResponseMimeType, SafetyRating as WireSafetyRating, ThinkingConfig,
-    Tool as WireTool, ToolConfig, UsageMetadata, WireRole,
+    ProviderError, ResponseMimeType, RpcStatus, SafetyRating as WireSafetyRating, ThinkingConfig,
+    ThinkingLevel, Tool as WireTool, ToolConfig, UsageMetadata, WireRole,
 };
 
 const PROTOCOL: Protocol = Protocol::GenerateContent;
@@ -49,7 +49,7 @@ pub(super) fn take_continuation_token(fields: &mut Map<String, Value>) -> Option
 }
 
 pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelResponse) -> bool {
-    if !matches!(&response.stop_reason, StopReason::Other(reason) if reason == "CONTINUATION") {
+    if response.stop_reason != StopReason::RequiresContinuation {
         return false;
     }
     let Some(token) = Extra::field_for(response.extra.as_ref(), PROTOCOL, CONTINUATION_TOKEN_FIELD)
@@ -300,7 +300,7 @@ fn defer_interrupted_model_text(
                     None
                 };
                 output.push(Message {
-                    role: message.role,
+                    role: message.role.clone(),
                     content: results,
                     extra,
                 });
@@ -509,6 +509,7 @@ pub(super) fn response_from_wire(
         // Kept on the candidate, `groundingMetadata` included, for Gemini clients.
         candidate_extra = candidate.extra;
         finish_reason = candidate.finish_reason;
+        retain_finish_reason(finish_reason.as_ref(), &mut candidate_extra);
         safety = decode_safety(candidate.safety_ratings);
         if let Some(candidate_content) = candidate.content {
             content = decode_blocks(
@@ -523,8 +524,8 @@ pub(super) fn response_from_wire(
     content.splice(0..0, search);
     let mut blocked = false;
     if let Some(feedback) = wire.prompt_feedback {
-        feedback_extra = feedback.extra;
-        blocked = feedback.block_reason.is_some();
+        blocked = feedback.is_blocked();
+        feedback_extra = prompt_feedback_fields(feedback.block_reason, feedback.extra);
         safety.extend(decode_safety(feedback.safety_ratings));
     }
     let has_tool_call = crate::response::has_tool_calls(&content);
@@ -674,13 +675,31 @@ pub(super) fn normalized_stop_reason(
     crate::response::normalize_tool_stop_reason(reason, !blocked && has_tool_call)
 }
 
+pub(super) fn retain_finish_reason(reason: Option<&FinishReason>, fields: &mut Map<String, Value>) {
+    if let Some(reason) = reason
+        && FinishReason::from(&StopReason::from(reason)) != *reason
+    {
+        fields.insert("finishReason".to_owned(), json!(reason));
+    }
+}
+
+pub(super) fn encode_finish_reason(
+    reason: &StopReason,
+    fields: &mut Map<String, Value>,
+) -> FinishReason {
+    crate::json::take_str(fields, "finishReason")
+        .and_then(|reason| reason.parse::<FinishReason>().ok())
+        .filter(|original| StopReason::from(original) == *reason)
+        .unwrap_or_else(|| FinishReason::from(reason))
+}
+
 pub(super) fn encode_response(
     response: &ModelResponse,
     cx: &AdapterContext,
 ) -> Result<GenerateContentResponse> {
-    let stop_reason: Option<FinishReason> = Some((&response.stop_reason).into());
     let mut extra = Extra::response_header_for(response.extra.as_ref(), PROTOCOL, cx, "extra")?;
     let mut candidate_extra = take_candidate_extra(&mut extra);
+    let stop_reason = encode_finish_reason(&response.stop_reason, &mut candidate_extra);
     let feedback_extra = extra.take_sub_object(PROMPT_FEEDBACK);
     let mut extra = extra.fields;
     if let Some(token) = take_continuation_token(&mut extra) {
@@ -708,7 +727,7 @@ pub(super) fn encode_response(
                 )?,
                 extra: Map::new(),
             }),
-            finish_reason: stop_reason,
+            finish_reason: Some(stop_reason),
             safety_ratings: encode_safety(&response.safety, cx)?,
             index: Some(0),
             extra: candidate_extra,
@@ -731,15 +750,7 @@ fn decode_message(
         Some(WireRole::Model) => Role::Assistant,
         Some(WireRole::Function) => Role::Tool,
         Some(WireRole::User) | None => Role::User,
-        Some(WireRole::Unknown(_)) => {
-            cx.diagnose(
-                DiagnosticKind::Approximated,
-                PROTOCOL,
-                format!("{path}.role"),
-                "unrecognized Gemini role was treated as user",
-            )?;
-            Role::User
-        }
+        Some(WireRole::Unknown(role)) => Role::Other(role),
     };
     Ok(Message {
         role,
@@ -859,7 +870,7 @@ fn drop_second_answers<'a>(
     }
     Ok(match kept {
         Some(content) => Cow::Owned(Message {
-            role: message.role,
+            role: message.role.clone(),
             content,
             extra: message.extra.clone(),
         }),
@@ -978,8 +989,9 @@ fn sign_function_calls(contents: &mut [Content]) {
 }
 
 fn encode_message(message: &Message, message_index: usize, cx: &AdapterContext) -> Result<Content> {
-    let role = match message.role {
+    let role = match &message.role {
         Role::Assistant => WireRole::Model,
+        Role::Other(role) => WireRole::Unknown(role.clone()),
         _ => WireRole::User,
     };
     Ok(Content {
@@ -1177,10 +1189,7 @@ pub(super) fn decode_part(
         if json.as_object().is_some_and(Map::is_empty) {
             return Ok(None);
         }
-        ContentBlock::Native {
-            protocol: PROTOCOL,
-            json,
-        }
+        ContentBlock::native(PROTOCOL, json, None)
     };
     Ok(Some(block))
 }
@@ -1500,6 +1509,7 @@ pub(super) fn encode_part(
         ContentBlock::Native {
             protocol: PROTOCOL,
             json,
+            ..
         } => {
             let native: Part = serde_json::from_value(json.clone())
                 .map_err(|error| Error::json(PROTOCOL, error))?;
@@ -1778,18 +1788,17 @@ fn decode_tool_config(config: ToolConfig) -> Result<ToolChoice> {
             extra: Map::new(),
         });
     }
-    let mode = calling
-        .mode
-        .as_ref()
-        .map_or("AUTO", FunctionCallingMode::as_str);
+    let mode = calling.mode.as_ref().unwrap_or(&FunctionCallingMode::Auto);
     match (mode, calling.allowed_function_names.as_slice()) {
-        ("AUTO", []) => Ok(ToolChoice::Auto),
-        ("NONE", []) => Ok(ToolChoice::None),
-        ("ANY", []) => Ok(ToolChoice::Required),
-        ("ANY" | "AUTO", names) => Ok(ToolChoice::AllowedFunctions {
-            names: names.to_vec(),
-            required: mode == "ANY",
-        }),
+        (FunctionCallingMode::Auto, []) => Ok(ToolChoice::Auto),
+        (FunctionCallingMode::None, []) => Ok(ToolChoice::None),
+        (FunctionCallingMode::Any, []) => Ok(ToolChoice::Required),
+        (FunctionCallingMode::Any | FunctionCallingMode::Auto, names) => {
+            Ok(ToolChoice::AllowedFunctions {
+                names: names.to_vec(),
+                required: *mode == FunctionCallingMode::Any,
+            })
+        }
         _ => native_tool_choice(ToolConfig {
             function_calling_config: Some(calling),
             extra: Map::new(),
@@ -1900,12 +1909,8 @@ fn decode_generation_config(
         .is_some()
         .then(|| OUTPUT_FORMAT_NAME.to_owned());
     let mut output_extra = Map::new();
-    let output_format = match config
-        .response_mime_type
-        .as_ref()
-        .map(ResponseMimeType::as_str)
-    {
-        Some("application/json") => Some(OutputFormat {
+    let output_format = match config.response_mime_type {
+        Some(ResponseMimeType::Json) => Some(OutputFormat {
             kind: if schema_value.is_some() {
                 OutputFormatKind::JsonSchema
             } else {
@@ -1916,18 +1921,15 @@ fn decode_generation_config(
             strict: None,
             extra: None,
         }),
-        Some("text/plain") => Some(OutputFormat {
+        Some(ResponseMimeType::Text) => Some(OutputFormat {
             kind: OutputFormatKind::Text,
             schema: schema_value,
             name: schema_name,
             strict: None,
             extra: None,
         }),
-        Some(mime) => {
-            output_extra.insert(
-                "responseMimeType".to_owned(),
-                Value::String(mime.to_owned()),
-            );
+        Some(ResponseMimeType::Unknown(mime)) => {
+            output_extra.insert("responseMimeType".to_owned(), Value::String(mime));
             if let Some(schema) = schema_value {
                 output_extra.insert("responseJsonSchema".to_owned(), schema);
             }
@@ -1986,10 +1988,10 @@ fn decode_thinking_config(
         }
         // Use Google's Gemini 3 migration examples to approximate the old token budgets.
         let level = match budget {
-            0 => "minimal",
-            1..=1024 => "low",
-            1025..=8192 => "medium",
-            _ => "high",
+            0 => ReasoningEffort::Minimal,
+            1..=1024 => ReasoningEffort::Low,
+            1025..=8192 => ReasoningEffort::Medium,
+            _ => ReasoningEffort::High,
         };
         cx.diagnose(
             DiagnosticKind::Approximated,
@@ -1997,20 +1999,17 @@ fn decode_thinking_config(
             "generationConfig.thinkingConfig.thinkingBudget",
             format!("thinking budget {budget} was converted to {level} reasoning effort"),
         )?;
-        Some(level.to_owned())
+        Some(level)
     } else {
-        thinking.thinking_level.map(|level| {
-            crate::tool::normalize_effort(&level)
-                .map_or_else(|| level.to_ascii_lowercase(), str::to_owned)
-        })
+        thinking.thinking_level.map(ThinkingLevel::effort)
     };
     Ok(ReasoningParams {
         effort,
         summary: thinking.include_thoughts.map(|include| {
             if include {
-                "auto".to_owned()
+                ReasoningSummary::Auto
             } else {
-                "none".to_owned()
+                ReasoningSummary::None
             }
         }),
         extra: make_extra(thinking.extra),
@@ -2088,11 +2087,19 @@ fn encode_thinking_config(
     ] {
         extra.remove(field);
     }
-    let effort = reasoning
+    // A translated request asking for reasoning shows it, as the client's
+    // own protocol would.
+    let include_thoughts = match reasoning.summary.as_ref() {
+        Some(summary) => Some(summary.is_visible()),
+        None if translated && crate::tool::wants_visible_reasoning(reasoning) => Some(true),
+        None => None,
+    };
+    let levels = cx.model_capabilities(PROTOCOL, model).reasoning_levels;
+    let thinking_level = reasoning
         .effort
-        .as_deref()
-        .and_then(crate::tool::normalize_effort);
-    if reasoning.effort.is_some() && effort.is_none() {
+        .as_ref()
+        .and_then(|effort| ThinkingLevel::from_effort(effort, translated, levels));
+    if translated && reasoning.effort.is_some() && thinking_level.is_none() {
         cx.diagnose(
             DiagnosticKind::Dropped,
             PROTOCOL,
@@ -2100,20 +2107,8 @@ fn encode_thinking_config(
             "an unrecognized reasoning effort was omitted",
         )?;
     }
-    // A translated request asking for reasoning shows it, as the client's
-    // own protocol would.
-    let include_thoughts = match reasoning.summary.as_deref() {
-        Some(summary) => Some(crate::tool::summary_visible(summary) != Some(false)),
-        None if translated && crate::tool::wants_visible_reasoning(reasoning) => Some(true),
-        None => None,
-    };
     Ok(ThinkingConfig {
-        thinking_level: effort.map(|effort| {
-            cx.model_capabilities(PROTOCOL, model)
-                .reasoning_levels
-                .gemini_level(effort)
-                .to_owned()
-        }),
+        thinking_level,
         thinking_budget: None,
         include_thoughts,
         extra,
@@ -2228,6 +2223,7 @@ fn api_error_from_provider(
         .with_code(
             provider
                 .status
+                .map(|status| status.to_string())
                 .or_else(|| code.map(|code| code.to_string())),
         )
         .with_details(&value)
@@ -2244,9 +2240,9 @@ pub(super) fn encode_error_value(error: &ApiError) -> ErrorEnvelope {
                 error
                     .code
                     .as_deref()
-                    .filter(|code| is_rpc_status(code))
-                    .unwrap_or_else(|| error_status(error.kind))
-                    .to_owned(),
+                    .and_then(|code| code.parse::<RpcStatus>().ok())
+                    .filter(|status| !matches!(status, RpcStatus::Other(_)))
+                    .unwrap_or_else(|| error_status(error.kind)),
             ),
             extra: error.retry_after.map_or_else(Map::new, |delay| {
                 let detail = serde_json::json!({
@@ -2259,43 +2255,21 @@ pub(super) fn encode_error_value(error: &ApiError) -> ErrorEnvelope {
     }
 }
 
-pub(crate) fn is_rpc_status(code: &str) -> bool {
-    matches!(
-        code,
-        "CANCELLED"
-            | "UNKNOWN"
-            | "INVALID_ARGUMENT"
-            | "DEADLINE_EXCEEDED"
-            | "NOT_FOUND"
-            | "ALREADY_EXISTS"
-            | "PERMISSION_DENIED"
-            | "RESOURCE_EXHAUSTED"
-            | "FAILED_PRECONDITION"
-            | "ABORTED"
-            | "OUT_OF_RANGE"
-            | "UNIMPLEMENTED"
-            | "INTERNAL"
-            | "UNAVAILABLE"
-            | "DATA_LOSS"
-            | "UNAUTHENTICATED"
-    )
-}
-
-const fn error_status(kind: ApiErrorKind) -> &'static str {
+const fn error_status(kind: ApiErrorKind) -> RpcStatus {
     match kind {
         ApiErrorKind::InvalidRequest
         | ApiErrorKind::Unsupported
-        | ApiErrorKind::ContextLengthExceeded => "INVALID_ARGUMENT",
-        ApiErrorKind::Authentication => "UNAUTHENTICATED",
-        ApiErrorKind::Permission => "PERMISSION_DENIED",
-        ApiErrorKind::NotFound => "NOT_FOUND",
-        ApiErrorKind::RateLimit | ApiErrorKind::BodyTooLarge => "RESOURCE_EXHAUSTED",
-        ApiErrorKind::Overloaded => "UNAVAILABLE",
-        ApiErrorKind::Timeout => "DEADLINE_EXCEEDED",
+        | ApiErrorKind::ContextLengthExceeded => RpcStatus::InvalidArgument,
+        ApiErrorKind::Authentication => RpcStatus::Unauthenticated,
+        ApiErrorKind::Permission => RpcStatus::PermissionDenied,
+        ApiErrorKind::NotFound => RpcStatus::NotFound,
+        ApiErrorKind::RateLimit | ApiErrorKind::BodyTooLarge => RpcStatus::ResourceExhausted,
+        ApiErrorKind::Overloaded => RpcStatus::Unavailable,
+        ApiErrorKind::Timeout => RpcStatus::DeadlineExceeded,
         ApiErrorKind::BadResponse
         | ApiErrorKind::Interrupted
         | ApiErrorKind::Upstream
-        | ApiErrorKind::Internal => "INTERNAL",
+        | ApiErrorKind::Internal => RpcStatus::Internal,
     }
 }
 
@@ -2381,9 +2355,22 @@ fn extras_with<const N: usize>(
     (!extra.is_empty()).then_some(extra)
 }
 
-/// A `promptFeedback` carrying only its retained fields, when there are any.
-pub(super) fn prompt_feedback(extra: Map<String, Value>) -> Option<PromptFeedback> {
-    (!extra.is_empty()).then(|| PromptFeedback {
+pub(super) fn prompt_feedback_fields(
+    reason: Option<super::wire::BlockReason>,
+    mut fields: Map<String, Value>,
+) -> Map<String, Value> {
+    if let Some(reason) = reason {
+        fields.insert("blockReason".to_owned(), json!(reason));
+    }
+    fields
+}
+
+/// A `promptFeedback` carrying its retained fields, when there are any.
+pub(super) fn prompt_feedback(mut extra: Map<String, Value>) -> Option<PromptFeedback> {
+    let block_reason = crate::json::take_str(&mut extra, "blockReason")
+        .and_then(|value| value.parse::<super::wire::BlockReason>().ok());
+    (block_reason.is_some() || !extra.is_empty()).then_some(PromptFeedback {
+        block_reason,
         extra,
         ..PromptFeedback::default()
     })

@@ -1,8 +1,10 @@
 use bon::Builder;
 use serde::{Deserialize, Serialize};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 use std::collections::BTreeMap;
+use strum::{AsRefStr, Display, EnumString};
 
-use crate::{ContentBlock, Extra, Message, Role, StreamEvent, Usage};
+use crate::{ContentBlock, Extra, Message, Role, ServiceTier, StreamEvent, Usage};
 
 /// The cause reported for a refusal stop.
 #[non_exhaustive]
@@ -17,7 +19,7 @@ pub enum RefusalCause {
 
 /// Why model generation stopped.
 #[non_exhaustive]
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
     /// The model completed its turn.
@@ -29,6 +31,8 @@ pub enum StopReason {
     ToolUse,
     /// A provider-hosted tool paused the turn.
     PauseTurn,
+    /// The provider requires another request to continue generation.
+    RequiresContinuation,
     /// A configured stop sequence ended generation.
     StopSequence,
     /// The provider reported a refusal or a content filter.
@@ -37,54 +41,6 @@ pub enum StopReason {
     Incomplete,
     /// A provider value not yet modeled explicitly.
     Other(String),
-}
-
-#[derive(Deserialize)]
-#[serde(
-    remote = "StopReason",
-    rename = "StopReason",
-    rename_all = "snake_case"
-)]
-enum CurrentStopReason {
-    EndTurn,
-    MaxTokens,
-    ToolUse,
-    PauseTurn,
-    StopSequence,
-    Refusal(RefusalCause),
-    Incomplete,
-    Other(String),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum LegacyStopReason {
-    Refusal,
-    ContentFilter,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum StoredStopReason {
-    Current(#[serde(with = "CurrentStopReason")] StopReason),
-    Legacy(LegacyStopReason),
-}
-
-impl<'de> Deserialize<'de> for StopReason {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if !deserializer.is_human_readable() {
-            return CurrentStopReason::deserialize(deserializer);
-        }
-        Ok(match StoredStopReason::deserialize(deserializer)? {
-            StoredStopReason::Current(reason) => reason,
-            StoredStopReason::Legacy(LegacyStopReason::Refusal) => {
-                Self::Refusal(RefusalCause::Unspecified)
-            }
-            StoredStopReason::Legacy(LegacyStopReason::ContentFilter) => {
-                Self::Refusal(RefusalCause::ContentFilter)
-            }
-        })
-    }
 }
 
 /// Whether `content` is an uncounted reply with nothing but reasoning.
@@ -121,28 +77,104 @@ pub(crate) fn normalize_tool_stop_reason(reason: StopReason, has_tool_calls: boo
     }
 }
 
+/// Harm category carried by Gemini safety ratings.
+#[non_exhaustive]
+#[derive(
+    Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    AsRefStr,
+    Display,
+    EnumString,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+pub enum SafetyCategory {
+    /// The provider supplied no category.
+    #[default]
+    #[strum(to_string = "HARM_CATEGORY_UNSPECIFIED")]
+    Unspecified,
+    /// Harassment.
+    #[strum(to_string = "HARM_CATEGORY_HARASSMENT")]
+    Harassment,
+    /// Hate speech.
+    #[strum(to_string = "HARM_CATEGORY_HATE_SPEECH")]
+    HateSpeech,
+    /// Sexually explicit content.
+    #[strum(to_string = "HARM_CATEGORY_SEXUALLY_EXPLICIT")]
+    SexuallyExplicit,
+    /// Dangerous content.
+    #[strum(to_string = "HARM_CATEGORY_DANGEROUS_CONTENT")]
+    DangerousContent,
+    /// Attempts to bypass a model's safety guidelines.
+    #[strum(to_string = "HARM_CATEGORY_JAILBREAK")]
+    Jailbreak,
+    /// Civic integrity.
+    #[strum(to_string = "HARM_CATEGORY_CIVIC_INTEGRITY")]
+    CivicIntegrity,
+    /// Hateful image content.
+    #[strum(to_string = "HARM_CATEGORY_IMAGE_HATE")]
+    ImageHate,
+    /// Dangerous image content.
+    #[strum(to_string = "HARM_CATEGORY_IMAGE_DANGEROUS_CONTENT")]
+    ImageDangerousContent,
+    /// Harassing image content.
+    #[strum(to_string = "HARM_CATEGORY_IMAGE_HARASSMENT")]
+    ImageHarassment,
+    /// Sexually explicit image content.
+    #[strum(to_string = "HARM_CATEGORY_IMAGE_SEXUALLY_EXPLICIT")]
+    ImageSexuallyExplicit,
+    /// A provider category preserved with its original spelling.
+    #[strum(default, transparent)]
+    Other(String),
+}
+
+/// Probability of harm reported by a Gemini safety rating.
+#[non_exhaustive]
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+pub enum SafetyProbability {
+    /// The provider supplied no probability.
+    #[strum(to_string = "HARM_PROBABILITY_UNSPECIFIED")]
+    Unspecified,
+    /// Negligible probability.
+    Negligible,
+    /// Low probability.
+    Low,
+    /// Medium probability.
+    Medium,
+    /// High probability.
+    High,
+    /// A provider probability preserved with its original spelling.
+    #[strum(default, transparent)]
+    Other(String),
+}
+
 /// One provider safety rating associated with a response.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
 pub struct SafetyRating {
     /// Provider safety category.
-    #[builder(into)]
-    pub category: String,
-    /// Provider probability or severity label.
-    #[builder(into)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probability: Option<String>,
+    pub category: SafetyCategory,
+    /// Estimated probability of harm.
+    pub probability: Option<SafetyProbability>,
     /// Whether this rating blocked output.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
     /// Unmodeled rating fields.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 
 /// A complete model response.
+#[serde_with::serde_as]
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
 pub struct ModelResponse {
     /// Provider response identifier.
@@ -155,19 +187,15 @@ pub struct ModelResponse {
     pub model: String,
     /// Processing tier actually used by the provider, when reported.
     #[builder(into)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<String>,
+    pub service_tier: Option<ServiceTier>,
     /// Ordered model output blocks.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub content: Vec<ContentBlock>,
     /// Token scores keyed by the position of the scored content block.
     #[builder(default)]
-    #[serde(
-        default,
-        deserialize_with = "crate::logprobs::deserialize_by_block",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
+    #[serde_as(as = "BTreeMap<serde_with::DisplayFromStr, _>")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub logprobs: BTreeMap<usize, Vec<crate::TokenLogprob>>,
     /// Terminal generation reason.
     #[builder(default)]
@@ -181,7 +209,6 @@ pub struct ModelResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub safety: Vec<SafetyRating>,
     /// Unmodeled response fields.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 
@@ -391,21 +418,15 @@ mod tests {
     use super::{RefusalCause, StopReason};
 
     #[test]
-    fn legacy_refusals_round_trip_in_the_current_format() {
-        for (legacy, cause, current) in [
+    fn refuses_with_a_typed_cause() {
+        for (cause, current) in [
+            (RefusalCause::Unspecified, r#"{"refusal":"unspecified"}"#),
             (
-                r#""refusal""#,
-                RefusalCause::Unspecified,
-                r#"{"refusal":"unspecified"}"#,
-            ),
-            (
-                r#""content_filter""#,
                 RefusalCause::ContentFilter,
                 r#"{"refusal":"content_filter"}"#,
             ),
         ] {
-            let reason: StopReason = serde_json::from_str(legacy).unwrap();
-            assert_eq!(reason, StopReason::Refusal(cause));
+            let reason = StopReason::Refusal(cause);
             assert_eq!(serde_json::to_string(&reason).unwrap(), current);
             assert_eq!(serde_json::from_str::<StopReason>(current).unwrap(), reason);
         }

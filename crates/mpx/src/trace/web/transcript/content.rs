@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 use mpx_protocol::{ContentBlock, ImageDetail, MediaSource, Message, Role, SearchResult, Tool};
 use topcoat::{
@@ -9,29 +9,25 @@ use topcoat::{
 
 use super::tools;
 
-pub(super) const fn role_name(role: Role) -> &'static str {
+pub(super) fn role_name(role: &Role) -> Cow<'static, str> {
     match role {
-        Role::System => "System",
-        Role::Developer => "Developer",
-        Role::User => "User",
-        Role::Assistant => "Assistant",
-        Role::Tool => "Tool",
-        _ => "Message",
+        Role::System => Cow::Borrowed("System"),
+        Role::Developer => Cow::Borrowed("Developer"),
+        Role::User => Cow::Borrowed("User"),
+        Role::Assistant => Cow::Borrowed("Assistant"),
+        Role::Tool => Cow::Borrowed("Tool"),
+        Role::Other(role) => Cow::Owned(role.clone()),
+        _ => Cow::Borrowed("Message"),
     }
 }
 
 pub(super) fn message_role(message: &Message) -> Role {
     let [ContentBlock::Native { json, .. }] = message.content.as_slice() else {
-        return message.role;
+        return message.role.clone();
     };
-    match json.get("role").and_then(serde_json::Value::as_str) {
-        Some("system") => Role::System,
-        Some("developer") => Role::Developer,
-        Some("user") => Role::User,
-        Some("assistant") => Role::Assistant,
-        Some("tool") => Role::Tool,
-        _ => message.role,
-    }
+    json.get("role")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| message.role.clone(), Role::from)
 }
 
 pub(super) fn tools_view(cx: &Cx, tools: &[Tool]) -> Result<Option<BoxView<'static>>> {
@@ -104,7 +100,7 @@ impl ToolView {
 pub(super) fn message_view(
     cx: &Cx,
     (index, offset): (usize, usize),
-    role: Role,
+    role: &Role,
     elapsed: Option<String>,
     content: BoxView<'static>,
 ) -> BoxView<'static> {
@@ -123,7 +119,7 @@ pub(super) fn message_view(
     view! {
         if offset == 0 {
             <details id="conversation-reply" class="message scroll-mt-17 lg:scroll-mt-5"
-                data-role=(role) open="open" tabindex="-1">
+                data-role=(role.clone()) open="open" tabindex="-1">
                 <summary id="conversation-outcome" class="message-header scroll-mt-17 lg:scroll-mt-5">
                     <span class="message-role">(role)</span>
                     (timing)
@@ -131,7 +127,7 @@ pub(super) fn message_view(
                 (content)
             </details>
         } else {
-            <article id=(format!("input-{offset}")) class="message scroll-mt-17 lg:scroll-mt-5" data-role=(role)
+            <article id=(format!("input-{offset}")) class="message scroll-mt-17 lg:scroll-mt-5" data-role=(role.clone())
                 tabindex="-1" if is_context { data-context="true" }>
                 <header id=(format!("message-{}", index + 1)) class="message-header scroll-mt-17 lg:scroll-mt-5">
                     <h3 class="message-role">(role)</h3>
@@ -273,7 +269,7 @@ pub(super) fn block_view(cx: &Cx, block: &ContentBlock) -> Result<BoxView<'stati
             }
             .boxed())
         }
-        ContentBlock::Native { protocol, json } => {
+        ContentBlock::Native { protocol, json, .. } => {
             let json = serde_json::to_string_pretty(json)?;
             let protocol = protocol.as_str();
             Ok(view! {

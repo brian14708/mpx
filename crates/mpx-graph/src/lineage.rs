@@ -27,6 +27,8 @@ pub(crate) struct ObservedCall<'a> {
     pub response_id: Option<&'a str>,
     /// Replayable assistant message from a complete response, when available.
     pub reply: Option<Cow<'a, Message>>,
+    /// Whether the call ended before a complete response was captured.
+    pub interrupted: bool,
     /// User-Agent observed at the gateway.
     pub user_agent: Option<&'a str>,
     /// Explicit thread metadata for the call, when available.
@@ -84,6 +86,7 @@ pub(crate) struct Entry {
     pub(crate) kind: CallKind,
     pub(crate) parent: Option<usize>,
     pub(crate) previous_response_id: Option<String>,
+    pub(crate) interrupted: bool,
 }
 
 impl Entry {
@@ -115,21 +118,35 @@ impl Resolved {
             .enumerate()
             .map(|(index, entry)| (entry.id.clone(), index))
             .collect();
+        let graphable: Vec<_> = entries
+            .iter()
+            .map(|entry| entry.kind != CallKind::Auxiliary && !entry.interrupted)
+            .collect();
         let mut roots = Vec::with_capacity(entries.len());
         let mut is_tip = vec![true; entries.len()];
         for (index, entry) in entries.iter().enumerate() {
             if let Some(parent) = entry.parent {
                 roots.push(roots[parent]);
-                is_tip[parent] = false;
             } else {
                 roots.push(index);
+            }
+            if !graphable[index] {
+                continue;
+            }
+            let mut parent = entry.parent;
+            while let Some(index) = parent {
+                if graphable[index] {
+                    is_tip[index] = false;
+                    break;
+                }
+                parent = entries[index].parent;
             }
         }
         let mut tips = Vec::new();
         let mut thread_tips = HashMap::<String, Vec<usize>>::new();
         let mut unidentified_tips = HashMap::<usize, Vec<usize>>::new();
         for (index, entry) in entries.iter().enumerate().rev() {
-            if !is_tip[index] || entry.kind == CallKind::Auxiliary {
+            if !is_tip[index] || !graphable[index] {
                 continue;
             }
             tips.push(index);

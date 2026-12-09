@@ -5,9 +5,9 @@ use serde_json::{Map, Value, json};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, BlockDelta, ChatExtension, ClientContext, ContentBlock,
     DiagnosticKind, Endpoint, Error, Extra, ImageDetail, MediaSource, Message, ModelRequest,
-    ModelResponse, OutputFormat, OutputFormatKind, Protocol, ProtocolAdapter, ReasoningParams,
-    RequestUsageHints, Result, Role, SamplingParams, StopReason, Tool, ToolArguments, ToolCallId,
-    ToolChoice, Usage,
+    ModelResponse, OutputFormat, OutputFormatKind, Protocol, ProtocolAdapter, ReasoningEffort,
+    ReasoningParams, RequestUsageHints, Result, Role, SamplingParams, StopReason, Tool,
+    ToolArguments, ToolCallId, ToolChoice, Usage,
     error::numeric_status,
     json::{take_bool, take_object, take_str},
     media::{
@@ -15,8 +15,9 @@ use crate::{
         omitted_file_note, sniff_base64, url_source,
     },
     prompt_cache::{UnmarkedChatHints, contains_untyped_cache_fields, unmarked_chat_write_hint},
+    reasoning::{parse_provider_effort, provider_effort_label},
     request::take_session_id,
-    tool::{normalize_effort, requested_effort, synthesized_tool_call_id, unique_tool_call_id},
+    tool::{synthesized_tool_call_id, unique_tool_call_id},
     translator::{json_response, unix_now},
 };
 
@@ -24,10 +25,11 @@ use super::{
     ChatCompletionsAdapter,
     stream::{ChatStreamDecoder, ChatStreamEncoder},
     wire::{
-        AudioOutputWire, ChoiceWire, ChunkWire, ContentPartKind, ContentPartWire, ErrorBodyWire,
-        ErrorEnvelopeWire, FileWire, FinishReason, FunctionCallWire, ImageUrlObjectWire,
-        ImageUrlWire, InputAudioWire, MessageContentWire, MessageWire, RequestWire, ResponseWire,
-        StopWire, StreamOptionsWire, ToolCallKind, ToolCallWire, UsageWire, WireRole,
+        AudioFormat, AudioOutputWire, ChatObject, ChoiceWire, ChunkWire, ContentPartKind,
+        ContentPartWire, ErrorBodyWire, ErrorEnvelopeWire, ErrorType, FileWire, FinishReason,
+        FunctionCallWire, ImageDetailWire, ImageUrlObjectWire, ImageUrlWire, InputAudioWire,
+        MessageContentWire, MessageWire, RequestWire, ResponseWire, StopWire, StreamOptionsWire,
+        ToolCallKind, ToolCallWire, UsageWire, WireRole,
     },
 };
 
@@ -104,13 +106,13 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         let mut messages = Vec::with_capacity(wire.messages.len());
         for (index, message) in wire.messages.into_iter().enumerate() {
             let path = format!("messages[{index}]");
-            if message.role.as_str() == "function" {
+            if message.role.as_ref() == "function" {
                 return Err(Error::InvalidRequest {
                     protocol: Protocol::ChatCompletions,
                     message: format!("{path} must use the tool role"),
                 });
             }
-            validate_message_shape(&message, &path, true)?;
+            validate_message_shape(&message, &path)?;
             if silent_assistant(&message) {
                 // Recorded so callers can observe that translation drops it.
                 cx.diagnose(
@@ -152,7 +154,13 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             .map(|format| decode_output_format(format, cx))
             .transpose()?
             .flatten();
-        let reasoning = decode_reasoning_params(wire.reasoning_effort);
+        let reasoning = wire
+            .reasoning_effort
+            .filter(|effort| !effort.trim().is_empty())
+            .map(|effort| ReasoningParams {
+                effort: Some(parse_provider_effort(&effort)),
+                ..ReasoningParams::default()
+            });
         let stop_sequences = match wire.stop {
             Some(StopWire::One(stop)) => vec![stop],
             Some(StopWire::Many(stops)) => stops,
@@ -172,12 +180,12 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         let stream_include_usage = wire
             .stream_options
             .is_some_and(|options| options.include_usage);
-        let mut extensions = crate::Extensions::new();
-        if stream_include_usage {
-            extensions.insert(ChatExtension {
+        let extensions = crate::Extensions {
+            chat: stream_include_usage.then_some(ChatExtension {
                 include_usage: true,
-            });
-        }
+            }),
+            ..crate::Extensions::default()
+        };
         Ok(ModelRequest {
             model,
             session_id,
@@ -232,7 +240,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             return Err(retired_chat_shape("response"));
         }
         for (index, choice) in wire.choices.iter().enumerate() {
-            validate_message_shape(&choice.message, &format!("choices[{index}].message"), false)?;
+            validate_message_shape(&choice.message, &format!("choices[{index}].message"))?;
             if has_retired_message_fields(&choice.extra) {
                 return Err(retired_chat_shape(&format!("choices[{index}]")));
             }
@@ -260,11 +268,12 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         let has_tool_calls = crate::response::has_tool_calls(&message.content);
         let finish_reason = choice
             .finish_reason
-            .filter(|reason| !reason.as_str().is_empty());
+            .filter(|reason| !reason.as_ref().is_empty());
         let mut extra = wire.extra;
-        let service_tier = take_str(&mut extra, "service_tier");
+        let service_tier = take_str(&mut extra, "service_tier")
+            .and_then(|value| value.parse::<crate::ServiceTier>().ok());
         if let Some(object) = wire.object {
-            extra.insert("object".to_owned(), Value::String(object));
+            extra.insert("object".to_owned(), json!(object));
         }
         if let Some(created) = wire.created {
             extra.insert("created".to_owned(), Value::from(created));
@@ -325,7 +334,10 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
                     envelope.error.message
                 },
             )
-            .with_code(error_code(envelope.error.code).or(envelope.error.kind))
+            .with_code(
+                error_code(envelope.error.code)
+                    .or_else(|| envelope.error.kind.map(|kind| kind.to_string())),
+            )
             .with_details(&value),
             Err(_) => ApiError::new(fallback, fallback_error_message(parts.status, body)),
         }
@@ -373,14 +385,14 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         let created = created
             .filter(|created| *created != 0)
             .unwrap_or_else(unix_now);
-        let object = object.unwrap_or_else(|| "chat.completion".to_owned());
+        let object = object.unwrap_or(ChatObject::Completion);
         let finish_reason = match FinishReason::from(&response.stop_reason) {
             FinishReason::ToolCalls if message.tool_calls.is_empty() => FinishReason::Stop,
             reason => reason,
         };
         let mut extra = extra;
         if let Some(tier) = &response.service_tier {
-            extra.insert("service_tier".to_owned(), Value::String(tier.clone()));
+            extra.insert("service_tier".to_owned(), json!(tier));
         }
         let wire = ResponseWire {
             id: if response.id.is_empty() {
@@ -523,17 +535,30 @@ fn encode_chat_request(
             content: system,
             extra: None,
         };
-        let encoded = encode_message(&instructions, cx, "instructions", &mut messages.seen)?;
+        let encoded = encode_message(
+            &instructions,
+            cx,
+            "instructions",
+            &mut messages.seen,
+            EncodeMode::History { after_tool: false },
+        )?;
         messages.extend(encoded);
     }
+    let mut after_tool = false;
     for (index, message) in history.iter().enumerate().skip(first_turn) {
         let encoded = encode_message(
             message,
             cx,
             &format!("messages[{index}]"),
             &mut messages.seen,
+            EncodeMode::History { after_tool },
         )?;
         messages.extend(encoded);
+        after_tool = message.role == Role::Tool
+            || message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolResult { .. }));
     }
     let messages = messages.finish();
 
@@ -580,7 +605,11 @@ fn encode_chat_request(
         .map(|format| encode_output_format(format, cx))
         .transpose()?
         .flatten();
-    let reasoning_effort = encode_reasoning_params(req.reasoning.as_ref(), cx)?;
+    let reasoning_effort = encode_reasoning_params(
+        req.reasoning.as_ref(),
+        source == Some(Protocol::ChatCompletions),
+        cx,
+    )?;
     let mut extra = same_extra(req.extra.as_ref(), cx, "extra")?;
     extra.extend(same_extra(
         req.sampling.extra.as_ref(),
@@ -667,7 +696,7 @@ fn encode_chat_request(
                     .extra
                     .get("service_tier")
                     .and_then(Value::as_str)
-                    .map(str::to_owned),
+                    .and_then(|value| value.parse::<crate::ServiceTier>().ok()),
             },
         };
         request.extensions_mut().insert(hints);
@@ -894,7 +923,7 @@ pub(super) struct ResponseExtra {
     pub(super) message: Option<Map<String, Value>>,
     pub(super) choice: Map<String, Value>,
     pub(super) created: Option<u64>,
-    pub(super) object: Option<String>,
+    pub(super) object: Option<ChatObject>,
 }
 
 /// Splits response extra so its message and choice fields return to those objects.
@@ -910,7 +939,7 @@ pub(super) fn split_response_extra(
         strip_retired_message_fields(object);
     }
     let created = crate::json::take_opt_u64(&mut fields, "created");
-    let object = take_str(&mut fields, "object");
+    let object = take_str(&mut fields, "object").and_then(|value| value.parse::<ChatObject>().ok());
     Ok(ResponseExtra {
         fields,
         message: (!message.is_empty()).then_some(message),
@@ -920,15 +949,12 @@ pub(super) fn split_response_extra(
     })
 }
 
-fn validate_message_shape(wire: &MessageWire, path: &str, request: bool) -> Result<()> {
+fn validate_message_shape(wire: &MessageWire, path: &str) -> Result<()> {
     if let Some(field) = RETIRED_MESSAGE_FIELDS
         .iter()
         .find(|key| wire.extra.contains_key(**key))
     {
         return Err(retired_chat_shape(&format!("{path}.{field}")));
-    }
-    if request && wire.reasoning_content.is_some() {
-        return Err(retired_chat_shape(&format!("{path}.reasoning_content")));
     }
     if has_thought_signature(&wire.extra)
         || matches!(&wire.content, Some(MessageContentWire::Parts(parts)) if parts.iter().any(retired_content_part))
@@ -947,7 +973,7 @@ fn decode_message(
     path: &str,
     position: Option<usize>,
 ) -> Result<Message> {
-    let role = decode_role(&wire.role, cx, path)?;
+    let role = decode_role(&wire.role);
     let mut content = Vec::new();
     if role == Role::Tool {
         let result_content = decode_content(wire.content)?;
@@ -993,23 +1019,8 @@ fn decode_message(
     })
 }
 
-fn decode_role(role: &WireRole, cx: &AdapterContext, path: &str) -> Result<Role> {
-    match role {
-        WireRole::System => Ok(Role::System),
-        WireRole::Developer => Ok(Role::Developer),
-        WireRole::User => Ok(Role::User),
-        WireRole::Assistant => Ok(Role::Assistant),
-        WireRole::Tool => Ok(Role::Tool),
-        WireRole::Unknown(role) => {
-            cx.diagnose(
-                DiagnosticKind::Approximated,
-                Protocol::ChatCompletions,
-                format!("{path}.role"),
-                format!("extra role `{role}` was treated as user"),
-            )?;
-            Ok(Role::User)
-        }
-    }
+fn decode_role(role: &WireRole) -> Role {
+    Role::from(AsRef::<str>::as_ref(role))
 }
 
 fn decode_content(content: Option<MessageContentWire>) -> Result<Vec<ContentBlock>> {
@@ -1043,13 +1054,18 @@ fn decode_content_part(mut part: ContentPartWire) -> Result<ContentBlock> {
                     ImageUrlWire::Url(url) => (url, None, Map::new()),
                     ImageUrlWire::Object(object) => (object.url, object.detail, object.extra),
                 };
-                let detail = detail.and_then(|detail| {
-                    let parsed = ImageDetail::parse(&detail);
-                    if parsed.is_none() {
-                        image_extra.insert("detail".to_owned(), Value::String(detail));
+                let detail = match detail {
+                    Some(ImageDetailWire::Known(ImageDetail::Original)) => {
+                        image_extra.insert("detail".to_owned(), json!(ImageDetail::Original));
+                        None
                     }
-                    parsed
-                });
+                    Some(ImageDetailWire::Known(detail)) => Some(detail),
+                    Some(ImageDetailWire::Other(detail)) => {
+                        image_extra.insert("detail".to_owned(), Value::String(detail));
+                        None
+                    }
+                    None => None,
+                };
                 part.extra.append(&mut image_extra);
                 Ok(ContentBlock::Image {
                     source: decode_image_source(url),
@@ -1065,7 +1081,7 @@ fn decode_content_part(mut part: ContentPartWire) -> Result<ContentBlock> {
                 part.extra.append(&mut audio.extra);
                 Ok(ContentBlock::Audio {
                     source: MediaSource::Base64 {
-                        media_type: audio_media_type(&audio.format),
+                        media_type: audio_media_type(audio.format.as_ref()),
                         data: audio.data.into(),
                     },
                     extra: make_extra(part.extra),
@@ -1130,10 +1146,7 @@ fn decode_content_part(mut part: ContentPartWire) -> Result<ContentBlock> {
 fn native_content_part(part: ContentPartWire) -> Result<ContentBlock> {
     let json = serde_json::to_value(part)
         .map_err(|error| Error::json(Protocol::ChatCompletions, error))?;
-    Ok(ContentBlock::Native {
-        protocol: Protocol::ChatCompletions,
-        json,
-    })
+    Ok(ContentBlock::native(Protocol::ChatCompletions, json, None))
 }
 
 fn decode_image_source(url: String) -> MediaSource {
@@ -1154,23 +1167,30 @@ fn audio_media_type(format: &str) -> String {
     }
 }
 
-fn audio_format(media_type: &str) -> String {
+fn audio_format(media_type: &str) -> AudioFormat {
     match media_type.strip_prefix("audio/").unwrap_or(media_type) {
-        "mpeg" => "mp3".to_owned(),
-        "*" => String::new(),
-        other => other.to_owned(),
+        "*" => AudioFormat::default(),
+        other => other
+            .parse()
+            .unwrap_or_else(|_| AudioFormat::Other(other.to_owned())),
     }
 }
 
 fn decode_audio_output(audio: AudioOutputWire, content: &mut Vec<ContentBlock>) {
     if !audio.data.is_empty() {
         let mut extra = audio.extra;
-        if let Some(format) = audio.format.clone() {
-            extra.insert("format".to_owned(), Value::String(format));
+        if let Some(format) = &audio.format {
+            extra.insert("format".to_owned(), json!(format));
         }
         content.push(ContentBlock::Audio {
             source: MediaSource::Base64 {
-                media_type: audio_media_type(audio.format.as_deref().unwrap_or_default()),
+                media_type: audio_media_type(
+                    audio
+                        .format
+                        .as_ref()
+                        .map(AsRef::<str>::as_ref)
+                        .unwrap_or_default(),
+                ),
                 data: audio.data.into(),
             },
             extra: make_extra(extra),
@@ -1327,7 +1347,7 @@ pub(super) fn strip_thought_signature(fields: &mut Map<String, Value>) {
 
 fn retired_content_part(part: &ContentPartWire) -> bool {
     matches!(
-        part.kind.as_str(),
+        part.kind.as_ref(),
         "thinking" | "reasoning" | "reasoning_content" | "video_url"
     ) || [
         "thinking",
@@ -1421,11 +1441,27 @@ fn normalize_tool_ids(messages: &mut [Message]) {
     }
 }
 
+/// How a message is being encoded, which decides how much Chat may discard.
+#[derive(Clone, Copy)]
+enum EncodeMode {
+    /// A model response being returned to the client.
+    Reply,
+    /// Request history being replayed to the provider.
+    History { after_tool: bool },
+}
+
+impl EncodeMode {
+    const fn is_reply(self) -> bool {
+        matches!(self, Self::Reply)
+    }
+}
+
 fn encode_message(
     message: &Message,
     cx: &AdapterContext,
     path: &str,
     seen: &mut Vec<ContentPartWire>,
+    mode: EncodeMode,
 ) -> Result<Vec<MessageWire>> {
     if message.role == Role::Tool {
         return encode_tool_message(message, cx, path, seen);
@@ -1443,14 +1479,18 @@ fn encode_message(
             if message.role == Role::Tool {
                 encoded.extend(encode_tool_message(message, cx, path, seen)?);
             } else {
-                encoded.push(encode_regular_message(message, cx, path, "\n", false)?);
+                encoded.push(encode_regular_message(
+                    message,
+                    cx,
+                    path,
+                    "\n",
+                    EncodeMode::History { after_tool: false },
+                )?);
             }
         }
         return Ok(encoded);
     }
-    Ok(vec![encode_regular_message(
-        message, cx, path, "\n", false,
-    )?])
+    Ok(vec![encode_regular_message(message, cx, path, "\n", mode)?])
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1459,9 +1499,9 @@ fn encode_regular_message(
     cx: &AdapterContext,
     path: &str,
     text_separator: &str,
-    reply: bool,
+    mode: EncodeMode,
 ) -> Result<MessageWire> {
-    let role = encode_role(message.role);
+    let role = encode_role(&message.role);
     let mut parts = Vec::new();
     let mut tool_calls = Vec::new();
     let mut reasoning = Vec::new();
@@ -1486,11 +1526,10 @@ fn encode_regular_message(
                 redacted,
                 extra,
             } => {
-                if reply && !redacted {
+                if !redacted {
                     reasoning.extend([text.clone(), summary.join("\n")]);
                 }
-                if !reply
-                    || seal.is_some()
+                if seal.is_some()
                     || *redacted
                     || extra.as_ref().is_some_and(|extra| !extra.is_empty())
                 {
@@ -1498,7 +1537,7 @@ fn encode_regular_message(
                         DiagnosticKind::Dropped,
                         Protocol::ChatCompletions,
                         &block_path,
-                        "Chat cannot represent reasoning history, opaque state, or reasoning extensions",
+                        "Chat cannot represent opaque reasoning state or reasoning extensions",
                     )?;
                 }
             }
@@ -1560,9 +1599,26 @@ fn encode_regular_message(
             }
         }
     }
+    if let EncodeMode::History { after_tool } = mode
+        && message.role == Role::Assistant
+        && (after_tool || !tool_calls.is_empty())
+        && reasoning.is_empty()
+    {
+        cx.diagnose(
+            DiagnosticKind::Synthesized,
+            Protocol::ChatCompletions,
+            format!("{path}.reasoning_content"),
+            "a missing reasoning history was replaced with a space",
+        )?;
+        reasoning.push(" ".to_owned());
+    }
     Ok(MessageWire {
         role,
-        content: parts_to_content_joined(parts, text_separator, cx.preserve_cache_parts && !reply),
+        content: parts_to_content_joined(
+            parts,
+            text_separator,
+            cx.preserve_cache_parts && !mode.is_reply(),
+        ),
         name: None,
         tool_call_id: None,
         tool_calls,
@@ -1581,15 +1637,16 @@ fn encode_response_message(content: &[ContentBlock], cx: &AdapterContext) -> Res
     };
     // Join model response text directly because providers can split an answer
     // into blocks mid-sentence, as with Anthropic citations.
-    encode_regular_message(&message, cx, "choices[0].message", "", true)
+    encode_regular_message(&message, cx, "choices[0].message", "", EncodeMode::Reply)
 }
 
-const fn encode_role(role: Role) -> WireRole {
+fn encode_role(role: &Role) -> WireRole {
     match role {
         Role::System => WireRole::System,
         Role::Developer => WireRole::Developer,
         Role::User => WireRole::User,
         Role::Assistant | Role::Tool => WireRole::Assistant,
+        Role::Other(role) => WireRole::Unknown(role.clone()),
     }
 }
 
@@ -1746,9 +1803,7 @@ fn encode_content_part(
             extra,
         } => {
             let mut fields = same_extra(extra.as_ref(), cx, path)?;
-            let unmodeled = fields
-                .remove("detail")
-                .and_then(|value| value.as_str().map(str::to_owned));
+            let unmodeled = take_str(&mut fields, "detail").map(ImageDetailWire::from);
             let detail = match detail {
                 // Chat has no original resolution; high is the closest.
                 Some(ImageDetail::Original) => {
@@ -1758,9 +1813,9 @@ fn encode_content_part(
                         format!("{path}.detail"),
                         "image detail original was sent as high",
                     )?;
-                    Some(ImageDetail::High.as_str().to_owned())
+                    Some(ImageDetailWire::Known(ImageDetail::High))
                 }
-                Some(detail) => Some(detail.as_str().to_owned()),
+                Some(detail) => Some(ImageDetailWire::Known(*detail)),
                 None => unmodeled,
             };
             let image = match source {
@@ -1871,7 +1926,7 @@ fn encode_content_part(
                 ..ContentPartWire::default()
             }))
         }
-        ContentBlock::Native { protocol, json } if *protocol == Protocol::ChatCompletions => {
+        ContentBlock::Native { protocol, json, .. } if *protocol == Protocol::ChatCompletions => {
             serde_json::from_value(json.clone())
                 .ok()
                 .filter(|part| !retired_content_part(part))
@@ -2301,16 +2356,6 @@ fn encode_output_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Op
     Ok(Some(value))
 }
 
-/// Decodes the single Chat request reasoning control.
-fn decode_reasoning_params(effort: Option<String>) -> Option<ReasoningParams> {
-    let effort = effort.filter(|effort| !effort.trim().is_empty())?;
-    Some(ReasoningParams {
-        effort: Some(normalize_effort(&effort).map_or(effort, str::to_owned)),
-        summary: None,
-        extra: None,
-    })
-}
-
 /// Encodes reasoning as `reasoning_effort`, the only Chat reasoning field.
 ///
 /// The level is normalized. `max` becomes
@@ -2318,6 +2363,7 @@ fn decode_reasoning_params(effort: Option<String>) -> Option<ReasoningParams> {
 /// models that accept them.
 fn encode_reasoning_params(
     reasoning: Option<&ReasoningParams>,
+    native: bool,
     cx: &AdapterContext,
 ) -> Result<Option<String>> {
     let Some(reasoning) = reasoning else {
@@ -2332,13 +2378,12 @@ fn encode_reasoning_params(
             "Chat Completions accepts only reasoning_effort",
         )?;
     }
-    Ok(requested_effort(reasoning).map(|effort| {
-        if effort == "max" {
-            "xhigh".to_owned()
-        } else {
-            effort.to_owned()
-        }
-    }))
+    let effort = match reasoning.effort.as_ref() {
+        Some(ReasoningEffort::Max) if !native => Some("xhigh"),
+        Some(effort) if native || effort.is_known() => Some(provider_effort_label(effort)),
+        _ => None,
+    };
+    Ok(effort.map(str::to_owned))
 }
 
 /// Reads a vendor's count from a usage object's unmodeled fields.
@@ -2495,29 +2540,29 @@ pub(crate) fn stream_error(chunk: &ChunkWire) -> Option<ApiError> {
         .and_then(|code| StatusCode::from_u16(code).ok())
         .map_or(ApiErrorKind::Upstream, ApiErrorKind::from_status);
     let mut api_error = ApiError::new(ApiErrorKind::classify(value, fallback), error.message)
-        .with_code(error_code(error.code).or(error.kind))
+        .with_code(error_code(error.code).or_else(|| error.kind.map(|kind| kind.to_string())))
         .with_details(value);
     api_error.status = api_error.status.or(status);
     Some(api_error)
 }
 
 /// Returns the `OpenAI` error `type` for an error category.
-const fn error_type(kind: ApiErrorKind) -> &'static str {
+const fn error_type(kind: ApiErrorKind) -> ErrorType {
     match kind {
         ApiErrorKind::InvalidRequest
         | ApiErrorKind::Unsupported
         | ApiErrorKind::BodyTooLarge
-        | ApiErrorKind::ContextLengthExceeded => "invalid_request_error",
-        ApiErrorKind::Authentication => "authentication_error",
-        ApiErrorKind::Permission => "permission_error",
-        ApiErrorKind::NotFound => "not_found_error",
-        ApiErrorKind::RateLimit => "rate_limit_error",
+        | ApiErrorKind::ContextLengthExceeded => ErrorType::InvalidRequest,
+        ApiErrorKind::Authentication => ErrorType::Authentication,
+        ApiErrorKind::Permission => ErrorType::Permission,
+        ApiErrorKind::NotFound => ErrorType::NotFound,
+        ApiErrorKind::RateLimit => ErrorType::RateLimit,
         ApiErrorKind::Overloaded
         | ApiErrorKind::Timeout
         | ApiErrorKind::BadResponse
         | ApiErrorKind::Interrupted
         | ApiErrorKind::Upstream
-        | ApiErrorKind::Internal => "server_error",
+        | ApiErrorKind::Internal => ErrorType::Server,
     }
 }
 
@@ -2534,7 +2579,7 @@ pub(crate) fn error_envelope(error: &ApiError) -> Value {
     let mut envelope = serde_json::to_value(ErrorEnvelopeWire {
         error: ErrorBodyWire {
             message: error.message.clone(),
-            kind: Some(error_type(error.kind).to_owned()),
+            kind: Some(error_type(error.kind)),
             code: code.map(Value::String),
             param: error.param.clone().map(Value::String),
         },
@@ -2585,10 +2630,7 @@ fn client_visible_content(content: &[ContentBlock]) -> Vec<ContentBlock> {
 pub(crate) fn delta_for_native(fields: Map<String, Value>) -> (ContentBlock, BlockDelta) {
     let json = Value::Object(fields);
     (
-        ContentBlock::Native {
-            protocol: Protocol::ChatCompletions,
-            json: json.clone(),
-        },
+        ContentBlock::native(Protocol::ChatCompletions, json.clone(), None),
         BlockDelta::Native {
             protocol: Protocol::ChatCompletions,
             json,

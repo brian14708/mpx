@@ -42,9 +42,8 @@ mpx trace export all --format parquet -o trace-parquet
 ```
 
 Find session IDs with `mpx trace list`. Export `all` sessions or a
-comma-separated list of IDs. ATIF exports include every top-level branch and
-linked subagent trajectory. Standard output and **Download session ATIF** use JSONL. Use `-o` with a new
-directory for individual ATIF JSON files or a [Parquet archive](../mpx-store/README.md#parquet-archive).
+comma-separated list of IDs. ATIF exports include the selected main branch and
+its linked subagent trajectories. Standard output uses JSONL. **Download session ATIF** uses JSON for one document and JSONL for multiple documents. Use `-o` with a new directory for individual ATIF JSON files or a [Parquet archive](../mpx-store/README.md#parquet-archive).
 To export from a custom database, pass its path after the session selection.
 
 For exports with embedded media, disable Harbor's local media-file check.
@@ -52,4 +51,6 @@ For exports with embedded media, disable Harbor's local media-file check.
 ## Pricing
 
 The viewer estimates token costs in USD using provider list rates. Run
-`mpx pricing refresh` to update the rate catalog.
+`mpx pricing refresh` to force-download and validate the rate catalog. The command
+logs the download start and prints the refreshed catalog path. Running agents check
+the catalog at startup and refresh it weekly for the lifetime of the process.

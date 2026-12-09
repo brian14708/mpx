@@ -1,8 +1,10 @@
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 use std::{
     borrow::Cow,
     fmt::Write as _,
     time::{Duration, Instant},
 };
+use strum::{AsRefStr, Display, EnumString};
 
 use http::StatusCode;
 use serde_json::value::RawValue;
@@ -12,22 +14,23 @@ use crate::json::{insert_option, take_array, take_object};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, CacheWrite, ClientContext, ContentBlock, Continuation,
     Diagnostic, DiagnosticKind, DiagnosticSeverity, DiagnosticStage, Endpoint, Error, Extra,
-    MediaSource, Message, ModelRequest, ModelResponse, OutputFormat, OutputFormatKind,
-    PromptBoundary, Protocol, ProtocolAdapter, ReasoningParams, ReasoningSeal, RefusalCause,
-    RequestContext, RequestExt, ResponseId, Result, Role, SamplingParams, SearchResult, StopReason,
-    StreamDecoder, StreamEncoder, Tool, ToolArguments, ToolCallId, ToolChoice, UpstreamScope,
-    Usage,
+    MediaSource, Message, MessageOrigin, ModelRequest, ModelResponse, OutputFormat,
+    OutputFormatKind, PromptBoundary, Protocol, ProtocolAdapter, ReasoningEffort, ReasoningParams,
+    ReasoningSeal, ReasoningSummary, RefusalCause, RequestContext, RequestExt, ResponseId, Result,
+    Role, SamplingParams, SearchResult, StopReason, StreamDecoder, StreamEncoder, Tool,
+    ToolArguments, ToolCallId, ToolChoice, UpstreamScope, Usage,
     openai_responses::{
         ResponseEcho, additional_tools,
         stream::{ResponsesStreamDecoder, ResponsesStreamEncoder},
-        wire::{self, ResponsesRequest, ResponsesUsage},
+        wire::{
+            self, IncompleteReason, MessagePhase, ResponseStatus, ResponsesRequest, ResponsesUsage,
+            ToolCallKind,
+        },
     },
+    reasoning::{parse_provider_effort, parse_provider_summary, provider_effort_label},
     request::{session_id_field, take_session_id},
     response::{has_tool_calls, normalize_tool_stop_reason},
-    tool::{
-        normalize_effort, requested_effort, summary_visible, synthesized_tool_call_id,
-        wants_visible_reasoning,
-    },
+    tool::{synthesized_tool_call_id, wants_visible_reasoning},
     translator::{json_response, unix_now},
     upstream_cache::UpstreamCache,
 };
@@ -164,10 +167,7 @@ impl ProtocolAdapter for ResponsesAdapter {
             Value::Null => Vec::new(),
             value => vec![Message {
                 role: Role::User,
-                content: vec![ContentBlock::Native {
-                    protocol: Protocol::Responses,
-                    json: value,
-                }],
+                content: vec![ContentBlock::native(Protocol::Responses, value, None)],
                 extra: None,
             }],
         };
@@ -226,7 +226,9 @@ impl ProtocolAdapter for ResponsesAdapter {
                 message: "response must be a JSON object".to_owned(),
             });
         };
-        if map.get("status").and_then(Value::as_str) == Some("failed") {
+        let status = wire::take_string(&mut map, "status")
+            .and_then(|value| value.parse::<ResponseStatus>().ok());
+        if status == Some(ResponseStatus::Failed) {
             let message = map
                 .get("error")
                 .and_then(|error| error.get("message"))
@@ -240,8 +242,8 @@ impl ProtocolAdapter for ResponsesAdapter {
         }
         let id = wire::take_string(&mut map, "id").unwrap_or_default();
         let model = wire::take_string(&mut map, "model").unwrap_or_default();
-        let status = wire::take_string(&mut map, "status");
-        let service_tier = crate::json::take_str(&mut map, "service_tier");
+        let service_tier = crate::json::take_str(&mut map, "service_tier")
+            .and_then(|value| value.parse::<crate::ServiceTier>().ok());
         let output = take_array(&mut map, "output");
         let mut content = Vec::new();
         let mut logprobs = std::collections::BTreeMap::new();
@@ -261,10 +263,14 @@ impl ProtocolAdapter for ResponsesAdapter {
             .transpose()?
             .map(decode_usage)
             .unwrap_or_default();
-        let mut stop_reason = stop_reason(
-            status.as_deref() == Some("incomplete"),
-            map.get("incomplete_details"),
-        );
+        let mut stop_reason = match status {
+            None | Some(ResponseStatus::Completed) => StopReason::EndTurn,
+            Some(ResponseStatus::Incomplete) => stop_reason(true, map.get("incomplete_details")),
+            Some(status) => {
+                map.insert("status".to_owned(), json!(status));
+                StopReason::Other(status.to_string())
+            }
+        };
         stop_reason = normalize_tool_stop_reason(stop_reason, has_tool_calls(&content));
         Ok(ModelResponse {
             id,
@@ -475,11 +481,17 @@ fn encode_responses_request(
 fn decode_input_items(items: Vec<Value>) -> Vec<Message> {
     // Keep system items as messages so Responses can restore their position in input.
     let mut messages: Vec<Message> = Vec::new();
+    let mut last_is_agent_input = false;
     for item in items {
         let DecodedItem(role, blocks, extra) = decode_item(item);
+        let message_origin = blocks
+            .iter()
+            .any(|block| block.message_origin() == Some(MessageOrigin::AgentInput));
         if matches!(role, Role::Assistant | Role::Tool)
-            && messages.last().is_some_and(|last| last.role == role)
             && let Some(last) = messages.last_mut()
+            && last.role == role
+            && !message_origin
+            && !last_is_agent_input
         {
             last.content.extend(blocks);
             continue;
@@ -489,6 +501,7 @@ fn decode_input_items(items: Vec<Value>) -> Vec<Message> {
             content: blocks,
             extra,
         });
+        last_is_agent_input = message_origin;
     }
     messages
 }
@@ -497,33 +510,47 @@ fn decode_instruction_content(value: Value) -> Vec<ContentBlock> {
     match value {
         Value::String(text) => vec![ContentBlock::text(text)],
         Value::Array(parts) => parts.into_iter().map(decode_content_part).collect(),
-        other => vec![ContentBlock::Native {
-            protocol: Protocol::Responses,
-            json: other,
-        }],
+        other => vec![ContentBlock::native(Protocol::Responses, other, None)],
     }
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    AsRefStr,
+    Display,
+    EnumString,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
+enum ResponseItemKind {
+    Message,
+    FunctionCall,
+    CustomToolCall,
+    ToolSearchCall,
+    ToolSearchOutput,
+    FunctionCallOutput,
+    CustomToolCallOutput,
+    Reasoning,
+    WebSearchCall,
 }
 
 pub(crate) fn decode_item(value: Value) -> DecodedItem {
     let Value::Object(mut map) = value else {
         return DecodedItem(
             Role::Assistant,
-            vec![ContentBlock::Native {
-                protocol: Protocol::Responses,
-                json: value,
-            }],
+            vec![ContentBlock::native(Protocol::Responses, value, None)],
             None,
         );
     };
     let kind = wire::take_string(&mut map, "type").unwrap_or_else(|| "message".to_owned());
-    match kind.as_str() {
-        "message" => {
-            let role = match wire::take_string(&mut map, "role").as_deref() {
-                Some("system") => Role::System,
-                Some("developer") => Role::Developer,
-                Some("assistant") => Role::Assistant,
-                _ => Role::User,
-            };
+    match kind.parse::<ResponseItemKind>().ok() {
+        Some(ResponseItemKind::Message) => {
+            let role = wire::take_string(&mut map, "role").map_or(Role::User, Role::from);
             let content = match map.remove("content") {
                 Some(Value::String(text)) => vec![ContentBlock::text(text)],
                 Some(Value::Array(parts)) => parts.into_iter().map(decode_content_part).collect(),
@@ -531,7 +558,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
             };
             DecodedItem(role, content, wire::extra_fields(map))
         }
-        "function_call" | "custom_tool_call" => {
+        Some(ResponseItemKind::FunctionCall | ResponseItemKind::CustomToolCall) => {
             let call_id = wire::take_string(&mut map, "call_id")
                 .or_else(|| wire::take_string(&mut map, "id"))
                 .filter(|id| !id.is_empty())
@@ -555,7 +582,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                 None,
             )
         }
-        "tool_search_call" => {
+        Some(ResponseItemKind::ToolSearchCall) => {
             let call_id = wire::take_string(&mut map, "call_id")
                 .or_else(|| wire::take_string(&mut map, "id"))
                 .filter(|id| !id.is_empty())
@@ -579,7 +606,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                 None,
             )
         }
-        "tool_search_output" => {
+        Some(ResponseItemKind::ToolSearchOutput) => {
             let call_id = wire::take_string(&mut map, "call_id")
                 .filter(|id| !id.is_empty())
                 .unwrap_or_else(|| synthesized_tool_call_id(0));
@@ -609,7 +636,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                 None,
             )
         }
-        "function_call_output" | "custom_tool_call_output" => {
+        Some(ResponseItemKind::FunctionCallOutput | ResponseItemKind::CustomToolCallOutput) => {
             let call_id = wire::take_string(&mut map, "call_id")
                 .filter(|id| !id.is_empty())
                 .unwrap_or_else(|| synthesized_tool_call_id(0));
@@ -620,10 +647,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
             let content = match output {
                 Value::String(text) => vec![ContentBlock::text(text)],
                 Value::Array(parts) => parts.into_iter().map(decode_content_part).collect(),
-                other => vec![ContentBlock::Native {
-                    protocol: Protocol::Responses,
-                    json: other,
-                }],
+                other => vec![ContentBlock::native(Protocol::Responses, other, None)],
             };
             DecodedItem(
                 Role::Tool,
@@ -638,7 +662,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                 None,
             )
         }
-        "reasoning" => {
+        Some(ResponseItemKind::Reasoning) => {
             let summary = take_array(&mut map, "summary")
                 .into_iter()
                 .filter_map(|value| value.get("text").and_then(Value::as_str).map(str::to_owned))
@@ -680,7 +704,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                 None,
             )
         }
-        "web_search_call" => {
+        Some(ResponseItemKind::WebSearchCall) => {
             let action = map.remove("action").unwrap_or(Value::Null);
             let query = action
                 .get("query")
@@ -715,46 +739,70 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
             )
         }
         _ => {
+            let message_origin = (kind == "agent_message").then_some(MessageOrigin::AgentInput);
             map.insert("type".to_owned(), Value::String(kind));
-            let role = match map.get("role").and_then(Value::as_str) {
-                Some("system") => Role::System,
-                Some("developer") => Role::Developer,
-                Some("assistant") => Role::Assistant,
-                Some("tool") => Role::Tool,
-                _ => Role::Assistant,
-            };
+            let role = map
+                .get("role")
+                .and_then(Value::as_str)
+                .map_or(Role::Assistant, Role::from);
             DecodedItem(
                 role,
-                vec![ContentBlock::Native {
-                    protocol: Protocol::Responses,
-                    json: Value::Object(map),
-                }],
+                vec![ContentBlock::native(
+                    Protocol::Responses,
+                    Value::Object(map),
+                    message_origin,
+                )],
                 None,
             )
         }
     }
 }
 
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    AsRefStr,
+    Display,
+    EnumString,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
+enum ContentPartKind {
+    InputText,
+    OutputText,
+    Text,
+    Refusal,
+    InputImage,
+    Image,
+    InputFile,
+    File,
+    InputAudio,
+    Audio,
+}
+
 pub(crate) fn decode_content_part(value: Value) -> ContentBlock {
     let Value::Object(mut map) = value else {
-        return ContentBlock::Native {
-            protocol: Protocol::Responses,
-            json: value,
-        };
+        return ContentBlock::native(Protocol::Responses, value, None);
     };
     let kind = wire::take_string(&mut map, "type").unwrap_or_default();
-    match kind.as_str() {
-        "input_text" | "output_text" | "text" => ContentBlock::Text {
-            text: wire::take_string(&mut map, "text").unwrap_or_default(),
-            extra: wire::extra_fields(map),
-        },
-        "refusal" => ContentBlock::Refusal {
+    match kind.parse::<ContentPartKind>().ok() {
+        Some(ContentPartKind::InputText | ContentPartKind::OutputText | ContentPartKind::Text) => {
+            ContentBlock::Text {
+                text: wire::take_string(&mut map, "text").unwrap_or_default(),
+                extra: wire::extra_fields(map),
+            }
+        }
+        Some(ContentPartKind::Refusal) => ContentBlock::Refusal {
             text: wire::take_string(&mut map, "refusal")
                 .or_else(|| wire::take_string(&mut map, "text"))
                 .unwrap_or_default(),
             extra: wire::extra_fields(map),
         },
-        "input_image" | "image" => {
+        Some(ContentPartKind::InputImage | ContentPartKind::Image) => {
             let source = if let Some(id) = wire::take_string(&mut map, "file_id") {
                 MediaSource::File {
                     file_id: id,
@@ -787,7 +835,7 @@ pub(crate) fn decode_content_part(value: Value) -> ContentBlock {
                 extra: wire::extra_fields(map),
             }
         }
-        "input_file" | "file" => {
+        Some(ContentPartKind::InputFile | ContentPartKind::File) => {
             let filename = wire::take_string(&mut map, "filename");
             let named = filename
                 .as_deref()
@@ -825,7 +873,7 @@ pub(crate) fn decode_content_part(value: Value) -> ContentBlock {
                 extra: wire::extra_fields(map),
             }
         }
-        "input_audio" | "audio" => {
+        Some(ContentPartKind::InputAudio | ContentPartKind::Audio) => {
             let data = wire::take_string(&mut map, "data").unwrap_or_default();
             let format = wire::take_string(&mut map, "format").unwrap_or_else(|| "wav".to_owned());
             ContentBlock::Audio {
@@ -838,10 +886,7 @@ pub(crate) fn decode_content_part(value: Value) -> ContentBlock {
         }
         _ => {
             map.insert("type".to_owned(), Value::String(kind));
-            ContentBlock::Native {
-                protocol: Protocol::Responses,
-                json: Value::Object(map),
-            }
+            ContentBlock::native(Protocol::Responses, Value::Object(map), None)
         }
     }
 }
@@ -918,12 +963,7 @@ fn encode_message_items_with_scores(
     let flush =
         |items: &mut Vec<Value>, ordinary: &mut Vec<Value>, cx: &AdapterContext| -> Result<()> {
             if !ordinary.is_empty() {
-                let role = match message.role {
-                    Role::Assistant => "assistant",
-                    Role::System => "system",
-                    Role::Developer => "developer",
-                    Role::User | Role::Tool => "user",
-                };
+                let role = message.role.as_str();
                 let mut value =
                     json!({"type":"message","role":role,"content":std::mem::take(ordinary)});
                 if let Some(extra) = &message.extra {
@@ -1137,7 +1177,7 @@ fn encode_content_part(
                 "content.audio",
             )?))
         }
-        ContentBlock::Native { protocol, json } if *protocol == Protocol::Responses => {
+        ContentBlock::Native { protocol, json, .. } if *protocol == Protocol::Responses => {
             Ok(Some(json.clone()))
         }
         ContentBlock::Native { .. } => {
@@ -1154,13 +1194,16 @@ fn encode_content_part(
 }
 
 /// Returns the Responses item kind a tool call is encoded as.
-pub(crate) fn call_kind(arguments: &ToolArguments, extra: Option<&Extra>) -> &'static str {
+pub(super) fn call_kind(arguments: &ToolArguments, extra: Option<&Extra>) -> ToolCallKind {
     if arguments.is_text() {
-        return "custom_tool_call";
+        return ToolCallKind::Custom;
     }
-    match Extra::field_for(extra, Protocol::Responses, "type").and_then(Value::as_str) {
-        Some("tool_search_call") => "tool_search_call",
-        _ => "function_call",
+    match Extra::field_for(extra, Protocol::Responses, "type")
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse::<ToolCallKind>().ok())
+    {
+        Some(ToolCallKind::Search) => ToolCallKind::Search,
+        _ => ToolCallKind::Function,
     }
 }
 
@@ -1196,21 +1239,21 @@ fn encode_tool_call(
 }
 
 /// Builds a tool item with completed arguments, or empty arguments at stream start.
-pub(crate) fn tool_call_item(
-    kind: &str,
+pub(super) fn tool_call_item(
+    kind: ToolCallKind,
     call_id: &str,
     name: &str,
     arguments: Option<&str>,
 ) -> Value {
     match kind {
-        "custom_tool_call" => {
+        ToolCallKind::Custom => {
             json!({"type":kind,"call_id":call_id,"name":name,"input":arguments.unwrap_or_default()})
         }
-        "tool_search_call" => {
+        ToolCallKind::Search => {
             json!({"type":kind,"call_id":call_id,"execution":"client","arguments":arguments.map_or_else(|| json!({}), search_arguments)})
         }
-        _ => {
-            json!({"type":"function_call","call_id":call_id,"name":name,"arguments":arguments.map_or("", whole_arguments)})
+        ToolCallKind::Function => {
+            json!({"type":kind,"call_id":call_id,"name":name,"arguments":arguments.map_or("", whole_arguments)})
         }
     }
 }
@@ -1369,7 +1412,7 @@ pub(crate) fn encode_standalone_item(
                 "output.web_search_call",
             )?))
         }
-        ContentBlock::Native { protocol, json } if *protocol == Protocol::Responses => {
+        ContentBlock::Native { protocol, json, .. } if *protocol == Protocol::Responses => {
             Ok(Some(json.clone()))
         }
         ContentBlock::Native { .. } => {
@@ -1599,16 +1642,20 @@ fn decode_reasoning(value: Value) -> Option<ReasoningParams> {
         return None;
     };
     Some(ReasoningParams {
-        effort: wire::take_string(&mut map, "effort"),
-        summary: wire::take_string(&mut map, "summary"),
+        effort: wire::take_string(&mut map, "effort")
+            .as_deref()
+            .map(parse_provider_effort),
+        summary: wire::take_string(&mut map, "summary")
+            .as_deref()
+            .map(parse_provider_summary),
         extra: wire::extra_fields(map),
     })
 }
 
 /// Encodes `reasoning`.
 ///
-/// A Responses client's own values pass through unchanged. Otherwise the
-/// effort is normalized to a level `OpenAI` accepts.
+/// Native requests keep unknown labels. Translated requests use the levels
+/// accepted by the destination.
 fn encode_reasoning(
     reasoning: &ReasoningParams,
     native: bool,
@@ -1632,9 +1679,9 @@ fn encode_reasoning(
         }
         _ => Map::new(),
     };
-    if !native
-        && let Some(label) = reasoning.effort.as_deref()
-        && normalize_effort(label).is_none()
+    let effort = wire_effort(reasoning, native, cx.retry_effort_as_is);
+    if let Some(label) = &reasoning.effort
+        && effort.is_none()
     {
         cx.diagnose(
             DiagnosticKind::Dropped,
@@ -1643,45 +1690,64 @@ fn encode_reasoning(
             format!("extra effort `{label}` was omitted"),
         )?;
     }
-    let effort = wire_effort(reasoning, native, cx.retry_effort_as_is);
     if let Some(effort) = effort {
-        map.insert("effort".to_owned(), Value::String(effort.to_owned()));
+        map.insert("effort".to_owned(), json!(provider_effort_label(&effort)));
     }
     if let Some(summary) = &reasoning.summary {
         // Responses has no hidden mode: hiding is leaving the summary out.
-        let summary = match (native, summary_visible(summary)) {
-            (true, _) | (false, None) => Some(summary.as_str()),
-            (false, Some(false)) => None,
-            (false, Some(true)) if matches!(summary.as_str(), "auto" | "concise" | "detailed") => {
-                Some(summary.as_str())
-            }
-            (false, Some(true)) => Some("auto"),
+        let summary = match (native, summary) {
+            (true, _)
+            | (
+                _,
+                ReasoningSummary::Auto
+                | ReasoningSummary::Concise
+                | ReasoningSummary::Detailed
+                | ReasoningSummary::Other(_),
+            ) => Some(summary),
+            (_, ReasoningSummary::None | ReasoningSummary::Omitted) => None,
+            _ => Some(&ReasoningSummary::Auto),
         };
         if let Some(summary) = summary {
-            map.insert("summary".to_owned(), Value::String(summary.to_owned()));
+            map.insert("summary".to_owned(), json!(summary));
+        } else {
+            map.remove("summary");
         }
     }
     Ok(Value::Object(map))
 }
 
-fn wire_effort(reasoning: &ReasoningParams, native: bool, retry_as_is: bool) -> Option<&str> {
+fn wire_effort(
+    reasoning: &ReasoningParams,
+    native: bool,
+    retry_as_is: bool,
+) -> Option<ReasoningEffort> {
+    let effort = reasoning.effort.as_ref()?;
     if native || retry_as_is {
-        return reasoning.effort.as_deref();
+        return Some(effort.clone());
     }
-    match requested_effort(reasoning) {
-        Some("max") => Some("xhigh"),
-        effort => effort,
+    match effort {
+        ReasoningEffort::Max => Some(ReasoningEffort::XHigh),
+        effort if effort.is_known() => Some(effort.clone()),
+        _ => None,
     }
 }
 
-const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORTS: [ReasoningEffort; 7] = [
+    ReasoningEffort::Off,
+    ReasoningEffort::Minimal,
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+    ReasoningEffort::XHigh,
+    ReasoningEffort::Max,
+];
 
 #[derive(Debug, Clone, Copy)]
 struct SupportedEfforts([bool; EFFORTS.len()]);
 
 impl SupportedEfforts {
-    fn replacement(self, effort: &str) -> Option<&'static str> {
-        let index = EFFORTS.iter().position(|candidate| *candidate == effort)?;
+    fn replacement(self, effort: &ReasoningEffort) -> Option<ReasoningEffort> {
+        let index = EFFORTS.iter().position(|candidate| candidate == effort)?;
         if self.0[index] {
             return None;
         }
@@ -1700,7 +1766,7 @@ impl ResponsesAdapter {
         upstream: Option<&UpstreamScope>,
     ) -> bool {
         let Some(allowed) =
-            request_wire_effort(request).and_then(|rejected| supported_efforts(error, rejected))
+            request_wire_effort(request).and_then(|rejected| supported_efforts(error, &rejected))
         else {
             return false;
         };
@@ -1712,7 +1778,7 @@ impl ResponsesAdapter {
     }
 }
 
-fn request_wire_effort(request: &http::Request<ModelRequest>) -> Option<&str> {
+fn request_wire_effort(request: &http::Request<ModelRequest>) -> Option<ReasoningEffort> {
     wire_effort(
         request.body().reasoning.as_ref()?,
         responses_source(request),
@@ -1743,18 +1809,23 @@ fn repair_effort(
     let Some(rejected) = request_wire_effort(request) else {
         return false;
     };
-    let Some(replacement) = allowed.replacement(rejected) else {
+    let Some(replacement) = allowed.replacement(&rejected) else {
         return false;
     };
+    let rejected_label = provider_effort_label(&rejected);
+    let replacement_label = provider_effort_label(&replacement);
     let message = match source {
         RepairSource::Cache => format!(
-            "upstream previously reported effort `{rejected}` as unsupported, using `{replacement}`"
+            "upstream previously reported effort `{rejected_label}` as unsupported, using `{replacement_label}`"
         ),
         RepairSource::Rejection => {
-            format!("upstream rejected effort `{rejected}`; retrying at `{replacement}`")
+            format!(
+                "upstream rejected effort `{rejected_label}`; retrying at `{replacement_label}`"
+            )
         }
     };
-    let preserve_visibility = !native && rejected == "none";
+    let preserve_visibility = !native && rejected == ReasoningEffort::Off;
+    let retry_as_is = replacement == ReasoningEffort::Max && !native;
     PromptBoundary::edit_request(request.body_mut(), |request| {
         let reasoning = request
             .reasoning
@@ -1762,11 +1833,11 @@ fn repair_effort(
             .expect("wire effort has reasoning");
         if preserve_visibility && reasoning.summary.is_none() {
             // Preserve the client's original visibility on the repaired turn.
-            reasoning.summary = Some("none".to_owned());
+            reasoning.summary = Some(ReasoningSummary::None);
         }
-        reasoning.effort = Some(replacement.to_owned());
+        reasoning.effort = Some(replacement);
     });
-    if replacement == "max" && !native {
+    if retry_as_is {
         // The provider explicitly advertised max, so retry it verbatim.
         request.context_mut().retry_effort_as_is = true;
     }
@@ -1782,8 +1853,8 @@ fn repair_effort(
     true
 }
 
-fn supported_efforts(error: &ApiError, rejected: &str) -> Option<SupportedEfforts> {
-    if error.kind != ApiErrorKind::InvalidRequest || !EFFORTS.contains(&rejected) {
+fn supported_efforts(error: &ApiError, rejected: &ReasoningEffort) -> Option<SupportedEfforts> {
+    if error.kind != ApiErrorKind::InvalidRequest || !EFFORTS.contains(rejected) {
         return None;
     }
     let effort_param = match error.param.as_deref() {
@@ -1800,7 +1871,7 @@ fn supported_efforts(error: &ApiError, rejected: &str) -> Option<SupportedEffort
     if refusal.trim_start().starts_with("unsupported value:")
         && refusal.contains("is not supported with the")
     {
-        if refusal.split(['\'', '"', '`']).nth(1) != Some(rejected) {
+        if refusal.split(['\'', '"', '`']).nth(1) != Some(provider_effort_label(rejected)) {
             return None;
         }
     } else if !effort_param {
@@ -1812,7 +1883,9 @@ fn supported_efforts(error: &ApiError, rejected: &str) -> Option<SupportedEffort
         ch.is_ascii_whitespace() || matches!(ch, '[' | ',' | '\'' | '"' | '`' | ':' | '|')
     }) {
         if !matches!(word, "" | "and" | "or") {
-            allowed[EFFORTS.iter().position(|effort| *effort == word)?] = true;
+            allowed[EFFORTS
+                .iter()
+                .position(|effort| provider_effort_label(effort) == word)?] = true;
         }
     }
     let allowed = SupportedEfforts(allowed);
@@ -2042,9 +2115,10 @@ pub(crate) fn stop_reason(incomplete: bool, details: Option<&Value>) -> StopReas
     match details
         .and_then(|details| details.get("reason"))
         .and_then(Value::as_str)
+        .and_then(|value| value.parse::<IncompleteReason>().ok())
     {
-        Some("max_output_tokens") => StopReason::MaxTokens,
-        Some("content_filter") => StopReason::Refusal(RefusalCause::ContentFilter),
+        Some(IncompleteReason::MaxOutputTokens) => StopReason::MaxTokens,
+        Some(IncompleteReason::ContentFilter) => StopReason::Refusal(RefusalCause::ContentFilter),
         _ => StopReason::Incomplete,
     }
 }
@@ -2053,6 +2127,7 @@ pub(crate) const fn is_incomplete(reason: &StopReason) -> bool {
     matches!(
         reason,
         StopReason::Incomplete
+            | StopReason::RequiresContinuation
             | StopReason::MaxTokens
             | StopReason::Refusal(RefusalCause::ContentFilter)
     )
@@ -2060,8 +2135,8 @@ pub(crate) const fn is_incomplete(reason: &StopReason) -> bool {
 
 pub(crate) fn apply_incomplete_details(reason: &StopReason, object: &mut Map<String, Value>) {
     let reason = match reason {
-        StopReason::MaxTokens => "max_output_tokens",
-        StopReason::Refusal(RefusalCause::ContentFilter) => "content_filter",
+        StopReason::MaxTokens => IncompleteReason::MaxOutputTokens,
+        StopReason::Refusal(RefusalCause::ContentFilter) => IncompleteReason::ContentFilter,
         _ => return,
     };
     object.insert("incomplete_details".to_owned(), json!({"reason":reason}));
@@ -2077,7 +2152,7 @@ pub(crate) fn response_header(
         object.insert(key, value);
     }
     if let Some(tier) = &response.service_tier {
-        object.insert("service_tier".to_owned(), Value::String(tier.clone()));
+        object.insert("service_tier".to_owned(), json!(tier));
     }
     object.insert("id".to_owned(), Value::String(response.id.clone()));
     object.insert("object".to_owned(), Value::String("response".to_owned()));
@@ -2091,17 +2166,15 @@ pub(crate) fn response_header(
     ] {
         object.entry(field).or_insert(default);
     }
-    object.insert(
-        "status".to_owned(),
-        Value::String(
-            if is_incomplete(&response.stop_reason) {
-                "incomplete"
-            } else {
-                "completed"
-            }
-            .to_owned(),
-        ),
-    );
+    let original_status = crate::json::take_str(&mut object, "status");
+    let status = match (&response.stop_reason, original_status) {
+        (StopReason::Other(reason), Some(status)) if reason == &status => {
+            status.parse().unwrap_or(ResponseStatus::Other(status))
+        }
+        (reason, _) if is_incomplete(reason) => ResponseStatus::Incomplete,
+        _ => ResponseStatus::Completed,
+    };
+    object.insert("status".to_owned(), json!(status));
     object.insert("model".to_owned(), Value::String(response.model.clone()));
     Ok(object)
 }
@@ -2172,9 +2245,6 @@ pub(crate) fn output_text_shape(part: &mut Map<String, Value>) {
     }
 }
 
-pub(crate) const PHASE_COMMENTARY: &str = "commentary";
-pub(crate) const PHASE_FINAL: &str = "final_answer";
-
 /// Gives each assistant message without a phase its phase, as `OpenAI`'s
 /// models write it: `commentary` before a later item, `final_answer` for
 /// the last item of a completed response.
@@ -2190,9 +2260,9 @@ pub(crate) fn phase_output(output: &mut [Value], completed: bool) {
             continue;
         }
         if Some(index) < last {
-            item["phase"] = json!(PHASE_COMMENTARY);
+            item["phase"] = json!(MessagePhase::Commentary);
         } else if Some(index) == last && completed {
-            item["phase"] = json!(PHASE_FINAL);
+            item["phase"] = json!(MessagePhase::FinalAnswer);
         }
     }
 }
@@ -2410,7 +2480,7 @@ fn translated_defaults(req: &ModelRequest, object: &mut Map<String, Value>) {
         && let Some(Value::Object(wire)) = object.get_mut("reasoning")
     {
         wire.entry("summary")
-            .or_insert_with(|| Value::String("auto".to_owned()));
+            .or_insert_with(|| json!(ReasoningSummary::Auto));
     }
     if req.continuation.is_none() {
         object.entry("store").or_insert(Value::Bool(false));
@@ -2418,7 +2488,7 @@ fn translated_defaults(req: &ModelRequest, object: &mut Map<String, Value>) {
     let reasoning = req
         .reasoning
         .as_ref()
-        .is_some_and(|reasoning| requested_effort(reasoning) != Some("none"))
+        .is_some_and(|reasoning| reasoning.effort != Some(ReasoningEffort::Off))
         || req
             .messages
             .iter()

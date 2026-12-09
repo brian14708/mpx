@@ -13,6 +13,7 @@ use http::StatusCode;
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde_json::Value;
 use serde_json::value::RawValue;
+pub(crate) use wire::ThinkingLevel;
 
 use crate::{
     AdapterContext, ApiError, ClientContext, Endpoint, Error, ModelRequest, ModelResponse,

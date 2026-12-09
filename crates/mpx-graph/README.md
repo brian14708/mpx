@@ -34,7 +34,9 @@ returns that call ID, and `thread.id()` returns the known thread ID.
 `classify_call(session, headers, Some(&mut call))` fills the call's metadata
 and returns the detected kind. Pass `None` when only the headers are available.
 The graph also classifies stored calls automatically. In `ThreadMetadata`,
-`parent_thread_id` identifies the reported delegating thread.
+`labels` stores client-supplied key-value metadata, with `name` used as the
+display label. Resolved threads use the labels from their latest request that
+supplied a nonempty map. `parent_thread_id` identifies the reported delegating thread.
 `user_thread_matches_session` is `Some(true)` for a matching user thread,
 `Some(false)` for a user thread with a different ID, or `None` when the client
 did not report a user thread. `thread.is_main()` reports the graph's decision.

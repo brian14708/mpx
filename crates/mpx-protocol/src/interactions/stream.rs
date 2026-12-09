@@ -1,4 +1,6 @@
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 use std::collections::BTreeMap;
+use strum::{AsRefStr, Display, EnumString};
 
 use http::StatusCode;
 use serde_json::{Value, json};
@@ -12,8 +14,66 @@ use super::{
     CONTINUATION_TOKEN_FIELD, PROTOCOL,
     content::{decode_content, decode_step, encode_content, encode_step, is_step},
     invalid,
-    response::{api_error, decode_usage, encode_usage, status_from_stop, stop_from_status},
+    response::{
+        InteractionStatus, api_error, decode_usage, encode_usage, status_from_stop,
+        stop_from_status,
+    },
 };
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    AsRefStr,
+    Display,
+    EnumString,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
+enum EventKind {
+    #[strum(to_string = "interaction.created")]
+    Created,
+    #[strum(to_string = "interaction.completed")]
+    Completed,
+    #[strum(to_string = "interaction.status_update")]
+    StatusUpdate,
+    #[strum(to_string = "step.start")]
+    StepStart,
+    #[strum(to_string = "step.delta")]
+    StepDelta,
+    #[strum(to_string = "step.stop")]
+    StepStop,
+    Ping,
+    Error,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    AsRefStr,
+    Display,
+    EnumString,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
+enum DeltaKind {
+    Text,
+    #[strum(to_string = "arguments_delta")]
+    Arguments,
+    ThoughtSummary,
+    ThoughtSignature,
+    Image,
+    Audio,
+    Document,
+    Video,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Decoder {
@@ -64,25 +124,33 @@ impl Decoder {
             .remove(&wire_index)
             .ok_or_else(|| invalid(format!("step {wire_index} is not open")))?;
         let mut events = Vec::new();
-        let delta = match value["type"].as_str() {
-            Some("text") => {
+        let delta = match value["type"]
+            .as_str()
+            .and_then(|value| value.parse::<DeltaKind>().ok())
+        {
+            Some(DeltaKind::Text) => {
                 if !step.text_open {
                     self.open(&mut step, ContentBlock::text(""), &mut events);
                     step.text_open = true;
                 }
                 Some(BlockDelta::Text(delta_string(&value, "text")?))
             }
-            Some("arguments_delta") => Some(BlockDelta::ToolArguments(delta_string(
+            Some(DeltaKind::Arguments) => Some(BlockDelta::ToolArguments(delta_string(
                 &value,
                 "arguments",
             )?)),
-            Some("thought_summary") if value["content"]["type"] == "text" => Some(
+            Some(DeltaKind::ThoughtSummary) if value["content"]["type"] == "text" => Some(
                 BlockDelta::ReasoningSummary(delta_string(&value["content"], "text")?),
             ),
-            Some("thought_signature") if value["signature"].is_string() => Some(BlockDelta::Seal(
-                ReasoningSeal::new(PROTOCOL, delta_string(&value, "signature")?),
-            )),
-            Some("image" | "audio" | "document" | "video") if step.model_output => {
+            Some(DeltaKind::ThoughtSignature) if value["signature"].is_string() => {
+                Some(BlockDelta::Seal(ReasoningSeal::new(
+                    PROTOCOL,
+                    delta_string(&value, "signature")?,
+                )))
+            }
+            Some(DeltaKind::Image | DeltaKind::Audio | DeltaKind::Document | DeltaKind::Video)
+                if step.model_output =>
+            {
                 self.open(&mut step, decode_content(value)?, &mut events);
                 step.text_open = false;
                 None
@@ -146,6 +214,11 @@ impl Decoder {
                 usage: decode_usage(usage.clone()),
             });
         }
+        if matches!(status.parse(), Ok(InteractionStatus::Other(_))) {
+            events.push(StreamEvent::ResponseMetadata {
+                extra: Extra::from_fields(PROTOCOL, [("status".to_owned(), json!(status))]),
+            });
+        }
         self.finished = true;
         events.push(StreamEvent::MessageStop {
             stop_reason: stop_from_status(status),
@@ -159,7 +232,10 @@ impl StreamDecoder for Decoder {
         if self.finished {
             return Ok(Vec::new());
         }
-        if frame.data.is_empty() || crate::sse::event_name(&frame) == Some("ping") {
+        if frame.data.is_empty()
+            || crate::sse::event_name(&frame).and_then(|value| value.parse::<EventKind>().ok())
+                == Some(EventKind::Ping)
+        {
             return Ok(vec![StreamEvent::Ping]);
         }
         if crate::sse::is_done(&frame) {
@@ -169,16 +245,19 @@ impl StreamDecoder for Decoder {
         match value["event_type"]
             .as_str()
             .or_else(|| crate::sse::event_name(&frame))
+            .and_then(|value| value.parse::<EventKind>().ok())
         {
-            Some("interaction.created") => {
+            Some(EventKind::Created) => {
                 self.started = true;
                 Ok(vec![message_start(&value["interaction"])])
             }
-            Some("interaction.completed") => self.completed(&value["interaction"]),
-            Some("interaction.status_update")
+            Some(EventKind::Completed) => self.completed(&value["interaction"]),
+            Some(EventKind::StatusUpdate)
                 if matches!(
-                    value["status"].as_str(),
-                    Some("requires_continuation" | "incomplete")
+                    value["status"]
+                        .as_str()
+                        .and_then(|status| status.parse::<InteractionStatus>().ok()),
+                    Some(InteractionStatus::RequiresContinuation | InteractionStatus::Incomplete)
                 ) && value[CONTINUATION_TOKEN_FIELD]
                     .as_str()
                     .is_some_and(|token| !token.is_empty()) =>
@@ -190,9 +269,11 @@ impl StreamDecoder for Decoder {
                     "usage": value["usage"].take()
                 }))
             }
-            Some("step.start") => self.start_step(step_index(&value)?, value["step"].take()),
-            Some("step.delta") => self.delta(step_index(&value)?, value["delta"].take()),
-            Some("step.stop") => {
+            Some(EventKind::StepStart) => {
+                self.start_step(step_index(&value)?, value["step"].take())
+            }
+            Some(EventKind::StepDelta) => self.delta(step_index(&value)?, value["delta"].take()),
+            Some(EventKind::StepStop) => {
                 let index = step_index(&value)?;
                 let mut events = Vec::new();
                 if let Some(block) = self.steps.remove(&index).and_then(|step| step.block) {
@@ -205,13 +286,13 @@ impl StreamDecoder for Decoder {
                 }
                 Ok(events)
             }
-            Some("error") => {
+            Some(EventKind::Error) => {
                 self.finished = true;
                 Ok(vec![StreamEvent::Error {
                     error: api_error(&value["error"], StatusCode::BAD_GATEWAY),
                 }])
             }
-            Some("ping") => Ok(vec![StreamEvent::Ping]),
+            Some(EventKind::Ping) => Ok(vec![StreamEvent::Ping]),
             _ => Ok(Vec::new()),
         }
     }
@@ -281,7 +362,7 @@ impl Encoder {
         }
     }
 
-    fn interaction(&self, status: &str, cx: &AdapterContext) -> Result<Value> {
+    fn interaction(&self, status: InteractionStatus, cx: &AdapterContext) -> Result<Value> {
         let mut fields =
             Extra::response_header_for(self.metadata.as_ref(), PROTOCOL, cx, "interaction")?.fields;
         fields.insert("id".to_owned(), json!(self.id));
@@ -298,8 +379,8 @@ impl Encoder {
         }
         self.started = true;
         Ok(vec![frame(
-            "interaction.created",
-            json!({"interaction": self.interaction("in_progress", cx)?}),
+            EventKind::Created,
+            json!({"interaction": self.interaction(InteractionStatus::InProgress, cx)?}),
         )])
     }
 
@@ -317,7 +398,7 @@ impl Encoder {
             let delta = if let ContentBlock::ToolCall { arguments, .. } = block {
                 step["arguments"] = json!({});
                 (!arguments.is_trivial())
-                    .then(|| json!({"type": "arguments_delta", "arguments": arguments.as_str()}))
+                    .then(|| json!({"type": DeltaKind::Arguments, "arguments": arguments.as_str()}))
             } else {
                 None
             };
@@ -333,7 +414,7 @@ impl Encoder {
         self.next_step += 1;
         self.blocks.insert(index, wire_index);
         frames.push(frame(
-            "step.start",
+            EventKind::StepStart,
             json!({"index": wire_index, "step": step}),
         ));
         if let Some(delta) = delta {
@@ -376,21 +457,21 @@ impl StreamEncoder for Encoder {
                             "stream.logprobs",
                             "Interactions cannot represent token scores",
                         )?;
-                        json!({"type": "text", "text": text})
+                        json!({"type": DeltaKind::Text, "text": text})
                     }
                     BlockDelta::Text(text) | BlockDelta::Refusal(text) => {
-                        json!({"type": "text", "text": text})
+                        json!({"type": DeltaKind::Text, "text": text})
                     }
                     BlockDelta::Reasoning(text) | BlockDelta::ReasoningSummary(text) => {
-                        json!({"type": "thought_summary", "content": {"type": "text", "text": text}})
+                        json!({"type": DeltaKind::ThoughtSummary, "content": {"type": DeltaKind::Text, "text": text}})
                     }
                     BlockDelta::ToolArguments(arguments) => {
-                        json!({"type": "arguments_delta", "arguments": arguments})
+                        json!({"type": DeltaKind::Arguments, "arguments": arguments})
                     }
                     BlockDelta::Seal(seal)
                         if matches!(seal.protocol, PROTOCOL | crate::Protocol::GenerateContent) =>
                     {
-                        json!({"type": "thought_signature", "signature": seal.value})
+                        json!({"type": DeltaKind::ThoughtSignature, "signature": seal.value})
                     }
                     BlockDelta::Native {
                         protocol: PROTOCOL,
@@ -412,7 +493,7 @@ impl StreamEncoder for Encoder {
             StreamEvent::BlockStop { index } => Ok(self
                 .blocks
                 .remove(&index)
-                .map(|wire_index| frame("step.stop", json!({"index": wire_index})))
+                .map(|wire_index| frame(EventKind::StepStop, json!({"index": wire_index})))
                 .into_iter()
                 .collect()),
             StreamEvent::UsageUpdate { usage } => {
@@ -443,14 +524,15 @@ impl StreamEncoder for Encoder {
             StreamEvent::MessageStop { stop_reason } => {
                 let mut frames = self.start(cx)?;
                 for index in core::mem::take(&mut self.blocks).into_values() {
-                    frames.push(frame("step.stop", json!({"index": index})));
+                    frames.push(frame(EventKind::StepStop, json!({"index": index})));
                 }
-                let mut interaction = self.interaction(&status_from_stop(&stop_reason, cx)?, cx)?;
+                let status = status_from_stop(&stop_reason, self.metadata.as_ref(), cx)?;
+                let mut interaction = self.interaction(status, cx)?;
                 if let Some(usage) = &self.usage {
                     interaction["usage"] = encode_usage(usage, cx)?;
                 }
                 frames.push(frame(
-                    "interaction.completed",
+                    EventKind::Completed,
                     json!({"interaction": interaction}),
                 ));
                 frames.push(crate::sse::named("done", crate::sse::DONE));
@@ -460,7 +542,7 @@ impl StreamEncoder for Encoder {
             StreamEvent::Error { error } => {
                 self.finished = true;
                 Ok(vec![frame(
-                    "error",
+                    EventKind::Error,
                     json!({"error": {
                         "code": error.code.as_deref().unwrap_or_else(|| error.kind.as_str()),
                         "message": error.message
@@ -483,11 +565,14 @@ impl StreamEncoder for Encoder {
     }
 }
 
-fn frame(event: &str, mut value: Value) -> SseEvent {
+fn frame(event: EventKind, mut value: Value) -> SseEvent {
     value["event_type"] = json!(event);
-    crate::sse::named(event, value.to_string())
+    crate::sse::named(event.as_ref(), value.to_string())
 }
 
 fn delta_frame(index: u32, value: Value) -> SseEvent {
-    frame("step.delta", json!({"index": index, "delta": value}))
+    frame(
+        EventKind::StepDelta,
+        json!({"index": index, "delta": value}),
+    )
 }

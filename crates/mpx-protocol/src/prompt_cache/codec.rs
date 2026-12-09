@@ -6,7 +6,8 @@ use serde_json::{Map, Value, json};
 use super::{
     AutomaticCache, Breakpoint, Lifetime, PromptBoundary, PromptCache, PromptGap,
     dialect::{
-        CACHE_CONTROL, CacheDialect, PROMPT_CACHE_BREAKPOINT, PROMPT_CACHE_OPTIONS, idle_lifetime,
+        CACHE_CONTROL, CacheDialect, CacheMode, PROMPT_CACHE_BREAKPOINT, PROMPT_CACHE_OPTIONS,
+        idle_lifetime,
     },
 };
 use crate::{
@@ -481,7 +482,9 @@ pub(crate) fn decode_request_cache(
         .options
         .get(PROMPT_CACHE_OPTIONS)
         .and_then(|options| options.get("mode"))
-        .is_some_and(|mode| mode == "explicit");
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse::<CacheMode>().ok())
+        == Some(CacheMode::Explicit);
     let automatic = known
         .as_ref()
         .and_then(|raw| dialect.decode_automatic(raw))
@@ -1311,7 +1314,7 @@ fn encode_automatic(
                 CacheDialect::OpenAiChatCompletions | CacheDialect::OpenAiResponses
                     if !rejected_fields.options =>
                 {
-                    Ok(Some(dialect.encode_automatic("explicit", None)))
+                    Ok(Some(dialect.encode_automatic(CacheMode::Explicit, None)))
                 }
                 _ => Err(opt_out_error(protocol)),
             };
@@ -1341,7 +1344,7 @@ fn encode_automatic(
         && !rejected_fields.options
         && let Some(ttl) = dialect.encode_automatic_ttl(lifetime)
     {
-        return Ok(Some(dialect.encode_automatic("implicit", ttl)));
+        return Ok(Some(dialect.encode_automatic(CacheMode::Implicit, ttl)));
     }
     dropped(
         cx,

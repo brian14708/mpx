@@ -1,7 +1,10 @@
 use mpx_graph::{CallKind, CallOutcome, MessageGraph, Result, snapshot::Snapshot};
 use mpx_protocol::{Message, Role};
 
-use super::support::{atif_branches, record, request, response, trajectory_reply_texts};
+use super::support::{
+    atif_branches, atif_session, codex_observation, record, request, response,
+    trajectory_reply_texts, with_thread,
+};
 
 #[test]
 fn branch_export_leaves_a_future_response_reference_external() -> Result<()> {
@@ -64,6 +67,57 @@ fn side_request_class_excludes_housekeeping_from_trajectory_links() -> Result<()
     assert_eq!(
         crate::trace::atif::at_tip(&graph, "title")?["trajectory_id"],
         "title"
+    );
+    Ok(())
+}
+
+#[test]
+fn session_export_uses_one_main_trajectory_with_its_workers() -> Result<()> {
+    let mut snapshot = Snapshot::empty("conversation");
+    let main = codex_observation("conversation", None);
+    snapshot.push(with_thread(
+        record(
+            "main",
+            1,
+            request(vec![], None),
+            CallOutcome::complete(response("main", "root")),
+        ),
+        main.clone(),
+    ))?;
+    for (sequence, id) in [(2, "left"), (3, "right")] {
+        snapshot.push(with_thread(
+            record(
+                id,
+                sequence,
+                request(vec![], Some("main")),
+                CallOutcome::complete(response(id, id)),
+            ),
+            main.clone(),
+        ))?;
+    }
+    snapshot.push(with_thread(
+        record(
+            "worker",
+            4,
+            request(vec![], None),
+            CallOutcome::complete(response("worker", "worker")),
+        ),
+        codex_observation("worker", Some("conversation")),
+    ))?;
+
+    let graph = MessageGraph::from_snapshot(snapshot);
+    assert_eq!(
+        atif_branches(&graph)?
+            .iter()
+            .map(|document| document["trajectory_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["right", "left"]
+    );
+    let document = atif_session(&graph)?;
+    assert_eq!(document["trajectory_id"], "right");
+    assert_eq!(
+        document["subagent_trajectories"][0]["trajectory_id"],
+        "worker"
     );
     Ok(())
 }

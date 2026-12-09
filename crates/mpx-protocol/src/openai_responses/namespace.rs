@@ -39,44 +39,6 @@ pub(crate) fn flat_call_name<'a>(name: &'a str, extra: Option<&Extra>) -> Cow<'a
     qualify_name(call_namespace(extra), name)
 }
 
-pub(super) fn remove_legacy_prefix(namespace: &str, name: &mut String) {
-    if namespace != PLAIN_NAMESPACE
-        && let Some(local) = name
-            .strip_prefix(namespace)
-            .and_then(|name| name.strip_prefix("__"))
-    {
-        name.drain(..name.len() - local.len());
-    }
-}
-
-pub(crate) fn upgrade_call_name(block: &mut ContentBlock) {
-    if let ContentBlock::ToolCall {
-        name,
-        extra: Some(extra),
-        ..
-    } = block
-        && extra.protocol == Protocol::Responses
-        && extra.nested.remove("flat_tool_name").is_some()
-        && let Some(namespace) = call_namespace(Some(extra))
-    {
-        remove_legacy_prefix(namespace, name);
-    }
-}
-
-pub(crate) fn upgrade_tool_choice(request: &mut ModelRequest) {
-    if let Some(fields) = additional_tools::take_label(&mut request.extra, "tool_choice")
-        && let Some(ToolChoice::Named(name)) = &request.tool_choice
-        && let Some(namespace) = fields.get("namespace").and_then(Value::as_str)
-        && let Some(local) = fields.get("name").and_then(Value::as_str)
-        && qualify_name(Some(namespace), local) == *name
-    {
-        request.tool_choice = Some(ToolChoice::Native {
-            protocol: Protocol::Responses,
-            json: Value::Object(fields),
-        });
-    }
-}
-
 /// Tools translated to function names on a particular upstream request.
 #[derive(Debug)]
 pub(crate) struct ToolAliases {
@@ -125,6 +87,7 @@ impl ToolAliases {
                 ContentBlock::Native {
                     protocol: Protocol::Responses,
                     json,
+                    ..
                 } => json["type"] == ADDITIONAL_TOOLS,
                 _ => false,
             })
@@ -582,6 +545,7 @@ fn lift_item_tools(messages: &mut Vec<Message>) -> Vec<Tool> {
             ContentBlock::Native {
                 protocol: Protocol::Responses,
                 json,
+                ..
             } if json.get("type").and_then(Value::as_str) == Some(ADDITIONAL_TOOLS) => {
                 found.extend(
                     additional_tools::decode_declarations(

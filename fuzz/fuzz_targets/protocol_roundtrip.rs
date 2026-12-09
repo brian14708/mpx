@@ -108,9 +108,9 @@ fuzz_target!(|input: RoundtripInput| {
     // Typed extensions are protocol-specific and outside the portable request subset.
     let mut portable_request = request.clone();
     portable_request.metadata.clear();
-    portable_request.extensions.clear();
+    portable_request.extensions = Default::default();
     let mut portable_decoded = decoded.body().clone();
-    portable_decoded.extensions.clear();
+    portable_decoded.extensions = Default::default();
     portable_decoded.metadata = request.metadata.clone();
     // Translation may synthesize provider cache controls.
     portable_decoded.prompt_cache = None;

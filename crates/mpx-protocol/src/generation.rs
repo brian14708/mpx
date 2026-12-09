@@ -201,8 +201,7 @@ mod tests {
         let args = ToolArguments::new(json_arguments);
         assert_eq!(serde_json::to_value(&args).unwrap(), json!(json_arguments));
         assert_eq!(
-            serde_json::from_value::<ToolArguments>(json!({"type":"json","value":json_arguments}))
-                .unwrap(),
+            serde_json::from_value::<ToolArguments>(json!(json_arguments)).unwrap(),
             args
         );
         assert_eq!(

@@ -1,116 +1,44 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
+use strum::{AsRefStr, Display, EnumString};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::{
+    SafetyCategory, SafetyProbability,
+    reasoning::{parse_provider_effort, provider_effort_label},
+};
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
 pub(super) enum WireRole {
     User,
     Model,
     Function,
+    #[strum(default, transparent)]
     Unknown(String),
 }
 
-impl WireRole {
-    pub(super) fn as_str(&self) -> &str {
-        match self {
-            Self::User => "user",
-            Self::Model => "model",
-            Self::Function => "function",
-            Self::Unknown(value) => value,
-        }
-    }
-}
-
-impl AsRef<str> for WireRole {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl Serialize for WireRole {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_ref())
-    }
-}
-
-impl<'de> Deserialize<'de> for WireRole {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Ok(String::deserialize(deserializer)?.into())
-    }
-}
-
-impl From<String> for WireRole {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "user" => Self::User,
-            "model" => Self::Model,
-            "function" => Self::Function,
-            _ => Self::Unknown(value),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub(super) enum FunctionCallingMode {
     Auto,
     Any,
     None,
+    #[strum(default, transparent)]
     Unknown(String),
 }
 
-impl FunctionCallingMode {
-    pub(super) fn as_str(&self) -> &str {
-        match self {
-            Self::Auto => "AUTO",
-            Self::Any => "ANY",
-            Self::None => "NONE",
-            Self::Unknown(value) => value,
-        }
-    }
-}
-
-impl AsRef<str> for FunctionCallingMode {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl Serialize for FunctionCallingMode {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_ref())
-    }
-}
-
-impl<'de> Deserialize<'de> for FunctionCallingMode {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Ok(String::deserialize(deserializer)?.into())
-    }
-}
-
-impl From<String> for FunctionCallingMode {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "AUTO" => Self::Auto,
-            "ANY" => Self::Any,
-            "NONE" => Self::None,
-            _ => Self::Unknown(value),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub(super) enum FinishReason {
+    #[strum(to_string = "FINISH_REASON_UNSPECIFIED")]
+    Unspecified,
     Stop,
     MaxTokens,
     Safety,
@@ -125,75 +53,16 @@ pub(super) enum FinishReason {
     MalformedFunctionCall,
     NoImage,
     UnexpectedToolCall,
+    ImageOther,
+    TooManyToolCalls,
+    MissingThoughtSignature,
+    MalformedResponse,
+    Escalation,
+    PupLimitedDisabled,
+    Continuation,
+    Other,
+    #[strum(default, transparent)]
     Unknown(String),
-}
-
-impl FinishReason {
-    pub(super) fn as_str(&self) -> &str {
-        match self {
-            Self::Stop => "STOP",
-            Self::MaxTokens => "MAX_TOKENS",
-            Self::Safety => "SAFETY",
-            Self::Recitation => "RECITATION",
-            Self::Language => "LANGUAGE",
-            Self::Blocklist => "BLOCKLIST",
-            Self::ProhibitedContent => "PROHIBITED_CONTENT",
-            Self::Spii => "SPII",
-            Self::ImageSafety => "IMAGE_SAFETY",
-            Self::ImageProhibitedContent => "IMAGE_PROHIBITED_CONTENT",
-            Self::ImageRecitation => "IMAGE_RECITATION",
-            Self::MalformedFunctionCall => "MALFORMED_FUNCTION_CALL",
-            Self::NoImage => "NO_IMAGE",
-            Self::UnexpectedToolCall => "UNEXPECTED_TOOL_CALL",
-            Self::Unknown(value) => value,
-        }
-    }
-}
-
-impl AsRef<str> for FinishReason {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl Serialize for FinishReason {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_ref())
-    }
-}
-
-impl<'de> Deserialize<'de> for FinishReason {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Ok(String::deserialize(deserializer)?.into())
-    }
-}
-
-impl From<String> for FinishReason {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "STOP" => Self::Stop,
-            "MAX_TOKENS" => Self::MaxTokens,
-            "SAFETY" => Self::Safety,
-            "RECITATION" => Self::Recitation,
-            "LANGUAGE" => Self::Language,
-            "BLOCKLIST" => Self::Blocklist,
-            "PROHIBITED_CONTENT" => Self::ProhibitedContent,
-            "SPII" => Self::Spii,
-            "IMAGE_SAFETY" => Self::ImageSafety,
-            "IMAGE_PROHIBITED_CONTENT" => Self::ImageProhibitedContent,
-            "IMAGE_RECITATION" => Self::ImageRecitation,
-            "MALFORMED_FUNCTION_CALL" => Self::MalformedFunctionCall,
-            "NO_IMAGE" => Self::NoImage,
-            "UNEXPECTED_TOOL_CALL" => Self::UnexpectedToolCall,
-            _ => Self::Unknown(value),
-        }
-    }
 }
 
 impl From<&crate::StopReason> for FinishReason {
@@ -204,15 +73,14 @@ impl From<&crate::StopReason> for FinishReason {
             | crate::StopReason::ToolUse => Self::Stop,
             crate::StopReason::MaxTokens => Self::MaxTokens,
             crate::StopReason::Refusal(_) => Self::Safety,
-            crate::StopReason::PauseTurn | crate::StopReason::Incomplete => {
-                Self::Unknown("OTHER".to_owned())
-            }
+            crate::StopReason::RequiresContinuation => Self::Continuation,
+            crate::StopReason::PauseTurn | crate::StopReason::Incomplete => Self::Other,
             // Only Gemini's own reasons pass through; a foreign one would be
             // an invalid enum value for Gemini clients.
-            crate::StopReason::Other(value) if is_gemini_finish_reason(value) => {
-                Self::from(value.clone())
-            }
-            crate::StopReason::Other(_) => Self::Stop,
+            crate::StopReason::Other(value) => match value.parse() {
+                Ok(Self::Unknown(_)) | Err(_) => Self::Stop,
+                Ok(reason) => reason,
+            },
         }
     }
 }
@@ -220,20 +88,9 @@ impl From<&crate::StopReason> for FinishReason {
 impl From<&FinishReason> for crate::StopReason {
     fn from(reason: &FinishReason) -> Self {
         match reason {
-            FinishReason::Stop => Self::EndTurn,
+            FinishReason::Stop | FinishReason::Unspecified => Self::EndTurn,
             FinishReason::MaxTokens => Self::MaxTokens,
-            FinishReason::Unknown(value) if value == "FINISH_REASON_UNSPECIFIED" => Self::EndTurn,
-            FinishReason::Unknown(value) if value == "IMAGE_OTHER" => {
-                Self::Refusal(crate::RefusalCause::ContentFilter)
-            }
-            FinishReason::Unknown(value)
-                if matches!(
-                    value.as_str(),
-                    "TOO_MANY_TOOL_CALLS" | "MISSING_THOUGHT_SIGNATURE" | "MALFORMED_RESPONSE"
-                ) =>
-            {
-                Self::Incomplete
-            }
+            FinishReason::Continuation => Self::RequiresContinuation,
             FinishReason::Safety
             | FinishReason::Recitation
             | FinishReason::Language
@@ -241,83 +98,35 @@ impl From<&FinishReason> for crate::StopReason {
             | FinishReason::ProhibitedContent
             | FinishReason::Spii
             | FinishReason::ImageSafety
+            | FinishReason::ImageOther
             | FinishReason::ImageProhibitedContent
-            | FinishReason::ImageRecitation => Self::Refusal(crate::RefusalCause::ContentFilter),
+            | FinishReason::ImageRecitation
+            | FinishReason::Escalation => Self::Refusal(crate::RefusalCause::ContentFilter),
             FinishReason::MalformedFunctionCall
             | FinishReason::NoImage
-            | FinishReason::UnexpectedToolCall => Self::Incomplete,
+            | FinishReason::UnexpectedToolCall
+            | FinishReason::TooManyToolCalls
+            | FinishReason::MissingThoughtSignature
+            | FinishReason::MalformedResponse => Self::Incomplete,
+            FinishReason::Other | FinishReason::PupLimitedDisabled => {
+                Self::Other(reason.to_string())
+            }
             FinishReason::Unknown(value) => Self::Other(value.clone()),
         }
     }
 }
 
-/// Returns whether a value is a Gemini `FinishReason` (or mpx's
-/// `CONTINUATION` marker) rather than another protocol's stop reason.
-fn is_gemini_finish_reason(value: &str) -> bool {
-    !matches!(
-        FinishReason::from(value.to_owned()),
-        FinishReason::Unknown(_)
-    ) || matches!(
-        value,
-        "FINISH_REASON_UNSPECIFIED"
-            | "OTHER"
-            | "IMAGE_OTHER"
-            | "TOO_MANY_TOOL_CALLS"
-            | "MISSING_THOUGHT_SIGNATURE"
-            | "MALFORMED_RESPONSE"
-            | "CONTINUATION"
-    )
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
 pub(super) enum ResponseMimeType {
+    #[strum(to_string = "text/plain")]
     Text,
+    #[strum(to_string = "application/json")]
     Json,
+    #[strum(default, transparent)]
     Unknown(String),
-}
-
-impl ResponseMimeType {
-    pub(super) fn as_str(&self) -> &str {
-        match self {
-            Self::Text => "text/plain",
-            Self::Json => "application/json",
-            Self::Unknown(value) => value,
-        }
-    }
-}
-
-impl AsRef<str> for ResponseMimeType {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl Serialize for ResponseMimeType {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_ref())
-    }
-}
-
-impl<'de> Deserialize<'de> for ResponseMimeType {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Ok(String::deserialize(deserializer)?.into())
-    }
-}
-
-impl From<String> for ResponseMimeType {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "text/plain" => Self::Text,
-            "application/json" => Self::Json,
-            _ => Self::Unknown(value),
-        }
-    }
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -520,12 +329,47 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
     Value::deserialize(deserializer).map(Some)
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case", ascii_case_insensitive)]
+pub(crate) enum ThinkingLevel {
+    #[strum(to_string = "THINKING_LEVEL_UNSPECIFIED")]
+    Unspecified,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    #[strum(to_string = "xhigh")]
+    XHigh,
+    #[strum(default, transparent)]
+    Other(String),
+}
+
+impl ThinkingLevel {
+    pub(crate) fn from_effort(
+        effort: &crate::ReasoningEffort,
+        translated: bool,
+        levels: crate::ReasoningLevels,
+    ) -> Option<Self> {
+        if translated {
+            effort.is_known().then(|| levels.gemini_level(effort))
+        } else {
+            provider_effort_label(effort).parse().ok()
+        }
+    }
+
+    pub(crate) fn effort(self) -> crate::ReasoningEffort {
+        parse_provider_effort(self.as_ref())
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ThinkingConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "thinking_level")]
-    pub(super) thinking_level: Option<String>,
+    pub(super) thinking_level: Option<ThinkingLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "thinking_budget", deserialize_with = "present_value")]
     pub(super) thinking_budget: Option<Value>,
@@ -574,12 +418,30 @@ pub(super) struct Candidate {
     pub(super) extra: Map<String, Value>,
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum BlockReason {
+    #[strum(to_string = "BLOCK_REASON_UNSPECIFIED")]
+    Unspecified,
+    Safety,
+    #[strum(to_string = "OTHER")]
+    OtherReason,
+    Blocklist,
+    ProhibitedContent,
+    ImageSafety,
+    ModelArmor,
+    #[strum(default, transparent)]
+    Other(String),
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PromptFeedback {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "block_reason")]
-    pub(super) block_reason: Option<String>,
+    pub(super) block_reason: Option<BlockReason>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[serde(alias = "safety_ratings")]
     pub(super) safety_ratings: Vec<SafetyRating>,
@@ -587,13 +449,19 @@ pub(super) struct PromptFeedback {
     pub(super) extra: Map<String, Value>,
 }
 
+impl PromptFeedback {
+    pub(super) const fn is_blocked(&self) -> bool {
+        matches!(&self.block_reason, Some(reason) if !matches!(reason, BlockReason::Unspecified))
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SafetyRating {
     #[serde(default)]
-    pub(super) category: String,
+    pub(super) category: SafetyCategory,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) probability: Option<String>,
+    pub(super) probability: Option<SafetyProbability>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) blocked: Option<bool>,
     #[serde(default, flatten)]
@@ -627,6 +495,31 @@ pub(super) struct ErrorEnvelope {
     pub(super) error: ProviderError,
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum RpcStatus {
+    Cancelled,
+    Unknown,
+    InvalidArgument,
+    DeadlineExceeded,
+    NotFound,
+    AlreadyExists,
+    PermissionDenied,
+    ResourceExhausted,
+    FailedPrecondition,
+    Aborted,
+    OutOfRange,
+    Unimplemented,
+    Internal,
+    Unavailable,
+    DataLoss,
+    Unauthenticated,
+    #[strum(default, transparent)]
+    Other(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct ProviderError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -634,7 +527,7 @@ pub(super) struct ProviderError {
     #[serde(default)]
     pub(super) message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) status: Option<String>,
+    pub(super) status: Option<RpcStatus>,
     #[serde(default, flatten)]
     pub(super) extra: Map<String, Value>,
 }

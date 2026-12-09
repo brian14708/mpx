@@ -1,6 +1,35 @@
-//! Reasoning-history helpers for callers recovering from provider refusals.
+//! Provider reasoning settings and history repair.
 
-use crate::{ContentBlock, Message, Role};
+use crate::{ContentBlock, Message, ReasoningEffort, ReasoningSummary, Role};
+
+pub(crate) fn parse_provider_effort(value: &str) -> ReasoningEffort {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "none" | "disabled" => ReasoningEffort::Off,
+        "extra_high" => ReasoningEffort::XHigh,
+        "ultra" => ReasoningEffort::Max,
+        label => match label.parse() {
+            Ok(ReasoningEffort::Other(_)) | Err(_) => ReasoningEffort::Other(value.to_owned()),
+            Ok(effort) => effort,
+        },
+    }
+}
+
+pub(crate) fn provider_effort_label(effort: &ReasoningEffort) -> &str {
+    match effort {
+        ReasoningEffort::Off => "none",
+        effort => effort.as_ref(),
+    }
+}
+
+pub(crate) fn parse_provider_summary(value: &str) -> ReasoningSummary {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "off" | "hidden" => ReasoningSummary::None,
+        label => match label.parse() {
+            Ok(ReasoningSummary::Other(_)) | Err(_) => ReasoningSummary::Other(value.to_owned()),
+            Ok(summary) => summary,
+        },
+    }
+}
 
 /// Finds the block an Anthropic invalid-signature refusal names.
 ///
@@ -86,7 +115,30 @@ pub fn strip_reasoning_from(messages: &mut Vec<Message>, message: usize, block: 
 #[cfg(test)]
 mod tests {
     use super::{invalid_signature_position, strip_reasoning_from};
-    use crate::{ContentBlock, Message, ReasoningSeal, Role};
+    use crate::{ContentBlock, Message, ReasoningEffort, ReasoningSeal, ReasoningSummary, Role};
+    use serde_json::json;
+
+    #[test]
+    fn model_reasoning_values_have_one_spelling() {
+        let off = json!("off");
+        assert_eq!(serde_json::to_value(ReasoningEffort::Off).unwrap(), off);
+        assert_eq!(
+            serde_json::from_value::<ReasoningEffort>(off).unwrap(),
+            ReasoningEffort::Off,
+        );
+        for label in ["none", "disabled", "extra_high", "ultra", "HIGH"] {
+            assert_eq!(
+                serde_json::from_value::<ReasoningEffort>(json!(label)).unwrap(),
+                ReasoningEffort::Other(label.to_owned()),
+            );
+        }
+        for label in ["off", "hidden", "AUTO"] {
+            assert_eq!(
+                serde_json::from_value::<ReasoningSummary>(json!(label)).unwrap(),
+                ReasoningSummary::Other(label.to_owned()),
+            );
+        }
+    }
 
     fn thinking(text: &str) -> ContentBlock {
         ContentBlock::Reasoning {

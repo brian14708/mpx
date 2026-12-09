@@ -25,12 +25,21 @@ pub(super) fn at_tip(graph: &MessageGraph, id: &str) -> mpx_graph::Result<Value>
     .map(|branch| branch.document)
 }
 
+#[cfg(test)]
 pub(super) fn visit<E: From<Error>>(
     graph: &MessageGraph,
     timestamps: Option<&BTreeMap<String, String>>,
     visit: impl FnMut(Value) -> Result<(), E>,
 ) -> Result<(), E> {
     AtifExporter { graph, timestamps }.visit_tips(visit)
+}
+
+pub(super) fn visit_session<E: From<Error>>(
+    graph: &MessageGraph,
+    timestamps: Option<&BTreeMap<String, String>>,
+    visit: impl FnMut(Value) -> Result<(), E>,
+) -> Result<(), E> {
+    AtifExporter { graph, timestamps }.visit_main(visit)
 }
 
 #[derive(Clone, Copy)]

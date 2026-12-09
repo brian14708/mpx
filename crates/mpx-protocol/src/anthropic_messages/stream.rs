@@ -1,4 +1,6 @@
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 use std::collections::{HashMap, HashSet, VecDeque};
+use strum::{AsRefStr, Display, EnumString};
 
 use serde_json::{Value, json};
 
@@ -11,6 +13,53 @@ use crate::{
     },
     response::normalize_tool_stop_reason,
 };
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    AsRefStr,
+    Display,
+    EnumString,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
+enum EventKind {
+    MessageStart,
+    MessageDelta,
+    MessageStop,
+    ContentBlockStart,
+    ContentBlockDelta,
+    ContentBlockStop,
+    Ping,
+    Error,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    AsRefStr,
+    Display,
+    EnumString,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+enum DeltaKind {
+    #[strum(to_string = "text_delta")]
+    Text,
+    #[strum(to_string = "thinking_delta")]
+    Thinking,
+    #[strum(to_string = "signature_delta")]
+    Signature,
+    #[strum(to_string = "input_json_delta")]
+    InputJson,
+}
 
 /// Stateful Anthropic SSE decoder.
 #[derive(Debug)]
@@ -44,14 +93,6 @@ impl MessagesStreamDecoder {
     }
 }
 
-/// Delta types decoded into typed `BlockDelta`s; others pass through natively.
-const DELTA_KINDS: [&str; 4] = [
-    "text_delta",
-    "thinking_delta",
-    "signature_delta",
-    "input_json_delta",
-];
-
 /// Moves `key` out of an owned event, leaving `null` behind.
 fn take_field(value: &mut Value, key: &str) -> Value {
     value.get_mut(key).map_or(Value::Null, Value::take)
@@ -75,11 +116,14 @@ impl StreamDecoder for MessagesStreamDecoder {
                 protocol: Protocol::Messages,
                 message: format!("invalid SSE JSON: {error}"),
             })?;
-        let kind = crate::sse::event_name(&frame)
+        let Some(kind) = crate::sse::event_name(&frame)
             .or_else(|| value.get("type").and_then(Value::as_str))
-            .unwrap_or_default();
+            .and_then(|value| value.parse::<EventKind>().ok())
+        else {
+            return Ok(Vec::new());
+        };
         match kind {
-            "message_start" => {
+            EventKind::MessageStart => {
                 let message = take_field(&mut value, "message");
                 let response: MessagesResponse =
                     serde_json::from_value(message).map_err(wire::json_error)?;
@@ -95,7 +139,7 @@ impl StreamDecoder for MessagesStreamDecoder {
                 }
                 Ok(events)
             }
-            "content_block_start" => {
+            EventKind::ContentBlockStart => {
                 let index = event_index(&value)?;
                 let block = adapter::decode_block(take_field(&mut value, "content_block"), cx)?;
                 self.saw_tool_call |= block.tool_executor() == Some(ToolExecutor::Client);
@@ -106,28 +150,29 @@ impl StreamDecoder for MessagesStreamDecoder {
                 }
                 Ok(vec![StreamEvent::BlockStart { index, block }])
             }
-            "content_block_delta" => {
+            EventKind::ContentBlockDelta => {
                 let index = event_index(&value)?;
                 let mut delta = take_field(&mut value, "delta");
                 let kind = delta
                     .get("type")
                     .and_then(Value::as_str)
-                    .and_then(|kind| DELTA_KINDS.into_iter().find(|known| *known == kind))
-                    .unwrap_or_default();
+                    .and_then(|value| value.parse::<DeltaKind>().ok());
                 let delta = match kind {
-                    "text_delta" => BlockDelta::Text(take_text(&mut delta, "text")),
-                    "thinking_delta" => BlockDelta::Reasoning(take_text(&mut delta, "thinking")),
-                    "signature_delta" => {
+                    Some(DeltaKind::Text) => BlockDelta::Text(take_text(&mut delta, "text")),
+                    Some(DeltaKind::Thinking) => {
+                        BlockDelta::Reasoning(take_text(&mut delta, "thinking"))
+                    }
+                    Some(DeltaKind::Signature) => {
                         self.signatures
                             .entry(index)
                             .or_default()
                             .push_str(&take_text(&mut delta, "signature"));
                         return Ok(Vec::new());
                     }
-                    "input_json_delta" if self.complete_arguments.contains(&index) => {
+                    Some(DeltaKind::InputJson) if self.complete_arguments.contains(&index) => {
                         return Ok(Vec::new());
                     }
-                    "input_json_delta" => {
+                    Some(DeltaKind::InputJson) => {
                         BlockDelta::ToolArguments(take_text(&mut delta, "partial_json"))
                     }
                     _ => BlockDelta::Native {
@@ -137,7 +182,7 @@ impl StreamDecoder for MessagesStreamDecoder {
                 };
                 Ok(vec![StreamEvent::BlockDelta { index, delta }])
             }
-            "content_block_stop" => {
+            EventKind::ContentBlockStop => {
                 let index = event_index(&value)?;
                 let mut events = Vec::new();
                 if let Some(signature) = self.signatures.remove(&index)
@@ -151,9 +196,12 @@ impl StreamDecoder for MessagesStreamDecoder {
                 events.push(StreamEvent::BlockStop { index });
                 Ok(events)
             }
-            "message_delta" => {
-                if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
-                    let wire_reason = wire::StopReason::from(reason.to_owned());
+            EventKind::MessageDelta => {
+                if let Some(wire_reason) = value
+                    .pointer("/delta/stop_reason")
+                    .and_then(Value::as_str)
+                    .and_then(|reason| reason.parse::<wire::StopReason>().ok())
+                {
                     self.stop_reason = (&wire_reason).into();
                 }
                 let mut events = Vec::new();
@@ -173,9 +221,9 @@ impl StreamDecoder for MessagesStreamDecoder {
                 }
                 Ok(events)
             }
-            "message_stop" => Ok(self.terminal_events()),
-            "ping" => Ok(vec![StreamEvent::Ping]),
-            "error" => {
+            EventKind::MessageStop => Ok(self.terminal_events()),
+            EventKind::Ping => Ok(vec![StreamEvent::Ping]),
+            EventKind::Error => {
                 let error = value.get("error").unwrap_or(&value);
                 let code = error.get("type").and_then(Value::as_str);
                 let message = error
@@ -190,7 +238,6 @@ impl StreamDecoder for MessagesStreamDecoder {
                         .with_details(&value),
                 }])
             }
-            _ => Ok(Vec::new()),
         }
     }
 
@@ -206,7 +253,8 @@ impl StreamDecoder for MessagesStreamDecoder {
 }
 
 fn push_usage(events: &mut Vec<StreamEvent>, mut usage: WireUsage) {
-    let service_tier = crate::json::take_str(&mut usage.extra, "service_tier");
+    let service_tier = crate::json::take_str(&mut usage.extra, "service_tier")
+        .and_then(|value| value.parse::<crate::ServiceTier>().ok());
     if service_tier.is_some() {
         events.push(StreamEvent::ServiceTier { service_tier });
     }
@@ -241,7 +289,7 @@ pub(crate) struct MessagesStreamEncoder {
     final_delta: serde_json::Map<String, Value>,
     /// Whether `message_start` was sent.
     started: bool,
-    service_tier: Option<String>,
+    service_tier: Option<crate::ServiceTier>,
     /// A received start held until its input usage is known.
     pending_start: Option<(String, String, Option<crate::Extra>)>,
     /// The client's requested model, for a synthesized `message_start`.
@@ -281,7 +329,7 @@ impl MessagesStreamEncoder {
             .pending_start
             .take()
             .unwrap_or_else(|| (String::new(), self.model.clone(), None));
-        let mut usage = adapter::encode_usage(&self.usage, self.service_tier.as_deref());
+        let mut usage = adapter::encode_usage(&self.usage, self.service_tier.as_ref());
         // Messages clients require both opening counters. These placeholders
         // are only for the wire shape, not authoritative usage in message_delta.
         if let Value::Object(fields) = &mut usage {
@@ -302,10 +350,7 @@ impl MessagesStreamEncoder {
                 }
             }
         }
-        vec![frame(
-            "message_start",
-            json!({"type":"message_start","message":message}),
-        )]
+        vec![frame(EventKind::MessageStart, json!({"message":message}))]
     }
 
     fn process(&mut self, event: StreamEvent, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
@@ -359,20 +404,17 @@ impl MessagesStreamEncoder {
                 self.active = Some(*index);
                 Ok(vec![
                     frame(
-                        "content_block_start",
-                        json!({"type":"content_block_start","index":call_index,"content_block":adapter::search_call_block(&id, None)}),
+                        EventKind::ContentBlockStart,
+                        json!({"index":call_index,"content_block":adapter::search_call_block(&id, None)}),
                     ),
                     frame(
-                        "content_block_delta",
-                        json!({"type":"content_block_delta","index":call_index,"delta":{"type":"input_json_delta","partial_json":input.to_string()}}),
+                        EventKind::ContentBlockDelta,
+                        json!({"index":call_index,"delta":{"type":DeltaKind::InputJson,"partial_json":input.to_string()}}),
                     ),
+                    frame(EventKind::ContentBlockStop, json!({"index":call_index})),
                     frame(
-                        "content_block_stop",
-                        json!({"type":"content_block_stop","index":call_index}),
-                    ),
-                    frame(
-                        "content_block_start",
-                        json!({"type":"content_block_start","index":client_index,"content_block":adapter::search_result_block(&id, results)}),
+                        EventKind::ContentBlockStart,
+                        json!({"index":client_index,"content_block":adapter::search_result_block(&id, results)}),
                     ),
                 ])
             }
@@ -426,8 +468,8 @@ impl MessagesStreamEncoder {
                 let client_index = self.client_index(*index);
                 self.active = Some(*index);
                 Ok(vec![frame(
-                    "content_block_start",
-                    json!({"type":"content_block_start","index":client_index,"content_block":content}),
+                    EventKind::ContentBlockStart,
+                    json!({"index":client_index,"content_block":content}),
                 )])
             }
             StreamEvent::BlockDelta { index, delta } => {
@@ -442,21 +484,21 @@ impl MessagesStreamEncoder {
                             "stream.logprobs",
                             "Messages cannot represent token scores",
                         )?;
-                        ("text_delta", json!({"text":text}))
+                        (DeltaKind::Text, json!({"text":text}))
                     }
-                    BlockDelta::Text(text) => ("text_delta", json!({"text":text})),
+                    BlockDelta::Text(text) => (DeltaKind::Text, json!({"text":text})),
                     BlockDelta::Reasoning(text) | BlockDelta::ReasoningSummary(text) => {
-                        ("thinking_delta", json!({"thinking":text}))
+                        (DeltaKind::Thinking, json!({"thinking":text}))
                     }
                     BlockDelta::ToolArguments(text) => {
-                        ("input_json_delta", json!({"partial_json":text}))
+                        (DeltaKind::InputJson, json!({"partial_json":text}))
                     }
                     BlockDelta::Seal(seal)
                         if self.active_thinking && seal.protocol == Protocol::Messages =>
                     {
                         self.active_has_responses_seal = false;
                         self.foreign_signature = None;
-                        ("signature_delta", json!({"signature":seal.value}))
+                        (DeltaKind::Signature, json!({"signature":seal.value}))
                     }
                     BlockDelta::Seal(seal) if self.active_thinking => {
                         self.active_has_responses_seal = adapter::carries_reasoning(seal);
@@ -474,11 +516,11 @@ impl MessagesStreamEncoder {
                         return Ok(Vec::new());
                     }
                     BlockDelta::Redacted => return Ok(Vec::new()),
-                    BlockDelta::Refusal(text) => ("text_delta", json!({"text":text})),
+                    BlockDelta::Refusal(text) => (DeltaKind::Text, json!({"text":text})),
                     BlockDelta::Native { protocol, json } if *protocol == Protocol::Messages => {
                         return Ok(vec![frame(
-                            "content_block_delta",
-                            json!({"type":"content_block_delta","index":client_index,"delta":json}),
+                            EventKind::ContentBlockDelta,
+                            json!({"index":client_index,"delta":json}),
                         )]);
                     }
                     BlockDelta::Annotation(_) | BlockDelta::Native { .. } => {
@@ -486,10 +528,10 @@ impl MessagesStreamEncoder {
                     }
                 };
                 let mut delta = body;
-                delta["type"] = Value::String(kind.to_owned());
+                delta["type"] = json!(kind);
                 Ok(vec![frame(
-                    "content_block_delta",
-                    json!({"type":"content_block_delta","index":client_index,"delta":delta}),
+                    EventKind::ContentBlockDelta,
+                    json!({"index":client_index,"delta":delta}),
                 )])
             }
             StreamEvent::BlockStop { index } => {
@@ -504,13 +546,13 @@ impl MessagesStreamEncoder {
                 let mut frames = Vec::new();
                 if let Some(signature) = self.foreign_signature.take() {
                     frames.push(frame(
-                        "content_block_delta",
-                        json!({"type":"content_block_delta","index":client_index,"delta":{"type":"signature_delta","signature":signature}}),
+                        EventKind::ContentBlockDelta,
+                        json!({"index":client_index,"delta":{"type":DeltaKind::Signature,"signature":signature}}),
                     ));
                 }
                 frames.push(frame(
-                    "content_block_stop",
-                    json!({"type":"content_block_stop","index":client_index}),
+                    EventKind::ContentBlockStop,
+                    json!({"index":client_index}),
                 ));
                 Ok(frames)
             }
@@ -531,15 +573,15 @@ impl MessagesStreamEncoder {
                 self.stopped = true;
                 Ok(vec![
                     frame(
-                        "message_delta",
-                        json!({"type":"message_delta","delta":self.final_delta(&reason),"usage":adapter::encode_usage(&self.usage, self.service_tier.as_deref())}),
+                        EventKind::MessageDelta,
+                        json!({"delta":self.final_delta(&reason),"usage":adapter::encode_usage(&self.usage, self.service_tier.as_ref())}),
                     ),
-                    frame("message_stop", json!({"type":"message_stop"})),
+                    frame(EventKind::MessageStop, json!({})),
                 ])
             }
             StreamEvent::Error { error } => {
                 self.stopped = true;
-                Ok(vec![frame("error", policy::error_body(error))])
+                Ok(vec![frame(EventKind::Error, policy::error_body(error))])
             }
             StreamEvent::Safety { .. } => Ok(Vec::new()),
             StreamEvent::ResponseMetadata { extra } if extra.protocol == Protocol::Messages => {
@@ -550,7 +592,7 @@ impl MessagesStreamEncoder {
             // SDKs reject any event before message_start, so a keepalive
             // before it is an SSE comment.
             StreamEvent::Ping if !self.started => Ok(vec![crate::sse::comment("ping")]),
-            StreamEvent::Ping => Ok(vec![frame("ping", json!({"type":"ping"}))]),
+            StreamEvent::Ping => Ok(vec![frame(EventKind::Ping, json!({}))]),
         }
     }
 
@@ -558,7 +600,7 @@ impl MessagesStreamEncoder {
         let mut delta = std::mem::take(&mut self.final_delta);
         delta.insert(
             "stop_reason".to_owned(),
-            json!(wire::StopReason::from(reason).as_str()),
+            json!(wire::StopReason::from(reason)),
         );
         delta.entry("stop_sequence").or_insert(Value::Null);
         delta
@@ -589,10 +631,10 @@ impl MessagesStreamEncoder {
         let reason = normalize_tool_stop_reason(StopReason::EndTurn, self.saw_tool_call);
         vec![
             frame(
-                "message_delta",
-                json!({"type":"message_delta","delta":self.final_delta(&reason),"usage":adapter::encode_usage(&self.usage, self.service_tier.as_deref())}),
+                EventKind::MessageDelta,
+                json!({"delta":self.final_delta(&reason),"usage":adapter::encode_usage(&self.usage, self.service_tier.as_ref())}),
             ),
-            frame("message_stop", json!({"type":"message_stop"})),
+            frame(EventKind::MessageStop, json!({})),
         ]
     }
 }
@@ -639,6 +681,7 @@ impl StreamEncoder for MessagesStreamEncoder {
     }
 }
 
-fn frame(event: &str, value: Value) -> SseEvent {
-    crate::sse::named(event, value.to_string())
+fn frame(event: EventKind, mut value: Value) -> SseEvent {
+    value["type"] = json!(event);
+    crate::sse::named(event.as_ref(), value.to_string())
 }

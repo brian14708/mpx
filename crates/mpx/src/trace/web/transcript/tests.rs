@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use http::{Request, StatusCode, header};
 use mpx_graph::{CallKind, CallOutcome, CallRecord, ThreadMetadata};
 use mpx_protocol::{
@@ -30,10 +32,8 @@ const CODEX_SUMMARY_PREFIX: &str = concat!(
 );
 
 #[tokio::test]
-async fn conversation_download_matches_the_cli_session_export() {
+async fn conversation_download_serves_one_document_as_json() {
     let store = Sqlite::memory().unwrap();
-    let mut log_only = captured_prompt("log", 4, "prompt", 10, None);
-    log_only.request.conversation.as_mut().unwrap().conversation = "log-only".into();
     store
         .ingest(vec![
             codex_call("main", 1, "session", "user", "/root", None),
@@ -46,7 +46,6 @@ async fn conversation_download_matches_the_cli_session_export() {
                 Some("session"),
             ),
             codex_call("other", 3, "other", "user", "/other", None),
-            log_only,
         ])
         .await
         .unwrap();
@@ -56,33 +55,25 @@ async fn conversation_download_matches_the_cli_session_export() {
         "/conversation?id=session&call=child",
     ] {
         let html = page(&router, path).await;
-        assert!(html.contains(&format!(
-            r#"href="{ATIF_PATH}" download="session.atif.jsonl">Download session ATIF</a>"#
-        )));
+        assert!(html.contains(&format!(r#"href="{ATIF_PATH}">Download session ATIF</a>"#)));
     }
 
-    let response = router.handle(get(ATIF_PATH)).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()[header::CONTENT_TYPE],
-        "application/jsonl"
-    );
-    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    assert_eq!(
-        response.headers()[header::CONTENT_DISPOSITION],
-        r#"attachment; filename="session.atif.jsonl""#
-    );
-    let size = response.headers()[header::CONTENT_LENGTH]
-        .to_str()
-        .unwrap()
-        .parse::<usize>()
-        .unwrap();
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    assert_eq!(body.len(), size);
+    let body = atif_download(&router, "json").await;
+    let document: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(document["trajectory_id"], "main");
     let mut cli = Vec::new();
     export_atif(&store, &mut cli, &["session"]).await.unwrap();
     assert_eq!(body.as_ref(), cli);
-    assert_export_files(&store, &atif_documents(&cli)).await;
+    assert_export_file(&store, &document).await;
+}
+
+#[tokio::test]
+async fn conversation_download_rejects_invalid_or_unavailable_sessions() {
+    let store = Sqlite::memory().unwrap();
+    let mut log_only = captured_prompt("log", 1, "prompt", 10, None);
+    log_only.request.conversation.as_mut().unwrap().conversation = "log-only".into();
+    store.ingest(vec![log_only]).await.unwrap();
+    let router = viewer_router(&store);
 
     for (id, status) in [
         ("", StatusCode::BAD_REQUEST),
@@ -94,7 +85,51 @@ async fn conversation_download_matches_the_cli_session_export() {
     }
 }
 
-async fn assert_export_files(store: &Sqlite, documents: &[Value]) {
+#[tokio::test]
+async fn conversation_download_uses_jsonl_for_multiple_trajectories() {
+    let store = Sqlite::memory().unwrap();
+    store
+        .ingest(vec![
+            bundle("first", 1, vec![Message::text(Role::User, "First")]),
+            bundle("second", 2, vec![Message::text(Role::User, "Second")]),
+        ])
+        .await
+        .unwrap();
+
+    let body = atif_download(&viewer_router(&store), "jsonl").await;
+    let documents = atif_documents(&body);
+    let mut ids: Vec<_> = documents
+        .iter()
+        .map(|document| document["trajectory_id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["first", "second"]);
+}
+
+async fn atif_download(router: &Router, extension: &str) -> bytes::Bytes {
+    let response = router.handle(get(ATIF_PATH)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers();
+    assert_eq!(
+        headers[header::CONTENT_TYPE],
+        format!("application/{extension}")
+    );
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION],
+        format!(r#"attachment; filename="session.atif.{extension}""#)
+    );
+    let size = headers[header::CONTENT_LENGTH]
+        .to_str()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.len(), size);
+    body
+}
+
+async fn assert_export_file(store: &Sqlite, document: &Value) {
     let directory = tempfile::tempdir().unwrap();
     let output = directory.path().join("trajectories");
     assert!(
@@ -106,24 +141,15 @@ async fn assert_export_files(store: &Sqlite, documents: &[Value]) {
     export_atif_files(store, &output, &["session"])
         .await
         .unwrap();
-    let files: Vec<_> = std::fs::read_dir(&output)
-        .unwrap()
-        .map(|entry| {
-            let entry = entry.unwrap();
-            assert_eq!(entry.path().extension().unwrap(), "json");
-            serde_json::from_reader::<_, Value>(std::fs::File::open(entry.path()).unwrap()).unwrap()
-        })
-        .collect();
-    assert_eq!(files.len(), documents.len());
-    assert!(documents.iter().all(|document| files.contains(document)));
-    assert_eq!(files.len(), 2);
-    let main = files
-        .iter()
-        .find(|doc| doc["trajectory_id"] == "main")
-        .unwrap();
+    let mut files = std::fs::read_dir(&output).unwrap();
+    let path = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    assert_eq!(path.extension().unwrap(), "json");
+    let main: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    assert_eq!(&main, document);
     let child = &main["subagent_trajectories"][0];
     for (trajectory, id, timestamp) in [
-        (main, "main", "1970-01-01T00:00:00.000000002Z"),
+        (&main, "main", "1970-01-01T00:00:00.000000002Z"),
         (child, "child", "1970-01-01T00:00:00.000000003Z"),
     ] {
         assert_eq!(trajectory["trajectory_id"], id);
@@ -336,9 +362,12 @@ async fn protocol_neutral_transcript_preserves_block_order_and_origin_labels() {
             extra: None,
         },
     ];
-    content.extend(protocols.into_iter().map(|protocol| ContentBlock::Native {
-        protocol,
-        json: json!({"type":"future_item","origin":protocol.as_str()}),
+    content.extend(protocols.into_iter().map(|protocol| {
+        ContentBlock::native(
+            protocol,
+            json!({"type":"future_item","origin":protocol.as_str()}),
+            None,
+        )
     }));
     store
         .ingest(vec![bundle(
@@ -521,12 +550,7 @@ async fn claude_worker_is_selectable_without_a_parent_link() {
         2,
         vec![Message::text(Role::User, "Longer Claude worker history"); 4],
     );
-    worker.call.as_mut().unwrap().thread = Some(ThreadMetadata {
-        id: "claude:a1234567890abcdef".into(),
-        label: None,
-        parent_thread_id: None,
-        user_thread_matches_session: None,
-    });
+    worker.call.as_mut().unwrap().thread = Some(ThreadMetadata::new("claude:a1234567890abcdef"));
     store.ingest(vec![worker]).await.unwrap();
     let router = viewer_router(&store);
 
@@ -621,6 +645,52 @@ async fn codex_navigation_distinguishes_workers_from_side_requests() {
     assert!(!child.contains("First main reply"));
 }
 
+#[tokio::test]
+async fn transcript_displays_thread_labels() {
+    let store = Sqlite::memory().unwrap();
+    let mut main = codex_call("main", 1, "session", "user", "/root", None);
+    let labels = &mut main.call.as_mut().unwrap().thread.as_mut().unwrap().labels;
+    labels.insert("source".into(), "user".into());
+    let mut worker = codex_call(
+        "worker",
+        2,
+        "worker-thread",
+        "subagent",
+        "Reviewer",
+        Some("session"),
+    );
+    let labels = &mut worker
+        .call
+        .as_mut()
+        .unwrap()
+        .thread
+        .as_mut()
+        .unwrap()
+        .labels;
+    labels.insert("source".into(), "subagent".into());
+    labels.insert("kind".into(), "thread_spawn".into());
+    labels.insert("agent_path".into(), "/root/reviewer".into());
+    store.ingest(vec![main, worker]).await.unwrap();
+    let router = viewer_router(&store);
+
+    let main = page(&router, "/conversation?id=session").await;
+    assert!(main.contains("Thread labels"));
+    assert!(main.contains(r#"<dt class="thread-label-key">source</dt>"#));
+    assert!(main.contains(r#"<dd class="thread-label-value">user</dd>"#));
+
+    let worker = page(&router, "/conversation?id=session&call=worker").await;
+    for (key, value) in [
+        ("agent_path", "/root/reviewer"),
+        ("kind", "thread_spawn"),
+        ("name", "Reviewer"),
+        ("source", "subagent"),
+    ] {
+        assert!(worker.contains(&format!(
+            r#"<dt class="thread-label-key">{key}</dt><dd class="thread-label-value">{value}</dd>"#
+        )));
+    }
+}
+
 fn codex_call(
     id: &str,
     sequence: u64,
@@ -639,10 +709,10 @@ fn codex_call(
         call.kind = CallKind::Auxiliary;
     } else {
         call.thread = Some(ThreadMetadata {
-            id: format!("codex:{thread}"),
-            label: Some(name.into()),
+            labels: BTreeMap::from([("name".into(), name.into())]),
             parent_thread_id: parent.map(|id| format!("codex:{id}")),
             user_thread_matches_session: (source == "user").then_some(thread == "session"),
+            ..ThreadMetadata::new(format!("codex:{thread}"))
         });
     }
     bundle
@@ -812,8 +882,15 @@ async fn conversation_reply_is_an_open_disclosure_without_a_header_link() {
         .unwrap();
     let router = viewer_router(&store);
     assert_conversation_renders(&page(&router, "/conversation?id=complete").await);
-    let interrupted = page(&router, "/conversation?id=interrupted").await;
-    assert!(!interrupted.contains(r#"<details id="conversation-reply""#));
+    for path in [
+        "/conversation?id=interrupted",
+        "/conversation/atif?id=interrupted",
+    ] {
+        assert_eq!(
+            router.handle(get(path)).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
     let html = page(&router, "/transcript?id=complete").await;
     assert!(html.contains(r#"<li class="data-value wrap-anywhere"><code>inspect</code></li>"#));
     assert!(html.contains(concat!(

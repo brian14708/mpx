@@ -287,7 +287,7 @@ impl PromptBoundary {
                 &mut hash,
                 &mut buffer,
                 "message",
-                &(message.role, &message.extra),
+                &(&message.role, &message.extra),
             );
             for (part, block) in message.content.iter().enumerate() {
                 if let crate::ContentBlock::ToolResult {

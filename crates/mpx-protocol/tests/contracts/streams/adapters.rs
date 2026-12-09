@@ -206,6 +206,46 @@ async fn gemini_stream_preserves_grounding_metadata_and_safety_ratings() {
 }
 
 #[tokio::test]
+async fn gemini_stream_keeps_provider_enum_values_and_continues_past_unspecified_feedback() {
+    let wire = sse_frames(&[
+        json!({"promptFeedback":{"blockReason":"BLOCK_REASON_UNSPECIFIED"}}),
+        json!({"candidates":[{
+            "index":0,"content":{"role":"model","parts":[{"text":"answer"}]},
+            "finishReason":"VENDOR_STOP",
+            "safetyRatings":[{"category":"VENDOR_CATEGORY","probability":"VENDOR_PROBABILITY"}]
+        }]}),
+    ]);
+    let output = transcode_sse(
+        &Translator::default(),
+        Protocol::GenerateContent,
+        Protocol::GenerateContent,
+        wire,
+        true,
+    )
+    .await;
+    let frames = sse_json(&output).await;
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["candidates"][0]["content"]["parts"][0]["text"] == "answer")
+    );
+    let final_frame = frames.last().unwrap();
+    assert_eq!(
+        final_frame["promptFeedback"]["blockReason"],
+        "BLOCK_REASON_UNSPECIFIED"
+    );
+    assert_eq!(final_frame["candidates"][0]["finishReason"], "VENDOR_STOP");
+    assert_eq!(
+        final_frame["candidates"][0]["safetyRatings"][0]["category"],
+        "VENDOR_CATEGORY"
+    );
+    assert_eq!(
+        final_frame["candidates"][0]["safetyRatings"][0]["probability"],
+        "VENDOR_PROBABILITY"
+    );
+}
+
+#[tokio::test]
 async fn anthropic_stream_preserves_matched_stop_sequence() {
     let translator = Translator::builder()
         .loss_policy(LossPolicy::Reject)

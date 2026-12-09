@@ -338,10 +338,7 @@ fn atif_renders_readable_and_opaque_provider_compaction() -> Result<()> {
     for (sequence, (id, protocol, item)) in (1..).zip(cases) {
         let context = Message::builder()
             .role(Role::Assistant)
-            .content(vec![ContentBlock::Native {
-                protocol,
-                json: item,
-            }])
+            .content(vec![ContentBlock::native(protocol, item, None)])
             .build();
         let input = request(vec![context, Message::text(Role::User, "Continue")], None);
         snapshot.push(record(
@@ -407,10 +404,7 @@ fn atif_projects_visible_content_without_mpx_metadata() -> Result<()> {
                 ],
                 extra: None,
             },
-            ContentBlock::Native {
-                protocol: Protocol::Messages,
-                json: native.clone(),
-            },
+            ContentBlock::native(Protocol::Messages, native.clone(), None),
         ])
         .extra(extra.clone())
         .build();

@@ -162,7 +162,10 @@ async fn export_atif(
 ) -> Result<(), BoxError> {
     // Publish the export only after all selected projections succeed.
     let mut staged = atif_output()?;
-    visit_atif_sessions(store, sessions, |session| session.write_jsonl(&mut staged)).await?;
+    visit_atif_sessions(store, sessions, |session| {
+        session.write_jsonl(&mut staged).map(|_| ())
+    })
+    .await?;
     io::copy(&mut finish_atif_output(staged)?, writer)?;
     Ok(())
 }
@@ -232,8 +235,14 @@ impl AtifSession {
         }))
     }
 
-    fn write_jsonl(&self, writer: &mut impl Write) -> mpx_store::Result<()> {
-        self.visit(|trajectory| write_atif(writer, trajectory))
+    fn write_jsonl(&self, writer: &mut impl Write) -> mpx_store::Result<usize> {
+        let mut documents = 0;
+        self.visit(|trajectory| {
+            write_atif(writer, trajectory)?;
+            documents += 1;
+            Ok(())
+        })?;
+        Ok(documents)
     }
 
     fn write_files(&self, directory: &Path) -> mpx_store::Result<()> {
@@ -259,7 +268,7 @@ impl AtifSession {
         &self,
         mut visit: impl FnMut(&Value) -> mpx_store::Result<()>,
     ) -> mpx_store::Result<()> {
-        atif::visit(
+        atif::visit_session(
             &self.conversation.transcript,
             Some(&self.timestamps),
             |trajectory| visit(&trajectory),

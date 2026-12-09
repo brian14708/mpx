@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use mpx_protocol::{ContentBlock, Message, Protocol};
+use mpx_protocol::{ContentBlock, Message, MessageOrigin, Protocol};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -11,22 +11,17 @@ use super::compaction;
 type Fingerprint = [u8; 32];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct Prefix {
-    depth: usize,
-    fingerprint: Fingerprint,
-}
+struct Prefix(Fingerprint);
 
 impl Prefix {
     fn append(self, message: Fingerprint) -> Self {
-        let fingerprint = Sha256::new()
-            .chain_update(self.fingerprint)
-            .chain_update(message)
-            .finalize()
-            .into();
-        Self {
-            depth: self.depth + 1,
-            fingerprint,
-        }
+        Self(
+            Sha256::new()
+                .chain_update(self.0)
+                .chain_update(message)
+                .finalize()
+                .into(),
+        )
     }
 }
 
@@ -35,7 +30,8 @@ pub(crate) struct PathNode<'a, 'nodes> {
     pub(crate) replacement: Option<compaction::Marker<'nodes>>,
     contexts: std::rc::Rc<HashMap<&'static str, &'nodes str>>,
     prefix: Prefix,
-    message: Fingerprint,
+    path_length: usize,
+    message: Option<Fingerprint>,
 }
 
 pub(crate) fn index_paths<'a, 'nodes>(
@@ -47,11 +43,13 @@ pub(crate) fn index_paths<'a, 'nodes>(
     for call in calls {
         let mut next = call.tip;
         let mut prefix = Prefix::default();
+        let mut path_length = 0;
         let mut replacement = None;
         let mut contexts = std::rc::Rc::default();
         while let Some(id) = next {
             if let Some(node) = paths.get(id) {
                 prefix = node.prefix;
+                path_length = node.path_length;
                 replacement = node.replacement;
                 contexts = std::rc::Rc::clone(&node.contexts);
                 break;
@@ -65,18 +63,24 @@ pub(crate) fn index_paths<'a, 'nodes>(
             pending.push((id, node));
             next = node.parent;
         }
-        if prefix.depth.checked_add(pending.len()) != Some(call.length) {
+        if path_length.checked_add(pending.len()) != Some(call.length) {
             return Err(Error::Invalid("message path length"));
         }
         while let Some((id, node)) = pending.pop() {
-            replacement = compaction::replacement(replacement, &node.message, prefix.depth);
+            replacement = compaction::replacement(replacement, &node.message, path_length);
             for client in Builtin::all() {
                 if let Some(context) = client.context(&node.message) {
                     std::rc::Rc::make_mut(&mut contexts).insert(client.namespace(), context);
                 }
             }
-            let message = message_fingerprint(&node.message, None)?;
-            prefix = prefix.append(message);
+            let message = if replay_message(&node.message) {
+                let message = message_fingerprint(&node.message, None)?;
+                prefix = prefix.append(message);
+                Some(message)
+            } else {
+                None
+            };
+            path_length += 1;
             paths.insert(
                 id,
                 PathNode {
@@ -84,6 +88,7 @@ pub(crate) fn index_paths<'a, 'nodes>(
                     replacement,
                     contexts: std::rc::Rc::clone(&contexts),
                     prefix,
+                    path_length,
                     message,
                 },
             );
@@ -107,6 +112,7 @@ pub(crate) fn link_replays(
                 .content
                 .iter()
                 .any(|block| !matches!(block, ContentBlock::Reasoning { .. }))
+            && replay_message(reply)
         {
             replies.push(Reply {
                 prefix: history.output,
@@ -158,7 +164,7 @@ pub(crate) fn link_replays(
                     // An ambiguous deepest echo leaves the call on its submitted path.
                     if let Replay::Call(parent) = candidate {
                         parents[index] = Some(parent);
-                        offset = node.prefix.depth;
+                        offset = node.path_length;
                     }
                     break;
                 }
@@ -183,7 +189,9 @@ fn replay_prefix<'a>(
             break candidate;
         }
         let node = &paths[id];
-        if replies.contains_key(&node.prefix) {
+        // A filtered-out message does not extend the replay prefix. It can
+        // still belong to the newly submitted suffix after the matched reply.
+        if node.message.is_some() && replies.contains_key(&node.prefix) {
             break Some(id);
         }
         skipped.push(id);
@@ -257,6 +265,7 @@ fn explicit_histories(
         let reply = call
             .reply
             .as_deref()
+            .filter(|reply| replay_message(reply))
             .map(|reply| message_fingerprint(reply, None))
             .transpose()?;
         histories.push(History {
@@ -282,11 +291,13 @@ fn continued_input<'a>(
     let mut offset = 0;
     while let Some(id) = next {
         let node = &paths[id];
-        if echoed.is_some_and(|echoed| echoed.contains(&node.prefix)) {
-            offset = node.prefix.depth;
+        if node.message.is_some() && echoed.is_some_and(|echoed| echoed.contains(&node.prefix)) {
+            offset = node.path_length;
             break;
         }
-        suffix.push(node.message);
+        if let Some(message) = node.message {
+            suffix.push(message);
+        }
         next = node.parent;
     }
     let mut input = parent.output;
@@ -299,54 +310,76 @@ fn continued_input<'a>(
 // Replayed tool JSON can change whitespace, so compare its parsed value. Every
 // other field remains significant: a mismatch may be a distinct generation.
 fn message_fingerprint(message: &Message, replay: Option<(Builtin, &str)>) -> Result<Fingerprint> {
-    fn comparable(block: &ContentBlock, replay: Option<(Builtin, &str)>) -> Result<Value> {
-        let mut block = block.clone();
-        block.strip_replay_bookkeeping();
-        normalize_replay_reasoning(&mut block);
-        let mut value = serde_json::to_value(&block)?;
-        let fields = value
-            .as_object_mut()
-            .ok_or(Error::Invalid("content block shape"))?;
-        match &block {
-            ContentBlock::ToolCall {
-                name, arguments, ..
-            } if !arguments.is_text() => {
-                if let Ok(mut parsed) = arguments.value() {
-                    if let Some((format, context)) = replay
-                        && let Some(candidate) = format.replay_candidate(name, &parsed, context)
-                    {
-                        parsed = candidate;
-                    }
-                    fields.insert("arguments".to_owned(), parsed);
-                }
-            }
-            ContentBlock::ToolResult { content, .. } => {
-                fields.insert(
-                    "content".to_owned(),
-                    Value::Array(comparable_blocks(content, None)?),
-                );
-            }
-            _ => {}
-        }
-        value.sort_all_objects();
-        Ok(value)
-    }
-
-    fn comparable_blocks(
-        blocks: &[ContentBlock],
-        replay: Option<(Builtin, &str)>,
-    ) -> Result<Vec<Value>> {
-        blocks
-            .iter()
-            .map(|block| comparable(block, replay))
-            .collect()
-    }
-
     Ok(mpx_protocol::json::digest_counted(&(
-        message.role,
-        comparable_blocks(&message.content, replay)?,
+        &message.role,
+        comparable_blocks(replay_content(message), replay)?,
     ))?
     .0)
+}
+
+/// The final assistant-origin segment is model output available for replay.
+fn replay_content(message: &Message) -> &[ContentBlock] {
+    if !message
+        .content
+        .iter()
+        .any(|block| block.message_origin_for(&message.role) == MessageOrigin::Assistant)
+    {
+        return &message.content;
+    }
+    let start = message
+        .content
+        .iter()
+        .rposition(|block| block.message_origin_for(&message.role) != MessageOrigin::Assistant)
+        .map_or(0, |index| index + 1);
+    &message.content[start..]
+}
+
+/// Whether a message contains content that a later request can replay.
+fn replay_message(message: &Message) -> bool {
+    !replay_content(message).is_empty()
+}
+
+fn comparable_blocks(
+    blocks: &[ContentBlock],
+    replay: Option<(Builtin, &str)>,
+) -> Result<Vec<Value>> {
+    blocks
+        .iter()
+        .map(|block| comparable(block, replay))
+        .collect()
+}
+
+fn comparable(block: &ContentBlock, replay: Option<(Builtin, &str)>) -> Result<Value> {
+    let mut block = block.clone();
+    block.strip_replay_bookkeeping();
+    normalize_replay_reasoning(&mut block);
+    let mut value = serde_json::to_value(&block)?;
+    let fields = value
+        .as_object_mut()
+        .ok_or(Error::Invalid("content block shape"))?;
+    match &block {
+        ContentBlock::ToolCall {
+            name, arguments, ..
+        } if !arguments.is_text() => {
+            if let Ok(mut parsed) = arguments.value() {
+                if let Some((format, context)) = replay
+                    && let Some(candidate) = format.replay_candidate(name, &parsed, context)
+                {
+                    parsed = candidate;
+                }
+                fields.insert("arguments".to_owned(), parsed);
+            }
+        }
+        ContentBlock::ToolResult { content, .. } => {
+            fields.insert(
+                "content".to_owned(),
+                Value::Array(comparable_blocks(content, None)?),
+            );
+        }
+        _ => {}
+    }
+    value.sort_all_objects();
+    Ok(value)
 }
 
 // Responses streams expose reasoning text, while replayed conversation items
@@ -374,5 +407,47 @@ fn normalize_replay_reasoning(block: &mut ContentBlock) {
         .is_some_and(|seal| seal.protocol == Protocol::Responses)
     {
         *seal = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mpx_protocol::{MessageOrigin, Protocol, Role};
+    use serde_json::json;
+
+    use super::{ContentBlock, Message, replay_content};
+
+    #[test]
+    fn replay_content_is_the_final_assistant_origin_segment() {
+        let agent_input = |text: &str| {
+            ContentBlock::native(
+                Protocol::Responses,
+                json!({"type": "agent_message", "text": text}),
+                Some(MessageOrigin::AgentInput),
+            )
+        };
+        let message = Message::builder()
+            .role(Role::Assistant)
+            .content(vec![
+                ContentBlock::reasoning(),
+                agent_input("first"),
+                ContentBlock::text("working"),
+                agent_input("second"),
+            ])
+            .build();
+        assert_eq!(replay_content(&message), []);
+
+        let message = Message::builder()
+            .role(Role::Assistant)
+            .content(vec![
+                ContentBlock::text("prefix"),
+                agent_input("task"),
+                ContentBlock::text("working"),
+            ])
+            .build();
+        assert_eq!(replay_content(&message), [ContentBlock::text("working")]);
+
+        let message = Message::text(Role::User, "question");
+        assert_eq!(replay_content(&message), [ContentBlock::text("question")]);
     }
 }

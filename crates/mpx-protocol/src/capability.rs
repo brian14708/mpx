@@ -1,7 +1,8 @@
 use bon::Builder;
 
 use crate::{
-    AssistantPrefill, ContentBlock, Error, ModelRequest, OutputFormatKind, Protocol, Result, Tool,
+    AssistantPrefill, ContentBlock, Error, ModelRequest, OutputFormatKind, Protocol,
+    ReasoningEffort, Result, Tool, gemini::ThinkingLevel,
 };
 
 /// Reasoning effort labels accepted by the selected destination.
@@ -76,15 +77,19 @@ impl ModelCapabilities {
 }
 
 impl ReasoningLevels {
-    pub(crate) const fn gemini_level(self, effort: &str) -> &'static str {
+    pub(crate) const fn gemini_level(self, effort: &ReasoningEffort) -> ThinkingLevel {
         let flash = matches!(self, Self::GeminiFlash | Self::GeminiFlashExtended);
         let extended = matches!(self, Self::GeminiExtended | Self::GeminiFlashExtended);
-        match effort.as_bytes() {
-            b"none" | b"minimal" if flash => "minimal",
-            b"none" | b"minimal" | b"low" => "low",
-            b"medium" if flash || extended || matches!(self, Self::GeminiMedium) => "medium",
-            b"xhigh" | b"max" if extended => "xhigh",
-            _ => "high",
+        match effort {
+            ReasoningEffort::Off | ReasoningEffort::Minimal if flash => ThinkingLevel::Minimal,
+            ReasoningEffort::Off | ReasoningEffort::Minimal | ReasoningEffort::Low => {
+                ThinkingLevel::Low
+            }
+            ReasoningEffort::Medium if flash || extended || matches!(self, Self::GeminiMedium) => {
+                ThinkingLevel::Medium
+            }
+            ReasoningEffort::XHigh | ReasoningEffort::Max if extended => ThinkingLevel::XHigh,
+            _ => ThinkingLevel::High,
         }
     }
 }

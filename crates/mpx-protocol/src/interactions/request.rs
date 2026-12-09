@@ -1,10 +1,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
+use strum::{AsRefStr, Display, EnumString};
 
 use crate::{
     AdapterContext, ContentBlock, Continuation, DiagnosticKind, Endpoint, Error, Extra, Message,
     ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, ReasoningParams, Result, Role,
-    SamplingParams, StopReason, Tool, ToolChoice, json::insert_option, request::take_session_id,
+    SamplingParams, StopReason, Tool, ToolChoice, gemini::ThinkingLevel, json::insert_option,
+    reasoning::parse_provider_summary, request::take_session_id,
 };
 
 use super::{
@@ -29,20 +32,32 @@ struct GenerationConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     top_p: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    thinking_level: Option<String>,
+    thinking_level: Option<ThinkingLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    thinking_summaries: Option<String>,
+    thinking_summaries: Option<ThinkingSummaries>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_choice: Option<Value>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case", ascii_case_insensitive)]
+enum ThinkingSummaries {
+    Auto,
+    None,
+    #[strum(default, transparent)]
+    Other(String),
+}
+
 pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelResponse) -> bool {
-    match &response.stop_reason {
-        StopReason::Incomplete => {}
-        StopReason::Other(reason) if reason == "requires_continuation" => {}
-        _ => return false,
+    if !matches!(
+        response.stop_reason,
+        StopReason::Incomplete | StopReason::RequiresContinuation
+    ) {
+        return false;
     }
     let Some(token) = Extra::field_for(response.extra.as_ref(), PROTOCOL, CONTINUATION_TOKEN_FIELD)
         .and_then(Value::as_str)
@@ -101,11 +116,10 @@ pub(super) fn decode(
         .unwrap_or_default();
     let reasoning = if config.thinking_level.is_some() || config.thinking_summaries.is_some() {
         Some(ReasoningParams {
-            effort: config.thinking_level.map(|level| {
-                crate::tool::normalize_effort(&level)
-                    .map_or_else(|| level.to_ascii_lowercase(), str::to_owned)
-            }),
-            summary: config.thinking_summaries,
+            effort: config.thinking_level.map(ThinkingLevel::effort),
+            summary: config
+                .thinking_summaries
+                .map(|summaries| parse_provider_summary(summaries.as_ref())),
             ..ReasoningParams::default()
         })
     } else {
@@ -282,7 +296,11 @@ fn decode_format(mut value: Value) -> Option<OutputFormat> {
     })
 }
 
-pub(super) fn encode(req: &ModelRequest, cx: &AdapterContext) -> Result<Map<String, Value>> {
+pub(super) fn encode(
+    req: &ModelRequest,
+    translated: bool,
+    cx: &AdapterContext,
+) -> Result<Map<String, Value>> {
     if req.model.is_empty() {
         return Err(invalid("expected a model or agent"));
     }
@@ -359,7 +377,7 @@ pub(super) fn encode(req: &ModelRequest, cx: &AdapterContext) -> Result<Map<Stri
         PROTOCOL,
         cx,
     )?;
-    let generation_config = encode_config(req, &tools, cx)?;
+    let generation_config = encode_config(req, &tools, translated, cx)?;
     if !tools.is_empty() {
         wire.insert("tools".to_owned(), json!(tools));
     }
@@ -598,36 +616,10 @@ fn encode_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Value> {
     merge(value, format.extra.as_ref(), cx, "response_format")
 }
 
-/// Maps the requested effort to an
-/// Interactions `thinking_level`: `minimal`, `low`, `medium`, `high`, or
-/// `xhigh`, as the model takes them. Thinking cannot be turned off.
-fn encode_thinking_level(
-    reasoning: &ReasoningParams,
-    model: &str,
-    cx: &AdapterContext,
-) -> Result<Option<String>> {
-    let Some(effort) = crate::tool::requested_effort(reasoning) else {
-        if reasoning.effort.is_some() {
-            cx.diagnose(
-                DiagnosticKind::Dropped,
-                PROTOCOL,
-                "generation_config.thinking_level",
-                "an unrecognized reasoning effort was omitted",
-            )?;
-        }
-        return Ok(None);
-    };
-    Ok(Some(
-        cx.model_capabilities(PROTOCOL, model)
-            .reasoning_levels
-            .gemini_level(effort)
-            .to_owned(),
-    ))
-}
-
 fn encode_config(
     req: &ModelRequest,
     tools: &[Value],
+    translated: bool,
     cx: &AdapterContext,
 ) -> Result<Option<Value>> {
     let sampling = &req.sampling;
@@ -653,29 +645,44 @@ fn encode_config(
             fields(reasoning.extra.as_ref(), cx, "generation_config.reasoning")?,
         );
     }
+    let effort = req
+        .reasoning
+        .as_ref()
+        .and_then(|reasoning| reasoning.effort.as_ref());
+    let levels = cx.model_capabilities(PROTOCOL, &req.model).reasoning_levels;
+    let thinking_level =
+        effort.and_then(|effort| ThinkingLevel::from_effort(effort, translated, levels));
+    if translated && effort.is_some() && thinking_level.is_none() {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            PROTOCOL,
+            "generation_config.thinking_level",
+            "an unrecognized reasoning effort was omitted",
+        )?;
+    }
     let config = GenerationConfig {
         max_output_tokens: sampling.max_output_tokens,
         seed: sampling.seed,
         stop_sequences: sampling.stop_sequences.clone(),
         temperature: sampling.temperature,
         top_p: sampling.top_p,
-        thinking_level: req
-            .reasoning
-            .as_ref()
-            .map(|reasoning| encode_thinking_level(reasoning, &req.model, cx))
-            .transpose()?
-            .flatten(),
+        thinking_level,
         // The API accepts only `auto` and `none`; other summary modes
         // (`concise`, `detailed`) still ask for summaries.
         thinking_summaries: req
             .reasoning
             .as_ref()
-            .and_then(|reasoning| reasoning.summary.as_deref())
+            .and_then(|reasoning| reasoning.summary.as_ref())
             .map(|summary| {
-                if crate::tool::summary_visible(summary) == Some(false) {
-                    "none".to_owned()
+                if !translated {
+                    summary
+                        .as_ref()
+                        .parse()
+                        .unwrap_or_else(|_| ThinkingSummaries::Other(summary.to_string()))
+                } else if summary.is_visible() {
+                    ThinkingSummaries::Auto
                 } else {
-                    "auto".to_owned()
+                    ThinkingSummaries::None
                 }
             }),
         tool_choice: req

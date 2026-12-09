@@ -392,7 +392,7 @@ fn shared_openai_fields_cross_between_chat_and_responses() {
         restored.prompt_cache_retention,
         decoded.body().prompt_cache_retention
     );
-    assert_eq!(decoded.body().service_tier.as_deref(), Some("flex"));
+    assert_eq!(decoded.body().service_tier, Some(crate::ServiceTier::Flex));
 }
 
 #[test]

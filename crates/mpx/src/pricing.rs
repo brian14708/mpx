@@ -830,7 +830,6 @@ mod tests {
         let mut attempt = input(&usage, "deepseek-v4.1-flash");
         attempt.event.protocol = Some(Protocol::ChatCompletions.as_str().into());
         for model in [
-            "deepseek-v4.1-flash",
             "deepseek/deepseek-v4.1-flash",
             "openrouter/deepseek/deepseek-v4.1-flash",
         ] {

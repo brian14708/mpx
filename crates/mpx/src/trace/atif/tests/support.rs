@@ -11,6 +11,17 @@ pub(super) fn atif_branches(snapshot: &MessageGraph) -> Result<Vec<Value>> {
     Ok(documents)
 }
 
+pub(super) fn atif_session(snapshot: &MessageGraph) -> Result<Value> {
+    let mut document = None;
+    crate::trace::atif::visit_session(snapshot, None, |value| {
+        if document.replace(value).is_some() {
+            return Err(Error::Invalid("session emitted multiple ATIF documents"));
+        }
+        Ok(())
+    })?;
+    document.ok_or(Error::Invalid("session emitted no ATIF document"))
+}
+
 pub(super) fn request(messages: Vec<Message>, previous: Option<&str>) -> ModelRequest {
     let mut request = ModelRequest::builder()
         .model("model")
@@ -62,10 +73,9 @@ pub(super) fn trajectory_reply_texts(trajectory: &Value) -> Vec<&str> {
 
 pub(super) fn codex_observation(thread: &str, parent: Option<&str>) -> ThreadMetadata {
     ThreadMetadata {
-        id: format!("codex:{thread}"),
-        label: None,
         parent_thread_id: parent.map(|id| format!("codex:{id}")),
         user_thread_matches_session: parent.is_none().then_some(thread == "conversation"),
+        ..ThreadMetadata::new(format!("codex:{thread}"))
     }
 }
 

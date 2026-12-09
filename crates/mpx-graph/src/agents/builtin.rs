@@ -92,6 +92,10 @@ impl Builtin {
         claude::context(message)
     }
 
+    pub(crate) fn inherited_history_start(self, message: &Message) -> bool {
+        self == Self::Codex && codex::inherited_history_start(message)
+    }
+
     pub(crate) fn replay_candidate(
         self,
         tool: &str,
@@ -101,6 +105,7 @@ impl Builtin {
         (self == Self::Claude).then_some(())?;
         claude::replay_candidate(tool, arguments, directory)
     }
+
     pub(crate) fn classify(
         self,
         session: &str,
@@ -202,6 +207,8 @@ fn user_agent_product(user_agent: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use mpx_protocol::ModelRequest;
 
     use crate::{CallOutcome, CallRecord, ThreadMetadata, classify_call};
@@ -231,37 +238,100 @@ mod tests {
         (call, kind)
     }
 
+    fn assert_auxiliary<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        let (call, kind) = classify_request("session", headers, None);
+        assert_eq!(kind, Some(CallKind::Auxiliary));
+        assert!(call.thread.is_none());
+    }
+
     #[test]
-    fn codex_request_observes_thread_metadata_and_classifies_title_requests() {
+    fn codex_request_classifies_thread_roles() {
         let metadata = (
             "X-Codex-Turn-Metadata",
-            r#"{"thread_id":"child","thread_source":"subagent","agent_name":"Reviewer"}"#,
+            r#"{"thread_id":"child","thread_source":"subagent","parent_thread_id":"session","agent_name":"/root/check","agent_nickname":"Reviewer","subagent_kind":"thread_spawn"}"#,
         );
-        let parent = ("x-codex-parent-thread-id", "session");
+        let parent = ("x-codex-parent-thread-id", "other-parent");
         let (call, kind) = classify_request("session", [metadata, parent], None);
         assert_eq!(kind, None);
         assert_eq!(
             call.thread.unwrap(),
             ThreadMetadata {
-                id: "codex:child".into(),
+                labels: BTreeMap::from([
+                    ("agent_name".into(), "/root/check".into()),
+                    ("kind".into(), "thread_spawn".into()),
+                    ("name".into(), "Reviewer".into()),
+                    ("nickname".into(), "Reviewer".into()),
+                    ("source".into(), "subagent".into()),
+                ]),
                 parent_thread_id: Some("codex:session".into()),
-                label: Some("Reviewer".into()),
-                user_thread_matches_session: None,
+                ..ThreadMetadata::new("codex:child")
             }
         );
 
-        let title = (metadata.0, r#"{"thread_source":"thread_title"}"#);
-        assert_eq!(
-            classify_call("session", &[title], None),
-            Some(CallKind::Auxiliary)
+        let header_kind = (
+            metadata.0,
+            r#"{"thread_id":"header-child","thread_source":"subagent","parent_thread_id":"session"}"#,
         );
+        let (call, _) = classify_request(
+            "session",
+            [header_kind, ("x-openai-subagent", "collab_spawn")],
+            None,
+        );
+        assert_eq!(
+            call.thread.unwrap(),
+            ThreadMetadata {
+                labels: BTreeMap::from([
+                    ("kind".into(), "collab_spawn".into()),
+                    ("name".into(), "Subagent".into()),
+                    ("source".into(), "subagent".into()),
+                ]),
+                parent_thread_id: Some("codex:session".into()),
+                ..ThreadMetadata::new("codex:header-child")
+            }
+        );
+
+        let source_omitted = (
+            metadata.0,
+            r#"{"thread_id":"source-omitted","parent_thread_id":"session","subagent_kind":"collab_spawn"}"#,
+        );
+        let (call, _) = classify_request("session", [source_omitted], None);
+        assert_eq!(
+            call.thread.unwrap(),
+            ThreadMetadata {
+                labels: BTreeMap::from([
+                    ("kind".into(), "collab_spawn".into()),
+                    ("name".into(), "Subagent".into()),
+                ]),
+                parent_thread_id: Some("codex:session".into()),
+                ..ThreadMetadata::new("codex:source-omitted")
+            }
+        );
+
+        for side_call in [
+            r#"{"thread_id":"child","thread_source":"subagent","subagent_kind":"review"}"#,
+            r#"{"thread_id":"job","thread_source":"subagent","subagent_kind":"agent_job"}"#,
+            r#"{"thread_id":"unmarked","thread_source":"subagent"}"#,
+            r#"{"thread_source":"thread_title"}"#,
+        ] {
+            assert_auxiliary([(metadata.0, side_call)]);
+        }
+    }
+
+    #[test]
+    fn codex_title_metadata_must_be_single_and_structured() {
+        let metadata = "X-Codex-Turn-Metadata";
+        let title = (metadata, r#"{"thread_source":"thread_title"}"#);
         let (call, kind) = classify_request("session", [title, title], None);
         assert_eq!(kind, Some(CallKind::Auxiliary));
         assert!(call.thread.is_none());
-        let (call, kind) = classify_request("session", [metadata, title], None);
+        let conflicting = (
+            metadata,
+            r#"{"thread_id":"child","thread_source":"subagent","subagent_kind":"thread_spawn"}"#,
+        );
+        let (call, kind) = classify_request("session", [conflicting, title], None);
         assert_eq!(kind, None);
         assert!(call.thread.is_none());
-        let malformed = (metadata.0, "malformed thread_title metadata");
+        let malformed = (metadata, "malformed thread_title metadata");
         assert_eq!(classify_call("session", &[malformed], None), None);
     }
 
@@ -269,11 +339,12 @@ mod tests {
     fn codex_reports_whether_a_user_thread_matches_the_session() {
         let headers = [(
             "x-codex-turn-metadata",
-            r#"{"thread_id":"user-thread","thread_source":"user"}"#,
+            r#"{"thread_id":"user-thread","thread_source":"user","agent_name":"/root"}"#,
         )];
         for (session, matches) in [("user-thread", true), ("another-session", false)] {
             let (call, _) = classify_request(session, headers, None);
             let thread = call.thread.unwrap();
+            assert_eq!(thread.label(), Some("/root"));
             assert_eq!(thread.user_thread_matches_session, Some(matches));
             assert_eq!(thread.parent_thread_id, None);
         }

@@ -1,10 +1,30 @@
 use serde_json::{Map, Value, json};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
+use strum::{AsRefStr, Display, EnumString};
 
 use crate::{AutomaticCache, Lifetime, Protocol};
 
 pub(super) const CACHE_CONTROL: &str = "cache_control";
 pub(super) const PROMPT_CACHE_BREAKPOINT: &str = "prompt_cache_breakpoint";
 pub(super) const PROMPT_CACHE_OPTIONS: &str = "prompt_cache_options";
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    AsRefStr,
+    Display,
+    EnumString,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
+pub(super) enum CacheMode {
+    Explicit,
+    Implicit,
+}
 
 /// Cache-control syntax used by a supported generation protocol.
 ///
@@ -66,7 +86,14 @@ impl CacheDialect {
                 if has_only(fields, &["mode", "ttl"]) =>
             {
                 match fields.get("mode") {
-                    Some(mode) if mode == "explicit" => Some(AutomaticCache::Off),
+                    Some(mode)
+                        if mode
+                            .as_str()
+                            .and_then(|value| value.parse::<CacheMode>().ok())
+                            == Some(CacheMode::Explicit) =>
+                    {
+                        Some(AutomaticCache::Off)
+                    }
                     _ if is_implicit(fields) => Some(AutomaticCache::LastEligible { lifetime }),
                     _ => None,
                 }
@@ -107,7 +134,11 @@ impl CacheDialect {
             || if anthropic {
                 !is_ephemeral(fields)
             } else {
-                fields.get("mode").is_some_and(|mode| mode != "explicit")
+                fields.get("mode").is_some_and(|mode| {
+                    mode.as_str()
+                        .and_then(|value| value.parse::<CacheMode>().ok())
+                        != Some(CacheMode::Explicit)
+                })
             }
         {
             return None;
@@ -194,25 +225,25 @@ impl CacheDialect {
     }
 
     pub(super) fn encode_breakpoint(self, ttl: Option<&str>) -> Value {
-        cache_value(self.breakpoint_field(), "explicit", ttl)
+        self.cache_value(CacheMode::Explicit, ttl)
     }
 
-    pub(super) fn encode_automatic(self, mode: &str, ttl: Option<&str>) -> Value {
-        cache_value(self.options_field(), mode, ttl)
+    pub(super) fn encode_automatic(self, mode: CacheMode, ttl: Option<&str>) -> Value {
+        self.cache_value(mode, ttl)
     }
-}
 
-fn cache_value(field: &str, mode: &str, ttl: Option<&str>) -> Value {
-    let (selector, value) = if field == CACHE_CONTROL {
-        ("type", "ephemeral")
-    } else {
-        ("mode", mode)
-    };
-    let mut object = Map::from_iter([(selector.to_owned(), json!(value))]);
-    if let Some(ttl) = ttl {
-        object.insert("ttl".to_owned(), json!(ttl));
+    fn cache_value(self, mode: CacheMode, ttl: Option<&str>) -> Value {
+        let (selector, value) = if self == Self::AnthropicMessages {
+            ("type", "ephemeral")
+        } else {
+            ("mode", mode.as_ref())
+        };
+        let mut object = Map::from_iter([(selector.to_owned(), json!(value))]);
+        if let Some(ttl) = ttl {
+            object.insert("ttl".to_owned(), json!(ttl));
+        }
+        Value::Object(object)
     }
-    Value::Object(object)
 }
 
 fn has_only(fields: &Map<String, Value>, allowed: &[&str]) -> bool {
@@ -224,7 +255,12 @@ fn is_ephemeral(fields: &Map<String, Value>) -> bool {
 }
 
 fn is_implicit(fields: &Map<String, Value>) -> bool {
-    fields.get("mode").is_none_or(|value| value == "implicit")
+    fields.get("mode").is_none_or(|value| {
+        value
+            .as_str()
+            .and_then(|value| value.parse::<CacheMode>().ok())
+            == Some(CacheMode::Implicit)
+    })
 }
 
 pub(super) fn idle_lifetime(seconds: u64) -> Lifetime {

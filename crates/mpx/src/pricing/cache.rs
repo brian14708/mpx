@@ -3,7 +3,7 @@ use std::{
     fs::File,
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -24,7 +24,7 @@ use super::{
 use crate::{create_private_dir, invalid};
 
 const MODELS_URL: &str = "https://models.dev/api.json";
-const MAX_AGE: Duration = Duration::from_hours(24);
+const REFRESH_INTERVAL: Duration = Duration::from_hours(7 * 24);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 // 2027-03-01 00:00 Pacific, when OpenAI's announced Ultrafast rate changes.
@@ -161,14 +161,46 @@ pub(crate) async fn load(updates: watch::Sender<Pricing>) -> Result<(), BoxError
         })?;
         updates.send_replace(pricing);
     }
+    refresh_on_interval(path, updates).await;
     Ok(())
 }
 
 pub(crate) async fn refresh() -> Result<(), BoxError> {
     let path = cache_path()?;
-    download(&path, DOWNLOAD_TIMEOUT).await?;
+    download_and_log(&path).await?;
     println!("{}", path.display());
     Ok(())
+}
+
+async fn refresh_on_interval(path: PathBuf, updates: watch::Sender<Pricing>) {
+    loop {
+        tokio::time::sleep(REFRESH_INTERVAL).await;
+        match download_and_log(&path).await {
+            Ok(pricing) => {
+                updates.send_replace(pricing);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "pricing catalog refresh failed; retaining previous rates"
+                );
+            }
+        }
+    }
+}
+
+async fn download_and_log(path: &Path) -> Result<Pricing, BoxError> {
+    tracing::info!(url = MODELS_URL, "downloading pricing catalog");
+    let started = Instant::now();
+    let pricing = download(path, DOWNLOAD_TIMEOUT).await?;
+    tracing::info!(
+        path = %path.display(),
+        source = %pricing.source,
+        elapsed_ms = started.elapsed().as_millis(),
+        "pricing catalog updated"
+    );
+    Ok(pricing)
 }
 
 fn cache_path() -> Result<PathBuf, BoxError> {
@@ -179,7 +211,7 @@ fn read(path: &Path) -> Result<(Pricing, bool), BoxError> {
     let file = File::open(path)?;
     let age = file.metadata()?.modified()?.elapsed().unwrap_or_default();
     let data = read_limited(file)?;
-    Ok((parse(&data)?, age < MAX_AGE))
+    Ok((parse(&data)?, age < REFRESH_INTERVAL))
 }
 
 async fn download(path: &Path, timeout: Duration) -> Result<Pricing, BoxError> {

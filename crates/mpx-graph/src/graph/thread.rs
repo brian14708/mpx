@@ -104,7 +104,13 @@ impl<'a> Thread<'a> {
     /// Client-supplied name or inferred launch description.
     #[must_use]
     pub fn label(self) -> Option<&'a str> {
-        self.info().and_then(|thread| thread.label)
+        self.info().and_then(ThreadInfo::label)
+    }
+
+    /// Client-supplied labels from the latest request that supplied a nonempty map.
+    #[must_use]
+    pub fn labels(self) -> Option<&'a crate::ThreadLabels> {
+        self.info().map(|thread| thread.labels)
     }
 
     /// Whether this is the session's identified main thread.

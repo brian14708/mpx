@@ -12,8 +12,8 @@
       "extra": {"protocol": "generate_content", "fields": {"trace": [null, {"visible": false}]}}
     },
     {"type": "reasoning", "text": "", "summary": [], "redacted": true},
-    {"type": "tool_call", "id": "call_1", "name": "lookup", "arguments": {"type": "json", "value": "{\"city\": \"Zürich\"}"}},
-    {"type": "tool_call", "id": "call_2", "name": "lookup", "arguments": {"type": "json", "value": "{\"city\":"}},
+    {"type": "tool_call", "id": "call_1", "name": "lookup", "arguments": "{\"city\": \"Zürich\"}"},
+    {"type": "tool_call", "id": "call_2", "name": "lookup", "arguments": "{\"city\":"},
     {"type": "native", "protocol": "generate_content", "json": {"vendor": ["", null, false]}}
   ],
   "stop_reason": "tool_use",

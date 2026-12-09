@@ -7,8 +7,8 @@ use crate::test_support::{
 };
 use crate::{
     ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Endpoint, Error, EventStream,
-    Extra, LossPolicy, Message, ModelResponse, ModelResponseBody, Protocol, Role, StreamEvent,
-    Tool, Translator, UpstreamScope, prelude::*,
+    Extra, LossPolicy, Message, MessageOrigin, ModelResponse, ModelResponseBody, Protocol, Role,
+    StreamEvent, Tool, Translator, UpstreamScope, prelude::*,
 };
 
 #[test]
@@ -207,12 +207,52 @@ fn native_input_items_use_their_reported_role() {
     };
     assert_eq!(native.role, Role::Developer);
     assert_eq!(user.role, Role::User);
-    let [ContentBlock::Native { protocol, json }] = native.content.as_slice() else {
+    let [ContentBlock::Native { protocol, json, .. }] = native.content.as_slice() else {
         panic!("expected one native block");
     };
     assert_eq!(*protocol, Protocol::Responses);
     assert_eq!(json["type"], "future_item");
     assert_eq!(json["role"], "developer");
+}
+
+#[test]
+fn agent_messages_preserve_message_boundaries_while_output_items_merge() {
+    let translator = Translator::default();
+    let input = json!([
+        {"type":"message","role":"assistant","content":[
+            {"type":"output_text","text":"before"}
+        ]},
+        {"type":"agent_message","author":"/root","recipient":"/root/worker",
+         "content":[{"type":"input_text","text":"task"}]},
+        {"type":"message","role":"assistant","content":[
+            {"type":"output_text","text":"after"}
+        ]},
+        {"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}
+    ]);
+    let decoded = translator
+        .decode_http_request(request(
+            "/v1/responses",
+            &json!({"model":"gpt-5", "input":input}),
+        ))
+        .unwrap();
+    let messages = &decoded.body().messages;
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0].content, [ContentBlock::text("before")]);
+    assert_eq!(
+        messages[1].content[0].message_origin(),
+        Some(MessageOrigin::AgentInput)
+    );
+    assert!(matches!(
+        &messages[2].content[..],
+        [ContentBlock::Text { text, .. }, ContentBlock::ToolCall { name, .. }]
+            if text == "after" && name == "lookup"
+    ));
+
+    let encoded = translator
+        .encode_http_request(&decoded, Protocol::Responses)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    assert_eq!(wire["input"], input);
 }
 
 #[test]
@@ -331,37 +371,27 @@ fn namespaced_tools_keep_local_names_through_normalized_serialization() {
         Some(("clock", "clock__inspect"))
     );
 
-    let mut legacy = normalized.clone();
-    legacy["tools"][0]["name"] = json!("clock__clock__inspect");
-    legacy["tools"][0]["extra"]["nested"]["tool_namespaces"]["flat_name"] = json!(true);
-    legacy["messages"][0]["content"][0]["name"] = json!("clock__clock__inspect");
-    legacy["messages"][0]["content"][0]["extra"]["nested"]["flat_tool_name"] = json!({});
-    legacy["tool_choice"] = json!({"named": "clock__clock__inspect"});
-    legacy["extra"]["nested"]["tool_choice"] = original["tool_choice"].clone();
-
-    for capture in [normalized, legacy] {
-        let recorded = http::Request::new(serde_json::from_value(capture).unwrap());
-        assert_eq!(recorded.body(), decoded.body());
-        let encoded = translator
-            .encode_http_request(&recorded, Protocol::Responses)
-            .unwrap();
-        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
-        for field in ["tools", "tool_choice", "input"] {
-            assert_eq!(wire[field], original[field], "{field}");
-        }
-        let encoded = translator
-            .encode_http_request(&recorded, Protocol::ChatCompletions)
-            .unwrap();
-        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
-        assert_eq!(
-            wire["tools"][0]["function"]["name"],
-            "clock__clock__inspect"
-        );
-        assert_eq!(
-            wire["tool_choice"]["function"]["name"],
-            "clock__clock__inspect"
-        );
+    let recorded = http::Request::new(serde_json::from_value(normalized).unwrap());
+    assert_eq!(recorded.body(), decoded.body());
+    let encoded = translator
+        .encode_http_request(&recorded, Protocol::Responses)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    for field in ["tools", "tool_choice", "input"] {
+        assert_eq!(wire[field], original[field], "{field}");
     }
+    let encoded = translator
+        .encode_http_request(&recorded, Protocol::ChatCompletions)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    assert_eq!(
+        wire["tools"][0]["function"]["name"],
+        "clock__clock__inspect"
+    );
+    assert_eq!(
+        wire["tool_choice"]["function"]["name"],
+        "clock__clock__inspect"
+    );
 }
 
 #[test]
@@ -1785,19 +1815,27 @@ mod conformance {
     #[test]
     fn translated_reasoning_effort_is_normalized() {
         let (reasoning, _) = encode_reasoning_for(
-            crate::ReasoningParams::builder().effort("max").build(),
+            crate::ReasoningParams::builder()
+                .effort(crate::ReasoningEffort::Max)
+                .build(),
             Protocol::ChatCompletions,
         );
         assert_eq!(reasoning["effort"], "xhigh");
         let (reasoning, _) = encode_reasoning_for(
-            crate::ReasoningParams::builder().effort("off").build(),
+            crate::ReasoningParams::builder()
+                .effort(crate::ReasoningEffort::Off)
+                .build(),
             Protocol::Messages,
         );
         assert_eq!(reasoning["effort"], "none");
-        let (reasoning, diagnostics) = encode_reasoning_for(
-            crate::ReasoningParams::builder().effort("bogus").build(),
-            Protocol::Messages,
-        );
+        let request = Translator::default()
+            .decode_http_request(request(
+                "/v1/responses",
+                &json!({"model":"m", "input":"hi", "reasoning":{"effort":"bogus"}}),
+            ))
+            .expect("provider request");
+        let (reasoning, diagnostics) =
+            encode_reasoning_for(request.into_body().reasoning.unwrap(), Protocol::Messages);
         assert!(reasoning.get("effort").is_none());
         assert!(
             diagnostics
@@ -1806,7 +1844,9 @@ mod conformance {
         );
         // A Responses client's own value is forwarded as written.
         let (reasoning, _) = encode_reasoning_for(
-            crate::ReasoningParams::builder().effort("max").build(),
+            crate::ReasoningParams::builder()
+                .effort(crate::ReasoningEffort::Max)
+                .build(),
             Protocol::Responses,
         );
         assert_eq!(reasoning["effort"], "max");

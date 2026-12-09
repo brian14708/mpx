@@ -19,7 +19,9 @@ memchr.workspace = true
 percent-encoding = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
+serde_with.workspace = true
 sha2.workspace = true
+strum.workspace = true
 thiserror = { workspace = true }
 
 [dev-dependencies]

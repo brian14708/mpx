@@ -1,8 +1,40 @@
 use bon::Builder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
+use strum::{AsRefStr, Display, EnumString};
 
 use crate::{Extra, Protocol};
+
+/// Requested or reported processing tier.
+#[non_exhaustive]
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum ServiceTier {
+    /// Use the tier configured for the project.
+    Auto,
+    /// Use the provider's default tier.
+    Default,
+    /// Use `OpenAI`'s flexible processing tier.
+    Flex,
+    /// Use `OpenAI`'s scale tier.
+    Scale,
+    /// Use priority processing.
+    Priority,
+    /// Use fast processing.
+    Fast,
+    /// Use standard processing.
+    Standard,
+    /// Request Anthropic's standard tier only.
+    StandardOnly,
+    /// Use batch processing.
+    Batch,
+    /// A provider-specific label preserved for replay and pricing.
+    #[strum(default, transparent)]
+    Other(String),
+}
 
 /// Usage-related options read from an outbound model request.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -10,7 +42,7 @@ pub struct RequestUsageHints {
     /// Model named in the request body.
     pub model: Option<String>,
     /// Requested service tier or speed.
-    pub service_tier: Option<String>,
+    pub service_tier: Option<ServiceTier>,
     /// Cache-write lifetimes allowed by the request.
     pub cache_write: CacheWriteHint,
 }
@@ -69,12 +101,12 @@ impl CacheWriteHint {
 
 /// Input tokens written to a provider cache for a particular lifetime.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheWrite {
     /// Number of input tokens written.
     pub tokens: u64,
     /// Cache lifetime in seconds. `None` means the provider did not report it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime_seconds: Option<u64>,
 }
 
@@ -96,17 +128,15 @@ impl CacheWrite {
 /// Optional counters are `None` when the provider did not report them, which
 /// differs from a reported zero.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
 pub struct Usage {
     /// Uncached input tokens.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<u64>,
     /// Generated output tokens.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<u64>,
     /// Input tokens served from a provider cache, when reported.
     #[serde(default)]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_input_tokens: Option<u64>,
     /// Input tokens written to a provider cache, grouped by reported lifetime.
     /// An empty list means unreported. An explicit zero has a zero-token entry.
@@ -115,10 +145,8 @@ pub struct Usage {
     pub cache_writes: Vec<CacheWrite>,
     /// Output tokens attributed to reasoning, when reported.
     #[serde(default)]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
     /// Provider-specific accounting not modeled above.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 

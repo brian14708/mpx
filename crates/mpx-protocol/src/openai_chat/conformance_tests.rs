@@ -10,10 +10,9 @@ use super::{
 use crate::adapter_test_support::{encode_stream, json_frames};
 use crate::test_support::request;
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock,
-    DiagnosticKind, Error, Extra, MediaSource, ModelResponse, Protocol, ProtocolAdapter,
-    RefusalCause, SseEvent, StopReason, StreamDecoder, StreamEvent, ToolArguments, ToolCallId,
-    Translator, Usage,
+    AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Error, Extra,
+    MediaSource, ModelResponse, Protocol, ProtocolAdapter, RefusalCause, Role, SseEvent,
+    StopReason, StreamDecoder, StreamEvent, ToolArguments, ToolCallId, Translator, Usage,
 };
 
 const CHAT: &str = "/v1/chat/completions";
@@ -326,7 +325,14 @@ fn reasoning_is_sent_as_reasoning_effort_only() {
         "reasoning_effort":"none"}),
     );
     let reasoning = decoded.reasoning.unwrap();
-    assert_eq!(crate::tool::requested_effort(&reasoning), Some("none"));
+    assert_eq!(reasoning.effort, Some(crate::ReasoningEffort::Off));
+
+    let wire = chat_wire(
+        CHAT,
+        &json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+                "reasoning_effort":""}),
+    );
+    assert!(wire.get("reasoning_effort").is_none(), "{wire}");
 }
 
 #[test]
@@ -554,7 +560,7 @@ async fn tools_in_other_shapes_become_functions() {
     // A tool another protocol kept as hosted is reshaped rather than dropped.
     let request = crate::ModelRequest::builder()
         .model("m")
-        .messages(vec![crate::Message::text(crate::Role::User, "hi")])
+        .messages(vec![crate::Message::text(Role::User, "hi")])
         .tools(vec![crate::Tool::Hosted {
             protocol: Protocol::Messages,
             json: json!({"name":"lookup","input_schema":{"type":"object"}}),
@@ -656,12 +662,19 @@ fn reasoning_content_is_kept_in_buffered_and_streaming_chat_replies() {
 }
 
 #[test]
-fn chat_rejects_reasoning_history_and_alternate_reply_reasoning_fields() {
+fn chat_replays_reasoning_content_history_and_rejects_alternate_reply_reasoning_fields() {
     let translator = Translator::default();
     let parts = http::Response::new(()).into_parts().0;
     let cx = AdapterContext::default();
+    let history = json!({"model":"m","messages":[
+        {"role":"user","content":"hi"},
+        {"role":"assistant","content":"answer","reasoning_content":"consider"},
+        {"role":"user","content":"more"}
+    ]});
+    let wire = chat_wire(CHAT, &history);
+    assert_eq!(wire["messages"][1]["reasoning_content"], "consider");
+
     for (field, value) in [
-        ("reasoning_content", json!("consider")),
         ("reasoning", json!("consider")),
         (
             "reasoning_details",
@@ -678,51 +691,36 @@ fn chat_rejects_reasoning_history_and_alternate_reply_reasoning_fields() {
                 .is_err(),
             "{field}"
         );
-        if field != "reasoning_content" {
-            let body = json!({"id":"c","model":"m","choices":[{"index":0,"message":assistant}]});
-            assert!(
-                ChatCompletionsAdapter
-                    .decode_response(
-                        &parts,
-                        &serde_json::value::to_raw_value(&body).unwrap(),
-                        &cx
-                    )
-                    .is_err(),
-                "{field}"
-            );
-        }
+        let body = json!({"id":"c","model":"m","choices":[{"index":0,"message":assistant}]});
+        assert!(
+            ChatCompletionsAdapter
+                .decode_response(
+                    &parts,
+                    &serde_json::value::to_raw_value(&body).unwrap(),
+                    &cx
+                )
+                .is_err(),
+            "{field}"
+        );
     }
 }
 
 #[test]
-fn chat_request_drops_reasoning_history_and_diagnoses_loss() {
-    let translator = Translator::default();
-    let decoded = translator.decode_http_request(request("/v1/messages", &json!({
-        "model":"m","max_tokens":10,"messages":[
-            {"role":"user","content":"hi"},
-            {"role":"assistant","content":[{"type":"thinking","thinking":"consider","signature":"sig"},
-                {"type":"text","text":"answer"}]},
-            {"role":"user","content":"more"}
-        ]
-    }))).unwrap();
-    let prepared = translator
-        .encode_http_request(&decoded, Protocol::ChatCompletions)
-        .unwrap();
-    let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+fn chat_request_preserves_reasoning_history() {
+    let wire = chat_wire(
+        "/v1/messages",
+        &json!({
+            "model":"m","max_tokens":10,"messages":[
+                {"role":"user","content":"hi"},
+                {"role":"assistant","content":[{"type":"thinking","thinking":"consider","signature":"sig"},
+                    {"type":"text","text":"answer"}]},
+                {"role":"user","content":"more"}
+            ]
+        }),
+    );
     assert_eq!(
         wire["messages"][1],
-        json!({"role":"assistant","content":"answer"})
-    );
-    assert!(
-        prepared
-            .reply
-            .diagnostics()
-            .entries()
-            .iter()
-            .any(|diagnostic| diagnostic.kind == DiagnosticKind::Dropped
-                && diagnostic.protocol == Protocol::ChatCompletions
-                && diagnostic.path.starts_with("messages[1]")
-                && diagnostic.message.contains("reasoning"))
+        json!({"role":"assistant","content":"answer","reasoning_content":"consider"})
     );
 }
 

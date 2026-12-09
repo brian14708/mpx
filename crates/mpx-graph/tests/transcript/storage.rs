@@ -137,13 +137,13 @@ fn restoring_compact_paths_preserves_shared_nodes() -> Result<()> {
         snapshot.push(call.clone())?;
     }
 
-    // Persisted node IDs must survive changes to the capture and interning APIs.
+    // The compact representation gives identical submitted messages the same key.
     assert_eq!(
         snapshot
             .nodes()
             .map(|node| node.id.as_str())
             .collect::<Vec<_>>(),
-        ["Stp1vTGhclosEnNffMYYKSQ2Tttkt4zZRxxnt58WTkk"]
+        ["DtIc1ccGwLRIHm9jfj2gYvkYV5iklJv665f_-5P6i9o"]
     );
     let capture = rebuild_paths(&snapshot, |_| {})?;
     assert_eq!(capture, snapshot);
@@ -165,8 +165,8 @@ fn restoring_compact_paths_preserves_shared_nodes() -> Result<()> {
 }
 
 #[test]
-fn compact_messages_keep_the_node_id_of_nested_legacy_content() -> Result<()> {
-    let mut legacy = json!({
+fn message_node_id_uses_compact_serialization() -> Result<()> {
+    let message = json!({
         "role": "tool",
         "extra": {"protocol": "responses", "fields": {}, "nested": {"message": {}}},
         "content": [{
@@ -174,12 +174,12 @@ fn compact_messages_keep_the_node_id_of_nested_legacy_content() -> Result<()> {
             "content": [
                 {
                     "type": "tool_call", "id": "nested", "name": "lookup",
-                    "arguments": {"type": "json", "value": "{ \"x\": 1 }"},
+                    "arguments": "{ \"x\": 1 }",
                     "seal": null, "extra": null
                 },
                 {
                     "type": "tool_call", "id": "custom", "name": "write",
-                    "arguments": {"type": "text", "value": "free-form input"},
+                    "arguments": {"text": "free-form input"},
                     "seal": null, "extra": null
                 },
                 {
@@ -208,11 +208,11 @@ fn compact_messages_keep_the_node_id_of_nested_legacy_content() -> Result<()> {
             ]
         }]
     });
-    legacy.sort_all_objects();
-    let (hash, _) = mpx_protocol::json::digest_counted(&(None::<&str>, &legacy))?;
-    let message: Message = serde_json::from_value(legacy)?;
-    let compact = serde_json::to_vec(&message)?;
-    let message = serde_json::from_slice(&compact)?;
+    let message: Message = serde_json::from_value(message)?;
+    let mut compact = serde_json::to_value(&message)?;
+    compact.sort_all_objects();
+    let (hash, _) = mpx_protocol::json::digest_counted(&(None::<&str>, &compact))?;
+    let message = serde_json::from_value(compact)?;
     let snapshot = Snapshot::from_calls(
         "conversation",
         [record(
@@ -384,10 +384,9 @@ fn record(id: &str, sequence: u64, request: ModelRequest, outcome: CallOutcome) 
 
 fn codex_observation(thread: &str, parent: Option<&str>) -> ThreadMetadata {
     ThreadMetadata {
-        id: format!("codex:{thread}"),
-        label: None,
         parent_thread_id: parent.map(|id| format!("codex:{id}")),
         user_thread_matches_session: parent.is_none().then_some(thread == "conversation"),
+        ..ThreadMetadata::new(format!("codex:{thread}"))
     }
 }
 

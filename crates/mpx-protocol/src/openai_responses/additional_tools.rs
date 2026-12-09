@@ -7,10 +7,7 @@ use crate::{
     json::{array, merge_missing, take_array},
 };
 
-use super::{
-    adapter::{decode_tool, encode_tool},
-    namespace::remove_legacy_prefix,
-};
+use super::adapter::{decode_tool, encode_tool};
 
 pub(super) const ADDITIONAL_TOOLS: &str = "additional_tools";
 pub(super) const TOOL_NAMESPACES: &str = "tool_namespaces";
@@ -254,28 +251,6 @@ pub(crate) fn declaration_namespace(extra: Option<&Extra>) -> Option<&str> {
     label(extra, ADDITIONAL_TOOLS)
         .or_else(|| label(extra, TOOL_NAMESPACES))
         .and_then(label_namespace)
-}
-
-pub(crate) fn upgrade_tool_name(tool: &mut Tool) {
-    let (Tool::Function { name, extra, .. } | Tool::Custom { name, extra, .. }) = tool else {
-        return;
-    };
-    if let Some(extra) = extra
-        .as_mut()
-        .filter(|extra| extra.protocol == Protocol::Responses)
-    {
-        let key = if extra.nested.contains_key(ADDITIONAL_TOOLS) {
-            ADDITIONAL_TOOLS
-        } else {
-            TOOL_NAMESPACES
-        };
-        if let Some(label) = extra.nested.get_mut(key)
-            && label.remove("flat_name") == Some(Value::Bool(true))
-            && let Some(namespace) = label_namespace(label)
-        {
-            remove_legacy_prefix(namespace, name);
-        }
-    }
 }
 
 pub(crate) fn legacy_namespace_members(json: &Value) -> impl Iterator<Item = Tool> {

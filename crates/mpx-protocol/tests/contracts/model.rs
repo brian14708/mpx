@@ -299,7 +299,10 @@ async fn messages_cache_writes_keep_reported_lifetimes_and_unknown_remainder() {
     let ModelResponseBody::Complete(response) = response.into_body() else {
         panic!("expected a complete response");
     };
-    assert_eq!(response.service_tier.as_deref(), Some("standard"));
+    assert_eq!(
+        response.service_tier,
+        Some(mpx_protocol::ServiceTier::Standard)
+    );
     assert_eq!(response.usage.prompt_tokens(), 130);
     assert_eq!(
         response.usage.cache_writes,
@@ -345,15 +348,22 @@ async fn responses_terminal_tier_overrides_the_initial_tier() {
         events.as_slice(),
         [
             StreamEvent::MessageStart { .. },
-            StreamEvent::ServiceTier { service_tier: Some(initial) },
-            StreamEvent::ServiceTier { service_tier: Some(final_tier) },
+            StreamEvent::ServiceTier {
+                service_tier: Some(mpx_protocol::ServiceTier::Priority)
+            },
+            StreamEvent::ServiceTier {
+                service_tier: Some(mpx_protocol::ServiceTier::Default)
+            },
             ..
-        ] if initial == "priority" && final_tier == "default"
+        ]
     ));
     let mut accumulator = ResponseAccumulator::new();
     accumulator.extend(events);
     let response = accumulator.finish();
-    assert_eq!(response.service_tier.as_deref(), Some("default"));
+    assert_eq!(
+        response.service_tier,
+        Some(mpx_protocol::ServiceTier::Default)
+    );
     let encoded = translator
         .encode_response(
             http::Response::new(ModelResponseBody::Complete(response)),

@@ -10,12 +10,13 @@ use super::{
     CONTINUATION_TOKEN_FIELD,
     conversion::{
         GROUNDING_METADATA, Origin, PROMPT_FEEDBACK, Target, decode_blocks,
-        decode_error_from_value, decode_safety, decode_usage, encode_error_value, encode_part,
-        encode_safety, encode_seal, encode_usage, grounding_block, grounding_metadata,
-        normalized_stop_reason, prompt_feedback, response_chunk, response_extras, response_fields,
-        take_candidate_extra, take_continuation_token,
+        decode_error_from_value, decode_safety, decode_usage, encode_error_value,
+        encode_finish_reason, encode_part, encode_safety, encode_seal, encode_usage,
+        grounding_block, grounding_metadata, normalized_stop_reason, prompt_feedback,
+        prompt_feedback_fields, response_chunk, response_extras, response_fields,
+        retain_finish_reason, take_candidate_extra, take_continuation_token,
     },
-    wire::{GenerateContentResponse, Part},
+    wire::{GenerateContentResponse, Part, PromptFeedback},
 };
 
 const PROTOCOL: Protocol = Protocol::GenerateContent;
@@ -128,7 +129,13 @@ impl GeminiStreamDecoder {
         let blocked = wire
             .prompt_feedback
             .as_ref()
-            .is_some_and(|feedback| feedback.block_reason.is_some());
+            .is_some_and(PromptFeedback::is_blocked);
+        let feedback = wire
+            .prompt_feedback
+            .take()
+            .map_or_else(Map::new, |feedback| {
+                prompt_feedback_fields(feedback.block_reason, feedback.extra)
+            });
         if wire.candidates.len() > 1
             || wire
                 .candidates
@@ -148,12 +155,13 @@ impl GeminiStreamDecoder {
             .find(|candidate| candidate.index.unwrap_or_default() == 0)
         {
             finish_reason = candidate.finish_reason;
+            retain_finish_reason(finish_reason.as_ref(), &mut candidate.extra);
             let search = grounding_block(&candidate.extra);
             let mut fields = Map::new();
             if let Some(token) = take_continuation_token(&mut candidate.extra) {
                 fields.insert(CONTINUATION_TOKEN_FIELD.to_owned(), token);
             }
-            if let Some(extra) = response_extras(fields, candidate.extra, Map::new()) {
+            if let Some(extra) = response_extras(fields, candidate.extra, feedback) {
                 events.push(StreamEvent::ResponseMetadata { extra });
             }
             if !candidate.safety_ratings.is_empty() {
@@ -175,6 +183,8 @@ impl GeminiStreamDecoder {
             if let Some(search) = search {
                 self.emit_block(search, &mut events);
             }
+        } else if let Some(extra) = response_extras(Map::new(), Map::new(), feedback) {
+            events.push(StreamEvent::ResponseMetadata { extra });
         }
 
         let usage = wire.usage_metadata.map(|usage| decode_usage(Some(usage)));
@@ -728,7 +738,10 @@ impl GeminiStreamEncoder {
             Some(usage) => Some(encode_usage(usage, cx)?),
             None => None,
         };
-        let finish_reason = self.stop_reason.as_ref().map(Into::into);
+        let finish_reason = self
+            .stop_reason
+            .as_ref()
+            .map(|reason| encode_finish_reason(reason, &mut self.candidate_fields));
         let mut response = response_chunk(
             Vec::new(),
             finish_reason,

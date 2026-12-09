@@ -398,6 +398,21 @@ trait FieldWalker {
         text.as_mut().map_or(Ok(false), |text| self.string(text))
     }
 
+    fn service_tier(
+        &mut self,
+        tier: &mut Option<mpx_protocol::ServiceTier>,
+    ) -> Result<bool, Self::Error> {
+        let Some(tier) = tier else { return Ok(false) };
+        let mut value = tier.to_string();
+        let changed = self.string(&mut value)?;
+        if changed {
+            *tier = value
+                .parse()
+                .unwrap_or(mpx_protocol::ServiceTier::Other(value));
+        }
+        Ok(changed)
+    }
+
     /// Walks `value`, the parsed form of `text`, and reserializes it into
     /// `text` if it changed. Unparsed text is visited as a single string.
     fn encoded_json(
@@ -492,10 +507,10 @@ impl RequestFieldVisitor<'_> {
         for field in [
             &mut request.prompt_cache_key,
             &mut request.safety_identifier,
-            &mut request.service_tier,
         ] {
             changed |= self.optional_string(field)?;
         }
+        changed |= self.service_tier(&mut request.service_tier)?;
         if let Some(mpx_protocol::PromptCacheRetention::Other(value)) =
             &mut request.prompt_cache_retention
         {
@@ -561,7 +576,7 @@ fn restore_response(
         ModelResponseBody::Complete(mut response) if has_replacements => {
             let mut restore = restoring(&session);
             restore.blocks(&mut response.content)?;
-            restore.optional_string(&mut response.service_tier)?;
+            restore.service_tier(&mut response.service_tier)?;
             restore.extra(response.extra.as_mut())?;
             restore.extra(response.usage.extra.as_mut())?;
             restore_safety_extras(&session, &mut response.safety)?;
@@ -824,7 +839,7 @@ fn restore_event(
             restoring(session).extra(Some(extra))?;
         }
         StreamEvent::ServiceTier { service_tier } => {
-            restoring(session).optional_string(service_tier)?;
+            restoring(session).service_tier(service_tier)?;
         }
         StreamEvent::UsageUpdate { usage } | StreamEvent::Usage { usage } => {
             restoring(session).extra(usage.extra.as_mut())?;

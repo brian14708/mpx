@@ -7,18 +7,18 @@ use futures_util::{Stream, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, iter::FromIterator};
 
-use crate::{ApiError, ContentBlock, Extra, ReasoningSeal, StopReason, Usage};
+use crate::{ApiError, ContentBlock, Extra, ReasoningSeal, ServiceTier, StopReason, Usage};
 
 use crate::Result;
 
 /// An annotation attached to a text block by a provider.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextAnnotation {
     /// Protocol that supplied the annotation.
     pub protocol: crate::Protocol,
     /// Position in the text block's annotation list, when supplied.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
     /// Annotation fields from the provider.
     pub fields: serde_json::Map<String, serde_json::Value>,
@@ -127,6 +127,7 @@ impl BlockDelta {
 /// Indices identify blocks within one upstream segment. Client-facing encoders
 /// assign their own indices and identifiers rather than copying these values.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
@@ -137,7 +138,6 @@ pub enum StreamEvent {
         /// Upstream model identifier.
         model: String,
         /// Unmodeled initial response fields.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// Opens a content block at a segment-local index.
@@ -177,8 +177,7 @@ pub enum StreamEvent {
     /// Reports or clears the served tier for the current upstream segment.
     ServiceTier {
         /// Served tier for the current segment, if reported.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        service_tier: Option<String>,
+        service_tier: Option<ServiceTier>,
     },
     /// Supplements response metadata learned after the stream began.
     ResponseMetadata {

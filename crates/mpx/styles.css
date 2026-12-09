@@ -150,6 +150,11 @@
     .transcript-switcher-link[aria-current="page"] { @apply border-accent/35 bg-accent-soft text-accent; }
     .transcript-switcher-link[aria-current="page"]::before { @apply border-accent bg-accent; }
     .transcript-header { @apply rounded-t-lg border-b border-edge bg-surface px-4 py-3 sm:px-5; }
+    .thread-label-group { @apply mt-3 grid gap-2; }
+    .thread-labels { @apply flex flex-wrap gap-1.5; }
+    .thread-label { @apply inline-flex min-w-0 max-w-full items-baseline gap-1.5 rounded border border-edge bg-inset px-2 py-1 text-xs; }
+    .thread-label-key { @apply shrink-0 font-mono font-medium text-muted; }
+    .thread-label-value { @apply min-w-0 font-mono wrap-anywhere text-ink; }
     .transcript-body { @apply space-y-3 rounded-b-lg bg-canvas p-2 sm:p-4; }
     .message { @apply min-w-0 rounded-md border border-edge border-l-2 bg-surface px-3 py-3 sm:px-4; }
     .message > :where(:not(:first-child)) { @apply mt-2; }

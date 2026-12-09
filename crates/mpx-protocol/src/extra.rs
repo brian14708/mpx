@@ -397,6 +397,7 @@ where
 /// The value is opaque. Its origin protocol controls whether it can be emitted
 /// directly or needs to be carried in another protocol's opaque fields.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Builder, Serialize, Deserialize)]
 pub struct ReasoningSeal {
     /// Protocol that created the opaque value.
@@ -405,7 +406,6 @@ pub struct ReasoningSeal {
     #[builder(into)]
     pub value: String,
     /// ID of the Responses reasoning item, when available for replay.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
 }
 

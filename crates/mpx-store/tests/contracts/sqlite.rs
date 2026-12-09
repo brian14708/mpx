@@ -1,6 +1,7 @@
 //! SQLite persistence and backend contracts.
 
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     process::{Command, Stdio},
     thread,
@@ -52,7 +53,7 @@ fn bundle(scope: &ConversationKey, id: &str, sequence: u64, messages: Vec<Messag
         usage: mpx_protocol::Usage::default(),
         cost: None,
         trace: None,
-        attributes: std::collections::BTreeMap::new(),
+        attributes: BTreeMap::new(),
         source: None,
     };
     let call = CallRecord::builder()
@@ -715,10 +716,8 @@ async fn sqlite_stores_jsonb_metadata_and_zstd_transcripts() -> mpx_store::Resul
         vec![Message::text(Role::User, "hello ".repeat(1024))],
     );
     record.call.as_mut().unwrap().thread = Some(ThreadMetadata {
-        id: "codex:chat".into(),
-        label: None,
-        parent_thread_id: None,
         user_thread_matches_session: Some(true),
+        ..ThreadMetadata::new("codex:chat")
     });
     let db = Sqlite::open(&path)?;
     db.ingest(vec![record.clone()]).await?;
@@ -1130,12 +1129,7 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
         1,
         vec![Message::text(Role::User, "hello")],
     );
-    let thread = ThreadMetadata {
-        id: "claude:worker".into(),
-        label: None,
-        parent_thread_id: None,
-        user_thread_matches_session: None,
-    };
+    let thread = ThreadMetadata::new("claude:worker");
     let call = selected.call.as_mut().unwrap();
     call.kind = CallKind::Compaction;
     call.thread = Some(thread.clone());

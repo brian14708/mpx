@@ -1,5 +1,7 @@
 use http::StatusCode;
 use serde_json::{Map, Value, json};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
+use strum::{AsRefStr, Display, EnumString};
 
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, ContentBlock, DiagnosticKind, Extra, ModelResponse,
@@ -22,6 +24,9 @@ pub(super) fn decode(mut wire: Map<String, Value>) -> Result<ModelResponse> {
         .unwrap_or_default();
     let status =
         string(&mut wire, "status").ok_or_else(|| invalid("expected an interaction status"))?;
+    if matches!(status.parse(), Ok(InteractionStatus::Other(_))) {
+        wire.insert("status".to_owned(), json!(status));
+    }
     let mut content = Vec::new();
     for step in items(wire.remove("steps").unwrap_or_default()) {
         // Full interaction resources may include echoed input as well as model output.
@@ -79,7 +84,11 @@ pub(super) fn encode(
     }
     wire.insert(
         "status".to_owned(),
-        json!(status_from_stop(&response.stop_reason, cx)?),
+        json!(status_from_stop(
+            &response.stop_reason,
+            response.extra.as_ref(),
+            cx
+        )?),
     );
     wire.insert(
         "steps".to_owned(),
@@ -119,45 +128,66 @@ fn encode_steps(content: &[ContentBlock], cx: &AdapterContext) -> Result<Vec<Val
     Ok(steps)
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
+pub(super) enum InteractionStatus {
+    InProgress,
+    RequiresAction,
+    Completed,
+    Failed,
+    Cancelled,
+    Incomplete,
+    RequiresContinuation,
+    Queued,
+    Idle,
+    BudgetExceeded,
+    #[strum(default, transparent)]
+    Other(String),
+}
+
 pub(super) fn stop_from_status(status: &str) -> StopReason {
-    match status {
-        "completed" => StopReason::EndTurn,
-        "requires_action" => StopReason::ToolUse,
-        "incomplete" => StopReason::Incomplete,
-        other => StopReason::Other(other.to_owned()),
+    match status.parse() {
+        Ok(InteractionStatus::Completed) => StopReason::EndTurn,
+        Ok(InteractionStatus::RequiresAction) => StopReason::ToolUse,
+        Ok(InteractionStatus::Incomplete) => StopReason::Incomplete,
+        Ok(InteractionStatus::RequiresContinuation) => StopReason::RequiresContinuation,
+        _ => StopReason::Other(status.to_owned()),
     }
 }
 
-pub(super) fn status_from_stop(reason: &StopReason, cx: &AdapterContext) -> Result<String> {
-    let status = match reason {
-        StopReason::EndTurn | StopReason::StopSequence => "completed",
-        StopReason::ToolUse | StopReason::PauseTurn => "requires_action",
-        StopReason::Incomplete | StopReason::MaxTokens | StopReason::Refusal(_) => "incomplete",
-        StopReason::Other(status)
-            if matches!(
-                status.as_str(),
-                "in_progress"
-                    | "requires_continuation"
-                    | "failed"
-                    | "cancelled"
-                    | "queued"
-                    | "idle"
-                    | "budget_exceeded"
-            ) =>
-        {
-            status
+pub(super) fn status_from_stop(
+    reason: &StopReason,
+    extra: Option<&Extra>,
+    cx: &AdapterContext,
+) -> Result<InteractionStatus> {
+    Ok(match reason {
+        StopReason::EndTurn | StopReason::StopSequence => InteractionStatus::Completed,
+        StopReason::ToolUse | StopReason::PauseTurn => InteractionStatus::RequiresAction,
+        StopReason::Incomplete | StopReason::MaxTokens | StopReason::Refusal(_) => {
+            InteractionStatus::Incomplete
         }
-        StopReason::Other(_) => {
-            cx.diagnose(
-                DiagnosticKind::Approximated,
-                PROTOCOL,
-                "response.status",
-                "unknown stop reason mapped to incomplete",
-            )?;
-            "incomplete"
+        StopReason::RequiresContinuation => InteractionStatus::RequiresContinuation,
+        StopReason::Other(raw) => {
+            let status = raw
+                .parse()
+                .unwrap_or_else(|_| InteractionStatus::Other(raw.clone()));
+            if matches!(status, InteractionStatus::Other(_))
+                && Extra::field_for(extra, PROTOCOL, "status").and_then(Value::as_str) != Some(raw)
+            {
+                cx.diagnose(
+                    DiagnosticKind::Approximated,
+                    PROTOCOL,
+                    "response.status",
+                    "unknown stop reason mapped to incomplete",
+                )?;
+                InteractionStatus::Incomplete
+            } else {
+                status
+            }
         }
-    };
-    Ok(status.to_owned())
+    })
 }
 
 pub(super) fn decode_usage(mut wire: Map<String, Value>) -> Usage {

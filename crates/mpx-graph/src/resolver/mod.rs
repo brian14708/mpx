@@ -8,7 +8,7 @@ mod tests;
 
 use crate::{
     CallKind, Error, ObservedCall, ObservedMessageNode, Result,
-    agents::resolve_agents,
+    agents::{Builtin, resolve_agents},
     lineage::{Entry, Resolved},
 };
 
@@ -34,6 +34,10 @@ pub(crate) fn resolve(
         .collect();
     let mut parents = parents::resolve_continuations(ordered, &mut agent_ids);
     let mut offsets = replay::link_replays(ordered, &paths, &agent_ids, &mut parents)?;
+    for (index, submitted_from) in inherited_history_offsets(ordered, nodes, &parents, &agent_ids) {
+        offsets[index] = submitted_from;
+        parents[index] = None;
+    }
     let compactions = compaction::link(
         ordered,
         nodes,
@@ -64,6 +68,7 @@ pub(crate) fn resolve(
             kind: call.kind,
             parent: parents[index],
             previous_response_id: call.previous_response_id.map(str::to_owned),
+            interrupted: call.interrupted,
         })
         .collect();
     entries.extend(auxiliary.iter().map(|call| Entry {
@@ -73,6 +78,58 @@ pub(crate) fn resolve(
         kind: call.kind,
         parent: None,
         previous_response_id: call.previous_response_id.map(str::to_owned),
+        interrupted: call.interrupted,
     }));
     Ok(Resolved::new(agents, entries))
+}
+
+fn inherited_history_offsets(
+    calls: &[&ObservedCall<'_>],
+    nodes: &BTreeMap<&str, ObservedMessageNode<'_>>,
+    parents: &[Option<usize>],
+    agent_ids: &[Option<&str>],
+) -> Vec<(usize, usize)> {
+    let mut offsets = Vec::new();
+    for (index, call) in calls.iter().enumerate() {
+        // A continuation within the same thread keeps its own submitted path.
+        if parents[index].is_some_and(|parent| agent_ids[index] == agent_ids[parent]) {
+            continue;
+        }
+        let Some(thread) = &call.thread else {
+            continue;
+        };
+        if thread.parent_thread_id.is_none() {
+            continue;
+        }
+        let Some(client) = Builtin::observed_client(Some(thread.id.as_str()), None) else {
+            continue;
+        };
+        let Some(submitted_from) = inherited_history_offset(call.tip, call.length, nodes, client)
+        else {
+            continue;
+        };
+        offsets.push((index, submitted_from));
+    }
+    offsets
+}
+
+/// Index of the deepest inherited-history marker in the call's root-to-tip path.
+fn inherited_history_offset<'a>(
+    mut next: Option<&'a str>,
+    length: usize,
+    nodes: &BTreeMap<&'a str, ObservedMessageNode<'a>>,
+    client: Builtin,
+) -> Option<usize> {
+    let mut steps = 0;
+    let mut marker = None;
+    while let Some(id) = next {
+        let node = nodes.get(id)?;
+        if marker.is_none() && client.inherited_history_start(&node.message) {
+            marker = Some(steps);
+        }
+        steps += 1;
+        next = node.parent;
+    }
+    let marker = marker?;
+    (steps == length).then_some(length - 1 - marker)
 }

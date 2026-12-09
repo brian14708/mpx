@@ -201,6 +201,62 @@ fn unanchored_subagent_branch_remains_a_top_level_trajectory() -> Result<()> {
 }
 
 #[test]
+fn thread_metadata_worker_embeds_when_the_parent_has_several_tips() -> Result<()> {
+    let mut snapshot = Snapshot::empty("conversation");
+    let mut parent = record(
+        "parent",
+        1,
+        request(vec![Message::text(Role::User, "parent prompt")], None),
+        CallOutcome::complete(response("launch", "parent answer")),
+    );
+    parent.thread = Some(codex_observation("conversation", None));
+    snapshot.push(parent)?;
+
+    // Two sibling tips on the parent thread: the worker can no longer be
+    // tied to a unique parent history by position alone.
+    for (sequence, id) in [(2, "parent-left"), (3, "parent-right")] {
+        let mut sibling = record(
+            id,
+            sequence,
+            request(Vec::new(), Some("launch")),
+            CallOutcome::complete(response(id, id)),
+        );
+        sibling.thread = Some(codex_observation("conversation", None));
+        snapshot.push(sibling)?;
+    }
+
+    let child = record(
+        "worker",
+        4,
+        request(vec![Message::text(Role::User, "child task")], None),
+        CallOutcome::complete(response("worker-reply", "worker answer")),
+    );
+    let child = with_thread(child, codex_observation("worker", Some("conversation")));
+    snapshot.push(child)?;
+
+    let graph = MessageGraph::from_snapshot(snapshot);
+    let worker = graph.thread("worker")?.unwrap();
+    let ThreadLink::Delegation { parent, launches } = worker.delegation().unwrap() else {
+        panic!("expected delegation link");
+    };
+    assert_eq!(parent.tip(), "parent-right");
+    assert_eq!(launches, []);
+
+    let documents = atif_branches(&graph)?;
+    let anchored: Vec<_> = documents
+        .iter()
+        .filter(|document| document.get("subagent_trajectories").is_some())
+        .collect();
+    assert_eq!(anchored.len(), 1);
+    assert_eq!(anchored[0]["trajectory_id"], "parent-right");
+    assert_eq!(
+        anchored[0]["subagent_trajectories"][0]["trajectory_id"],
+        "worker"
+    );
+    Ok(())
+}
+
+#[test]
 fn combines_thread_metadata_with_launches_across_tool_formats() -> Result<()> {
     let mut snapshot = Snapshot::empty("conversation");
     let launches = [
@@ -337,12 +393,7 @@ fn claude_forked_skill_links_to_the_main_history_that_records_the_launch() -> Re
             CallOutcome::complete(response(id, reply)),
         );
         if let Some(agent_id) = agent_id {
-            call.thread = Some(ThreadMetadata {
-                id: format!("claude:{agent_id}"),
-                label: None,
-                parent_thread_id: None,
-                user_thread_matches_session: None,
-            });
+            call.thread = Some(ThreadMetadata::new(format!("claude:{agent_id}")));
         }
         snapshot.push(call)?;
     }

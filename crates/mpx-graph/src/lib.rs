@@ -15,4 +15,6 @@ pub use error::{Error, Result};
 pub use graph::{MessageGraph, Thread, ThreadLink};
 pub use lineage::{Compaction, ThreadCall};
 pub(crate) use lineage::{ObservedCall, ObservedMessageNode};
-pub use record::{CallKind, CallOutcome, CallRecord, Locator, ThreadMetadata};
+pub use record::{
+    CallKind, CallOutcome, CallRecord, Locator, THREAD_NAME_LABEL, ThreadLabels, ThreadMetadata,
+};

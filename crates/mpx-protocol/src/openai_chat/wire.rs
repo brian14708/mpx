@@ -1,7 +1,77 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
+use strum::{AsRefStr, Display, EnumString};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+use crate::ImageDetail;
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+pub(super) enum ChatObject {
+    #[strum(to_string = "chat.completion")]
+    Completion,
+    #[strum(to_string = "chat.completion.chunk")]
+    Chunk,
+    #[strum(default, transparent)]
+    Other(String),
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
+pub(super) enum AudioFormat {
+    Wav,
+    Aac,
+    #[strum(to_string = "mp3", serialize = "mpeg")]
+    Mp3,
+    Flac,
+    Opus,
+    Pcm16,
+    #[strum(default, transparent)]
+    Other(String),
+}
+
+impl Default for AudioFormat {
+    fn default() -> Self {
+        Self::Other(String::new())
+    }
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+pub(super) enum ErrorType {
+    #[strum(to_string = "invalid_request_error")]
+    InvalidRequest,
+    #[strum(to_string = "authentication_error")]
+    Authentication,
+    #[strum(to_string = "permission_error")]
+    Permission,
+    #[strum(to_string = "not_found_error")]
+    NotFound,
+    #[strum(to_string = "rate_limit_error")]
+    RateLimit,
+    #[strum(to_string = "server_error")]
+    Server,
+    #[strum(default, transparent)]
+    Other(String),
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    AsRefStr,
+    Display,
+    EnumString,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
 pub(crate) enum WireRole {
     System,
     Developer,
@@ -9,60 +79,23 @@ pub(crate) enum WireRole {
     User,
     Assistant,
     Tool,
+    #[strum(default, transparent)]
     Unknown(String),
 }
 
-impl WireRole {
-    pub(crate) fn as_str(&self) -> &str {
-        match self {
-            Self::System => "system",
-            Self::Developer => "developer",
-            Self::User => "user",
-            Self::Assistant => "assistant",
-            Self::Tool => "tool",
-            Self::Unknown(value) => value,
-        }
-    }
-}
-
-impl AsRef<str> for WireRole {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl Serialize for WireRole {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_ref())
-    }
-}
-
-impl<'de> Deserialize<'de> for WireRole {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Ok(String::deserialize(deserializer)?.into())
-    }
-}
-
-impl From<String> for WireRole {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "system" => Self::System,
-            "developer" => Self::Developer,
-            "user" => Self::User,
-            "assistant" => Self::Assistant,
-            "tool" => Self::Tool,
-            _ => Self::Unknown(value),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Default,
+    AsRefStr,
+    Display,
+    EnumString,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
 pub(crate) enum ContentPartKind {
     #[default]
     Text,
@@ -72,115 +105,25 @@ pub(crate) enum ContentPartKind {
     InputAudio,
     File,
     Refusal,
+    #[strum(default, transparent)]
     Unknown(String),
 }
 
-impl ContentPartKind {
-    pub(crate) fn as_str(&self) -> &str {
-        match self {
-            Self::Text => "text",
-            Self::OutputText => "output_text",
-            Self::ImageUrl => "image_url",
-            Self::InputImage => "input_image",
-            Self::InputAudio => "input_audio",
-            Self::File => "file",
-            Self::Refusal => "refusal",
-            Self::Unknown(value) => value,
-        }
-    }
-}
-
-impl AsRef<str> for ContentPartKind {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl Serialize for ContentPartKind {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_ref())
-    }
-}
-
-impl<'de> Deserialize<'de> for ContentPartKind {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Ok(String::deserialize(deserializer)?.into())
-    }
-}
-
-impl From<String> for ContentPartKind {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "text" => Self::Text,
-            "output_text" => Self::OutputText,
-            "image_url" => Self::ImageUrl,
-            "input_image" => Self::InputImage,
-            "input_audio" => Self::InputAudio,
-            "file" => Self::File,
-            "refusal" => Self::Refusal,
-            _ => Self::Unknown(value),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
 pub(crate) enum ToolCallKind {
     Function,
     Custom,
+    #[strum(default, transparent)]
     Unknown(String),
 }
 
-impl ToolCallKind {
-    pub(crate) fn as_str(&self) -> &str {
-        match self {
-            Self::Function => "function",
-            Self::Custom => "custom",
-            Self::Unknown(value) => value,
-        }
-    }
-}
-
-impl AsRef<str> for ToolCallKind {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl Serialize for ToolCallKind {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_ref())
-    }
-}
-
-impl<'de> Deserialize<'de> for ToolCallKind {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Ok(String::deserialize(deserializer)?.into())
-    }
-}
-
-impl From<String> for ToolCallKind {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "function" => Self::Function,
-            "custom" => Self::Custom,
-            _ => Self::Unknown(value),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
 pub(crate) enum FinishReason {
     Stop,
     Length,
@@ -188,59 +131,8 @@ pub(crate) enum FinishReason {
     ContentFilter,
     Refusal,
     Pause,
+    #[strum(default, transparent)]
     Unknown(String),
-}
-
-impl FinishReason {
-    pub(crate) fn as_str(&self) -> &str {
-        match self {
-            Self::Stop => "stop",
-            Self::Length => "length",
-            Self::ToolCalls => "tool_calls",
-            Self::ContentFilter => "content_filter",
-            Self::Refusal => "refusal",
-            Self::Pause => "pause",
-            Self::Unknown(value) => value,
-        }
-    }
-}
-
-impl AsRef<str> for FinishReason {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl Serialize for FinishReason {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_ref())
-    }
-}
-
-impl<'de> Deserialize<'de> for FinishReason {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Ok(String::deserialize(deserializer)?.into())
-    }
-}
-
-impl From<String> for FinishReason {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "stop" => Self::Stop,
-            "length" => Self::Length,
-            "tool_calls" => Self::ToolCalls,
-            "content_filter" => Self::ContentFilter,
-            "refusal" => Self::Refusal,
-            "pause" => Self::Pause,
-            _ => Self::Unknown(value),
-        }
-    }
 }
 
 impl From<&crate::StopReason> for FinishReason {
@@ -252,6 +144,7 @@ impl From<&crate::StopReason> for FinishReason {
         match reason {
             crate::StopReason::EndTurn
             | crate::StopReason::StopSequence
+            | crate::StopReason::RequiresContinuation
             | crate::StopReason::Incomplete
             | crate::StopReason::PauseTurn => Self::Stop,
             crate::StopReason::MaxTokens => Self::Length,
@@ -396,11 +289,24 @@ pub(crate) enum ImageUrlWire {
     Object(ImageUrlObjectWire),
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum ImageDetailWire {
+    Known(ImageDetail),
+    Other(String),
+}
+
+impl From<String> for ImageDetailWire {
+    fn from(value: String) -> Self {
+        ImageDetail::parse(&value).map_or(Self::Other(value), Self::Known)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ImageUrlObjectWire {
     pub(crate) url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) detail: Option<String>,
+    pub(super) detail: Option<ImageDetailWire>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }
@@ -409,7 +315,7 @@ pub(crate) struct ImageUrlObjectWire {
 pub(crate) struct InputAudioWire {
     pub(crate) data: String,
     #[serde(default)]
-    pub(crate) format: String,
+    pub(super) format: AudioFormat,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }
@@ -433,7 +339,7 @@ pub(crate) struct AudioOutputWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) transcript: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) format: Option<String>,
+    pub(super) format: Option<AudioFormat>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }
@@ -471,7 +377,7 @@ pub(crate) struct ResponseWire {
     #[serde(default)]
     pub(crate) id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) object: Option<String>,
+    pub(super) object: Option<ChatObject>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) created: Option<u64>,
     #[serde(default)]
@@ -501,7 +407,7 @@ pub(crate) struct ChunkWire {
     #[serde(default)]
     pub(crate) id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) object: Option<String>,
+    pub(super) object: Option<ChatObject>,
     #[serde(default)]
     pub(crate) created: u64,
     #[serde(default)]
@@ -622,7 +528,7 @@ pub(crate) struct ErrorBodyWire {
     #[serde(default)]
     pub(crate) message: String,
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
-    pub(crate) kind: Option<String>,
+    pub(super) kind: Option<ErrorType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) code: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

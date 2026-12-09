@@ -1,7 +1,7 @@
 use core::fmt;
 
 use bon::Builder;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{AdapterContext, DiagnosticKind, Extra, Protocol, ReasoningSeal};
 
@@ -57,50 +57,14 @@ impl AsRef<str> for ToolCallId {
 ///
 /// Keeping the original text avoids re-escaping arguments during replay and
 /// continuation. Use [`ToolArguments::value`] when structured access is needed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolArguments {
-    /// Function arguments in their original JSON spelling.
-    Json(String),
     /// The exact input of a free-form tool.
     Text(String),
-}
-
-impl Serialize for ToolArguments {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap as _;
-        match self {
-            Self::Json(json) => serializer.serialize_str(json),
-            Self::Text(text) => {
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry("text", text)?;
-                map.end()
-            }
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for ToolArguments {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Stored {
-            Json(String),
-            Text { text: String },
-            Legacy(Legacy),
-        }
-
-        #[derive(Deserialize)]
-        #[serde(tag = "type", content = "value", rename_all = "snake_case")]
-        enum Legacy {
-            Json(String),
-            Text(String),
-        }
-
-        match Stored::deserialize(deserializer)? {
-            Stored::Json(json) | Stored::Legacy(Legacy::Json(json)) => Ok(Self::Json(json)),
-            Stored::Text { text } | Stored::Legacy(Legacy::Text(text)) => Ok(Self::Text(text)),
-        }
-    }
+    /// Function arguments as a JSON string, including incomplete input.
+    #[serde(untagged)]
+    Json(String),
 }
 
 impl ToolArguments {
@@ -200,8 +164,7 @@ impl fmt::Display for ToolArguments {
 
 /// Conversation role in the model request history.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
     /// A system instruction that remains at its conversation position.
     System,
@@ -213,16 +176,82 @@ pub enum Role {
     Assistant,
     /// Output from a previously requested tool.
     Tool,
+    /// A provider-defined role preserved as its wire spelling.
+    Other(String),
 }
 
 impl Role {
-    pub(crate) const fn is_instruction(self) -> bool {
+    /// Returns the role's wire spelling.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::System => "system",
+            Self::Developer => "developer",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+            Self::Other(role) => role,
+        }
+    }
+
+    pub(crate) const fn is_instruction(&self) -> bool {
         matches!(self, Self::System | Self::Developer)
+    }
+}
+
+impl From<String> for Role {
+    fn from(role: String) -> Self {
+        match role.as_str() {
+            "system" => Self::System,
+            "developer" => Self::Developer,
+            "user" => Self::User,
+            "assistant" => Self::Assistant,
+            "tool" => Self::Tool,
+            _ => Self::Other(role),
+        }
+    }
+}
+
+impl From<&str> for Role {
+    fn from(role: &str) -> Self {
+        match role {
+            "system" => Self::System,
+            "developer" => Self::Developer,
+            "user" => Self::User,
+            "assistant" => Self::Assistant,
+            "tool" => Self::Tool,
+            _ => Self::Other(role.to_owned()),
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for Role {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Role {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(Self::from)
     }
 }
 
 /// Location and encoding of media content.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MediaSource {
@@ -231,7 +260,6 @@ pub enum MediaSource {
         /// Media location.
         url: String,
         /// MIME type when supplied by the client.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         media_type: Option<String>,
     },
     /// Base64-encoded inline bytes.
@@ -248,12 +276,10 @@ pub enum MediaSource {
         /// Provider file identifier.
         file_id: String,
         /// MIME type when known.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         media_type: Option<String>,
         /// Protocol whose provider stores the file, when known.
         ///
         /// Another provider cannot open the reference.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         owner: Option<Protocol>,
     },
 }
@@ -380,22 +406,19 @@ pub(crate) fn standard_base64(data: &str) -> Option<String> {
 
 /// One item in normalized web-search output.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
 pub struct SearchResult {
     /// Result title.
     #[builder(into)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Result URL.
     #[builder(into)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// Snippet or page text.
     #[builder(into)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// Unmodeled origin-protocol fields.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 
@@ -420,8 +443,9 @@ impl ToolExecutor {
 
 /// A content block shared by model requests, model responses, and streams.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
     /// Visible text.
     Text {
@@ -429,7 +453,6 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         text: String,
         /// Unmodeled fields on the original block.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// Structured JSON content supplied by a tool or provider.
@@ -437,7 +460,6 @@ pub enum ContentBlock {
         /// JSON content.
         value: serde_json::Value,
         /// Unmodeled fields on the original block.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// An image input or output.
@@ -445,10 +467,8 @@ pub enum ContentBlock {
         /// Image location or bytes.
         source: MediaSource,
         /// Requested processing fidelity, when supplied.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<ImageDetail>,
         /// Unmodeled fields on the original block.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// A file or document.
@@ -456,10 +476,8 @@ pub enum ContentBlock {
         /// File location or bytes.
         source: MediaSource,
         /// Original filename, when supplied.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         filename: Option<String>,
         /// Unmodeled fields on the original block.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// Audio content.
@@ -467,7 +485,6 @@ pub enum ContentBlock {
         /// Audio location or bytes.
         source: MediaSource,
         /// Unmodeled fields on the original block.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// Visible reasoning, a summary, or redacted reasoning.
@@ -479,13 +496,11 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         summary: Vec<String>,
         /// Opaque provider signature or encrypted content.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         seal: Option<ReasoningSeal>,
         /// Whether the provider intentionally redacted this reasoning.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         redacted: bool,
         /// Unmodeled fields on the original block.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// A model request to invoke a tool.
@@ -500,10 +515,8 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "ToolExecutor::is_client")]
         executor: ToolExecutor,
         /// Reasoning seal attached to this call by Gemini.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         seal: Option<ReasoningSeal>,
         /// Unmodeled fields on the original block.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// A client tool's result.
@@ -511,31 +524,26 @@ pub enum ContentBlock {
         /// Identifier of the matching call.
         call_id: ToolCallId,
         /// Function name, required by Gemini and recovered from history elsewhere.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         /// Result content.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         content: Vec<Self>,
         /// Tool definitions introduced by this result, in discovery order.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         discovered_tools: Option<Vec<crate::Tool>>,
         /// Whether execution failed.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
         /// Unmodeled fields on the original block.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// Results of a provider-hosted web search.
     WebSearchResult {
         /// Search query when exposed by the provider.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
         /// Normalized search results.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         results: Vec<SearchResult>,
         /// Unmodeled fields on the original block.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// Model refusal text.
@@ -544,7 +552,6 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         text: String,
         /// Unmodeled fields on the original block.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         extra: Option<Extra>,
     },
     /// A block meaningful only to its origin protocol.
@@ -553,20 +560,40 @@ pub enum ContentBlock {
         protocol: Protocol,
         /// Complete original wire block.
         json: serde_json::Value,
+        /// Explicit origin when the provider JSON cannot establish it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message_origin: Option<MessageOrigin>,
     },
 }
 
-impl Serialize for ContentBlock {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(self, serializer)
-    }
+/// Semantic origin of conversation content.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageOrigin {
+    /// Input delivered by another agent.
+    AgentInput,
+    /// System or developer instructions.
+    System,
+    /// User-provided input.
+    User,
+    /// Model-generated output.
+    Assistant,
+    /// Output from a requested tool.
+    Tool,
 }
 
-impl<'de> Deserialize<'de> for ContentBlock {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut block = Self::deserialize(deserializer)?;
-        crate::openai_responses::upgrade_call_name(&mut block);
-        Ok(block)
+impl MessageOrigin {
+    /// Returns the compact origin represented by a conversation role.
+    #[must_use]
+    pub const fn from_role(role: &Role) -> Self {
+        match role {
+            Role::System | Role::Developer => Self::System,
+            Role::User => Self::User,
+            Role::Assistant => Self::Assistant,
+            Role::Tool => Self::Tool,
+            Role::Other(_) => Self::User,
+        }
     }
 }
 
@@ -592,7 +619,7 @@ impl ContentBlock {
     /// A provider-native context-compaction item, with its content when exposed.
     #[must_use]
     pub fn native_compaction(&self) -> Option<NativeCompaction<'_>> {
-        let Self::Native { protocol, json } = self else {
+        let Self::Native { protocol, json, .. } = self else {
             return None;
         };
         if !matches!(protocol, Protocol::Responses | Protocol::Messages)
@@ -677,6 +704,57 @@ impl ContentBlock {
         Self::Text {
             text: text.into(),
             extra: None,
+        }
+    }
+
+    /// Creates a protocol-native block with an optional message origin.
+    #[must_use]
+    pub const fn native(
+        protocol: Protocol,
+        json: serde_json::Value,
+        message_origin: Option<MessageOrigin>,
+    ) -> Self {
+        Self::Native {
+            protocol,
+            json,
+            message_origin,
+        }
+    }
+
+    /// Returns the origin established by this block without its message role.
+    ///
+    /// `None` means the block is generic content whose origin comes from the
+    /// surrounding [`Message`] role.
+    #[must_use]
+    pub const fn message_origin(&self) -> Option<MessageOrigin> {
+        match self {
+            Self::Native {
+                message_origin: Some(origin),
+                ..
+            } => Some(*origin),
+            Self::Reasoning { .. }
+            | Self::ToolCall { .. }
+            | Self::WebSearchResult { .. }
+            | Self::Refusal { .. } => Some(MessageOrigin::Assistant),
+            Self::ToolResult { .. } => Some(MessageOrigin::Tool),
+            Self::Native {
+                message_origin: None,
+                ..
+            }
+            | Self::Text { .. }
+            | Self::Json { .. }
+            | Self::Image { .. }
+            | Self::File { .. }
+            | Self::Audio { .. } => None,
+        }
+    }
+
+    /// Returns the block's origin, using the message role for generic content.
+    #[must_use]
+    pub const fn message_origin_for(&self, role: &Role) -> MessageOrigin {
+        match self.message_origin() {
+            Some(origin) => origin,
+            None => MessageOrigin::from_role(role),
         }
     }
 
@@ -774,6 +852,7 @@ pub struct NativeCompaction<'a> {
 
 /// One conversation message.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Builder, Serialize, Deserialize)]
 pub struct Message {
     /// Message role.
@@ -783,7 +862,6 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub content: Vec<ContentBlock>,
     /// Unmodeled message-level fields.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Extra>,
 }
 
@@ -855,13 +933,13 @@ impl Message {
             output.push(self);
             return;
         }
-        let mut role = source;
+        let mut role = source.clone();
         let mut content = Vec::new();
         for block in self.content {
             let next_role = if matches!(block, ContentBlock::ToolResult { .. }) {
                 Role::Tool
             } else {
-                source
+                source.clone()
             };
             if next_role != role && !content.is_empty() {
                 output.push(Self {
@@ -905,6 +983,96 @@ mod base64_tests {
                 url: "data:image/png;base64,/+8=".to_owned(),
                 media_type: None,
             }
+        );
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use serde_json::json;
+
+    use super::{ContentBlock, MessageOrigin, Protocol, Role, ToolCallId};
+
+    #[test]
+    fn message_origin_uses_block_type_then_message_role() {
+        let text = ContentBlock::text("content");
+        assert_eq!(text.message_origin(), None);
+        assert_eq!(
+            text.message_origin_for(&Role::Developer),
+            MessageOrigin::System
+        );
+        assert_eq!(text.message_origin_for(&Role::User), MessageOrigin::User);
+
+        assert_eq!(
+            ContentBlock::reasoning().message_origin(),
+            Some(MessageOrigin::Assistant)
+        );
+        assert_eq!(
+            ContentBlock::tool_call("call", "tool", "{}").message_origin(),
+            Some(MessageOrigin::Assistant)
+        );
+
+        let tool_result = ContentBlock::ToolResult {
+            call_id: ToolCallId::new("call"),
+            name: None,
+            content: Vec::new(),
+            discovered_tools: None,
+            is_error: false,
+            extra: None,
+        };
+        assert_eq!(
+            tool_result.message_origin_for(&Role::User),
+            MessageOrigin::Tool
+        );
+
+        let agent_input = ContentBlock::native(
+            Protocol::Responses,
+            json!({"type": "agent_message"}),
+            Some(MessageOrigin::AgentInput),
+        );
+        assert_eq!(
+            agent_input.message_origin(),
+            Some(MessageOrigin::AgentInput)
+        );
+    }
+
+    #[test]
+    fn native_message_origin_round_trips() {
+        let block = ContentBlock::native(
+            Protocol::Responses,
+            json!({"type": "agent_message"}),
+            Some(MessageOrigin::AgentInput),
+        );
+        let encoded = serde_json::to_value(&block).unwrap();
+        assert_eq!(encoded["message_origin"], "agent_input");
+        assert_eq!(
+            serde_json::from_value::<ContentBlock>(encoded).unwrap(),
+            block
+        );
+    }
+
+    #[test]
+    fn ordinary_native_block_omits_message_origin() {
+        let block = ContentBlock::native(Protocol::Responses, json!({"type": "future_item"}), None);
+        let encoded = serde_json::to_value(&block).unwrap();
+        assert!(encoded.get("message_origin").is_none());
+        assert_eq!(
+            serde_json::from_value::<ContentBlock>(encoded).unwrap(),
+            block
+        );
+    }
+
+    #[test]
+    fn arbitrary_roles_round_trip_as_strings() {
+        let role = Role::Other("critic".to_owned());
+        assert_eq!(serde_json::to_value(&role).unwrap(), json!("critic"));
+        assert_eq!(
+            serde_json::from_value::<Role>(json!("critic")).unwrap(),
+            role
+        );
+        assert_eq!(
+            serde_json::from_value::<Role>(json!("assistant")).unwrap(),
+            Role::Assistant
         );
     }
 }

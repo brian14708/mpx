@@ -8,7 +8,7 @@ use http_body::Frame;
 use http_body_util::StreamBody;
 use mpx_protocol::{
     ClientContext, ContentBlock, ModelResponse, ModelResponseBody, Protocol, ResponseAccumulator,
-    Translator,
+    Role, Translator,
 };
 use serde_json::{Value, json};
 
@@ -79,6 +79,146 @@ async fn native_requests_round_trip_semantically() {
             semantic_model(&expected),
             "{protocol}"
         );
+    }
+}
+
+#[test]
+fn provider_defined_roles_round_trip() {
+    let translator = Translator::default();
+    for (protocol, path, input, role_path) in [
+        (
+            Protocol::ChatCompletions,
+            "/v1/chat/completions",
+            json!({"model":"m","messages":[{"role":"critic","content":"review"}]}),
+            "/messages/0/role",
+        ),
+        (
+            Protocol::Responses,
+            "/v1/responses",
+            json!({
+                "model":"m",
+                "input":[{"type":"message","role":"critic","content":"review"}]
+            }),
+            "/input/0/role",
+        ),
+        (
+            Protocol::Messages,
+            "/v1/messages",
+            json!({
+                "model":"m",
+                "max_tokens":16,
+                "messages":[{"role":"critic","content":"review"}]
+            }),
+            "/messages/0/role",
+        ),
+        (
+            Protocol::GenerateContent,
+            "/v1beta/models/m:generateContent",
+            json!({"contents":[{"role":"critic","parts":[{"text":"review"}]}]}),
+            "/contents/0/role",
+        ),
+    ] {
+        let decoded = translator
+            .decode_http_request(request(path, &input))
+            .unwrap_or_else(|error| panic!("{protocol} fails to decode: {error}"));
+        assert_eq!(
+            decoded.body().messages[0].role,
+            Role::Other("critic".into()),
+            "{protocol}"
+        );
+        let encoded = translator
+            .encode_http_request(&decoded, protocol)
+            .unwrap_or_else(|error| panic!("{protocol} fails to encode: {error}"));
+        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        assert_eq!(
+            wire.pointer(role_path),
+            Some(&json!("critic")),
+            "{protocol}"
+        );
+    }
+}
+
+#[test]
+fn native_enum_values_round_trip_with_canonical_known_values() {
+    let translator = Translator::default();
+    for (protocol, path, input, expected) in [
+        (
+            Protocol::ChatCompletions,
+            "/v1/chat/completions",
+            json!({"model":"m","messages":[{"role":"user","content":[
+                {"type":"input_audio","input_audio":{"data":"YQ==","format":"mpeg"}},
+                {"type":"image_url","image_url":{"url":"https://example.test/image.png","detail":"vendor_detail"}}
+            ]}],"reasoning_effort":"vendor_effort","service_tier":"vendor_tier"}),
+            &[
+                ("/reasoning_effort", "vendor_effort"),
+                ("/service_tier", "vendor_tier"),
+                ("/messages/0/content/0/input_audio/format", "mp3"),
+                ("/messages/0/content/1/image_url/detail", "vendor_detail"),
+            ][..],
+        ),
+        (
+            Protocol::Responses,
+            "/v1/responses",
+            json!({"model":"m","input":"hi",
+                "reasoning":{"effort":"ultra","summary":"vendor_summary"}}),
+            &[
+                ("/reasoning/effort", "max"),
+                ("/reasoning/summary", "vendor_summary"),
+            ][..],
+        ),
+        (
+            Protocol::Messages,
+            "/v1/messages",
+            json!({"model":"m","max_tokens":128,"messages":[{"role":"user","content":"hi"}],
+                "thinking":{"type":"adaptive","display":"vendor_display"},
+                "output_config":{"effort":"vendor_effort"}}),
+            &[
+                ("/thinking/display", "vendor_display"),
+                ("/output_config/effort", "vendor_effort"),
+            ][..],
+        ),
+        (
+            Protocol::GenerateContent,
+            "/v1beta/models/m:generateContent",
+            json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],
+                "generationConfig":{"thinkingConfig":{"thinkingLevel":"vendor_level"}}}),
+            &[(
+                "/generationConfig/thinkingConfig/thinkingLevel",
+                "vendor_level",
+            )][..],
+        ),
+        (
+            Protocol::Interactions,
+            "/v1/interactions",
+            json!({"model":"m","input":"hi","generation_config":{
+                "thinking_level":"HIGH","thinking_summaries":"vendor_summary"}}),
+            &[
+                ("/generation_config/thinking_level", "high"),
+                ("/generation_config/thinking_summaries", "vendor_summary"),
+            ][..],
+        ),
+    ] {
+        let decoded = translator
+            .decode_http_request(request(path, &input))
+            .unwrap();
+        let reasoning = decoded.body().reasoning.as_ref().unwrap();
+        let serialized = serde_json::to_value(reasoning).unwrap();
+        assert_eq!(
+            serde_json::from_value::<mpx_protocol::ReasoningParams>(serialized).unwrap(),
+            *reasoning
+        );
+        let wire = translator
+            .encode_http_request(&decoded, protocol)
+            .unwrap()
+            .wire;
+        let actual: Value = serde_json::from_slice(wire.body()).unwrap();
+        for (pointer, expected) in expected {
+            assert_eq!(
+                actual.pointer(pointer).and_then(Value::as_str),
+                Some(*expected),
+                "{protocol} {pointer}"
+            );
+        }
     }
 }
 

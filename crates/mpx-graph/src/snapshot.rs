@@ -8,7 +8,6 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use mpx_protocol::Message;
 use serde::Serialize;
-use serde_json::{Map, Value, json};
 
 use crate::{CallRecord, Error, ObservedCall, ObservedMessageNode, Result};
 
@@ -232,7 +231,7 @@ impl MessageNode {
     }
 
     fn digest(parent: Option<&str>, message: &Message) -> Result<String> {
-        let mut canonical = message_key_payload(message)?;
+        let mut canonical = serde_json::to_value(message)?;
         canonical.sort_all_objects();
         digest(&(parent, canonical))
     }
@@ -246,121 +245,6 @@ impl MessageNode {
             return Err(Error::Invalid("message node key mismatch"));
         }
         Ok(())
-    }
-}
-
-fn message_key_payload(message: &Message) -> Result<Value> {
-    // The stored node IDs use the original JSON defaults, independently of the
-    // compact IR written to new captures.
-    let mut value = serde_json::to_value(message)?;
-    let fields = value.as_object_mut().expect("serialized message");
-    fill_extra(fields);
-    let content = fields
-        .entry("content")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .expect("serialized message content");
-    fill_blocks(content);
-    Ok(value)
-}
-
-fn fill_blocks(blocks: &mut [Value]) {
-    for block in blocks {
-        let fields = block.as_object_mut().expect("serialized content block");
-        match fields["type"].as_str() {
-            Some("native") => continue,
-            Some("text" | "refusal") => {
-                fields.entry("text").or_insert_with(|| json!(""));
-            }
-            Some("image" | "audio" | "file") => {
-                if fields["type"] == "file" {
-                    fill_nulls(fields, &["filename"]);
-                }
-                let source = fields
-                    .get_mut("source")
-                    .and_then(Value::as_object_mut)
-                    .expect("serialized media source");
-                if matches!(source["type"].as_str(), Some("file" | "url")) {
-                    fill_nulls(source, &["media_type"]);
-                }
-            }
-            Some("reasoning") => {
-                fields.entry("text").or_insert_with(|| json!(""));
-                fields.entry("summary").or_insert_with(|| json!([]));
-                fields.entry("redacted").or_insert_with(|| json!(false));
-                fill_nulls(fields, &["seal"]);
-            }
-            Some("tool_call") => {
-                fill_nulls(fields, &["seal"]);
-                let arguments = fields.get_mut("arguments").expect("serialized arguments");
-                *arguments = match arguments.take() {
-                    Value::String(text) => json!({"type": "json", "value": text}),
-                    Value::Object(mut fields) => {
-                        json!({"type": "text", "value": fields.remove("text").expect("serialized text arguments")})
-                    }
-                    _ => unreachable!("serialized arguments"),
-                };
-            }
-            Some("tool_result") => {
-                fill_nulls(fields, &["name"]);
-                fields.entry("is_error").or_insert_with(|| json!(false));
-                let content = fields
-                    .entry("content")
-                    .or_insert_with(|| json!([]))
-                    .as_array_mut()
-                    .expect("serialized tool result content");
-                fill_blocks(content);
-                if let Some(Value::Array(tools)) = fields.get_mut("discovered_tools") {
-                    for tool in tools {
-                        let tool = tool.as_object_mut().expect("serialized tool");
-                        match tool["type"].as_str() {
-                            Some("function") => {
-                                fill_nulls(tool, &["description", "strict", "defer_loading"]);
-                                fill_extra(tool);
-                            }
-                            Some("custom") => {
-                                fill_nulls(tool, &["description", "format"]);
-                                fill_extra(tool);
-                            }
-                            _ => fill_extra_fields(tool),
-                        }
-                    }
-                }
-            }
-            Some("web_search_result") => {
-                fill_nulls(fields, &["query"]);
-                let results = fields
-                    .entry("results")
-                    .or_insert_with(|| json!([]))
-                    .as_array_mut()
-                    .expect("serialized search results");
-                for result in results {
-                    let result = result.as_object_mut().expect("serialized search result");
-                    fill_nulls(result, &["title", "url", "text"]);
-                    fill_extra(result);
-                }
-            }
-            _ => {}
-        }
-        fill_extra(fields);
-    }
-}
-
-fn fill_nulls(fields: &mut Map<String, Value>, keys: &[&str]) {
-    for key in keys {
-        fields.entry(*key).or_insert(Value::Null);
-    }
-}
-
-fn fill_extra(fields: &mut Map<String, Value>) {
-    // Unknown fields participate in message-node identity.
-    fill_nulls(fields, &["extra"]);
-    fill_extra_fields(fields);
-}
-
-fn fill_extra_fields(fields: &mut Map<String, Value>) {
-    if let Some(Value::Object(extra)) = fields.get_mut("extra") {
-        extra.entry("fields").or_insert_with(|| json!({}));
     }
 }
 
@@ -420,6 +304,10 @@ impl CallPath {
                 .map(mpx_protocol::ResponseId::as_str),
             response_id: self.envelope.outcome.response_id(),
             reply: self.envelope.outcome.reply(),
+            interrupted: matches!(
+                self.envelope.outcome,
+                crate::CallOutcome::Interrupted { .. }
+            ),
             user_agent: self.envelope.user_agent.as_deref(),
             thread: self.envelope.thread.clone(),
         }

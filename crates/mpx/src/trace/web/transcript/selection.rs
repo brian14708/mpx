@@ -171,7 +171,9 @@ fn histories<'a>(
 #[cfg(test)]
 mod tests {
     use mpx_graph::CallRecord;
-    use mpx_protocol::{Continuation, Message, ModelRequest, ModelResponse, Role};
+    use mpx_protocol::{
+        ApiError, ApiErrorKind, Continuation, Message, ModelRequest, ModelResponse, Role,
+    };
 
     use super::*;
 
@@ -205,7 +207,9 @@ mod tests {
             2,
             1,
             Some(previous),
-            CallOutcome::interrupted(None),
+            CallOutcome::Error {
+                error: ApiError::new(ApiErrorKind::BadResponse, "failed"),
+            },
         ))?;
         for (id, order, length, expected) in [
             ("short", 3, 1, "continued"),
@@ -217,7 +221,9 @@ mod tests {
                 order,
                 length,
                 None,
-                CallOutcome::interrupted(None),
+                CallOutcome::Error {
+                    error: ApiError::new(ApiErrorKind::BadResponse, "failed"),
+                },
             ))?;
             let graph = MessageGraph::from_snapshot(snapshot.clone());
             assert_eq!(primary(&graph)?.map(Thread::tip), Some(expected));

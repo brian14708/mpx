@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use bon::Builder;
 use mpx_protocol::{ApiError, Message, ModelRequest, ModelResponse, ResponseId};
@@ -134,13 +134,19 @@ impl Locator {
     }
 }
 
+/// Client-supplied labels for a captured thread.
+pub type ThreadLabels = BTreeMap<String, String>;
+
+/// Reserved label key used for display.
+pub const THREAD_NAME_LABEL: &str = "name";
+
 /// Captured thread metadata for a single call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadMetadata {
     /// Thread ID within the captured session.
     pub id: String,
-    /// Display name supplied by the client.
-    pub label: Option<String>,
+    /// Key-value labels supplied by the client. The `name` key is the display label.
+    pub labels: ThreadLabels,
     /// ID of the delegating thread, when reported by the client.
     #[serde(rename = "parent")]
     pub parent_thread_id: Option<String>,
@@ -151,8 +157,26 @@ pub struct ThreadMetadata {
 }
 
 impl ThreadMetadata {
+    /// Create metadata without labels, a parent, or a main-thread marker.
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            labels: BTreeMap::new(),
+            parent_thread_id: None,
+            user_thread_matches_session: None,
+        }
+    }
+
+    /// Display label supplied by the client.
+    #[must_use]
+    pub fn label(&self) -> Option<&str> {
+        self.labels.get(THREAD_NAME_LABEL).map(String::as_str)
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty()
+            || self.labels.keys().any(|key| key.trim().is_empty())
             || self
                 .parent_thread_id
                 .as_deref()
@@ -243,13 +267,15 @@ mod tests {
     }
 
     #[test]
-    fn thread_metadata_round_trips_the_existing_capture_encoding() {
+    fn thread_metadata_round_trips_key_value_labels() {
         for (encoded, matches) in [("true", Some(true)), ("false", Some(false)), ("null", None)] {
             let json = format!(
-                r#"{{"id":"codex:child","label":null,"parent":"codex:root","main_candidate":{encoded}}}"#,
+                r#"{{"id":"codex:child","labels":{{"kind":"thread_spawn","name":"Reviewer"}},"parent":"codex:root","main_candidate":{encoded}}}"#,
             );
             let thread: ThreadMetadata = serde_json::from_str(&json).unwrap();
             assert_eq!(thread.parent_thread_id.as_deref(), Some("codex:root"));
+            assert_eq!(thread.label(), Some("Reviewer"));
+            assert_eq!(thread.labels["kind"], "thread_spawn");
             assert_eq!(thread.user_thread_matches_session, matches);
             assert_eq!(serde_json::to_string(&thread).unwrap(), json);
         }

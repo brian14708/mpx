@@ -391,13 +391,19 @@ async fn native_observation_builds_trajectories_without_changing_streams()
         }
     ));
     let conversation = db.conversation(&scope()).await?;
+    assert!(
+        conversation
+            .transcript
+            .thread(&truncated.request.request_id)?
+            .is_some()
+    );
     assert_eq!(
         conversation
             .transcript
             .tips()?
             .map(mpx_graph::Thread::tip)
             .collect::<Vec<_>>(),
-        &[truncated.request.request_id.as_str()]
+        Vec::<&str>::new()
     );
     assert_eq!(
         db.usage_summary("owner", RequestQuery::default())

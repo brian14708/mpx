@@ -1108,7 +1108,10 @@ fn gemini_thinking_levels_follow_model_capabilities() {
         .reasoning
         .as_ref()
         .expect("reasoning decodes");
-    assert_eq!(reasoning.effort.as_deref(), Some("high"));
+    assert_eq!(
+        reasoning.effort.as_ref().map(AsRef::<str>::as_ref),
+        Some("high")
+    );
     let wire = encode_to_gemini("/v1beta/models/gemini-3-pro:generateContent", &native);
     assert_eq!(config(&wire), json!({"thinkingLevel":"high"}));
 }
@@ -1190,8 +1193,8 @@ async fn gemini_accepts_snake_case_request_fields() {
     assert_eq!(request.sampling.max_output_tokens, Some(7));
     assert_eq!(request.sampling.top_p, Some(0.5));
     let reasoning = request.reasoning.as_ref().expect("thinking decodes");
-    assert_eq!(reasoning.effort.as_deref(), Some("low"));
-    assert_eq!(reasoning.summary.as_deref(), Some("auto"));
+    assert_eq!(reasoning.effort, Some(crate::ReasoningEffort::Low));
+    assert_eq!(reasoning.summary, Some(crate::ReasoningSummary::Auto));
 }
 
 #[tokio::test]

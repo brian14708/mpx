@@ -44,7 +44,7 @@ impl ProtocolAdapter for InteractionsAdapter {
     fn encode_request(
         &self,
         req: &ModelRequest,
-        _client: Option<&ClientContext>,
+        client: Option<&ClientContext>,
         cx: &AdapterContext,
     ) -> Result<http::Request<Box<RawValue>>> {
         let portable = crate::media::portable_files(req, Protocol::Interactions, cx)?;
@@ -52,7 +52,14 @@ impl ProtocolAdapter for InteractionsAdapter {
         crate::translator::json_request(
             "/v1/interactions",
             req.stream,
-            json::to_raw(PROTOCOL, &request::encode(req, cx)?)?,
+            json::to_raw(
+                PROTOCOL,
+                &request::encode(
+                    req,
+                    client.is_none_or(|client| client.endpoint().protocol() != PROTOCOL),
+                    cx,
+                )?,
+            )?,
         )
     }
 

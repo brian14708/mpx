@@ -6,7 +6,9 @@ use crate::{
     CallKind, Locator, ObservedCall, ObservedMessageNode, Result, ThreadCall, ThreadMetadata,
     lineage::Resolved,
 };
-use mpx_protocol::{ContentBlock, Extra, Message, Protocol, ReasoningSeal, Role, ToolArguments};
+use mpx_protocol::{
+    ContentBlock, Extra, Message, MessageOrigin, Protocol, ReasoningSeal, Role, ToolArguments,
+};
 use proptest::prelude::*;
 
 fn resolve<'a>(
@@ -28,6 +30,7 @@ const fn call(id: &str, sequence: u64) -> ObservedCall<'_> {
         previous_response_id: None,
         response_id: None,
         reply: None,
+        interrupted: false,
         user_agent: None,
         thread: None,
     }
@@ -67,13 +70,95 @@ fn detached_start<'a>(branch: &History<'a>) -> Option<&'a str> {
     root.compaction.map(|_| root.id)
 }
 
+#[test]
+fn inherited_worker_history_starts_at_the_child_boundary() {
+    let parent_reply = Message::text(Role::Assistant, "parent reply");
+    let nodes = BTreeMap::from([
+        ("base", node(None, Message::text(Role::Developer, "base"))),
+        (
+            "request",
+            node(Some("base"), Message::text(Role::User, "parent request")),
+        ),
+        ("reply", node(Some("request"), parent_reply.clone())),
+        (
+            "tail",
+            node(Some("reply"), Message::text(Role::User, "parent tail")),
+        ),
+        (
+            "child-instructions",
+            node(
+                Some("tail"),
+                Message::text(
+                    Role::Developer,
+                    "You are now a newly spawned child agent. The preceding conversation is inherited parent context.",
+                ),
+            ),
+        ),
+        (
+            "task",
+            node(
+                Some("child-instructions"),
+                Message::text(Role::User, "child task"),
+            ),
+        ),
+    ]);
+    let child = observation("codex:child", Some("codex:main"));
+    let calls = [
+        ObservedCall {
+            tip: Some("request"),
+            length: 2,
+            reply: Some(Cow::Borrowed(&parent_reply)),
+            thread: Some(observation("codex:main", None)),
+            ..call("spawn", 1)
+        },
+        ObservedCall {
+            tip: Some("task"),
+            length: 6,
+            thread: Some(child),
+            ..call("worker", 2)
+        },
+        ObservedCall {
+            tip: Some("tail"),
+            length: 4,
+            thread: Some(observation("codex:main", None)),
+            ..call("main-tail", 3)
+        },
+    ];
+
+    let graph = resolve("session", &calls, &nodes).unwrap();
+
+    assert_eq!(
+        submitted_offsets(graph.branch("worker").unwrap()),
+        [("worker", 4)]
+    );
+}
+
 fn observation(id: &str, parent: Option<&str>) -> ThreadMetadata {
     ThreadMetadata {
-        id: id.into(),
-        label: None,
         parent_thread_id: parent.map(str::to_owned),
-        user_thread_matches_session: None,
+        ..ThreadMetadata::new(id)
     }
+}
+
+fn compaction_item() -> ContentBlock {
+    ContentBlock::native(
+        Protocol::Responses,
+        serde_json::json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque"}),
+        None,
+    )
+}
+
+fn agent_message() -> ContentBlock {
+    ContentBlock::native(
+        Protocol::Responses,
+        serde_json::json!({
+            "type": "agent_message",
+            "author": "/root",
+            "recipient": "/root/worker",
+            "content": [{"type":"input_text","text":"continue"}]
+        }),
+        Some(MessageOrigin::AgentInput),
+    )
 }
 
 fn responses_extra<const N: usize>(fields: [(&str, serde_json::Value); N]) -> Extra {
@@ -360,10 +445,7 @@ fn replays_use_only_earlier_replies_and_keep_ambiguous_rerolls_separate() {
 
 #[test]
 fn native_compaction_links_by_item_id_and_keeps_an_explicit_parent() {
-    let item = ContentBlock::Native {
-        protocol: Protocol::Responses,
-        json: serde_json::json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque"}),
-    };
+    let item = compaction_item();
     let replacement = Message::builder()
         .role(Role::Assistant)
         .content(vec![item])
@@ -412,10 +494,7 @@ fn explicit_native_compaction_keeps_the_resolved_input_offset() {
     let prompt = Message::text(Role::User, "Start");
     let replacement = Message::builder()
         .role(Role::Assistant)
-        .content(vec![ContentBlock::Native {
-            protocol: Protocol::Responses,
-            json: serde_json::json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque"}),
-        }])
+        .content(vec![compaction_item()])
         .build();
     let nodes = BTreeMap::from([
         ("start", node(None, prompt)),
@@ -506,7 +585,7 @@ fn conflicting_evidence_keeps_delegation_and_continuation_ambiguous() {
 }
 
 #[test]
-fn deepest_observed_reply_wins_and_incomplete_calls_stay_visible() {
+fn deepest_observed_reply_wins_and_interrupted_calls_are_not_graph_tips() {
     let question = Message::text(Role::User, "question");
     let first = Message::text(Role::Assistant, "first");
     let second = Message::text(Role::Assistant, "second");
@@ -533,6 +612,7 @@ fn deepest_observed_reply_wins_and_incomplete_calls_stay_visible() {
         ObservedCall {
             tip: Some("b"),
             length: 3,
+            interrupted: true,
             ..call("interrupted", 3)
         },
         ObservedCall {
@@ -542,11 +622,39 @@ fn deepest_observed_reply_wins_and_incomplete_calls_stay_visible() {
         },
     ];
     let graph = resolve("session", &calls, &nodes).unwrap();
-    assert_eq!(graph.tips().collect::<Vec<_>>(), ["final", "interrupted"]);
+    assert_eq!(graph.tips().collect::<Vec<_>>(), ["final"]);
+    assert_eq!(graph.branch("interrupted").unwrap().calls.len(), 3);
     assert_eq!(
         submitted_offsets(graph.branch("final").unwrap()),
         [("first", 0), ("second", 2), ("final", 3)]
     );
+}
+
+#[test]
+fn interrupted_tail_does_not_hide_the_last_completed_tip() {
+    let question = Message::text(Role::User, "question");
+    let answer = Message::text(Role::Assistant, "answer");
+    let nodes = BTreeMap::from([
+        ("q", node(None, question)),
+        ("a", node(Some("q"), answer.clone())),
+    ]);
+    let calls = [
+        ObservedCall {
+            tip: Some("q"),
+            length: 1,
+            reply: Some(Cow::Borrowed(&answer)),
+            ..call("complete", 1)
+        },
+        ObservedCall {
+            tip: Some("a"),
+            length: 2,
+            interrupted: true,
+            ..call("interrupted", 2)
+        },
+    ];
+
+    let graph = resolve("session", &calls, &nodes).unwrap();
+    assert_eq!(graph.tips().collect::<Vec<_>>(), ["complete"]);
 }
 
 #[test]
@@ -595,6 +703,90 @@ fn replay_matching_keeps_extension_fields_significant() {
     let graph = resolve("session", &calls, &nodes).unwrap();
     assert_eq!(graph.tips().collect::<Vec<_>>(), ["echo", "first"]);
     assert_eq!(graph.branch("echo").unwrap().calls.len(), 1);
+}
+
+#[test]
+fn replay_matching_ignores_an_inserted_native_agent_message() {
+    let question = Message::text(Role::User, "question");
+    let reply = Message::text(Role::Assistant, "working");
+    let echoed = Message::builder()
+        .role(Role::Assistant)
+        .content(vec![agent_message(), ContentBlock::text("working")])
+        .build();
+    let task = Message::builder()
+        .role(Role::Assistant)
+        .content(vec![ContentBlock::reasoning(), agent_message()])
+        .build();
+    let nodes = BTreeMap::from([
+        ("question", node(None, question)),
+        ("task", node(Some("question"), task.clone())),
+        ("echo", node(Some("task"), echoed)),
+        ("new-task", node(Some("echo"), task)),
+    ]);
+    for previous_response_id in [None, Some("first-response")] {
+        let calls = [
+            ObservedCall {
+                tip: Some("task"),
+                length: 2,
+                reply: Some(Cow::Borrowed(&reply)),
+                response_id: Some("first-response"),
+                agent: Some("codex"),
+                ..call("first", 1)
+            },
+            ObservedCall {
+                tip: Some("new-task"),
+                length: 4,
+                previous_response_id,
+                reply: Some(Cow::Owned(Message::text(Role::Assistant, "done"))),
+                agent: Some("codex"),
+                ..call("next", 2)
+            },
+        ];
+
+        let graph = resolve("session", &calls, &nodes).unwrap();
+        assert_eq!(graph.tips().collect::<Vec<_>>(), ["next"]);
+        assert_eq!(
+            submitted_offsets(graph.branch("next").unwrap()),
+            [("first", 0), ("next", 3)]
+        );
+    }
+}
+
+#[test]
+fn replay_matching_ignores_agent_messages_for_all_clients() {
+    let question = Message::text(Role::User, "question");
+    let reply = Message::text(Role::Assistant, "working");
+    let echoed = Message::builder()
+        .role(Role::Assistant)
+        .content(vec![agent_message(), ContentBlock::text("working")])
+        .build();
+    let nodes = BTreeMap::from([
+        ("question", node(None, question)),
+        ("echo", node(Some("question"), echoed)),
+    ]);
+    let calls = [
+        ObservedCall {
+            tip: Some("question"),
+            length: 1,
+            reply: Some(Cow::Borrowed(&reply)),
+            agent: Some("claude"),
+            ..call("first", 1)
+        },
+        ObservedCall {
+            tip: Some("echo"),
+            length: 2,
+            reply: Some(Cow::Owned(Message::text(Role::Assistant, "done"))),
+            agent: Some("claude"),
+            ..call("next", 2)
+        },
+    ];
+
+    let graph = resolve("session", &calls, &nodes).unwrap();
+    assert_eq!(graph.tips().collect::<Vec<_>>(), ["next"]);
+    assert_eq!(
+        submitted_offsets(graph.branch("next").unwrap()),
+        [("first", 0), ("next", 2)]
+    );
 }
 
 #[test]

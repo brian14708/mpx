@@ -1,64 +1,25 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
+use strum::{AsRefStr, Display, EnumString};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
 pub(crate) enum WireRole {
     User,
     Assistant,
     System,
     Developer,
+    #[strum(default, transparent)]
     Unknown(String),
 }
 
-impl WireRole {
-    pub(crate) fn as_str(&self) -> &str {
-        match self {
-            Self::User => "user",
-            Self::Assistant => "assistant",
-            Self::System => "system",
-            Self::Developer => "developer",
-            Self::Unknown(value) => value,
-        }
-    }
-}
-
-impl AsRef<str> for WireRole {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl Serialize for WireRole {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_ref())
-    }
-}
-
-impl<'de> Deserialize<'de> for WireRole {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Ok(String::deserialize(deserializer)?.into())
-    }
-}
-
-impl From<String> for WireRole {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "user" => Self::User,
-            "assistant" => Self::Assistant,
-            "system" => Self::System,
-            "developer" => Self::Developer,
-            _ => Self::Unknown(value),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+)]
+#[strum(serialize_all = "snake_case")]
 pub(crate) enum StopReason {
     MaxTokens,
     ModelContextWindowExceeded,
@@ -67,61 +28,8 @@ pub(crate) enum StopReason {
     StopSequence,
     Refusal,
     EndTurn,
+    #[strum(default, transparent)]
     Unknown(String),
-}
-
-impl StopReason {
-    pub(crate) fn as_str(&self) -> &str {
-        match self {
-            Self::MaxTokens => "max_tokens",
-            Self::ModelContextWindowExceeded => "model_context_window_exceeded",
-            Self::ToolUse => "tool_use",
-            Self::PauseTurn => "pause_turn",
-            Self::StopSequence => "stop_sequence",
-            Self::Refusal => "refusal",
-            Self::EndTurn => "end_turn",
-            Self::Unknown(value) => value,
-        }
-    }
-}
-
-impl AsRef<str> for StopReason {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl Serialize for StopReason {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_ref())
-    }
-}
-
-impl<'de> Deserialize<'de> for StopReason {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Ok(String::deserialize(deserializer)?.into())
-    }
-}
-
-impl From<String> for StopReason {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "max_tokens" => Self::MaxTokens,
-            "model_context_window_exceeded" => Self::ModelContextWindowExceeded,
-            "tool_use" => Self::ToolUse,
-            "pause_turn" => Self::PauseTurn,
-            "stop_sequence" => Self::StopSequence,
-            "refusal" => Self::Refusal,
-            "end_turn" => Self::EndTurn,
-            _ => Self::Unknown(value),
-        }
-    }
 }
 
 impl From<&crate::StopReason> for StopReason {
@@ -134,6 +42,7 @@ impl From<&crate::StopReason> for StopReason {
             crate::StopReason::Refusal(_) => Self::Refusal,
             // Anthropic clients reject stop reasons outside the documented set.
             crate::StopReason::EndTurn
+            | crate::StopReason::RequiresContinuation
             | crate::StopReason::Incomplete
             | crate::StopReason::Other(_) => Self::EndTurn,
         }

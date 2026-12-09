@@ -127,7 +127,10 @@ fn request_fields(
         ),
         ("Submitted messages", Some(path.length.to_string())),
         ("Stream requested", Some(yes_no(request.stream))),
-        ("Requested service tier", request.service_tier.clone()),
+        (
+            "Requested service tier",
+            request.service_tier.as_ref().map(ToString::to_string),
+        ),
     ]
     .into_iter()
     .chain(generation_fields(
@@ -241,11 +244,15 @@ fn generation_fields(
         ),
         (
             "Reasoning effort",
-            reasoning.and_then(|reasoning| reasoning.effort.clone()),
+            reasoning
+                .and_then(|reasoning| reasoning.effort.as_ref())
+                .map(ToString::to_string),
         ),
         (
             "Reasoning summary",
-            reasoning.and_then(|reasoning| reasoning.summary.clone()),
+            reasoning
+                .and_then(|reasoning| reasoning.summary.as_ref())
+                .map(ToString::to_string),
         ),
     ]
 }
@@ -319,6 +326,7 @@ fn stop_reason(reason: &StopReason) -> &str {
         StopReason::Refusal(RefusalCause::ContentFilter) => "Content filter",
         StopReason::Refusal(_) => "Refusal",
         StopReason::Incomplete => "Incomplete",
+        StopReason::RequiresContinuation => "Requires continuation",
         StopReason::Other(reason) => reason,
         _ => "Unknown",
     }

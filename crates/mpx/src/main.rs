@@ -48,7 +48,7 @@ enum Action {
 
 #[derive(Subcommand)]
 enum PricingAction {
-    /// Download the latest models.dev rates to the MPX state directory.
+    /// Force-download the latest models.dev rates to the MPX state directory.
     Refresh,
 }
 
@@ -126,7 +126,10 @@ enum ExportFormat {
 async fn main() -> ExitCode {
     let action = Cli::parse().action;
     let default_log_level = match &action {
-        Action::Trace {
+        Action::Pricing {
+            action: PricingAction::Refresh,
+        }
+        | Action::Trace {
             action: TraceAction::Serve { .. },
         } => tracing::Level::INFO,
         _ => tracing::Level::WARN,

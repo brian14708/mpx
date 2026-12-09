@@ -52,7 +52,8 @@ impl MessageGraph {
             .map(|index| Thread::new(&self.snapshot, graph, index)))
     }
 
-    /// Threads at every terminal call in descending capture order, excluding auxiliary calls.
+    /// Threads at every terminal call in descending capture order, excluding auxiliary and
+    /// interrupted calls.
     ///
     /// # Errors
     /// Returns an error if the graph cannot be built.
@@ -167,8 +168,10 @@ impl Graph {
             let call = &calls[&entry.id];
             let reset = entry.compaction.is_some() && entry.previous_response_id.is_none();
             let continuation = entry.parent.filter(|_| !reset);
-            let (mut parent, from) =
-                continuation.map_or((None, 0), |index| (outputs[index], entry.submitted_from));
+            let submitted_from = if reset { 0 } else { entry.submitted_from };
+            let (mut parent, from) = continuation.map_or((None, submitted_from), |index| {
+                (outputs[index], submitted_from)
+            });
             // The same submitted node can be attached to different response histories.
             let anchor = (parent, from);
             let mut path = call.tip.as_deref();
@@ -433,10 +436,8 @@ mod tests {
             CallOutcome::complete(reply("launch", "start worker")),
         );
         parent.thread = Some(ThreadMetadata {
-            id: "codex:session".to_owned(),
-            label: None,
-            parent_thread_id: None,
             user_thread_matches_session: Some(true),
+            ..ThreadMetadata::new("codex:session")
         });
         let mut child = call(
             "child",
@@ -445,13 +446,15 @@ mod tests {
             CallOutcome::complete(reply("worker-reply", "worker result")),
         );
         child.thread = Some(ThreadMetadata {
-            id: "codex:worker".to_owned(),
-            label: None,
+            labels: BTreeMap::from([
+                ("kind".to_owned(), "thread_spawn".to_owned()),
+                ("name".to_owned(), "Worker".to_owned()),
+            ]),
             parent_thread_id: Some("codex:session".to_owned()),
-            user_thread_matches_session: None,
+            ..ThreadMetadata::new("codex:worker")
         });
         let follow_up = |id, sequence, response_id: &str| {
-            let mut tail = call(id, sequence, vec![], CallOutcome::interrupted(None));
+            let mut tail = call(id, sequence, vec![], CallOutcome::complete(reply(id, id)));
             tail.request.continuation = Some(
                 Continuation::builder()
                     .previous_response_id(response_id.into())
@@ -471,6 +474,8 @@ mod tests {
         )?;
         let graph = MessageGraph::from_snapshot(snapshot);
         let worker = graph.thread("child")?.unwrap();
+        assert_eq!(worker.label(), Some("Worker"));
+        assert_eq!(worker.labels().unwrap()["kind"], "thread_spawn");
         let ThreadLink::Delegation {
             parent: delegate,
             launches,
@@ -512,6 +517,78 @@ mod tests {
         assert_eq!(
             parent.worker_tips().map(Thread::tip).collect::<Vec<_>>(),
             ["worker-later"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn forked_worker_history_starts_at_child_boundary() -> Result<()> {
+        let base = Message::text(Role::Developer, "base");
+        let request = Message::text(Role::User, "parent request");
+        let answer = Message::text(Role::Assistant, "parent answer");
+        let inherited = Message::text(Role::User, "parent follow-up");
+        let marker = Message::text(
+            Role::Developer,
+            "You are now a newly spawned child agent. The preceding conversation is inherited parent context.",
+        );
+        let task = Message::text(Role::User, "child task");
+        let mut spawn = call(
+            "spawn",
+            1,
+            vec![base.clone(), request.clone()],
+            CallOutcome::complete(reply("parent", "parent answer")),
+        );
+        spawn.thread = Some(ThreadMetadata {
+            user_thread_matches_session: Some(true),
+            ..ThreadMetadata::new("codex:main")
+        });
+        let mut main_tail = call(
+            "main-tail",
+            2,
+            vec![
+                base.clone(),
+                request.clone(),
+                answer.clone(),
+                inherited.clone(),
+            ],
+            CallOutcome::complete(reply("main-tail", "main tail answer")),
+        );
+        main_tail.thread = Some(ThreadMetadata {
+            user_thread_matches_session: Some(true),
+            ..ThreadMetadata::new("codex:main")
+        });
+        let mut worker = call(
+            "worker",
+            3,
+            vec![
+                base,
+                request,
+                answer,
+                inherited,
+                marker.clone(),
+                task.clone(),
+            ],
+            CallOutcome::complete(reply("worker", "worker answer")),
+        );
+        worker.thread = Some(ThreadMetadata {
+            parent_thread_id: Some("codex:main".to_owned()),
+            ..ThreadMetadata::new("codex:worker")
+        });
+
+        let graph = MessageGraph::from_snapshot(Snapshot::from_calls(
+            "session",
+            [spawn, main_tail, worker],
+        )?);
+        let worker = graph.thread("worker")?.unwrap();
+
+        assert_eq!(worker.root().submitted_from, 4);
+        assert_eq!(
+            worker.messages(),
+            [
+                &marker,
+                &task,
+                &Message::text(Role::Assistant, "worker answer")
+            ]
         );
         Ok(())
     }
