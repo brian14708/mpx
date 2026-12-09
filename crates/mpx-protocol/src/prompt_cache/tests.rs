@@ -3,8 +3,8 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    CacheWriteHint, ContentBlock, DiagnosticKind, LossPolicy, Message, Protocol, RequestUsageHints,
-    Role, Tool, Translator, prelude::*, test_support::request,
+    CacheWriteHint, ContentBlock, LossPolicy, Message, Protocol, RequestUsageHints, Role, Tool,
+    Translator, prelude::*, test_support::request,
 };
 
 const CHAT: &str = "/v1/chat/completions";
@@ -182,7 +182,7 @@ fn responses_emits_literal_default_mark_ttl_under_longer_inheritance() {
 #[test]
 fn claude_round_trips_tool_instruction_and_moving_marks() {
     let translator = Translator::default();
-    let body = json!({"model":"claude-sonnet-4-6","max_tokens":32,
+    let body = json!({"model":"claude-sonnet-4-8","max_tokens":32,
         "tools":[{"name":"lookup","input_schema":{"type":"object"},
             "cache_control":{"type":"ephemeral","ttl":"1h"}}],
         "system":[{"type":"text","text":"policy","cache_control":{"type":"ephemeral"}}],
@@ -208,7 +208,7 @@ fn claude_round_trips_tool_instruction_and_moving_marks() {
 #[test]
 fn appends_preserve_marks_and_prefix_edits_require_rebinding() {
     let translator = Translator::default();
-    let body = json!({"model":"claude-sonnet-4-6","max_tokens":32,
+    let body = json!({"model":"claude-sonnet-4-8","max_tokens":32,
         "messages":[{"role":"user","content":[{"type":"text","text":"prefix","cache_control":{"type":"ephemeral"}}]}]});
     let mut decoded = decoded(&translator, MESSAGES, &body);
     let after = decoded.body().prompt_cache.as_ref().unwrap().breakpoints[0]
@@ -246,7 +246,7 @@ fn appends_preserve_marks_and_prefix_edits_require_rebinding() {
 }
 
 #[test]
-fn merging_instruction_messages_loses_the_old_prefix_under_both_policies() {
+fn chat_instruction_boundaries_preserve_cache_breakpoints() {
     let body = json!({"model":"gpt-5.6-sol","prompt_cache_options":{"mode":"explicit"},
         "messages":[{"role":"system","content":"first"},
             {"role":"system","content":[{"type":"text","text":"second","prompt_cache_breakpoint":{"mode":"explicit"}}]},
@@ -254,28 +254,18 @@ fn merging_instruction_messages_loses_the_old_prefix_under_both_policies() {
     for policy in [LossPolicy::Warn, LossPolicy::Reject] {
         let translator = Translator::builder().loss_policy(policy).build();
         let decoded = decoded(&translator, CHAT, &body);
-        let result = translator.encode_http_request(&decoded, Protocol::ChatCompletions);
-        if policy == LossPolicy::Reject {
-            assert!(result.unwrap_err().to_string().contains("same prefix"));
-        } else {
-            let value: Value = serde_json::from_slice(result.unwrap().wire.body()).unwrap();
-            assert_eq!(value["prompt_cache_options"]["mode"], "explicit");
-            assert!(
-                value["messages"][0]
-                    .get("prompt_cache_breakpoint")
-                    .is_none()
-            );
-            assert!(
-                decoded
-                    .context()
-                    .unwrap()
-                    .diagnostics()
-                    .entries()
-                    .iter()
-                    .any(|entry| entry.kind == DiagnosticKind::Dropped
-                        && entry.path.starts_with("prompt_cache.breakpoints"))
-            );
-        }
+        let encoded = translator
+            .encode_http_request(&decoded, Protocol::ChatCompletions)
+            .unwrap();
+        let value: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        assert_eq!(value["prompt_cache_options"]["mode"], "explicit");
+        assert_eq!(value["messages"][0]["role"], "system");
+        assert_eq!(value["messages"][1]["role"], "system");
+        assert_eq!(
+            value["messages"][1]["content"][0]["prompt_cache_breakpoint"]["mode"],
+            "explicit"
+        );
+        assert!(encoded.reply.diagnostics().is_empty());
     }
 }
 
@@ -286,7 +276,7 @@ fn claude_automatic_checkpoint_shares_its_declaration_budget() {
     let system = (0..3)
         .map(|index| json!({"type":"text","text":format!("policy {index}"), "cache_control":mark}))
         .collect::<Vec<_>>();
-    let body = json!({"model":"claude-sonnet-4-6","max_tokens":32,"system":system,"cache_control":mark,
+    let body = json!({"model":"claude-sonnet-4-8","max_tokens":32,"system":system,"cache_control":mark,
         "messages":[{"role":"user","content":[{"type":"text","text":"question","cache_control":mark}]}]});
     let mut decoded = decoded(&translator, MESSAGES, &body);
     assert_eq!(

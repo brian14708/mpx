@@ -963,7 +963,7 @@ async fn gemini_history_groups_parallel_results_in_call_order() {
     let wire = encode_to_gemini(
         "/v1/chat/completions",
         &json!({
-            "model": "gemini-2.5-flash",
+            "model": "gemini-3-flash-preview",
             "messages": [
                 {"role":"assistant","content":null,"tool_calls":[
                     {"id":"a","type":"function","function":{"name":"one","arguments":"{}"}},
@@ -1165,7 +1165,7 @@ fn gemini_stream_pings_emit_no_frames() {
 async fn gemini_accepts_snake_case_request_fields() {
     let decoded = Translator::default()
         .decode_http_request(request(
-            "/v1beta/models/gemini-2.5-flash:generateContent",
+            "/v1beta/models/gemini-3-flash-preview:generateContent",
             &json!({
                 "contents":[{"role":"user","parts":[{"text":"hi"}]}],
                 "system_instruction":{"parts":[{"text":"be brief"}]},
@@ -1228,7 +1228,7 @@ async fn gemini_3_calls_without_gemini_signatures_skip_validation() {
 async fn gemini_function_names_are_made_valid_and_restored() {
     let wire = encode_to_gemini(
         "/v1/chat/completions",
-        &json!({"model":"gemini-2.5-flash","messages":[{"role":"user","content":"hi"}],
+        &json!({"model":"gemini-3-flash-preview","messages":[{"role":"user","content":"hi"}],
             "tools":[{"type":"function","function":{"name":"1password lookup","parameters":{"type":"object"}}}],
             "tool_choice":{"type":"function","function":{"name":"1password lookup"}}}),
     );
@@ -1256,7 +1256,7 @@ async fn gemini_function_names_are_made_valid_and_restored() {
 async fn gemini_google_search_translates_both_ways() {
     let wire = encode_to_gemini(
         "/v1/responses",
-        &json!({"model":"gemini-2.5-flash","input":"news?","tools":[{"type":"web_search"}]}),
+        &json!({"model":"gemini-3-flash-preview","input":"news?","tools":[{"type":"web_search"}]}),
     );
     assert_eq!(wire["tools"], json!([{"googleSearch":{}}]));
 
@@ -1408,7 +1408,7 @@ async fn gemini_finish_reasons_map_both_ways() {
 async fn gemini_unsupported_image_types_become_notes() {
     let wire = encode_to_gemini(
         "/v1/chat/completions",
-        &json!({"model":"gemini-2.5-flash","messages":[{"role":"user","content":[
+        &json!({"model":"gemini-3-flash-preview","messages":[{"role":"user","content":[
             {"type":"text","text":"what is this"},
             {"type":"image_url","image_url":{"url":"data:image/gif;base64,R0lGODlh"}}
         ]}]}),

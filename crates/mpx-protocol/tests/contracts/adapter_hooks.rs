@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use super::{collect_body, collect_json, request};
 
 const MESSAGES_COUNT: &str = "/v1/messages/count_tokens";
-const GEMINI_COUNT: &str = "/v1beta/models/gemini-pro:countTokens";
+const GEMINI_COUNT: &str = "/v1beta/models/gemini-3-pro-preview:countTokens";
 
 #[test]
 fn messages_count_strips_generation_fields_and_keeps_prompt_and_counting_beta() {
@@ -65,7 +65,7 @@ fn messages_count_preserves_current_thinking_modes_during_replay() {
         ("disabled", Value::Null),
     ] {
         let mut input = json!({
-            "model":"claude-opus-4-7", "max_tokens":1500,
+            "model":"claude-opus-4-8", "max_tokens":1500,
             "messages":[{"role":"user","content":"hello"}],
             "thinking":{"type":thinking}
         });
@@ -95,25 +95,25 @@ fn gemini_count_accepts_flat_and_wrapped_bodies_and_uses_route_model() {
     for (input, expected) in [
         (
             json!({"contents": contents}),
-            json!({"model": "models/gemini-pro", "contents": contents}),
+            json!({"model": "models/gemini-3-pro-preview", "contents": contents}),
         ),
         (
             json!({"generateContentRequest": {
                 "model": "models/other", "contents": contents,
                 "generationConfig": generation_config, "systemInstruction": instructions,
             }}),
-            json!({"model": "models/gemini-pro", "contents": contents,
+            json!({"model": "models/gemini-3-pro-preview", "contents": contents,
                 "generationConfig": generation_config, "systemInstruction": instructions}),
         ),
         (
             json!({"generateContentRequest": "not an object"}),
-            json!({"model": "models/gemini-pro", "generateContentRequest": "not an object"}),
+            json!({"model": "models/gemini-3-pro-preview", "generateContentRequest": "not an object"}),
         ),
     ] {
         let decoded = translator
             .decode_http_request(request(GEMINI_COUNT, &input))
             .unwrap();
-        assert_eq!(decoded.body().model, "gemini-pro");
+        assert_eq!(decoded.body().model, "gemini-3-pro-preview");
         let prepared = translator
             .encode_http_request(&decoded, Protocol::GenerateContent)
             .unwrap();
@@ -160,7 +160,7 @@ async fn count_replies_translate_between_provider_fields() {
             }
             Protocol::Messages => {
                 assert_eq!(prepared.wire.uri().path(), MESSAGES_COUNT);
-                assert_eq!(wire["model"], "gemini-pro");
+                assert_eq!(wire["model"], "gemini-3-pro-preview");
                 assert_eq!(wire["messages"][0]["content"][0]["text"], "hello");
                 assert_eq!(
                     wire["thinking"],
@@ -193,7 +193,7 @@ async fn count_replies_translate_between_provider_fields() {
 fn messages_count_rejects_fixed_thinking_budgets() {
     let translator = Translator::default();
     let input = json!({
-        "model":"claude-opus-4-7", "messages":[{"role":"user","content":"hello"}],
+        "model":"claude-opus-4-8", "messages":[{"role":"user","content":"hello"}],
         "thinking":{"type":"enabled","budget_tokens":500}
     });
     assert!(matches!(

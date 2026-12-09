@@ -19,8 +19,9 @@
 //! | `OpenAI` Responses and Chat Completions | General-purpose GPT-5.6 or later |
 //! | Gemini `generateContent` and Interactions | General-purpose Gemini 3 or later |
 //!
-//! Gateways can enforce these minimums during routing. Use [`RouteCapabilities`]
-//! to describe which features each model and endpoint supports.
+//! Callers select upstreams that meet these baselines. Use [`ModelCapabilities`]
+//! to override model-specific wire defaults and [`RouteCapabilities`] to describe
+//! end-to-end feature support.
 //!
 //! # Request classification
 //!

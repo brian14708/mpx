@@ -68,12 +68,12 @@ fn token_count_requests() -> [(Protocol, &'static str, Value, &'static str); 2] 
         (
             Protocol::Messages,
             "/v1/messages/count_tokens",
-            json!({"model":"m","messages":[{"role":"user","content":"hello there, how are you?"}]}),
+            json!({"model":"claude-sonnet-4-8","messages":[{"role":"user","content":"hello there, how are you?"}]}),
             "input_tokens",
         ),
         (
             Protocol::GenerateContent,
-            "/v1beta/models/gemini-pro:countTokens",
+            "/v1beta/models/gemini-3-pro-preview:countTokens",
             json!({"contents":[{"role":"user","parts":[{"text":"hello"}]}]}),
             "totalTokens",
         ),

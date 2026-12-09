@@ -1,6 +1,5 @@
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use std::{
-    borrow::Cow,
     fmt::Write as _,
     time::{Duration, Instant},
 };
@@ -13,12 +12,12 @@ use serde_json::{Map, Value, json};
 use crate::json::{insert_option, take_array, take_object};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, CacheWrite, ClientContext, ContentBlock, Continuation,
-    Diagnostic, DiagnosticKind, DiagnosticSeverity, DiagnosticStage, Endpoint, Error, Extra,
-    MediaSource, Message, MessageOrigin, ModelRequest, ModelResponse, OutputFormat,
-    OutputFormatKind, PromptBoundary, Protocol, ProtocolAdapter, ReasoningEffort, ReasoningParams,
-    ReasoningSeal, ReasoningSummary, RefusalCause, RequestContext, RequestExt, ResponseId, Result,
-    Role, SamplingParams, SearchResult, StopReason, StreamDecoder, StreamEncoder, Tool,
-    ToolArguments, ToolCallId, ToolChoice, UpstreamScope, Usage,
+    Diagnostic, DiagnosticKind, DiagnosticStage, Endpoint, Error, Extra, MediaSource, Message,
+    MessageOrigin, ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, PromptBoundary,
+    Protocol, ProtocolAdapter, ReasoningEffort, ReasoningParams, ReasoningSeal, ReasoningSummary,
+    RefusalCause, RequestContext, RequestExt, ResponseId, Result, Role, SamplingParams,
+    SearchResult, StopReason, StreamDecoder, StreamEncoder, Tool, ToolArguments, ToolCallId,
+    ToolChoice, UpstreamScope, Usage,
     openai_responses::{
         ResponseEcho, additional_tools,
         stream::{ResponsesStreamDecoder, ResponsesStreamEncoder},
@@ -383,16 +382,8 @@ fn encode_responses_request(
     object.insert("stream".to_owned(), Value::Bool(req.stream));
     let source = client.map(|client| client.endpoint().protocol());
     let translated = source.is_some_and(|protocol| protocol != Protocol::Responses);
-    let (instructions, messages) = if translated {
-        translate_instruction_turns(req, cx)?
-    } else {
-        (
-            Cow::Borrowed(req.instructions.as_slice()),
-            Cow::Borrowed(req.messages.as_slice()),
-        )
-    };
-    let mut input = encode_instructions(&instructions, &mut object, cx)?;
-    input.extend(encode_input(&messages, cx)?);
+    let mut input = encode_instructions(&req.instructions, &mut object, cx)?;
+    input.extend(encode_input(&req.messages, cx)?);
     let (tools, additional_tools) = additional_tools::encode(req, cx)?;
     let declared = tools
         .iter()
@@ -2286,64 +2277,6 @@ const fn is_instruction_text(block: &ContentBlock) -> bool {
         block,
         ContentBlock::Text { .. } | ContentBlock::Refusal { .. } | ContentBlock::Reasoning { .. }
     )
-}
-
-type InstructionTurns<'a> = (Cow<'a, [ContentBlock]>, Cow<'a, [Message]>);
-
-/// Folds leading instructions and translates later instruction turns as reminders.
-fn translate_instruction_turns<'a>(
-    req: &'a ModelRequest,
-    cx: &AdapterContext,
-) -> Result<InstructionTurns<'a>> {
-    if !req
-        .messages
-        .iter()
-        .any(|message| message.role.is_instruction())
-    {
-        return Ok((
-            Cow::Borrowed(req.instructions.as_slice()),
-            Cow::Borrowed(req.messages.as_slice()),
-        ));
-    }
-    let mut instructions = Cow::Borrowed(req.instructions.as_slice());
-    let mut messages = Vec::with_capacity(req.messages.len());
-    let (prefix, _) = Message::split_instruction_prefix(&req.messages);
-    for (index, message) in req.messages.iter().enumerate() {
-        if !message.role.is_instruction() {
-            messages.push(message.clone());
-            continue;
-        }
-        let leading = index < prefix.len();
-        let path = format!("input[{index}].role");
-        if leading && message.content.iter().all(is_instruction_text) {
-            let severity = if message.content.iter().all(|block| {
-                matches!(block, ContentBlock::Text { extra, .. } if extra.as_ref().is_none_or(Extra::is_empty))
-            }) && message.extra.as_ref().is_none_or(Extra::is_empty)
-            {
-                DiagnosticSeverity::Info
-            } else {
-                DiagnosticSeverity::Warning
-            };
-            cx.diagnose_with_severity(
-                severity,
-                DiagnosticKind::Approximated,
-                Protocol::Responses,
-                path,
-                "a leading instruction message joined the instructions",
-            )?;
-            instructions
-                .to_mut()
-                .extend(message.content.iter().cloned());
-        } else if leading {
-            messages.push(Message {
-                role: Role::Developer,
-                ..message.clone()
-            });
-        } else {
-            messages.push(message.instruction_reminder(Protocol::Responses, path, cx)?);
-        }
-    }
-    Ok((instructions, Cow::Owned(messages)))
 }
 
 fn blocks_text(blocks: &[ContentBlock]) -> String {

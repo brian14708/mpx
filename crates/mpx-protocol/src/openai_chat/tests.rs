@@ -15,7 +15,7 @@ fn chat_empty_tool_ids_are_stable_and_pair_results() {
         .decode_http_request(request(
             "/v1/chat/completions",
             &json!({
-                "model":"gpt-5",
+                "model":"gpt-5.6-sol",
                 "messages":[
                     {"role":"assistant","tool_calls":[{"id":"","type":"function","function":{"name":"bash","arguments":"{}"}}]},
                     {"role":"tool","tool_call_id":"","content":"done"}
@@ -45,7 +45,7 @@ fn chat_rejects_max_tokens_even_when_null_escaped_or_paired_with_the_current_fie
         r#""max_tokens":800,"max_completion_tokens":1000"#,
     ] {
         let body = Bytes::from(format!(
-            r#"{{"model":"o3","messages":[{{"role":"user","content":"Hello"}}],{fields}}}"#
+            r#"{{"model":"gpt-5.6-sol","messages":[{{"role":"user","content":"Hello"}}],{fields}}}"#
         ));
         let raw = http::Request::post("/v1/chat/completions")
             .body(body)

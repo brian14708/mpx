@@ -69,7 +69,9 @@ data: {"type":"message_stop"}
     let gateway = IngressLayer::new(Translator::default())
         .with_store_capture(StoreCapture::new(recorder.clone()))
         .layer(client);
-    let response = gateway.oneshot(request(STREAM_REQUEST)).await?;
+    let response = gateway.oneshot(request(
+        br#"{"model":"claude-sonnet-4-8","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+    )).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await?.to_bytes();
     assert_eq!(recorder.shutdown().await.committed, 1);
@@ -154,7 +156,9 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}
     let gateway = IngressLayer::new(Translator::default())
         .with_store_capture(StoreCapture::new(recorder.clone()))
         .layer(client);
-    let response = gateway.oneshot(request(REQUEST)).await?;
+    let response = gateway.oneshot(request(
+        br#"{"model":"claude-sonnet-4-8","messages":[{"role":"user","content":"private-prompt"}]}"#,
+    )).await?;
     assert_eq!(response.status(), StatusCode::OK);
     response.into_body().collect().await?;
     assert_eq!(recorder.shutdown().await.committed, 1);
@@ -209,18 +213,18 @@ async fn captures_outbound_cache_lifetimes_without_raw_bodies() -> Result<(), mp
     let default = serde_json::json!({"type": "ephemeral"});
     let cases = [
         (
-            "one-hour",
+            "claude-opus-4-8",
             &hour,
             &hour,
             CacheWriteHint::Uniform { seconds: 3600 },
         ),
         (
-            "five-minute",
+            "claude-sonnet-4-8",
             &default,
             &five_minutes,
             CacheWriteHint::Uniform { seconds: 300 },
         ),
-        ("mixed", &hour, &default, CacheWriteHint::Mixed),
+        ("claude-opus-5-5", &hour, &default, CacheWriteHint::Mixed),
     ];
     for (model, system_control, message_control, _) in cases {
         let body = serde_json::json!({

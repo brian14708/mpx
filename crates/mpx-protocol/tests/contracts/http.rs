@@ -11,7 +11,7 @@ use super::{body, collect_body, request};
 #[tokio::test]
 async fn session_id_is_decoded_from_the_header() {
     let translator = Translator::default();
-    let input = json!({"model":"gpt-5","input":"hello"});
+    let input = json!({"model":"gpt-5.6-sol","input":"hello"});
     let raw = || request("/v1/responses", &input);
     let mut with_session = raw();
     with_session
@@ -380,7 +380,7 @@ async fn session_ids_round_trip_through_provider_bodies() {
         ),
         (
             Protocol::GenerateContent,
-            "/v1beta/models/gemini-2:generateContent",
+            "/v1beta/models/gemini-3-flash-preview:generateContent",
             "/labels",
             json!({"labels":{"session_id":"wire-id","other":"keep"}}),
         ),
@@ -477,7 +477,7 @@ async fn configured_session_header_uses_the_normalized_id() {
 async fn encoded_requests_strip_credentials_queries_and_hop_by_hop_headers() {
     let translator = Translator::default();
     let mut raw = request(
-        "/v1beta/models/gemini-2:streamGenerateContent?key=secret",
+        "/v1beta/models/gemini-3-flash-preview:streamGenerateContent?key=secret",
         &json!({"contents":[{"role":"user","parts":[{"text":"hello"}]}]}),
     );
     raw.headers_mut()

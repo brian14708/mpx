@@ -796,21 +796,20 @@ impl Translator {
             if let Some(manifest) = capabilities {
                 manifest.validate(&prepared, protocol)?;
             }
-            let capability_override = request
+            let mut cx = cx;
+            if let Some(profile) = request
                 .extensions()
                 .get::<crate::ModelCapabilities>()
-                .filter(|capabilities| capabilities.protocol() == protocol);
+                .filter(|profile| profile.protocol() == protocol)
+                .copied()
+            {
+                cx = cx.with_model_capabilities(profile);
+            }
             let mut encoded = if count_tokens {
                 let count_cx = cx.clone().with_count_tokens(true);
                 let encoded = adapter.encode_request(&prepared, client, &count_cx)?;
                 adapter.encode_count_tokens_request(encoded, &prepared, &cx)?
             } else {
-                let model_capabilities = capability_override.copied().unwrap_or_else(|| {
-                    crate::ModelCapabilities::for_model(protocol, &prepared.model)
-                });
-                let mut cx = cx
-                    .with_count_tokens(count_tokens)
-                    .with_model_capabilities(model_capabilities);
                 cx.preserve_cache_parts =
                     prompt_cache::requires_cache_sites(&prepared, decoded_cache);
                 let mut encoded = adapter.encode_request(&prepared, client, &cx)?;

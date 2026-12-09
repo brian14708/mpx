@@ -479,7 +479,7 @@ mod tests {
     fn valid_download_replaces_the_cache_and_invalid_download_preserves_it() -> Result<(), BoxError>
     {
         const CATALOG: &[u8] = br#"{
-            "anthropic": {"models": {"claude-sonnet-4-6": {"cost": {"input": 3, "output": 15, "cache_write": 3.75}}}},
+            "anthropic": {"models": {"claude-sonnet-4-8": {"cost": {"input": 3, "output": 15, "cache_write": 3.75}}}},
             "openai": {"models": {"gpt-6.2-sol": {"cost": {"input": 2, "output": 11, "cache_write": 2.5}}}},
             "google": {"models": {"gemini": {"cost": {"input": 1, "output": 2}}}}
         }"#;

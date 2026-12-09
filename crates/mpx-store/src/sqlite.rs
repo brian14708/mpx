@@ -48,17 +48,16 @@ const SUMMARY_COLUMNS: &str =
          WHERE diagnostic.value ->> '$.severity' IS NOT 'info'
      ) END";
 
-const SESSION_MODEL: &str = "(SELECT coalesce(
-    (SELECT json_extract(a.payload, '$.event.model')
-     FROM attempts a WHERE a.request_key = r.key
-       AND json_extract(a.payload, '$.event.model') IS NOT NULL
-     ORDER BY a.ordinal DESC LIMIT 1),
-    r.model)
-  FROM requests r
-  WHERE r.scope = c.scope AND (r.model IS NOT NULL OR EXISTS (
-      SELECT 1 FROM attempts a WHERE a.request_key = r.key
-      AND json_extract(a.payload, '$.event.model') IS NOT NULL))
-  ORDER BY r.started DESC, r.id DESC LIMIT 1)";
+const SESSION_MODEL: &str = "coalesce(
+    (SELECT a.payload ->> '$.event.model'
+     FROM requests r JOIN attempts a ON a.request_key = r.key
+     WHERE r.scope = c.scope AND r.operation = 'generate' AND r.call_kind IS NOT 'auxiliary'
+       AND nullif(a.payload ->> '$.event.model', '') IS NOT NULL
+     ORDER BY r.started DESC, r.id DESC, a.ordinal DESC LIMIT 1),
+    (SELECT r.model FROM requests r
+     WHERE r.scope = c.scope AND r.operation = 'generate' AND r.call_kind IS NOT 'auxiliary'
+       AND nullif(r.model, '') IS NOT NULL
+     ORDER BY r.started DESC, r.id DESC LIMIT 1))";
 
 const SESSION_USER_AGENT: &str = "(SELECT json_extract(r.payload, '$.event.http.user_agent')
   FROM requests r

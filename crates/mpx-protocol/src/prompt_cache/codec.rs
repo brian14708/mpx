@@ -270,6 +270,14 @@ fn probe_key(body: &Value) -> String {
     format!("{BASE}{}", "_".repeat(suffix))
 }
 
+/// Returns whether every retained field of `extra` is the injected cache probe.
+///
+/// A message whose only extra fields are the probe can be folded away without
+/// losing anything but the probe, which [`merge_message_probe`] relocates.
+pub(crate) fn carries_only_probe(extra: Option<&Extra>, key: Option<&str>) -> bool {
+    extra.is_none_or(|extra| extra.fields.keys().all(|field| Some(field.as_str()) == key))
+}
+
 pub(crate) fn merge_message_probe(message: &mut crate::Message, key: Option<&str>) {
     let Some(key) = key else { return };
     let Some(source) = &mut message.extra else {

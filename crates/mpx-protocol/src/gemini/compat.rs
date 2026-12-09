@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn generation_reads_model_ids() {
-        assert_eq!(generation("gemini-2.5-pro"), Some(2));
+        assert_eq!(generation("gemini-3.1-pro-preview"), Some(3));
         assert_eq!(generation("models/gemini-3-flash-preview"), Some(3));
         assert_eq!(
             generation("projects/p/locations/l/publishers/google/models/gemini-4-argon"),

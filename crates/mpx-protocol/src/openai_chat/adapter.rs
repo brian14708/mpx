@@ -133,15 +133,20 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
                 "tool calls with an empty name and their results were dropped",
             )?;
         }
-        let mut instructions = Vec::new();
-        while messages
-            .first()
-            .is_some_and(|message| message.role == Role::System)
-        {
+        let instructions = if messages.first().is_some_and(|message| {
+            message.role == Role::System
+                && crate::prompt_cache::carries_only_probe(
+                    message.extra.as_ref(),
+                    cx.cache_probe.as_deref(),
+                )
+        }) {
+            // Keep subsequent instructions as turns so their boundaries survive encoding.
             let mut message = messages.remove(0);
             crate::prompt_cache::merge_message_probe(&mut message, cx.cache_probe.as_deref());
-            instructions.extend(message.content);
-        }
+            message.content
+        } else {
+            Vec::new()
+        };
         let tools = wire
             .tools
             .into_iter()
@@ -474,12 +479,18 @@ fn remove_extra_field(fields: &mut Map<String, Value>, path: &[&str]) -> bool {
     }
 }
 
+/// The role an instruction turn is encoded as for the given client.
+const fn instruction_role(translated: bool) -> Role {
+    if translated {
+        Role::Developer
+    } else {
+        Role::System
+    }
+}
+
 /// Encodes a request, given the client's protocol when known.
 ///
-/// A request from another protocol merges every system and developer
-/// message into one leading `system` message, since many Chat-compatible
-/// upstreams reject `developer` or a system message after the first turn. A
-/// Chat client's own `developer` messages are kept as sent.
+/// Translated instructions use the developer role and keep their position.
 ///
 #[allow(clippy::too_many_lines)]
 fn encode_chat_request(
@@ -495,7 +506,7 @@ fn encode_chat_request(
             "Chat Completions does not support server-side continuation",
         )?;
     }
-    let same_protocol = source.is_none_or(|source| source == Protocol::ChatCompletions);
+    let translated = source != Some(Protocol::ChatCompletions);
     let history = if req.messages.iter().any(|message| {
         message
             .content
@@ -509,34 +520,20 @@ fn encode_chat_request(
         std::borrow::Cow::Borrowed(req.messages.as_slice())
     };
 
-    let mut system = req.instructions.clone();
-    let mut first_turn = 0;
-    if !same_protocol {
-        let (leading, _) = Message::split_instruction_prefix(&history);
-        for message in leading {
-            if message
-                .extra
-                .as_ref()
-                .is_some_and(|extra| !extra.is_empty())
-            {
-                break;
-            }
-            system.extend(message.content.iter().cloned());
-            first_turn += 1;
-        }
-    }
+    let mut instructions = req.instructions.clone();
     if needs_json_hint(req) {
-        system.push(ContentBlock::text(JSON_MODE_HINT));
+        instructions.push(ContentBlock::text(JSON_MODE_HINT));
     }
     let mut messages = WireMessages::default();
-    if !system.is_empty() {
+    if !instructions.is_empty() {
         let instructions = Message {
-            role: Role::System,
-            content: system,
+            role: instruction_role(translated),
+            content: instructions,
             extra: None,
         };
         let encoded = encode_message(
             &instructions,
+            &instructions.role,
             cx,
             "instructions",
             &mut messages.seen,
@@ -545,9 +542,15 @@ fn encode_chat_request(
         messages.extend(encoded);
     }
     let mut after_tool = false;
-    for (index, message) in history.iter().enumerate().skip(first_turn) {
+    for (index, message) in history.iter().enumerate() {
+        let role = if message.role == Role::System {
+            instruction_role(translated)
+        } else {
+            message.role.clone()
+        };
         let encoded = encode_message(
             message,
+            &role,
             cx,
             &format!("messages[{index}]"),
             &mut messages.seen,
@@ -974,18 +977,22 @@ fn decode_message(
     position: Option<usize>,
 ) -> Result<Message> {
     let role = decode_role(&wire.role);
+    let mut extra = wire.extra;
     let mut content = Vec::new();
     if role == Role::Tool {
         let result_content = decode_content(wire.content)?;
         content.push(ContentBlock::ToolResult {
             call_id: ToolCallId::new(wire.tool_call_id.unwrap_or_default()),
-            name: wire.name.clone(),
+            name: wire.name,
             content: result_content,
             is_error: false,
             discovered_tools: None,
             extra: None,
         });
     } else {
+        if let Some(name) = wire.name {
+            extra.insert("name".to_owned(), Value::String(name));
+        }
         if let Some(text) = wire.reasoning_content.filter(|text| !text.is_empty()) {
             content.push(ContentBlock::Reasoning {
                 text,
@@ -1015,7 +1022,7 @@ fn decode_message(
     Ok(Message {
         role,
         content,
-        extra: make_extra(wire.extra),
+        extra: make_extra(extra),
     })
 }
 
@@ -1458,15 +1465,16 @@ impl EncodeMode {
 
 fn encode_message(
     message: &Message,
+    role: &Role,
     cx: &AdapterContext,
     path: &str,
     seen: &mut Vec<ContentPartWire>,
     mode: EncodeMode,
 ) -> Result<Vec<MessageWire>> {
-    if message.role == Role::Tool {
+    if role == &Role::Tool {
         return encode_tool_message(message, cx, path, seen);
     }
-    if message.role == Role::User
+    if role == &Role::User
         && message
             .content
             .iter()
@@ -1481,6 +1489,7 @@ fn encode_message(
             } else {
                 encoded.push(encode_regular_message(
                     message,
+                    &message.role,
                     cx,
                     path,
                     "\n",
@@ -1490,18 +1499,21 @@ fn encode_message(
         }
         return Ok(encoded);
     }
-    Ok(vec![encode_regular_message(message, cx, path, "\n", mode)?])
+    Ok(vec![encode_regular_message(
+        message, role, cx, path, "\n", mode,
+    )?])
 }
 
 #[allow(clippy::too_many_lines)]
 fn encode_regular_message(
     message: &Message,
+    role: &Role,
     cx: &AdapterContext,
     path: &str,
     text_separator: &str,
     mode: EncodeMode,
 ) -> Result<MessageWire> {
-    let role = encode_role(&message.role);
+    let wire_role = encode_role(role);
     let mut parts = Vec::new();
     let mut tool_calls = Vec::new();
     let mut reasoning = Vec::new();
@@ -1600,7 +1612,7 @@ fn encode_regular_message(
         }
     }
     if let EncodeMode::History { after_tool } = mode
-        && message.role == Role::Assistant
+        && role == &Role::Assistant
         && (after_tool || !tool_calls.is_empty())
         && reasoning.is_empty()
     {
@@ -1612,20 +1624,21 @@ fn encode_regular_message(
         )?;
         reasoning.push(" ".to_owned());
     }
+    let mut extra = same_extra(message.extra.as_ref(), cx, &format!("{path}.extra"))?;
     Ok(MessageWire {
-        role,
+        role: wire_role,
         content: parts_to_content_joined(
             parts,
             text_separator,
             cx.preserve_cache_parts && !mode.is_reply(),
         ),
-        name: None,
+        name: take_str(&mut extra, "name"),
         tool_call_id: None,
         tool_calls,
         refusal: join_nonempty(refusal),
         reasoning_content: join_nonempty(reasoning),
         audio: None,
-        extra: same_extra(message.extra.as_ref(), cx, &format!("{path}.extra"))?,
+        extra,
     })
 }
 
@@ -1637,7 +1650,14 @@ fn encode_response_message(content: &[ContentBlock], cx: &AdapterContext) -> Res
     };
     // Join model response text directly because providers can split an answer
     // into blocks mid-sentence, as with Anthropic citations.
-    encode_regular_message(&message, cx, "choices[0].message", "", EncodeMode::Reply)
+    encode_regular_message(
+        &message,
+        &message.role,
+        cx,
+        "choices[0].message",
+        "",
+        EncodeMode::Reply,
+    )
 }
 
 fn encode_role(role: &Role) -> WireRole {

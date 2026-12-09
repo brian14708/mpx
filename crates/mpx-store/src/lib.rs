@@ -766,7 +766,8 @@ pub struct ConversationEntry {
     pub key: ConversationKey,
     /// Most recent captured request start.
     pub started_at: u64,
-    /// Model from the latest request with model metadata, preferring the upstream model.
+    /// Latest upstream generation model or, if unavailable, latest requested generation model.
+    /// Uses non-auxiliary requests only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
@@ -780,7 +781,8 @@ pub struct SessionSummary {
     pub started_at: u64,
     /// Number of saved requests in the session.
     pub requests: u64,
-    /// Model from the latest request with model metadata, preferring the upstream model.
+    /// Latest upstream generation model or, if unavailable, latest requested generation model.
+    /// Uses non-auxiliary requests only.
     pub model: Option<String>,
     /// User-Agent from the latest request with a User-Agent header.
     pub user_agent: Option<String>,

@@ -11,8 +11,6 @@ pub enum ReasoningLevels {
     /// Use the ordinary labels for this protocol.
     #[default]
     Default,
-    /// Claude Opus and Sonnet 4.6 use `max` in place of `xhigh`.
-    ClaudeMax,
     /// Gemini accepts low and high.
     Gemini,
     /// Gemini accepts low, medium, and high.
@@ -39,11 +37,6 @@ pub struct ModelCapabilities {
     pub reasoning_levels: ReasoningLevels,
     /// Whether the destination accepts sampling controls.
     pub sampling: bool,
-    /// Whether Messages accepts system or developer turns inside `messages`.
-    ///
-    /// The built-in Messages model policy sets this for the Anthropic model
-    /// versions that accept mid-conversation instruction turns.
-    pub mid_conversation_system_messages: bool,
     /// Default output limit when a Messages request omits its required limit.
     pub default_max_output_tokens: u32,
 }
@@ -56,15 +49,16 @@ impl ModelCapabilities {
             protocol,
             reasoning_levels: ReasoningLevels::default(),
             sampling: true,
-            mid_conversation_system_messages: protocol == Protocol::Messages,
             default_max_output_tokens: 8192,
         };
         match protocol {
-            Protocol::Messages => crate::anthropic_messages::configure_model(&mut profile, model),
+            Protocol::Messages => {
+                crate::anthropic_messages::configure_model(&mut profile, model);
+            }
             Protocol::GenerateContent | Protocol::Interactions => {
                 profile.reasoning_levels = crate::gemini::model_reasoning_levels(model);
             }
-            _ => {}
+            Protocol::Responses | Protocol::ChatCompletions => {}
         }
         profile
     }

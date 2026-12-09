@@ -123,7 +123,7 @@ async fn responses_preserves_storage_preference_with_or_without_continuation() {
     let translator = Translator::default();
     for previous_response_id in [None, Some("resp_previous")] {
         for store in [false, true] {
-            let mut input = json!({"model":"gpt-5", "input":"hello", "store":store});
+            let mut input = json!({"model":"gpt-5.6-sol", "input":"hello", "store":store});
             if let Some(id) = previous_response_id {
                 input["previous_response_id"] = json!(id);
             }
@@ -148,7 +148,7 @@ async fn responses_accepts_string_and_array_message_content() {
         .decode_http_request(request(
             "/v1/responses",
             &json!({
-                "model":"gpt-5",
+                "model":"gpt-5.6-sol",
                 "input":[
                     {"role":"developer","content":"Be concise"},
                     {"role":"user","content":"First question"},
@@ -189,7 +189,7 @@ fn native_input_items_use_their_reported_role() {
         .decode_http_request(request(
             "/v1/responses",
             &json!({
-                "model":"gpt-5",
+                "model":"gpt-5.6-sol",
                 "input":[
                     {
                         "type":"future_item",
@@ -232,7 +232,7 @@ fn agent_messages_preserve_message_boundaries_while_output_items_merge() {
     let decoded = translator
         .decode_http_request(request(
             "/v1/responses",
-            &json!({"model":"gpt-5", "input":input}),
+            &json!({"model":"gpt-5.6-sol", "input":input}),
         ))
         .unwrap();
     let messages = &decoded.body().messages;
@@ -470,7 +470,7 @@ async fn response_echo_preserves_request_configuration_and_response_extensions()
     let decoded = translator
         .decode_http_request(request(
             "/v1/responses",
-            &json!({"model":"gpt-5","instructions":"be concise","input":"hello",
+            &json!({"model":"gpt-5.6-sol","instructions":"be concise","input":"hello",
                 "metadata":{"tenant":"a"},"stream":false,"include":["reasoning.encrypted_content"],
                 "prompt_cache_key":"k","generate":true,"temperature":0.5,"store":false}),
         ))
@@ -1492,7 +1492,7 @@ mod conformance {
     }
 
     #[test]
-    fn responses_relay_folds_instructions_and_preserves_turn_order() {
+    fn responses_relay_preserves_instruction_roles_and_prompt_prefix() {
         let translator = Translator::default();
         let upstream = UpstreamScope {
             protocol: Protocol::Responses,
@@ -1528,14 +1528,8 @@ mod conformance {
         assert_eq!(input[..3], second["input"].as_array().unwrap()[..3]);
         for (item, (role, text)) in input.iter().zip([
             ("user", "Initial request"),
-            (
-                "user",
-                "<system-reminder>\nWorkspace instructions\n</system-reminder>",
-            ),
-            (
-                "user",
-                "<system-reminder>\nFormatting instructions\n</system-reminder>",
-            ),
+            ("system", "Workspace instructions"),
+            ("developer", "Formatting instructions"),
             ("user", "First task"),
         ]) {
             assert_eq!(
@@ -1544,10 +1538,6 @@ mod conformance {
                 "content":[{"type":"input_text", "text":text}]})
             );
         }
-        assert!(diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.path.as_str(),
-            "input[1].role" | "input[2].role"
-        )));
         assert!(diagnostics.iter().any(|diagnostic| diagnostic.path
             == "prompt_cache.breakpoints[0]"
             && diagnostic.kind == crate::DiagnosticKind::Dropped));
@@ -1608,7 +1598,7 @@ mod conformance {
         assert!(off["reasoning"].get("summary").is_none());
         let gemini = translate(
             "/v1/chat/completions",
-            &json!({"model":"gemini-2.5-pro","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}),
+            &json!({"model":"gemini-3-pro-preview","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}),
             Protocol::GenerateContent,
         );
         assert_eq!(

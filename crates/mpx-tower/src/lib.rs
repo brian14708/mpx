@@ -23,7 +23,7 @@
 //! let transport = service_fn(|request: http::Request<Body>| async move {
 //!     assert_eq!(request.uri(), "https://upstream.example/v1/messages");
 //!     Ok::<_, Infallible>(http::Response::new(Full::new(Bytes::from_static(
-//!         br#"{"id":"msg_1","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"Hello"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+//!         br#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-8","content":[{"type":"text","text":"Hello"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
 //!     ))))
 //! });
 //! let client = ClientLayer::new()
@@ -32,7 +32,7 @@
 //!     .layer(transport);
 //! let gateway = IngressLayer::new(translator).layer(client);
 //! let request = http::Request::post("/v1/chat/completions").body(Full::new(Bytes::from_static(
-//!     br#"{"model":"claude","messages":[{"role":"user","content":"Hello"}]}"#,
+//!     br#"{"model":"claude-sonnet-4-8","messages":[{"role":"user","content":"Hello"}]}"#,
 //! )))?;
 //! assert!(gateway.oneshot(request).await?.status().is_success());
 //! # Ok(())

@@ -155,12 +155,18 @@ async fn session_pages_require_a_non_title_generation_request() -> mpx_store::Re
     omitted_title.call = None;
     omitted_title.request.call_kind = Some(CallKind::Auxiliary);
     omitted_title.request.transcript_omission = Some("size_limit".into());
+    let mut main = request("mixed", "mixed-main", 2);
+    main.attempts[0].event.model = Some("routed-model".into());
+    let mut mixed_title = title("mixed", "mixed-title", 3);
+    mixed_title.attempts[0].event.model = Some("title-model".into());
+    let mut mixed_count = non_generation("mixed", "mixed-count", 4, "count_tokens");
+    mixed_count.request.event.model = Some("count-model".into());
     db.ingest(vec![
         failed_generation,
         omitted_title,
-        request("mixed", "mixed-main", 2),
-        title("mixed", "mixed-title", 3),
-        non_generation("mixed", "mixed-list", 4, "list_models"),
+        main,
+        mixed_title,
+        mixed_count,
         title("title-only", "title-only", 5),
         non_generation("discovery-only", "list-only", 6, "list_models"),
         non_generation("discovery-only", "get-only", 7, "get_model"),
@@ -170,12 +176,13 @@ async fn session_pages_require_a_non_title_generation_request() -> mpx_store::Re
 
     let first = db.session_summaries("owner", None, 1).await?;
     assert_eq!(first[0].id, "mixed");
-    assert_eq!(first[0].model.as_deref(), Some("example"));
+    assert_eq!(first[0].model.as_deref(), Some("routed-model"));
     assert_eq!(first[0].requests, 3);
     let second = db
         .session_summaries("owner", Some((4, "mixed".into())), 1)
         .await?;
     assert_eq!(second[0].id, "normal");
+    assert_eq!(second[0].model.as_deref(), Some("example"));
     let newer = db
         .newer_session_summaries("owner", (1, "normal".into()), 2)
         .await?;
@@ -206,6 +213,37 @@ async fn session_pages_require_a_non_title_generation_request() -> mpx_store::Re
         restored.conversation(&scope).await?.transcript,
         snapshot.transcript
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_model_tracks_latest_upstream_generation() -> mpx_store::Result<()> {
+    let db = Sqlite::memory()?;
+    let scope = key("owner");
+    let mut initial = bundle(&scope, "initial", 1, vec![]);
+    initial.attempts[0].event.model = Some("first-route".into());
+    let mut rerouted = bundle(&scope, "rerouted", 2, vec![]);
+    rerouted.attempts[0].event.model = Some("retry-route".into());
+    let mut latest_attempt = rerouted.attempts[0].clone();
+    latest_attempt.ordinal = 1;
+    latest_attempt.event.model = Some("latest-route".into());
+    rerouted.attempts.push(latest_attempt);
+    let mut failed = bundle(&scope, "failed", 3, vec![]);
+    failed.request.event.model = Some("client-model".into());
+    failed.request.event.outcome = Outcome::Error;
+    failed.request.event.http.status = Some(400);
+    failed.call = None;
+    failed.attempts.clear();
+    db.ingest(vec![initial, rerouted, failed]).await?;
+
+    let session = db
+        .session_summary("owner", &scope.conversation)
+        .await?
+        .unwrap();
+    assert_eq!(session.model.as_deref(), Some("latest-route"));
+    assert_eq!(session.started_at, 3);
+    let conversations = db.conversations("owner", None, 10).await?;
+    assert_eq!(conversations[0].model, session.model);
     Ok(())
 }
 

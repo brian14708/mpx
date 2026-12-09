@@ -372,8 +372,8 @@ pub(crate) const fn supports_breakpoints(protocol: crate::Protocol) -> bool {
 }
 pub(crate) use codec::{
     CacheEncodeContext, DecodedCache, RejectedCacheFields, SentCacheFields, UnmarkedChatHints,
-    contains_untyped_cache_fields, decode_request_cache, encode_request_cache, merge_message_probe,
-    request_cache_write_hint, requires_cache_sites, unmarked_chat_write_hint,
+    carries_only_probe, contains_untyped_cache_fields, decode_request_cache, encode_request_cache,
+    merge_message_probe, request_cache_write_hint, requires_cache_sites, unmarked_chat_write_hint,
     validate_request_cache,
 };
 

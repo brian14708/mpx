@@ -2,7 +2,7 @@ use bytes::Bytes;
 use http::header;
 use mpx_protocol::{
     ContentBlock, DiagnosticKind, Endpoint, Error, LossPolicy, Message, Operation, Protocol, Role,
-    Route, RouteCapabilities, Translator, prelude::*,
+    Route, RouteCapabilities, Translator, UpstreamScope, prelude::*,
 };
 use mpx_tower::transport::HttpTranslator as _;
 use serde_json::{Value, json};
@@ -19,11 +19,11 @@ fn detects_all_builtin_endpoints_and_configured_routes() {
         ("/v1/interactions", Protocol::Interactions),
         ("/proxy/v1beta/interactions", Protocol::Interactions),
         (
-            "/v1beta/models/gemini-2:generateContent",
+            "/v1beta/models/gemini-3-flash-preview:generateContent",
             Protocol::GenerateContent,
         ),
         (
-            "/v1/projects/p/locations/l/publishers/google/models/gemini-2:streamGenerateContent",
+            "/v1/projects/p/locations/l/publishers/google/models/gemini-3-flash-preview:streamGenerateContent",
             Protocol::GenerateContent,
         ),
     ];
@@ -455,31 +455,55 @@ fn strict_translation_rejects_an_orphan_tool_result() {
     assert!(!diagnostics.is_empty());
 }
 
-#[tokio::test]
-async fn responses_developer_role_merges_into_chat_system() {
+#[test]
+fn chat_translation_preserves_leading_developer_turns() {
     let translator = Translator::builder()
         .loss_policy(LossPolicy::Reject)
         .build();
-    let request = translator.decode_http_request(request("/v1/responses", &json!({
-        "model":"m","input":[{"role":"developer","content":"instruction"},{"role":"user","content":"hi"}]
+    let req = translator.decode_http_request(request("/v1/responses", &json!({
+        "model":"gpt-5.6-sol","instructions":"base",
+        "input":[{"role":"developer","content":"instruction"},{"role":"user","content":"hi"}]
     }))).unwrap();
-    let encoded = translator
-        .encode_http_request(&request, Protocol::ChatCompletions)
+    let public = UpstreamScope {
+        protocol: Protocol::ChatCompletions,
+        base_uri: "https://api.openai.com".parse().unwrap(),
+        account_id: None,
+    };
+    let relay = UpstreamScope {
+        base_uri: "https://relay.example".parse().unwrap(),
+        ..public.clone()
+    };
+    let unscoped = translator
+        .encode_http_request(&req, Protocol::ChatCompletions)
         .unwrap();
-    // Many Chat-compatible upstreams reject `developer` from a translated client.
-    let wire = serde_json::from_slice::<Value>(encoded.wire.body()).unwrap();
-    assert_eq!(wire["messages"][0]["role"], "system");
-    assert_eq!(wire["messages"][0]["content"], "instruction");
+    let openai = translator
+        .encode_http_request_for_upstream(&req, &public)
+        .unwrap();
+    let relayed = translator
+        .encode_http_request_for_upstream(&req, &relay)
+        .unwrap();
+    for encoded in [unscoped, openai, relayed] {
+        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        assert_eq!(
+            wire["messages"],
+            json!([
+                {"role":"developer","content":"base"},
+                {"role":"developer","content":"instruction"},
+                {"role":"user","content":"hi"}
+            ])
+        );
+    }
 }
 
 #[test]
 fn chat_translation_keeps_late_instructions_in_place() {
+    let literal = "<system-reminder>\nThis came from the user.\n</system-reminder>";
     let payload = json!({
-        "model":"m", "max_tokens":64, "messages":[
+        "model":"gpt-5.6-sol", "max_tokens":64, "messages":[
             {"role":"user", "content":"First"},
             {"role":"assistant", "content":"Answer"},
             {"role":"system", "content":"Use different instructions now"},
-            {"role":"user", "content":"Second"}
+            {"role":"user", "content":literal}
         ]
     });
     let translator = Translator::builder()
@@ -490,18 +514,61 @@ fn chat_translation_keeps_late_instructions_in_place() {
         .unwrap();
     let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
     assert_eq!(wire["messages"][0]["role"], "user");
-    assert_eq!(wire["messages"][2]["role"], "system");
+    assert_eq!(wire["messages"][2]["role"], "developer");
     assert_eq!(
         wire["messages"][2]["content"],
         "Use different instructions now"
+    );
+    assert_eq!(
+        wire["messages"][3],
+        json!({"role":"user","content":literal})
     );
     assert!(encoded.reply.diagnostics().is_empty());
 }
 
 #[test]
-fn late_instructions_keep_the_prefix_stable_on_wires_without_instruction_turns() {
+fn chat_relay_preserves_mid_conversation_developer_turns() {
+    let inputs = json!({
+        "model":"gpt-5.6-sol", "max_tokens":64, "system":"Initial rules",
+        "messages":[
+            {"role":"user","content":"First"},
+            {"role":"assistant","content":"Answer"},
+            {"role":"system","content":"New rules"},
+            {"role":"user","content":"Second"}
+        ]
+    });
+    let relay = UpstreamScope {
+        protocol: Protocol::ChatCompletions,
+        base_uri: "https://relay.example".parse().unwrap(),
+        account_id: None,
+    };
+    let translator = Translator::builder()
+        .loss_policy(LossPolicy::Reject)
+        .build();
+    let req = translator
+        .decode_http_request(request("/v1/messages", &inputs))
+        .unwrap();
+    let encoded = translator
+        .encode_http_request_for_upstream(&req, &relay)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    assert_eq!(
+        wire["messages"],
+        json!([
+            {"role":"developer","content":"Initial rules"},
+            {"role":"user","content":"First"},
+            {"role":"assistant","content":"Answer"},
+            {"role":"developer","content":"New rules"},
+            {"role":"user","content":"Second"}
+        ])
+    );
+    assert!(encoded.reply.diagnostics().is_empty());
+}
+
+#[test]
+fn late_instructions_keep_the_prefix_stable_across_targets() {
     let payload = json!({
-        "model":"claude-sonnet-4-7","max_completion_tokens":64,"messages":[
+        "model":"gemini-3-flash-preview","max_completion_tokens":64,"messages":[
             {"role":"system","content":"Initial rules"},
             {"role":"user","content":"First"},
             {"role":"assistant","content":"Answer"},
@@ -510,11 +577,7 @@ fn late_instructions_keep_the_prefix_stable_on_wires_without_instruction_turns()
         ]
     });
     let reminder = "<system-reminder>\nNew rules\n</system-reminder>";
-    for target in [
-        Protocol::GenerateContent,
-        Protocol::Interactions,
-        Protocol::Messages,
-    ] {
+    for target in [Protocol::GenerateContent, Protocol::Interactions] {
         let translate = |policy| {
             Translator::builder()
                 .loss_policy(policy)
@@ -533,11 +596,6 @@ fn late_instructions_keep_the_prefix_stable_on_wires_without_instruction_turns()
                 &wire["system_instruction"],
                 &wire["input"][1]["content"][0]["text"],
                 &wire["input"][2]["content"][0]["text"],
-            ),
-            Protocol::Messages => (
-                &wire["system"][0]["text"],
-                &wire["messages"][1]["content"][0]["text"],
-                &wire["messages"][2]["content"][0]["text"],
             ),
             _ => unreachable!(),
         };
@@ -561,10 +619,10 @@ fn late_instructions_keep_the_prefix_stable_on_wires_without_instruction_turns()
         );
     }
 
-    let mut modern = payload;
-    modern["model"] = json!("claude-sonnet-4-8");
+    let mut claude = payload;
+    claude["model"] = json!("claude-sonnet-4-8");
     let encoded = Translator::default()
-        .translate_http_request(request("/v1/chat/completions", &modern), Protocol::Messages)
+        .translate_http_request(request("/v1/chat/completions", &claude), Protocol::Messages)
         .unwrap();
     let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
     assert_eq!(wire["system"][0]["text"], "Initial rules");

@@ -4,9 +4,9 @@ mod conformance {
 
     use crate::{
         AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Extra,
-        Message, ModelCapabilities, ModelRequest, ModelResponse, OutputFormat, OutputFormatKind,
-        Protocol, ProtocolAdapter, ReasoningParams, ReasoningSeal, RefusalCause, Role,
-        SearchResult, SseEvent, StopReason, StreamEvent, Tool, ToolCallId, ToolChoice, Usage,
+        Message, ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, Protocol,
+        ProtocolAdapter, ReasoningParams, ReasoningSeal, RefusalCause, Role, SearchResult,
+        SseEvent, StopReason, StreamEvent, Tool, ToolCallId, ToolChoice, Usage,
         anthropic_messages::{MessagesAdapter, adapter::decode_block, wire},
     };
 
@@ -100,7 +100,7 @@ mod conformance {
 
     #[test]
     fn adaptive_thinking_uses_supported_effort_levels() {
-        let mut req = request("claude-opus-4-7", vec![user("hi")]);
+        let mut req = request("claude-opus-4-8", vec![user("hi")]);
         req.reasoning = Some(reasoning("high"));
         let body = encode(&req);
         assert_eq!(
@@ -112,9 +112,8 @@ mod conformance {
         req.reasoning = Some(reasoning("minimal"));
         assert_eq!(encode(&req)["output_config"]["effort"], "low");
 
-        req.model = "claude-opus-4-6".to_owned();
         req.reasoning = Some(reasoning("xhigh"));
-        assert_eq!(encode(&req)["output_config"]["effort"], "max");
+        assert_eq!(encode(&req)["output_config"]["effort"], "xhigh");
 
         req.reasoning = Some(reasoning("off"));
         let body = encode(&req);
@@ -130,7 +129,7 @@ mod conformance {
     #[test]
     fn decoded_disabled_thinking_sets_effort_to_none() {
         let req = decode(&json!({
-            "model":"claude-opus-4-7","max_tokens":4000,
+            "model":"claude-opus-4-8","max_tokens":4000,
             "thinking":{"type":"disabled"},
             "messages":[{"role":"user","content":"hi"}]
         }));
@@ -237,7 +236,7 @@ mod conformance {
 
     #[test]
     fn sampling_respects_thinking_and_model_limits() {
-        let mut req = request("claude-sonnet-4-5", vec![user("hi")]);
+        let mut req = request("claude-sonnet-4-8", vec![user("hi")]);
         req.sampling.temperature = Some(0.5);
         req.sampling.top_p = Some(0.9);
         req.sampling.top_k = Some(5);
@@ -251,7 +250,7 @@ mod conformance {
         assert!(body.get("temperature").is_none() && body.get("top_k").is_none());
 
         req.reasoning = None;
-        req.model = "claude-opus-4-7".to_owned();
+        req.model = "claude-opus-4-8".to_owned();
         let body = encode(&req);
         assert!(body.get("temperature").is_none() && body.get("top_k").is_none());
     }
@@ -762,25 +761,6 @@ mod conformance {
     }
 
     #[test]
-    fn mid_conversation_system_messages_follow_anthropic_model_support() {
-        for (model, supported) in [
-            ("claude-opus-4-7", false),
-            ("claude-opus-4-8", true),
-            ("claude-opus-5", true),
-            ("claude-sonnet-4-7", false),
-            ("claude-sonnet-4-8", true),
-            ("anthropic.claude-haiku-5.5-v1", true),
-        ] {
-            assert_eq!(
-                ModelCapabilities::for_model(Protocol::Messages, model)
-                    .mid_conversation_system_messages,
-                supported,
-                "{model}"
-            );
-        }
-    }
-
-    #[test]
     fn mid_conversation_system_role_keeps_its_position() {
         let history = json!([
             {"role":"user","content":"before"},
@@ -807,6 +787,32 @@ mod conformance {
                 .collect();
             assert_eq!(roles, ["user", "system", "assistant", "user"]);
             assert_eq!(body["messages"][1]["content"][0]["text"], "update");
+        }
+    }
+
+    #[test]
+    fn routed_messages_aliases_preserve_system_updates() {
+        let translator = crate::Translator::default();
+        let body = json!({"model":"provider-alias","max_tokens":8,"messages":[
+            {"role":"user","content":"before"},
+            {"role":"system","content":"update"}
+        ]});
+        let upstream = crate::UpstreamScope {
+            protocol: Protocol::Messages,
+            base_uri: "https://relay.example".parse().unwrap(),
+            account_id: None,
+        };
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let req = translator
+                .decode_http_request(crate::test_support::request(path, &body))
+                .unwrap();
+            let encoded = translator
+                .encode_http_request_for_upstream(&req, &upstream)
+                .unwrap();
+            let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+            assert_eq!(encoded.wire.uri().path(), path);
+            assert_eq!(wire["messages"][1]["role"], "system");
+            assert_eq!(wire["messages"][1]["content"][0]["text"], "update");
         }
     }
 
@@ -903,7 +909,7 @@ mod conformance {
     #[test]
     fn thinking_display_is_the_portable_reasoning_visibility() {
         let hidden = json!({
-            "model":"claude-opus-4-7","max_tokens":4000,
+            "model":"claude-opus-4-8","max_tokens":4000,
             "thinking":{"type":"adaptive","display":"omitted"},
             "output_config":{"effort":"high"},
             "messages":[{"role":"user","content":"hi"}]
@@ -925,7 +931,7 @@ mod conformance {
         );
 
         let shown = json!({
-            "model":"claude-opus-4-7","max_tokens":4000,
+            "model":"claude-opus-4-8","max_tokens":4000,
             "thinking":{"type":"adaptive","display":"summarized"},
             "messages":[{"role":"user","content":"hi"}]
         });
@@ -938,7 +944,7 @@ mod conformance {
             "generationConfig":{"thinkingConfig":{"thinkingLevel":"high","includeThoughts":false}}
         });
         let messages = translated(
-            "/v1beta/models/claude-opus-4-7:generateContent",
+            "/v1beta/models/claude-opus-4-8:generateContent",
             &gemini,
             Protocol::Messages,
         );

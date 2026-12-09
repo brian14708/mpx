@@ -19,12 +19,12 @@ use mpx_protocol::{
 };
 use mpx_tower::{ClientConfig, ClientLayer, Upstream};
 
-const MESSAGES_SUCCESS: &[u8] = br#"{"id":"msg-done","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":7,"service_tier":"standard","cache_creation_input_tokens":2,"cache_creation":{"ephemeral_5m_input_tokens":2}}}"#;
+const MESSAGES_SUCCESS: &[u8] = br#"{"id":"msg-done","type":"message","role":"assistant","model":"claude-sonnet-4-8","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":7,"service_tier":"standard","cache_creation_input_tokens":2,"cache_creation":{"ephemeral_5m_input_tokens":2}}}"#;
 
 #[tokio::test]
 async fn client_replays_hosted_tool_blocks_when_resuming_a_buffered_pause() {
     let paused = serde_json::json!({
-        "id": "msg-paused", "type": "message", "role": "assistant", "model": "claude",
+        "id": "msg-paused", "type": "message", "role": "assistant", "model": "claude-sonnet-4-8",
         "content": [
             {"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"weather"}},
             {"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[
@@ -79,7 +79,7 @@ async fn client_replays_hosted_tool_blocks_when_resuming_a_buffered_pause() {
         .decode_http_request(
             HttpRequest::post("/v1/chat/completions")
                 .body(Bytes::from_static(
-                    br#"{"model":"claude","messages":[{"role":"user","content":"go"}]}"#,
+                    br#"{"model":"claude-sonnet-4-8","messages":[{"role":"user","content":"go"}]}"#,
                 ))
                 .unwrap(),
         )
@@ -109,7 +109,7 @@ async fn client_replays_hosted_tool_blocks_when_resuming_a_buffered_pause() {
 async fn client_retries_and_resumes_a_stream_with_one_event_lifecycle() {
     const SSE_ERROR: &[u8] =
         b"id: upstream-error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n";
-    const SSE_PAUSE: &[u8] = br#"data: {"type":"message_start","message":{"id":"msg-paused","model":"claude","usage":{"input_tokens":2,"output_tokens":3,"service_tier":"priority","cache_creation_input_tokens":3,"cache_creation":{"ephemeral_1h_input_tokens":3}}}}
+    const SSE_PAUSE: &[u8] = br#"data: {"type":"message_start","message":{"id":"msg-paused","model":"claude-sonnet-4-8","usage":{"input_tokens":2,"output_tokens":3,"service_tier":"priority","cache_creation_input_tokens":3,"cache_creation":{"ephemeral_1h_input_tokens":3}}}}
 
 data: {"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}}
 
@@ -169,7 +169,7 @@ data: {"type":"message_stop"}
         })
         .layer(ConcurrencyLimit::new(transport, 1));
     let request = translator.decode_http_request(HttpRequest::post("/v1/messages")
-        .body(Bytes::from_static(br#"{"model":"claude","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"go"}]}"#))
+        .body(Bytes::from_static(br#"{"model":"claude-sonnet-4-8","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"go"}]}"#))
         .unwrap()).unwrap();
     let response = client.oneshot(request).await.unwrap();
     let ModelResponseBody::Stream(mut events) = response.into_body() else {
@@ -213,7 +213,7 @@ async fn client_returns_a_transient_stream_error_after_output_begins() {
         move |_: HttpRequest<Body>| {
             attempts.fetch_add(1, Ordering::Relaxed);
             async {
-                let body = Bytes::from_static(br#"data: {"type":"message_start","message":{"id":"msg-start","model":"claude"}}
+                let body = Bytes::from_static(br#"data: {"type":"message_start","message":{"id":"msg-start","model":"claude-sonnet-4-8"}}
 
 data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
 
@@ -238,7 +238,12 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"busy"}}
             Uri::from_static("https://upstream.example"),
         ))
         .layer(transport);
-    let request = HttpRequest::new(ModelRequest::builder().model("claude").stream(true).build());
+    let request = HttpRequest::new(
+        ModelRequest::builder()
+            .model("claude-sonnet-4-8")
+            .stream(true)
+            .build(),
+    );
     let response = client.oneshot(request).await.unwrap();
     let ModelResponseBody::Stream(events) = response.into_body() else {
         panic!("expected streaming response");
@@ -250,13 +255,13 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"busy"}}
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
 }
 
-const STREAM_START: &str = r#"data: {"type":"message_start","message":{"id":"msg-start","model":"claude","usage":{"input_tokens":3,"output_tokens":0}}}
+const STREAM_START: &str = r#"data: {"type":"message_start","message":{"id":"msg-start","model":"claude-sonnet-4-8","usage":{"input_tokens":3,"output_tokens":0}}}
 
 data: {"type":"ping"}
 
 "#;
 
-const STREAM_DONE: &str = r#"data: {"type":"message_start","message":{"id":"msg-done","model":"claude"}}
+const STREAM_DONE: &str = r#"data: {"type":"message_start","message":{"id":"msg-done","model":"claude-sonnet-4-8"}}
 
 data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
 
@@ -300,7 +305,12 @@ async fn stream_attempts(first: String, config: ClientConfig) -> (Vec<StreamEven
         ))
         .with_config(config)
         .layer(transport);
-    let request = HttpRequest::new(ModelRequest::builder().model("claude").stream(true).build());
+    let request = HttpRequest::new(
+        ModelRequest::builder()
+            .model("claude-sonnet-4-8")
+            .stream(true)
+            .build(),
+    );
     let response = client.oneshot(request).await.unwrap();
     let ModelResponseBody::Stream(events) = response.into_body() else {
         panic!("expected streaming response");

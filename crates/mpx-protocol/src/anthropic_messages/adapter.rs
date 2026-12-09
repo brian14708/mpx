@@ -360,9 +360,9 @@ fn encode_messages_request(
             message: "Messages does not support previous_response_id continuation".to_owned(),
         });
     }
+    let profile = cx.model_capabilities(Protocol::Messages, &req.model);
     let mut object = request_extra(req.extra.as_ref(), cx)?;
     object.insert("model".to_owned(), Value::String(req.model.clone()));
-    let profile = cx.model_capabilities(Protocol::Messages, &req.model);
     let max_tokens = if let Some(value) = req.sampling.max_output_tokens {
         value
     } else {
@@ -380,7 +380,6 @@ fn encode_messages_request(
     };
     let plan = encode_reasoning(
         req.reasoning.as_ref(),
-        profile.reasoning_levels,
         source == Some(Protocol::Messages),
         cx,
     )?;
@@ -521,13 +520,7 @@ fn encode_messages_request(
     if !system.is_empty() {
         object.insert("system".to_owned(), Value::Array(system));
     }
-    let messages = encode_messages(
-        messages,
-        translated,
-        profile.mid_conversation_system_messages,
-        req.messages.len() - messages.len(),
-        cx,
-    )?;
+    let messages = encode_messages(messages, translated, cx)?;
     object.insert("messages".to_owned(), Value::Array(messages));
     messages_request(req.stream, Value::Object(object))
 }
@@ -1539,8 +1532,6 @@ fn encode_document_source(
 fn encode_messages(
     history: &[Message],
     translated: bool,
-    inline_instructions: bool,
-    first_turn: usize,
     cx: &AdapterContext,
 ) -> Result<Vec<Value>> {
     let mut seals = HashMap::new();
@@ -1557,18 +1548,7 @@ fn encode_messages(
         }
     }
     let mut messages: Vec<WireMessage> = Vec::new();
-    for (index, message) in history.iter().enumerate() {
-        let reminder;
-        let message = if !inline_instructions && message.role.is_instruction() {
-            reminder = message.instruction_reminder(
-                Protocol::Messages,
-                format!("messages[{}].role", first_turn + index),
-                cx,
-            )?;
-            &reminder
-        } else {
-            message
-        };
+    for message in history {
         let role = match &message.role {
             Role::Assistant => wire::WireRole::Assistant,
             Role::System | Role::Developer => wire::WireRole::System,
@@ -1971,7 +1951,6 @@ struct ThinkingPlan {
 
 fn encode_reasoning(
     reasoning: Option<&ReasoningParams>,
-    levels: crate::ReasoningLevels,
     native: bool,
     cx: &AdapterContext,
 ) -> Result<ThinkingPlan> {
@@ -2053,9 +2032,6 @@ fn encode_reasoning(
     }
     plan.effort = effort.filter(|_| !turn_effort).map(|effort| match effort {
         ReasoningEffort::Minimal if !native => ReasoningEffort::Low,
-        ReasoningEffort::XHigh if !native && levels == crate::ReasoningLevels::ClaudeMax => {
-            ReasoningEffort::Max
-        }
         effort => effort,
     });
     plan.thinking = Some(Value::Object(map));

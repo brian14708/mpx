@@ -4,7 +4,7 @@ use crate::test_transport::HttpTranslator as _;
 use serde_json::{Value, json};
 
 use crate::test_support::request;
-use crate::{Diagnostic, DiagnosticKind, Error, LossPolicy, Protocol, Translator};
+use crate::{Diagnostic, DiagnosticKind, Error, LossPolicy, Protocol, Translator, UpstreamScope};
 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
 const PDF: &str = "JVBERi0xLjQK";
@@ -147,7 +147,7 @@ fn gemini_file_uris_are_owned_by_gemini() {
         {"fileData":{"mimeType":"application/pdf","fileUri":"https://generativelanguage.googleapis.com/v1beta/files/abc"}}
     ]}]});
     let error = try_translate(
-        "/v1beta/models/gemini-2.5-pro:generateContent",
+        "/v1beta/models/gemini-3-pro-preview:generateContent",
         &body,
         Protocol::Messages,
     )
@@ -165,7 +165,7 @@ fn gemini_file_uris_are_owned_by_gemini() {
 #[test]
 fn anthropic_url_and_file_sources_carry_no_media_type() {
     let wire = translate(
-        "/v1beta/models/gemini-2.5-pro:generateContent",
+        "/v1beta/models/gemini-3-pro-preview:generateContent",
         &json!({"contents":[{"role":"user","parts":[
             {"fileData":{"mimeType":"image/png","fileUri":"https://x.test/a.png"}},
             {"fileData":{"mimeType":"application/pdf","fileUri":"https://x.test/b.pdf"}}
@@ -230,7 +230,7 @@ fn chat_rejects_legacy_relay_video_parts() {
 
 #[test]
 fn gemini_video_stays_native_and_falls_back_to_text_in_chat() {
-    let path = "/v1beta/models/gemini-2.5-pro:generateContent";
+    let path = "/v1beta/models/gemini-3-pro-preview:generateContent";
     let video = json!([
         {"fileData":{"mimeType":"video/mp4","fileUri":"https://x.test/clip.mp4"}},
         {"inlineData":{"mimeType":"video/webm","data":"GkXfow=="}}
@@ -288,7 +288,7 @@ fn missing_media_types_are_detected_from_bytes_and_urls() {
     assert_eq!(parts[0]["inlineData"]["mimeType"], "image/png");
     assert_eq!(parts[1]["fileData"]["mimeType"], "image/jpeg");
     let wire = translate(
-        "/v1beta/models/gemini-2.5-pro:generateContent",
+        "/v1beta/models/gemini-3-pro-preview:generateContent",
         &json!({"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"application/octet-stream","data":PNG}}]}]}),
         Protocol::Messages,
     );
@@ -298,39 +298,84 @@ fn missing_media_types_are_detected_from_bytes_and_urls() {
 }
 
 #[test]
-fn translated_system_turns_use_responses_instructions() {
-    let body = json!({"model":"m","messages":[
+fn translated_responses_keeps_native_instruction_roles() {
+    let body = json!({"model":"gpt-5.6-sol","messages":[
         {"role":"system","content":"You are a harness."},
         {"role":"developer","content":"env: /home/me"},
         {"role":"user","content":"hi"},
         {"role":"assistant","content":"hello"},
-        {"role":"system","content":"the user switched rooms"}
+        {"role":"system","content":"the user switched rooms"},
+        {"role":"developer","content":"summarize the change"},
+        {"role":"user","content":"what happened?"}
     ]});
-    let (wire, diagnostics) =
-        try_translate("/v1/chat/completions", &body, Protocol::Responses).expect("translates");
-    assert_eq!(wire["instructions"], "You are a harness.\nenv: /home/me");
-    let input = wire["input"].as_array().expect("input");
-    assert_eq!(input[0]["role"], "user");
-    assert_eq!(input[1]["role"], "assistant");
-    assert_eq!(input[2]["role"], "user");
-    assert_eq!(
-        input[2]["content"][0]["text"],
-        "<system-reminder>\nthe user switched rooms\n</system-reminder>"
-    );
-    assert!(diagnostics.iter().any(|d| d.path.starts_with("input[")));
+    let translator = Translator::builder()
+        .loss_policy(LossPolicy::Reject)
+        .build();
+    let decoded = translator
+        .decode_http_request(request("/v1/chat/completions", &body))
+        .unwrap();
+    let public_api = UpstreamScope {
+        protocol: Protocol::Responses,
+        base_uri: "https://api.openai.com".parse().unwrap(),
+        account_id: None,
+    };
+    let relay = UpstreamScope {
+        base_uri: "https://relay.example".parse().unwrap(),
+        ..public_api.clone()
+    };
+    let unscoped = translator
+        .encode_http_request(&decoded, Protocol::Responses)
+        .unwrap();
+    let public = translator
+        .encode_http_request_for_upstream(&decoded, &public_api)
+        .unwrap();
+    let relayed = translator
+        .encode_http_request_for_upstream(&decoded, &relay)
+        .unwrap();
+    for encoded in [unscoped, public, relayed] {
+        assert!(encoded.reply.diagnostics().is_empty());
+        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        assert_eq!(wire["instructions"], "You are a harness.");
+        let input = wire["input"].as_array().unwrap();
+        let roles: Vec<_> = input
+            .iter()
+            .map(|item| item["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                "developer",
+                "user",
+                "assistant",
+                "system",
+                "developer",
+                "user"
+            ]
+        );
+        assert_eq!(input[0]["content"][0]["text"], "env: /home/me");
+        assert_eq!(input[3]["content"][0]["text"], "the user switched rooms");
+        assert_eq!(input[4]["content"][0]["text"], "summarize the change");
+    }
+}
 
+#[test]
+fn responses_relay_preserves_native_input() {
     let native = json!({"model":"m","instructions":"Be brief.","input":[
         {"role":"developer","content":"Plan only."},
         {"role":"user","content":"Plan."},
         {"role":"system","content":"Now implement."}
     ]});
     let translator = Translator::default();
-    let mut decoded = translator
+    let decoded = translator
         .decode_http_request(request("/v1/responses", &native))
         .expect("decodes");
-    decoded.body_mut().model = "edited".to_owned();
+    let relay = UpstreamScope {
+        protocol: Protocol::Responses,
+        base_uri: "https://relay.example".parse().unwrap(),
+        account_id: None,
+    };
     let encoded = translator
-        .encode_http_request(&decoded, Protocol::Responses)
+        .encode_http_request_for_upstream(&decoded, &relay)
         .expect("encodes");
     let wire: Value = serde_json::from_slice(encoded.wire.body()).expect("JSON");
     assert_eq!(wire["instructions"], "Be brief.");
@@ -398,10 +443,9 @@ fn shared_openai_fields_cross_between_chat_and_responses() {
 #[test]
 fn anthropic_default_max_tokens_follow_the_model() {
     for (model, expected) in [
-        ("claude-sonnet-4-5-20250929", 64_000),
-        ("anthropic.claude-haiku-4-5-v1", 64_000),
-        ("claude-opus-4-6", 64_000),
-        ("claude-3-5-haiku-latest", 8192),
+        ("claude-sonnet-4-8", 64_000),
+        ("anthropic.claude-haiku-5.5-v1", 64_000),
+        ("claude-opus-4-8", 64_000),
         ("relay-model", 8192),
     ] {
         let wire = translate(
@@ -415,7 +459,7 @@ fn anthropic_default_max_tokens_follow_the_model() {
     let decoded = translator
         .decode_http_request(request(
             "/v1/chat/completions",
-            &json!({"model":"claude-opus-4-6","messages":[{"role":"user","content":"hi"}]}),
+            &json!({"model":"claude-opus-4-8","messages":[{"role":"user","content":"hi"}]}),
         ))
         .expect("decodes");
     let encoded = translator

@@ -29,7 +29,7 @@ use mpx_tower::{
 use serde_json::json;
 use tower::{Layer, Service, ServiceExt, buffer::Buffer, limit::ConcurrencyLimit, service_fn};
 
-const MESSAGES_SUCCESS: &[u8] = br#"{"id":"msg-done","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":7}}"#;
+const MESSAGES_SUCCESS: &[u8] = br#"{"id":"msg-done","type":"message","role":"assistant","model":"claude-sonnet-4-8","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":7}}"#;
 
 #[tokio::test]
 async fn responses_retry_remembers_unsupported_cache_breakpoints_by_upstream() {
@@ -163,7 +163,7 @@ impl Service<HttpRequest<ModelRequest>> for CountingModelService {
         ready(Ok(HttpResponse::new(ModelResponseBody::Complete(
             mpx_protocol::ModelResponse::builder()
                 .id("count")
-                .model("gpt-5")
+                .model("gpt-5.6-sol")
                 .content(vec![ContentBlock::text(format!("call-{}", self.calls))])
                 .build(),
         ))))
@@ -190,7 +190,7 @@ impl Service<HttpRequest<ModelRequest>> for ReadinessProbe {
         ready(Ok(HttpResponse::new(ModelResponseBody::Complete(
             mpx_protocol::ModelResponse::builder()
                 .id("probe")
-                .model("gpt-5")
+                .model("gpt-5.6-sol")
                 .content(vec![ContentBlock::text("ok")])
                 .build(),
         ))))
@@ -285,7 +285,7 @@ impl Service<HttpRequest<ModelRequest>> for ReadinessBarrier {
         ready(Ok(HttpResponse::new(ModelResponseBody::Complete(
             mpx_protocol::ModelResponse::builder()
                 .id("barrier")
-                .model("gpt-5")
+                .model("gpt-5.6-sol")
                 .content(vec![ContentBlock::text("ok")])
                 .build(),
         ))))
@@ -339,7 +339,7 @@ async fn client_retries_transient_http_errors_and_preserves_terminal_errors() {
                 ..ClientConfig::default()
             })
             .layer(ConcurrencyLimit::new(transport, 1));
-        let request = HttpRequest::new(ModelRequest::builder().model("claude").build());
+        let request = HttpRequest::new(ModelRequest::builder().model("claude-sonnet-4-8").build());
         let response = client.oneshot(request).await.unwrap();
         assert_eq!(attempts.load(Ordering::Relaxed), expected_attempts);
         assert_eq!(response.status(), expected_status);
@@ -412,7 +412,7 @@ async fn client_honors_provider_retry_delays_for_buffered_and_pre_content_errors
                 .layer(transport);
             let request = HttpRequest::new(
                 ModelRequest::builder()
-                    .model("claude")
+                    .model("claude-sonnet-4-8")
                     .stream(stream)
                     .build(),
             );
@@ -569,7 +569,7 @@ async fn upstream_service_rewrites_uri_and_decodes_transport_response() {
     let transport = service_fn(|request: HttpRequest<Body>| async move {
         assert_eq!(request.uri(), "https://upstream.example/base/v1/messages");
         Ok::<_, mpx_protocol::BoxError>(HttpResponse::new(Full::new(Bytes::from_static(
-            br#"{"id":"msg-1","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"pong"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+            br#"{"id":"msg-1","type":"message","role":"assistant","model":"claude-sonnet-4-8","content":[{"type":"text","text":"pong"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
         ))))
     });
     let client = UpstreamService::new(ConcurrencyLimit::new(transport, 1), Translator::default())
@@ -577,7 +577,7 @@ async fn upstream_service_rewrites_uri_and_decodes_transport_response() {
             Protocol::Messages,
             Uri::from_static("https://upstream.example/base"),
         ));
-    let request = HttpRequest::new(ModelRequest::builder().model("claude").build());
+    let request = HttpRequest::new(ModelRequest::builder().model("claude-sonnet-4-8").build());
     let response = client.oneshot(request).await.expect("transport succeeds");
     let diagnostics = response.extensions().get::<Diagnostics>().unwrap();
     assert!(
@@ -601,7 +601,7 @@ async fn upstream_service_releases_transport_capacity_when_a_request_fails_befor
     let mut service =
         UpstreamService::new(ConcurrencyLimit::new(transport, 1), Translator::default());
     let mut sibling = service.clone();
-    let request = HttpRequest::new(ModelRequest::builder().model("claude").build());
+    let request = HttpRequest::new(ModelRequest::builder().model("claude-sonnet-4-8").build());
     let error = service
         .ready()
         .await
@@ -629,7 +629,7 @@ async fn upstream_service_preserves_the_transport_error_source() {
             Protocol::Messages,
             Uri::from_static("https://upstream.example"),
         ));
-    let request = HttpRequest::new(ModelRequest::builder().model("claude").build());
+    let request = HttpRequest::new(ModelRequest::builder().model("claude-sonnet-4-8").build());
     let error = service
         .oneshot(request)
         .await
@@ -676,7 +676,7 @@ async fn ingress_maps_transport_and_decode_failures_to_chat_errors() {
         let request = HttpRequest::post("/v1/chat/completions")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from_static(
-                br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
+                br#"{"model":"claude-sonnet-4-8","messages":[{"role":"user","content":"hello"}]}"#,
             )))
             .expect("raw request is valid");
         let response = service.oneshot(request).await.expect("error is encoded");
@@ -697,7 +697,7 @@ async fn upstream_rejects_base_uri_queries_instead_of_dropping_them() {
             Protocol::Messages,
             Uri::from_static("https://upstream.example/base?key=secret"),
         ));
-    let request = HttpRequest::new(ModelRequest::builder().model("claude").build());
+    let request = HttpRequest::new(ModelRequest::builder().model("claude-sonnet-4-8").build());
     let error = service
         .oneshot(request)
         .await
@@ -715,7 +715,7 @@ async fn ingress_translates_raw_client_http_through_model_service() {
         Ok::<_, mpx_protocol::BoxError>(HttpResponse::new(ModelResponseBody::Complete(
             mpx_protocol::ModelResponse::builder()
                 .id("resp")
-                .model("gpt-5")
+                .model("gpt-5.6-sol")
                 .content(vec![ContentBlock::text("hello from model")])
                 .build(),
         )))
@@ -724,7 +724,7 @@ async fn ingress_translates_raw_client_http_through_model_service() {
     let request = HttpRequest::post("/v1/chat/completions")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from_static(
-            br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
+            br#"{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}]}"#,
         )))
         .expect("raw request is valid");
     let response = service.oneshot(request).await.expect("ingress succeeds");
@@ -776,7 +776,7 @@ async fn ingress_preserves_state_for_a_buffered_non_clone_model_service() {
         let request = HttpRequest::post("/v1/chat/completions")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from_static(
-                br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
+                br#"{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}]}"#,
             )))
             .expect("raw request is valid");
         let response = ServiceExt::<HttpRequest<Full<Bytes>>>::ready(&mut service)
@@ -805,7 +805,7 @@ async fn ingress_drives_inner_readiness_concurrently_across_requests() {
         HttpRequest::post("/v1/chat/completions")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from_static(
-                br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
+                br#"{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}]}"#,
             )))
             .expect("raw request is valid")
     };
@@ -825,7 +825,7 @@ async fn ingress_drives_inner_readiness_concurrently_across_requests() {
 async fn ingress_waits_for_the_body_before_polling_the_inner_service() {
     let polls = Arc::new(AtomicUsize::new(0));
     let (body, gate) = GateBody::new(Bytes::from_static(
-        br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
+        br#"{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}]}"#,
     ));
     let mut service =
         IngressLayer::new(Translator::default()).layer(ReadinessProbe::new(Arc::clone(&polls)));
@@ -863,7 +863,7 @@ async fn ingress_uses_a_custom_error_mapper_for_tower_errors() {
     let request = HttpRequest::post("/v1/chat/completions")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from_static(
-            br#"{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}"#,
+            br#"{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}]}"#,
         )))
         .expect("raw request is valid");
     let response = service.oneshot(request).await.expect("error is encoded");
@@ -932,7 +932,7 @@ async fn cache_retry_distinguishes_root_and_inline_cache_control() {
     use mpx_protocol::{UpstreamScope, prelude::*};
     use serde_json::Value;
 
-    let body = json!({"model":"claude", "max_tokens":50, "stream":false,
+    let body = json!({"model":"claude-sonnet-4-8", "max_tokens":50, "stream":false,
         "cache_control":{"type":"ephemeral"},
         "messages":[{"role":"user","content":[{"type":"text", "text":"hello",
             "cache_control":{"type":"ephemeral"}}]}]});

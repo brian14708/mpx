@@ -168,16 +168,16 @@ fn ping_is_an_sse_comment_and_never_follows_the_stop() {
 #[test]
 fn null_logprobs_keep_one_text_block() {
     let events = decode_stream(&[
-        json!({"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o",
+        json!({"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-5.6-sol",
                "system_fingerprint":"fp","choices":[{"index":0,"delta":{"role":"assistant","content":"","refusal":null},
                "logprobs":null,"finish_reason":null}]}),
-        json!({"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o",
+        json!({"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-5.6-sol",
                "system_fingerprint":"fp","choices":[{"index":0,"delta":{"content":"Hello"},
                "logprobs":null,"finish_reason":null}]}),
-        json!({"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o",
+        json!({"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-5.6-sol",
                "system_fingerprint":"fp","choices":[{"index":0,"delta":{"content":" world"},
                "logprobs":null,"finish_reason":null}]}),
-        json!({"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o",
+        json!({"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-5.6-sol",
                "system_fingerprint":"fp","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}]}),
     ]);
     let starts = block_starts(&events);
@@ -305,7 +305,7 @@ async fn silent_assistant_messages_are_dropped() {
 fn reasoning_is_sent_as_reasoning_effort_only() {
     let wire = chat_wire(
         "/v1/messages",
-        &json!({"model":"claude-opus-4-7","max_tokens":30000,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},
+        &json!({"model":"claude-opus-4-8","max_tokens":30000,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},
                 "messages":[{"role":"user","content":"hi"}]}),
     );
     assert_eq!(wire["reasoning_effort"], "high");
@@ -927,7 +927,7 @@ fn relay_thought_signatures_are_rejected_in_chat() {
 #[test]
 fn gemini_signatures_are_native_only() {
     let translator = Translator::default();
-    let mut decoded = translator.decode_http_request(request("/v1beta/models/gemini-2.5-flash:generateContent", &json!({
+    let mut decoded = translator.decode_http_request(request("/v1beta/models/gemini-3-flash-preview:generateContent", &json!({
         "contents":[
             {"role":"user","parts":[{"text":"hi"}]},
             {"role":"model","parts":[{"functionCall":{"id":"c1","name":"a","args":{}},"thoughtSignature":"SIG"}]},
@@ -985,37 +985,27 @@ fn gemini_signatures_are_native_only() {
     assert!(delta_call.get("extra_content").is_none());
 }
 
-// 19. A Chat client's own `developer` message is kept on a Chat relay.
+// 19. Native Chat instruction turns keep their roles, boundaries, and names.
 #[tokio::test]
-async fn chat_developer_messages_are_kept_on_same_protocol() {
+async fn chat_preserves_named_instruction_turns() {
     let translator = Translator::default();
-    let mut request = translator
+    let messages = json!([
+        {"role":"system","name":"setup","content":"sys"},
+        {"role":"system","content":"second"},
+        {"role":"developer","name":"policy","content":"dev"},
+        {"role":"user","content":"hi"}
+    ]);
+    let request = translator
         .decode_http_request(request(
             CHAT,
-            &json!({"model":"m","messages":[
-                {"role":"system","content":"sys"},
-                {"role":"developer","content":"dev"},
-                {"role":"user","content":"hi"}
-            ]}),
+            &json!({"model":"gpt-5.6-sol","messages":messages}),
         ))
         .unwrap();
-    request.body_mut().sampling.temperature = Some(0.5);
     let encoded = translator
         .encode_http_request(&request, Protocol::ChatCompletions)
         .unwrap();
     let wire: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
-    assert_eq!(wire["messages"][0]["role"], "system");
-    assert_eq!(wire["messages"][1]["role"], "developer");
-
-    let wire = chat_wire(
-        "/v1/responses",
-        &json!({"model":"m","instructions":"sys","input":[
-            {"role":"developer","content":"dev"},{"role":"user","content":"hi"}]}),
-    );
-    let messages = wire["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0]["role"], "system");
-    assert_eq!(messages[0]["content"], "sys\ndev");
+    assert_eq!(wire["messages"], messages);
 }
 
 // 20. JSON mode adds the instruction OpenAI requires when none mentions JSON.
@@ -1026,7 +1016,7 @@ async fn json_mode_adds_a_json_instruction() {
         &json!({"model":"m","input":"list three colors","text":{"format":{"type":"json_object"}}}),
     );
     assert_eq!(wire["response_format"]["type"], "json_object");
-    assert_eq!(wire["messages"][0]["role"], "system");
+    assert_eq!(wire["messages"][0]["role"], "developer");
     assert_eq!(
         wire["messages"][0]["content"],
         "Respond with a single JSON value."

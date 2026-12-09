@@ -481,7 +481,7 @@ mod tests {
                 "cost": {"input": 1, "output": 5}
             }}}},
             "gpt-6.2-sol-healthcare": {"cost": {"input": 4, "output": 10}},
-            "gpt-5": {"cost": {"input": 2, "output": 10, "cache_read": 0.1},
+            "gpt-5.6-sol": {"cost": {"input": 2, "output": 10, "cache_read": 0.1},
                 "experimental": {"modes": {"flex": {
                     "provider": {"body": {"service_tier": "flex"}},
                     "cost": {"input": 1, "output": 5, "cache_read": 0.05}
@@ -611,7 +611,7 @@ mod tests {
                 "{hint:?}"
             );
         }
-        attempt.event.model = Some("gpt-5".into());
+        attempt.event.model = Some("gpt-5.6-sol".into());
         let cost = pricing.estimate(&attempt).unwrap();
         assert_eq!((cost.units, cost.partial), (4_050_000, true));
         Ok(())
@@ -723,7 +723,7 @@ mod tests {
             .input_tokens(300_000)
             .output_tokens(1_000)
             .build();
-        let mut attempt = input(&usage, "gpt-5");
+        let mut attempt = input(&usage, "gpt-5.6-sol");
         for (sent, reported, units) in [
             (None, Some("flex"), Some(305_000_000)),
             (None, Some("fast"), Some(915_000_000)),

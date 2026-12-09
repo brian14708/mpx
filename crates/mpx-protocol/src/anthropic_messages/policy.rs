@@ -7,18 +7,15 @@ use crate::{ApiErrorKind, tool::unique_tool_call_id};
 /// Model families whose versions select Anthropic request rules.
 const FAMILIES: [&str; 5] = ["opus", "sonnet", "haiku", "fable", "mythos"];
 
-/// First Claude version in the Messages baseline with in-conversation instruction turns.
-const MID_CONVERSATION_SYSTEM_MESSAGES_SINCE: (u32, u32) = (4, 8);
-
 /// Description given to tools declared only because history calls them.
 pub(super) const STUB_TOOL_DESCRIPTION: &str =
     "Called earlier in this conversation; not available now.";
 
 /// Returns the Claude family and version a model identifier names.
 ///
-/// Reads relay spellings such as `claude-opus-4-6`, `anthropic.claude-sonnet-4.6-v1`,
+/// Reads relay spellings such as `claude-opus-4-8`, `anthropic.claude-sonnet-4.8-v1`,
 /// and `opus-5.5`; a dated suffix is not read as a minor version.
-pub(super) fn claude_line(model: &str) -> Option<(&'static str, u32, u32)> {
+fn claude_line(model: &str) -> Option<(&'static str, u32, u32)> {
     let model = model.to_ascii_lowercase();
     let bytes = model.as_bytes();
     for family in FAMILIES {
@@ -68,28 +65,21 @@ fn short_number(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
 
 /// Selects Messages wire defaults from the Claude model family and version.
 pub(crate) fn configure_model(profile: &mut crate::ModelCapabilities, model: &str) {
-    use crate::ReasoningLevels;
-
     let Some((family, major, minor)) = claude_line(model) else {
         return;
     };
-    if major == 4 && minor == 6 {
-        profile.reasoning_levels = ReasoningLevels::ClaudeMax;
-    }
-    profile.default_max_output_tokens = match family {
-        "opus" | "sonnet" | "haiku" if major >= 4 => 64_000,
-        "fable" | "mythos" => 32_000,
-        _ => profile.default_max_output_tokens,
+    profile.default_max_output_tokens = if matches!(family, "fable" | "mythos") {
+        32_000
+    } else {
+        64_000
     };
-    profile.mid_conversation_system_messages =
-        (major, minor) >= MID_CONVERSATION_SYSTEM_MESSAGES_SINCE;
-    profile.sampling = !match family {
-        "fable" | "mythos" => major == 5,
-        "opus" => (major == 4 && minor >= 7) || (major == 5 && (minor == 0 || minor == 5)),
-        "sonnet" => major == 5 && (minor == 0 || minor == 5),
-        "haiku" => major == 5 && minor == 5,
-        _ => false,
-    };
+    profile.sampling = !matches!(
+        (family, major, minor),
+        ("opus", 4, _)
+            | ("opus" | "sonnet", 5, 0 | 5)
+            | ("haiku", 5, 5)
+            | ("fable" | "mythos", 5, _)
+    );
 }
 
 /// Whether a tool name is accepted by Anthropic.

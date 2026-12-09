@@ -132,7 +132,7 @@ async fn redaction_keeps_typed_cache_marks_on_the_masked_blocks() {
         RedactionLayer::new(Rules::new([(Matcher::literal(SECRET), replacement())])),
         Protocol::Messages,
     );
-    let input = json!({"model":"claude-test","max_tokens":32,"messages":[{"role":"user","content":[
+    let input = json!({"model":"claude-sonnet-4-8","max_tokens":32,"messages":[{"role":"user","content":[
         {"type":"text","text":SECRET,"cache_control":{"type":"ephemeral","ttl":"1h"}},
         {"type":"text","text":"suffix"}]}]});
     let request = Request::post("/v1/messages")
@@ -281,7 +281,8 @@ async fn session_id_scopes_redaction_markers_and_aliases() {
             .header(header::CONTENT_TYPE, "application/json")
             .header("x-session-id", session_id)
             .body(Full::new(Bytes::from(
-                json!({"model":"gpt-5","messages":[{"role":"user","content":text}]}).to_string(),
+                json!({"model":"gpt-5.6-sol","messages":[{"role":"user","content":text}]})
+                    .to_string(),
             )))
             .unwrap();
         async move {
@@ -348,21 +349,21 @@ async fn redacts_structured_tool_fields_and_restores_streamed_arguments() {
                         "id": "tool-stream",
                         "object": "chat.completion.chunk",
                         "created": 0,
-                        "model": "gpt-5",
+                        "model": "gpt-5.6-sol",
                         "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "call-2", "type": "function", "function": {"name": "lookup", "arguments": first}}]}, "finish_reason": null}]
                     }),
                     json!({
                         "id": "tool-stream",
                         "object": "chat.completion.chunk",
                         "created": 0,
-                        "model": "gpt-5",
+                        "model": "gpt-5.6-sol",
                         "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": second}}]}, "finish_reason": null}]
                     }),
                     json!({
                         "id": "tool-stream",
                         "object": "chat.completion.chunk",
                         "created": 0,
-                        "model": "gpt-5",
+                        "model": "gpt-5.6-sol",
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
                     }),
                 ];
@@ -386,7 +387,7 @@ async fn redacts_structured_tool_fields_and_restores_streamed_arguments() {
                                 "id": "tool-response",
                                 "object": "chat.completion",
                                 "created": 0,
-                                "model": "gpt-5",
+                                "model": "gpt-5.6-sol",
                                 "choices": [{
                                     "index": 0,
                                     "message": {
@@ -412,7 +413,7 @@ async fn redacts_structured_tool_fields_and_restores_streamed_arguments() {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(
                 json!({
-                    "model": "gpt-5",
+                    "model": "gpt-5.6-sol",
                     "stream": upstream_streams,
                     "metadata": {"contact": "alice@example.org"},
                     "tools": [{"type": "function", "function": {
@@ -476,7 +477,7 @@ async fn zero_hit_redaction_preserves_gemini_request_contents() {
             .with_replacement_map(),
         Protocol::GenerateContent,
     );
-    let request = Request::post("/v1beta/models/gemini-2:generateContent")
+    let request = Request::post("/v1beta/models/gemini-3-flash-preview:generateContent")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from_static(
             br#"{"contents":[{"role":"model","parts":[{"functionCall":{"id":"call-1","name":"lookup","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"id":"call-1","name":"lookup","response":{"output":"safe","sibling":"keep"}}}]}]}"#,
@@ -521,7 +522,7 @@ async fn masking_structured_tool_result_keeps_json_siblings() {
         (
             "/v1/chat/completions",
             json!({
-                "model": "gpt-5",
+                "model": "gpt-5.6-sol",
                 "messages": [
                     {"role": "assistant", "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]},
                     {"role": "tool", "tool_call_id": "call-1", "content": tool_output.to_string()}
@@ -529,7 +530,7 @@ async fn masking_structured_tool_result_keeps_json_siblings() {
             }),
         ),
         (
-            "/v1beta/models/gemini-2:generateContent",
+            "/v1beta/models/gemini-3-flash-preview:generateContent",
             json!({
                 "contents": [
                     {"role":"model","parts":[{"functionCall":{"id":"call-1","name":"lookup","args":{}}}]},
@@ -587,7 +588,7 @@ async fn alias_collision_falls_back_and_restores_the_stream() {
     );
     let request = Request::post("/v1/chat/completions")
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from_static(br#"{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"alice@corp.test, bob@corp.test, Project Nightjar"}]}"#)))
+        .body(Full::new(Bytes::from_static(br#"{"model":"gpt-5.6-sol","stream":true,"messages":[{"role":"user","content":"alice@corp.test, bob@corp.test, Project Nightjar"}]}"#)))
         .unwrap();
     let response = gateway.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -653,7 +654,7 @@ async fn restores_complete_and_streamed_responses() {
         let request = Request::post("/v1/chat/completions")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(json!({
-                "model": "gpt-5",
+                "model": "gpt-5.6-sol",
                 "stream": client_streams,
                 "messages": [{"role": "system", "content": SECRET}, {"role": "user", "content": SECRET}],
             }).to_string())))
@@ -739,7 +740,7 @@ async fn restores_across_protocols_and_preserves_original_marker_text() {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(
                 json!({
-                    "model": "m", "stream": client_streams, "max_completion_tokens": 100,
+                    "model": "claude-sonnet-4-8", "stream": client_streams, "max_completion_tokens": 100,
                     "messages": [{"role":"user", "content":SECRET}, {"role":"assistant", "content":literal}],
                 })
                 .to_string(),
@@ -778,7 +779,7 @@ async fn block_rule_returns_forbidden_before_dispatch() {
     let request = Request::post("/v1/chat/completions")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from_static(
-            br#"{"model":"gpt-5","messages":[{"role":"user","content":"a@example.org"}]}"#,
+            br#"{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"a@example.org"}]}"#,
         )))
         .unwrap();
     let response = gateway.oneshot(request).await.unwrap();
@@ -813,7 +814,7 @@ async fn rejected_redaction_releases_inner_capacity() {
 
     let request = Request::new(
         ModelRequest::builder()
-            .model("gpt-5")
+            .model("gpt-5.6-sol")
             .messages(vec![Message::text(Role::User, SECRET)])
             .build(),
     );
@@ -846,7 +847,7 @@ async fn a_collision_is_rejected_before_dispatch_by_default() {
     let request = Request::post("/v1/chat/completions")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from_static(
-            br#"{"model":"gpt-5","messages":[{"role":"user","content":"a@example.org b@example.org"}]}"#,
+            br#"{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"a@example.org b@example.org"}]}"#,
         )))
         .unwrap();
     let response = gateway.oneshot(request).await.unwrap();
@@ -881,7 +882,7 @@ async fn a_candidate_present_in_another_field_uses_the_configured_literal_fallba
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(
             json!({
-                "model": "gpt-5",
+                "model": "gpt-5.6-sol",
                 "messages": [
                     {"role": "user", "content": "a@example.org"},
                     {"role": "assistant", "content": r#"{"value":"<0>"}"#}
@@ -922,7 +923,7 @@ async fn rejects_an_alias_and_fallback_reserved_in_a_later_tool_result() {
     let history = format!(r#"{{"alias":"cedar","marker":"{escaped_fallback}"}}"#);
     let body = Bytes::from(
         json!({
-            "model": "gpt-5",
+            "model": "gpt-5.6-sol",
             "messages": [
                 {"role": "user", "content": private},
                 {"role": "assistant", "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]},
@@ -982,7 +983,7 @@ fn streamed_tool_arguments(body: &str) -> String {
 fn echo(replacement: &str, stream: bool) -> Response<Full<Bytes>> {
     let id = if stream { "stream" } else { "echo" };
     let complete = json!({
-        "id": id, "object": "chat.completion", "created": 0, "model": "gpt-5",
+        "id": id, "object": "chat.completion", "created": 0, "model": "gpt-5.6-sol",
         "choices": [{"index": 0, "message": {"role": "assistant", "content": format!("echo {replacement}")}, "finish_reason": "stop"}]
     }).to_string();
     if !stream {
@@ -1003,7 +1004,7 @@ fn echo(replacement: &str, stream: bool) -> Response<Full<Bytes>> {
         (json!({}), json!("stop")),
     ] {
         let frame = json!({
-            "id": "echo", "object": "chat.completion.chunk", "created": 0, "model": "gpt-5",
+            "id": "echo", "object": "chat.completion.chunk", "created": 0, "model": "gpt-5.6-sol",
             "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]
         });
         write!(sse, "data: {frame}\n\n").unwrap();
