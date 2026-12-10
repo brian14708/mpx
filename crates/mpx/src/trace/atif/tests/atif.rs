@@ -153,7 +153,7 @@ fn atif_exports_partial_replies_and_skips_calls_without_responses() -> Result<()
         .status(429)
         .build();
     let mut partial = response("partial", "until disconnect");
-    partial.stop_reason = StopReason::Incomplete;
+    partial.stop_reason = StopReason::Incomplete.into();
     partial.usage.reasoning_tokens = Some(7);
     for (sequence, id, outcome) in [
         (

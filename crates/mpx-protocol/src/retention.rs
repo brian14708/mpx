@@ -434,13 +434,15 @@ impl ResponseRetention {
     }
 }
 
-const fn eligible_stop(reason: &StopReason) -> bool {
+const fn eligible_stop(reason: &crate::EnumToken<StopReason>) -> bool {
     matches!(
-        reason,
-        StopReason::EndTurn
-            | StopReason::ToolUse
-            | StopReason::StopSequence
-            | StopReason::MaxTokens
+        reason.value(),
+        Some(
+            StopReason::EndTurn
+                | StopReason::ToolUse
+                | StopReason::StopSequence
+                | StopReason::MaxTokens
+        )
     )
 }
 

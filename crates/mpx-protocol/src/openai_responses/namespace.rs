@@ -10,8 +10,8 @@ use serde_json::{Map, Value, json};
 use crate::EventStream;
 
 use crate::{
-    BlockDelta, ContentBlock, Error, Extra, Message, ModelRequest, Protocol, Result, StreamEvent,
-    Tool, ToolArguments, ToolChoice, json::array,
+    BlockDelta, ContentBlock, EnumToken, Error, Extra, Message, ModelRequest, Protocol, Result,
+    StreamEvent, Tool, ToolArguments, ToolChoice, json::array,
 };
 
 use super::additional_tools::{self, ADDITIONAL_TOOLS, TOOL_NAMESPACES};
@@ -63,7 +63,7 @@ struct OfferedTool {
 impl ToolAliases {
     pub(crate) fn has_responses_tools(request: &ModelRequest) -> bool {
         matches!(
-            &request.tool_choice,
+            request.tool_choice(),
             Some(ToolChoice::Native {
                 protocol: Protocol::Responses,
                 ..
@@ -152,27 +152,32 @@ impl ToolAliases {
         for message in &mut request.messages {
             aliases.translate_history(&mut message.content)?;
         }
-        request.tool_choice = match request.tool_choice.take() {
-            Some(ToolChoice::Native {
-                protocol: Protocol::Responses,
-                json,
-            }) => Some(aliases.translate_choice(json, &mut request.tools)?),
-            Some(ToolChoice::Named(name)) => Some(ToolChoice::Named(
-                aliases.reference(None, &name)?.into_owned(),
-            )),
-            Some(ToolChoice::AllowedFunctions {
-                mut names,
-                required,
-            }) => {
-                for name in &mut names {
-                    if let Cow::Owned(alias) = aliases.reference(None, name)? {
-                        *name = alias;
-                    }
+        if let Some(choice) = request.tool_choice.take() {
+            let (value, text) = choice.into_parts();
+            let translated = match value {
+                Some(ToolChoice::Native {
+                    protocol: Protocol::Responses,
+                    json,
+                }) => aliases.translate_choice(json, &mut request.tools)?.into(),
+                Some(ToolChoice::Named(name)) => {
+                    ToolChoice::Named(aliases.reference(None, &name)?.into_owned()).into()
                 }
-                Some(ToolChoice::AllowedFunctions { names, required })
-            }
-            other => other,
-        };
+                Some(ToolChoice::NamedCustom(name)) => aliases
+                    .named_custom_choice(aliases.reference(None, &name)?.into_owned())
+                    .into(),
+                Some(ToolChoice::AllowedFunctions { names, required }) => {
+                    let mut names = names;
+                    for name in &mut names {
+                        if let Cow::Owned(alias) = aliases.reference(None, name)? {
+                            *name = alias;
+                        }
+                    }
+                    ToolChoice::AllowedFunctions { names, required }.into()
+                }
+                value => EnumToken::from_parsed(value, text),
+            };
+            request.tool_choice = Some(translated);
+        }
         // Gemini can rewrite even a plain name. Other adapters can return it as is.
         if protocol != Protocol::GenerateContent {
             aliases
@@ -392,18 +397,38 @@ impl ToolAliases {
                     ToolChoice::Auto
                 })
             }
-            _ => match (
-                json.get("namespace").and_then(Value::as_str),
-                json.get("name").and_then(Value::as_str),
-            ) {
-                (Some(namespace), Some(name)) => Ok(ToolChoice::Named(
-                    self.reference(Some(namespace), name)?.into_owned(),
-                )),
-                _ => Ok(ToolChoice::Native {
+            kind => {
+                if matches!(kind, Some("function" | "custom"))
+                    && let (Some(namespace), Some(name)) = (
+                        json.get("namespace").and_then(Value::as_str),
+                        json.get("name").and_then(Value::as_str),
+                    )
+                {
+                    let name = self.reference(Some(namespace), name)?.into_owned();
+                    return Ok(if kind == Some("custom") {
+                        self.named_custom_choice(name)
+                    } else {
+                        ToolChoice::Named(name)
+                    });
+                }
+                Ok(ToolChoice::Native {
                     protocol: Protocol::Responses,
                     json,
-                }),
-            },
+                })
+            }
+        }
+    }
+
+    fn named_custom_choice(&self, name: String) -> ToolChoice {
+        if self
+            .by_wire_name
+            .get(wire_alias(&name, self.protocol).as_ref())
+            .is_some_and(|tool| tool.kind == ToolKind::Custom)
+        {
+            // The declared custom tool was wrapped as a function.
+            ToolChoice::Named(name)
+        } else {
+            ToolChoice::NamedCustom(name)
         }
     }
 

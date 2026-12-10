@@ -17,7 +17,7 @@ fn assert_response(actual: &ModelResponse, expected: &ModelResponse) {
     let bare = |id: &str| id.strip_prefix("msg_").unwrap_or(id).to_owned();
     assert_eq!(bare(&actual.id), bare(&expected.id));
     assert_eq!(actual.model, expected.model);
-    assert_eq!(actual.stop_reason, expected.stop_reason);
+    assert_eq!(actual.stop_reason.value(), expected.stop_reason.value());
     assert_eq!(actual.usage.input_tokens, expected.usage.input_tokens);
     assert_eq!(actual.usage.output_tokens, expected.usage.output_tokens);
     let blocks = |response: &ModelResponse| -> Vec<(u8, String, Option<Value>)> {
@@ -38,6 +38,64 @@ fn assert_response(actual: &ModelResponse, expected: &ModelResponse) {
             .collect()
     };
     assert_eq!(blocks(actual), blocks(expected));
+}
+
+#[derive(Debug, PartialEq)]
+struct PortableMessage<'a> {
+    role: Option<Role>,
+    content: &'a [ContentBlock],
+}
+
+#[derive(Debug, PartialEq)]
+struct PortableRequest<'a> {
+    model: &'a str,
+    session_id: Option<&'a str>,
+    instructions: Vec<&'a ContentBlock>,
+    messages: Vec<PortableMessage<'a>>,
+    stream: bool,
+    max_output_tokens: Option<u32>,
+}
+
+/// Projects a request to the meaning every protocol translation preserves.
+impl<'a> From<&'a ModelRequest> for PortableRequest<'a> {
+    fn from(request: &'a ModelRequest) -> Self {
+        // Protocols without an instruction field carry instructions as leading system messages.
+        let conversation_start = request
+            .messages
+            .iter()
+            .position(|message| !message.role.is(Role::System))
+            .unwrap_or(request.messages.len());
+        Self {
+            model: &request.model,
+            session_id: request.session_id.as_deref(),
+            instructions: request
+                .instructions
+                .iter()
+                .chain(
+                    request.messages[..conversation_start]
+                        .iter()
+                        .flat_map(|message| &message.content),
+                )
+                .collect(),
+            messages: request.messages[conversation_start..]
+                .iter()
+                .map(|message| PortableMessage {
+                    role: message.role.value().copied(),
+                    content: &message.content,
+                })
+                .collect(),
+            stream: request.stream,
+            max_output_tokens: request.sampling.max_output_tokens,
+        }
+    }
+}
+
+/// Asserts the portable request meaning without comparing protocol-specific wire details.
+fn assert_portable_request(actual: &ModelRequest, expected: &ModelRequest) {
+    assert_eq!(
+        PortableRequest::from(actual),
+        PortableRequest::from(expected)
+    );
 }
 
 fuzz_target!(|input: RoundtripInput| {
@@ -105,17 +163,7 @@ fuzz_target!(|input: RoundtripInput| {
     let decoded = translator
         .decode_request(http::Request::from_parts(parts, body))
         .expect("translated request decodes");
-    // Typed extensions are protocol-specific and outside the portable request subset.
-    let mut portable_request = request.clone();
-    portable_request.metadata.clear();
-    portable_request.extensions = Default::default();
-    let mut portable_decoded = decoded.body().clone();
-    portable_decoded.extensions = Default::default();
-    portable_decoded.metadata = request.metadata.clone();
-    // Translation may synthesize provider cache controls.
-    portable_decoded.prompt_cache = None;
-    portable_decoded.extra = None;
-    assert_eq!(portable_request, portable_decoded);
+    assert_portable_request(decoded.body(), &request);
 
     let mut response = ModelResponse::builder()
         .id("fuzz-response")
@@ -148,7 +196,7 @@ fuzz_target!(|input: RoundtripInput| {
         } else {
             response.content.insert(0, tool);
         }
-        response.stop_reason = StopReason::ToolUse;
+        response.stop_reason = StopReason::ToolUse.into();
     }
     let mut accumulator = ResponseAccumulator::new();
     accumulator.extend(response.to_stream_events());

@@ -1,12 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use serde_with::{DeserializeFromStr, SerializeDisplay};
-use strum::{AsRefStr, Display, EnumString};
 
 use crate::{
     AdapterContext, ContentBlock, Continuation, DiagnosticKind, Endpoint, Error, Extra, Message,
-    ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, ReasoningParams, Result, Role,
-    SamplingParams, StopReason, Tool, ToolChoice, gemini::ThinkingLevel, json::insert_option,
+    ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, Protocol, ReasoningParams, Result,
+    Role, SamplingParams, StopReason, Tool, ToolChoice, gemini::ThinkingLevel, json::insert_option,
     reasoning::parse_provider_summary, request::take_session_id,
 };
 
@@ -32,30 +30,19 @@ struct GenerationConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     top_p: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    thinking_level: Option<ThinkingLevel>,
+    thinking_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    thinking_summaries: Option<ThinkingSummaries>,
+    thinking_summaries: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_choice: Option<Value>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
-)]
-#[strum(serialize_all = "snake_case", ascii_case_insensitive)]
-enum ThinkingSummaries {
-    Auto,
-    None,
-    #[strum(default, transparent)]
-    Other(String),
-}
-
 pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelResponse) -> bool {
     if !matches!(
-        response.stop_reason,
-        StopReason::Incomplete | StopReason::RequiresContinuation
+        response.stop_reason.value(),
+        Some(StopReason::Incomplete | StopReason::RequiresContinuation)
     ) {
         return false;
     }
@@ -116,10 +103,14 @@ pub(super) fn decode(
         .unwrap_or_default();
     let reasoning = if config.thinking_level.is_some() || config.thinking_summaries.is_some() {
         Some(ReasoningParams {
-            effort: config.thinking_level.map(ThinkingLevel::effort),
+            effort: config
+                .thinking_level
+                .as_deref()
+                .map(crate::reasoning::parse_provider_effort),
             summary: config
                 .thinking_summaries
-                .map(|summaries| parse_provider_summary(summaries.as_ref())),
+                .as_deref()
+                .map(parse_provider_summary),
             ..ReasoningParams::default()
         })
     } else {
@@ -195,7 +186,7 @@ fn decode_input(input: Value) -> Result<Vec<Message>> {
             })
             .flatten();
         messages.push(Message {
-            role,
+            role: role.into(),
             content: decode_step(item)?,
             extra: extension,
         });
@@ -207,7 +198,7 @@ fn decode_input(input: Value) -> Result<Vec<Message>> {
 fn flush_loose_content(messages: &mut Vec<Message>, content: &mut Vec<ContentBlock>) {
     if !content.is_empty() {
         messages.push(Message {
-            role: Role::User,
+            role: Role::User.into(),
             content: core::mem::take(content),
             extra: None,
         });
@@ -235,7 +226,7 @@ fn decode_tool(value: Value) -> Tool {
     }
 }
 
-fn decode_choice(value: Value) -> ToolChoice {
+fn decode_choice(value: Value) -> crate::EnumToken<ToolChoice> {
     if let Some(allowed) = value.get("allowed_tools").and_then(Value::as_object)
         && value.as_object().is_some_and(|fields| fields.len() == 1)
         && allowed.len() == 2
@@ -250,20 +241,35 @@ fn decode_choice(value: Value) -> ToolChoice {
                     .collect()
             })
     {
-        return ToolChoice::AllowedFunctions {
-            names,
-            required: mode == "any",
-        };
+        return crate::EnumToken::with_text(
+            ToolChoice::AllowedFunctions {
+                names,
+                required: mode == "any",
+            },
+            mode.to_owned(),
+        );
     }
-    let mode = value.as_str().or_else(|| value["mode"].as_str());
+    if let Value::String(text) = value {
+        let choice = match text.as_str() {
+            "auto" => Some(ToolChoice::Auto),
+            "none" => Some(ToolChoice::None),
+            "any" => Some(ToolChoice::Required),
+            _ => None,
+        };
+        return crate::EnumToken::from_parsed(choice, text);
+    }
+    let mode = value
+        .pointer("/allowed_tools/mode")
+        .or_else(|| value.get("mode"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let choice = ToolChoice::Native {
+        protocol: PROTOCOL,
+        json: value,
+    };
     match mode {
-        Some("auto") if value.is_string() => ToolChoice::Auto,
-        Some("none") if value.is_string() => ToolChoice::None,
-        Some("any") if value.is_string() => ToolChoice::Required,
-        _ => ToolChoice::Native {
-            protocol: PROTOCOL,
-            json: value,
-        },
+        Some(mode) => crate::EnumToken::with_text(choice, mode),
+        None => choice.into(),
     }
 }
 
@@ -288,7 +294,10 @@ fn decode_format(mut value: Value) -> Option<OutputFormat> {
         _ => return None,
     };
     Some(OutputFormat {
-        kind,
+        kind: match mime {
+            Some(text) => crate::EnumToken::with_text(kind, text),
+            None => kind.into(),
+        },
         schema,
         name: None,
         strict: None,
@@ -298,7 +307,7 @@ fn decode_format(mut value: Value) -> Option<OutputFormat> {
 
 pub(super) fn encode(
     req: &ModelRequest,
-    translated: bool,
+    source: Option<Protocol>,
     cx: &AdapterContext,
 ) -> Result<Map<String, Value>> {
     if req.model.is_empty() {
@@ -368,7 +377,7 @@ pub(super) fn encode(
         .filter_map(|tool| encode_tool(tool, cx).transpose())
         .collect::<Result<_>>()?;
     ToolChoice::validate_callable(
-        req.tool_choice.as_ref(),
+        req.tool_choice(),
         tools.iter().map(|tool| {
             tool.get("type")
                 .filter(|kind| *kind == "function")
@@ -377,7 +386,7 @@ pub(super) fn encode(
         PROTOCOL,
         cx,
     )?;
-    let generation_config = encode_config(req, &tools, translated, cx)?;
+    let generation_config = encode_config(req, &tools, source, cx)?;
     if !tools.is_empty() {
         wire.insert("tools".to_owned(), json!(tools));
     }
@@ -434,7 +443,7 @@ fn encode_input(
         } else {
             message
         };
-        let kind = if message.role == Role::Assistant {
+        let kind = if message.role.is(Role::Assistant) {
             "model_output"
         } else {
             "user_input"
@@ -555,6 +564,12 @@ fn encode_choice(
         ToolChoice::None => json!("none"),
         ToolChoice::Required => json!("any"),
         ToolChoice::Named(name) => json!({"allowed_tools": {"mode": "any", "tools": [name]}}),
+        ToolChoice::NamedCustom(_) => {
+            return Err(Error::InvalidRequest {
+                protocol: PROTOCOL,
+                message: "this protocol cannot require a free-form custom tool".to_owned(),
+            });
+        }
         ToolChoice::AllowedFunctions { names, required } => {
             let names: Vec<_> = names
                 .iter()
@@ -605,9 +620,9 @@ fn encode_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Value> {
             "Interactions does not support output-format names",
         )?;
     }
-    let mime = match format.kind {
-        OutputFormatKind::Text => "text/plain",
-        OutputFormatKind::JsonObject | OutputFormatKind::JsonSchema => "application/json",
+    let mime = match format.kind.value() {
+        Some(OutputFormatKind::Text) | None => "text/plain",
+        Some(OutputFormatKind::JsonObject | OutputFormatKind::JsonSchema) => "application/json",
     };
     let mut value = json!({"type": "text", "mime_type": mime});
     if let Some(schema) = &format.schema {
@@ -619,9 +634,10 @@ fn encode_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Value> {
 fn encode_config(
     req: &ModelRequest,
     tools: &[Value],
-    translated: bool,
+    source: Option<Protocol>,
     cx: &AdapterContext,
 ) -> Result<Option<Value>> {
+    let translated = source != Some(PROTOCOL);
     let sampling = &req.sampling;
     for (present, name) in [
         (sampling.top_k.is_some(), "top_k"),
@@ -676,19 +692,35 @@ fn encode_config(
             .map(|summary| {
                 if !translated {
                     summary
-                        .as_ref()
-                        .parse()
-                        .unwrap_or_else(|_| ThinkingSummaries::Other(summary.to_string()))
-                } else if summary.is_visible() {
-                    ThinkingSummaries::Auto
+                        .value()
+                        .map_or_else(|| summary.text(), AsRef::<str>::as_ref)
+                } else if summary
+                    .value()
+                    .is_none_or(crate::ReasoningSummary::is_visible)
+                {
+                    "auto"
                 } else {
-                    ThinkingSummaries::None
+                    "none"
                 }
+                .to_owned()
             }),
         tool_choice: req
             .tool_choice
             .as_ref()
-            .map(|choice| encode_choice(choice, tools, cx))
+            .map(|choice| match choice.value() {
+                Some(choice) => encode_choice(choice, tools, cx),
+                None if !translated => Ok(Some(json!(choice.text()))),
+                None if source == Some(Protocol::Responses) => Ok(Some(json!("auto"))),
+                None => {
+                    cx.diagnose(
+                        DiagnosticKind::Dropped,
+                        PROTOCOL,
+                        "tool_choice",
+                        "native tool choice belongs to another protocol",
+                    )?;
+                    Ok(None)
+                }
+            })
             .transpose()?
             .flatten(),
         extra: extension,

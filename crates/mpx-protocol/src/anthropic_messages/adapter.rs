@@ -7,7 +7,7 @@ use http::StatusCode;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
-use crate::json::{insert_option, take_object};
+use crate::json::{insert_option, take_object, take_str};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, ClientContext, ContentBlock, DiagnosticKind, Endpoint,
     Error, Extra, MediaSource, Message, ModelRequest, ModelResponse, OutputFormat,
@@ -19,7 +19,7 @@ use crate::{
         stream::{MessagesStreamDecoder, MessagesStreamEncoder},
         wire::{self, MessagesRequest, MessagesResponse, WireMessage, WireUsage},
     },
-    reasoning::{parse_provider_effort, parse_provider_summary, provider_effort_label},
+    reasoning::{parse_provider_effort, parse_provider_summary},
     request::session_id_field,
     response::normalize_tool_stop_reason,
     tool::{synthesized_tool_call_id, unique_tool_call_id},
@@ -48,7 +48,7 @@ pub(crate) enum Target {
 pub(crate) struct MessagesAdapter;
 
 pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelResponse) -> bool {
-    if response.stop_reason != StopReason::PauseTurn {
+    if !response.stop_reason.is(StopReason::PauseTurn) {
         return false;
     }
     let mut message = response.to_message();
@@ -122,7 +122,7 @@ impl ProtocolAdapter for MessagesAdapter {
         };
         let mut messages = Vec::new();
         for message in wire.messages {
-            let role = Role::from(AsRef::<str>::as_ref(&message.role));
+            let role = crate::EnumToken::<Role>::from(AsRef::<str>::as_ref(&message.role));
             Message {
                 role,
                 content: decode_content(message.content, cx)?,
@@ -142,7 +142,7 @@ impl ProtocolAdapter for MessagesAdapter {
         let (output_format, effort, mut output_config) = decode_output_config(wire.output_config);
         match &mut reasoning {
             Some(reasoning) if thinking_off => {
-                reasoning.effort = Some(ReasoningEffort::Off);
+                reasoning.effort = Some(ReasoningEffort::Off.into());
                 if let Some(effort) = effort {
                     output_config.insert("effort".to_owned(), Value::String(effort));
                 }
@@ -231,18 +231,15 @@ impl ProtocolAdapter for MessagesAdapter {
     ) -> Result<ModelResponse> {
         let mut wire: MessagesResponse = crate::json::from_raw(Protocol::Messages, body)?;
         let service_tier = wire.usage.as_mut().and_then(|usage| {
-            crate::json::take_str(&mut usage.extra, "service_tier")
-                .and_then(|value| value.parse::<crate::ServiceTier>().ok())
+            take_str(&mut usage.extra, "service_tier").map(crate::EnumToken::parse_text)
         });
         let mut content = Vec::new();
         decode_blocks(wire.content, &mut content, cx)?;
-        let mut stop_reason = wire
-            .stop_reason
-            .as_ref()
-            .map(StopReason::from)
-            .unwrap_or_default();
-        stop_reason =
-            normalize_tool_stop_reason(stop_reason, crate::response::has_tool_calls(&content));
+        let has_tool_calls = crate::response::has_tool_calls(&content);
+        let stop_reason = wire.stop_reason.as_ref().map_or_else(
+            || crate::response::inferred_stop_reason(has_tool_calls),
+            |reason| normalize_tool_stop_reason(reason.into(), has_tool_calls),
+        );
         Ok(ModelResponse {
             logprobs: std::collections::BTreeMap::new(),
             id: wire.id,
@@ -401,12 +398,18 @@ fn encode_messages_request(
         object.insert("metadata".to_owned(), Value::Object(metadata));
     }
 
+    let choice = req.tool_choice();
+    let unknown_choice =
+        req.tool_choice.is_some() && choice.is_none() && source != Some(Protocol::Responses);
+    let choice = choice.or_else(|| {
+        req.tool_choice
+            .as_ref()
+            .filter(|_| source == Some(Protocol::Responses))
+            .map(|_| &ToolChoice::Auto)
+    });
     let mut encoded_tools: Vec<Value> = Vec::new();
     for tool in &req.tools {
-        if req
-            .tool_choice
-            .as_ref()
-            .is_none_or(|choice| choice.allows_declaration(tool))
+        if choice.is_none_or(|choice| choice.allows_declaration(tool))
             && let Some(tool) = encode_tool(tool, cx)?
         {
             let duplicate_search =
@@ -417,7 +420,7 @@ fn encode_messages_request(
         }
     }
     ToolChoice::validate_callable(
-        req.tool_choice.as_ref(),
+        choice,
         encoded_tools.iter().map(|tool| tool["name"].as_str()),
         Protocol::Messages,
         cx,
@@ -444,10 +447,17 @@ fn encode_messages_request(
     let tool_choice = if stubbed {
         Some(json!({"type":"none"}))
     } else if encoded_tools.is_empty() {
-        if matches!(
-            req.tool_choice,
-            Some(ToolChoice::Required | ToolChoice::Named(_) | ToolChoice::Native { .. })
-        ) {
+        if unknown_choice
+            || matches!(
+                choice,
+                Some(
+                    ToolChoice::Required
+                        | ToolChoice::Named(_)
+                        | ToolChoice::NamedCustom(_)
+                        | ToolChoice::Native { .. }
+                )
+            )
+        {
             cx.diagnose(
                 DiagnosticKind::Dropped,
                 Protocol::Messages,
@@ -456,8 +466,16 @@ fn encode_messages_request(
             )?;
         }
         None
+    } else if unknown_choice {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            Protocol::Messages,
+            "tool_choice",
+            "native tool choice belongs to another protocol",
+        )?;
+        None
     } else {
-        encode_tool_choice(req.tool_choice.as_ref(), req.parallel_tool_calls, cx)?
+        encode_tool_choice(choice, req.parallel_tool_calls, cx)?
     };
     if !encoded_tools.is_empty() {
         object.insert("tools".to_owned(), Value::Array(encoded_tools));
@@ -470,7 +488,10 @@ fn encode_messages_request(
     }
     if let Some(effort) = plan.effort {
         let mut output = take_object(&mut object, "output_config");
-        output.insert("effort".to_owned(), json!(provider_effort_label(&effort)));
+        output.insert(
+            "effort".to_owned(),
+            json!(crate::reasoning::provider_effort_text(&effort)),
+        );
         object.insert("output_config".to_owned(), Value::Object(output));
     }
     let mut format_instruction = None;
@@ -646,7 +667,7 @@ fn is_web_search_tool(tool: &Value) -> bool {
 }
 
 /// Returns the effort a message-level `output_config` carries; the last wins.
-fn turn_effort(messages: &[Message]) -> Option<ReasoningEffort> {
+fn turn_effort(messages: &[Message]) -> Option<crate::EnumToken<ReasoningEffort>> {
     messages
         .iter()
         .rev()
@@ -655,7 +676,7 @@ fn turn_effort(messages: &[Message]) -> Option<ReasoningEffort> {
         .filter_map(|extra| extra.fields.get("output_config"))
         .filter_map(|config| config.get("effort").and_then(Value::as_str))
         .map(parse_provider_effort)
-        .find(ReasoningEffort::is_known)
+        .find(|effort| effort.value().is_some())
 }
 
 pub(crate) fn decode_content(value: Value, cx: &AdapterContext) -> Result<Vec<ContentBlock>> {
@@ -1549,11 +1570,11 @@ fn encode_messages(
     }
     let mut messages: Vec<WireMessage> = Vec::new();
     for message in history {
-        let role = match &message.role {
-            Role::Assistant => wire::WireRole::Assistant,
-            Role::System | Role::Developer => wire::WireRole::System,
-            Role::User | Role::Tool => wire::WireRole::User,
-            Role::Other(role) => wire::WireRole::Unknown(role.clone()),
+        let role = match message.role.value() {
+            Some(Role::Assistant) => wire::WireRole::Assistant,
+            Some(Role::System) => wire::WireRole::System,
+            Some(Role::User | Role::Tool) => wire::WireRole::User,
+            None => wire::WireRole::Unknown(message.role.text().to_owned()),
         };
         let mut content = Vec::new();
         for block in &message.content {
@@ -1801,26 +1822,31 @@ fn is_foreign_web_search(json: &Value) -> bool {
         .any(|key| json.get(*key).is_some())
 }
 
-fn decode_tool_choice(value: Value) -> (Option<ToolChoice>, Option<bool>) {
+fn decode_tool_choice(value: Value) -> (Option<crate::EnumToken<ToolChoice>>, Option<bool>) {
     let Value::Object(mut map) = value else {
         return (None, None);
     };
-    let kind = wire::take_string(&mut map, "type").unwrap_or_default();
+    let kind = map.get("type").and_then(Value::as_str).map(str::to_owned);
     let parallel = wire::take_bool(&mut map, "disable_parallel_tool_use").map(|value| !value);
-    let choice = match kind.as_str() {
-        "auto" => ToolChoice::Auto,
-        "none" => ToolChoice::None,
-        "any" => ToolChoice::Required,
-        "tool" => ToolChoice::Named(wire::take_string(&mut map, "name").unwrap_or_default()),
-        _ => {
-            map.insert("type".to_owned(), Value::String(kind));
-            ToolChoice::Native {
-                protocol: Protocol::Messages,
-                json: Value::Object(map),
-            }
-        }
+    let choice = match kind.as_deref() {
+        Some("auto") => Some(ToolChoice::Auto),
+        Some("none") => Some(ToolChoice::None),
+        Some("any") => Some(ToolChoice::Required),
+        Some("tool") => map
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| ToolChoice::Named(name.to_owned())),
+        _ => None,
+    }
+    .unwrap_or(ToolChoice::Native {
+        protocol: Protocol::Messages,
+        json: Value::Object(map),
+    });
+    let token = match kind {
+        Some(kind) => crate::EnumToken::with_text(choice, kind),
+        None => choice.into(),
     };
-    (Some(choice), parallel)
+    (Some(token), parallel)
 }
 
 fn encode_tool_choice(
@@ -1835,7 +1861,9 @@ fn encode_tool_choice(
         Some(ToolChoice::AllowedFunctions { required, .. }) => {
             json!({"type": if *required { "any" } else { "auto" }})
         }
-        Some(ToolChoice::Named(name)) => json!({"type":"tool","name":name}),
+        Some(ToolChoice::Named(name) | ToolChoice::NamedCustom(name)) => {
+            json!({"type":"tool","name":name})
+        }
         Some(ToolChoice::Native { protocol, json }) if *protocol == Protocol::Messages => {
             json.clone()
         }
@@ -1900,7 +1928,7 @@ fn decode_reasoning(value: Option<Value>) -> Result<(Option<ReasoningParams>, bo
                 .to_owned(),
         });
     }
-    let summary = wire::take_string(&mut map, "display")
+    let summary = take_str(&mut map, "display")
         .as_deref()
         .map(parse_provider_summary);
     Ok((
@@ -1929,23 +1957,10 @@ pub(crate) fn is_translated_thinking_field(key: &str, value: &Value) -> bool {
     }
 }
 
-/// The `thinking.display` value for a reasoning visibility intent.
-///
-/// Anthropic's own values pass unchanged; other visible modes ask for
-/// `summarized` and hidden ones for `omitted`.
-fn thinking_display(summary: &ReasoningSummary) -> ReasoningSummary {
-    match summary {
-        ReasoningSummary::Updates => ReasoningSummary::Updates,
-        ReasoningSummary::None | ReasoningSummary::Omitted => ReasoningSummary::Omitted,
-        ReasoningSummary::Other(_) => summary.clone(),
-        _ => ReasoningSummary::Summarized,
-    }
-}
-
 /// The thinking mode and effort sent in a Messages request.
 struct ThinkingPlan {
     thinking: Option<Value>,
-    effort: Option<ReasoningEffort>,
+    effort: Option<crate::EnumToken<ReasoningEffort>>,
     enabled: bool,
 }
 
@@ -1983,7 +1998,7 @@ fn encode_reasoning(
     let effort = reasoning
         .effort
         .as_ref()
-        .filter(|effort| native || effort.is_known())
+        .filter(|effort| native || effort.value().is_some())
         .cloned();
     if let Some(label) = &reasoning.effort
         && effort.is_none()
@@ -1992,21 +2007,31 @@ fn encode_reasoning(
             DiagnosticKind::Dropped,
             Protocol::Messages,
             "output_config.effort",
-            format!("extra effort `{label}` was omitted"),
+            format!("extra effort `{}` was omitted", label.text()),
         )?;
     }
     let off = match thinking_type {
         Some(ThinkingMode::Disabled | ThinkingMode::BetweenTools) => {
-            preserve_type || effort.is_none() || effort == Some(ReasoningEffort::Off)
+            preserve_type
+                || effort.is_none()
+                || effort.as_ref().and_then(crate::EnumToken::value) == Some(&ReasoningEffort::Off)
         }
-        _ => !preserve_type && effort == Some(ReasoningEffort::Off),
+        _ => {
+            !preserve_type
+                && effort.as_ref().and_then(crate::EnumToken::value) == Some(&ReasoningEffort::Off)
+        }
     };
-    if let Some(summary) = &reasoning.summary {
-        if native {
-            map.insert("display".to_owned(), json!(summary));
-        } else if !off {
-            map.insert("display".to_owned(), json!(thinking_display(summary)));
-        }
+    if let Some(summary) = &reasoning.summary
+        && (native || !off)
+    {
+        let text = match summary.value() {
+            Some(ReasoningSummary::None) => "omitted",
+            Some(value) if native => value.as_ref(),
+            Some(ReasoningSummary::Updates) => "updates",
+            Some(_) => "summarized",
+            None => summary.text(),
+        };
+        map.insert("display".to_owned(), json!(text));
     }
     if off {
         // between_tools (Sonnet 5.5's thinking off) takes no other field.
@@ -2030,10 +2055,12 @@ fn encode_reasoning(
         map.entry("display")
             .or_insert_with(|| json!(ReasoningSummary::Summarized));
     }
-    plan.effort = effort.filter(|_| !turn_effort).map(|effort| match effort {
-        ReasoningEffort::Minimal if !native => ReasoningEffort::Low,
-        effort => effort,
-    });
+    plan.effort = effort
+        .filter(|_| !turn_effort)
+        .map(|effort| match effort.value() {
+            Some(ReasoningEffort::Minimal) if !native => ReasoningEffort::Low.into(),
+            _ => effort,
+        });
     plan.thinking = Some(Value::Object(map));
     plan.enabled = true;
     Ok(plan)
@@ -2045,7 +2072,7 @@ fn decode_output_config(
     let Some(Value::Object(mut map)) = value else {
         return (None, None, Map::new());
     };
-    let effort = wire::take_string(&mut map, "effort");
+    let effort = take_str(&mut map, "effort");
     let format = map
         .remove("format")
         .and_then(|value| crate::tool::decode_flat_output_format(value, Protocol::Messages));
@@ -2066,14 +2093,14 @@ enum FormatPlan {
 const JSON_INSTRUCTION: &str = "Respond with a single JSON object and nothing else.";
 
 fn encode_output_format(format: &OutputFormat, cx: &AdapterContext) -> Result<FormatPlan> {
-    match (format.kind, &format.schema) {
-        (OutputFormatKind::JsonSchema, Some(schema)) if !schema.is_null() => {
+    match (format.kind.value(), &format.schema) {
+        (Some(OutputFormatKind::JsonSchema), Some(schema)) if !schema.is_null() => {
             // output_config.format takes only a type and a schema.
             Ok(FormatPlan::Field(
                 json!({"type":"json_schema","schema":schema}),
             ))
         }
-        (OutputFormatKind::JsonSchema | OutputFormatKind::JsonObject, _) => {
+        (Some(OutputFormatKind::JsonSchema | OutputFormatKind::JsonObject), _) => {
             cx.diagnose(
                 DiagnosticKind::Fallback,
                 Protocol::Messages,
@@ -2082,7 +2109,7 @@ fn encode_output_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Fo
             )?;
             Ok(FormatPlan::Instruction(JSON_INSTRUCTION.to_owned()))
         }
-        (OutputFormatKind::Text, _) => Ok(FormatPlan::None),
+        (Some(OutputFormatKind::Text) | None, _) => Ok(FormatPlan::None),
     }
 }
 
@@ -2123,7 +2150,10 @@ fn take_thinking_tokens(fields: &mut Map<String, Value>) -> Option<u64> {
     Some(tokens)
 }
 
-pub(crate) fn encode_usage(usage: &Usage, service_tier: Option<&crate::ServiceTier>) -> Value {
+pub(crate) fn encode_usage(
+    usage: &Usage,
+    service_tier: Option<&crate::EnumToken<crate::ServiceTier>>,
+) -> Value {
     let mut map = Extra::owned_fields(usage.extra.as_ref(), Protocol::Messages);
     for (key, count) in [
         ("input_tokens", usage.input_tokens),
@@ -2168,7 +2198,7 @@ pub(crate) fn encode_usage(usage: &Usage, service_tier: Option<&crate::ServiceTi
         map.insert("cache_read_input_tokens".to_owned(), json!(tokens));
     }
     if let Some(tier) = service_tier {
-        map.insert("service_tier".to_owned(), json!(tier));
+        map.insert("service_tier".to_owned(), json!(tier.wire_text()));
     }
     Value::Object(map)
 }

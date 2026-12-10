@@ -439,8 +439,8 @@ impl RequestState {
                 estimate: None,
                 event,
                 sent_tier: service_tier
-                    .filter(|value| valid_label(value.as_ref()))
-                    .map(|tier| tier.to_string()),
+                    .filter(|value| valid_label(value.text()))
+                    .map(|tier| tier.text().to_owned()),
                 cache_write_hint: cache_write,
                 usage_incomplete: false,
                 raw: None,
@@ -628,7 +628,7 @@ impl RequestGuard {
             else {
                 return;
             };
-            response.stop_reason = StopReason::Incomplete;
+            response.stop_reason = StopReason::Incomplete.into();
             recording.outcome = Some(CallOutcome::Interrupted {
                 partial: Some(response),
                 error: Some(error.clone()),
@@ -1050,7 +1050,7 @@ fn outcome_from_accumulator(
         .or_else(|| error.map(|kind| ApiError::new(kind, kind.as_str())));
     let mut response = accumulator.finish();
     if response != ModelResponse::default() {
-        response.stop_reason = StopReason::Incomplete;
+        response.stop_reason = StopReason::Incomplete.into();
         return CallOutcome::Interrupted {
             partial: Some(response),
             error,
@@ -1074,11 +1074,12 @@ fn outcome_from_accumulator(
 
 fn record_buffered_response(event: &mut Event, response: &ModelResponse) {
     event.response_model = label(&response.model);
-    event.service_tier = response
-        .usage
-        .reported_speed()
-        .and_then(label)
-        .or_else(|| response.service_tier.as_ref().map(ToString::to_string));
+    event.service_tier = response.usage.reported_speed().and_then(label).or_else(|| {
+        response
+            .service_tier
+            .as_ref()
+            .map(|tier| tier.text().to_owned())
+    });
     event.outcome = Outcome::Complete;
     event.usage = response.usage.counters_only();
 }
@@ -1100,7 +1101,10 @@ impl StreamMetadata {
         let end = match result {
             Ok(DecodedResponse::Complete(response)) => {
                 self.model = label(&response.model);
-                self.service_tier = response.service_tier.as_ref().map(ToString::to_string);
+                self.service_tier = response
+                    .service_tier
+                    .as_ref()
+                    .map(|tier| tier.text().to_owned());
                 self.speed = response.usage.reported_speed().and_then(label);
                 self.usage = response.usage.counters_only();
                 self.complete = true;
@@ -1127,7 +1131,7 @@ impl StreamMetadata {
         match event {
             StreamEvent::MessageStart { model, .. } => self.model = label(model),
             StreamEvent::ServiceTier { service_tier } => {
-                self.service_tier = service_tier.as_ref().map(ToString::to_string);
+                self.service_tier = service_tier.as_ref().map(|tier| tier.text().to_owned());
             }
             StreamEvent::MessageStop { .. } => {
                 self.complete = true;
@@ -1514,8 +1518,8 @@ impl Drop for AttemptGuard {
                 );
                 attempt.event.model = model.filter(|value| valid_label(value));
                 attempt.sent_tier = service_tier
-                    .filter(|value| valid_label(value.as_ref()))
-                    .map(|tier| tier.to_string());
+                    .filter(|value| valid_label(value.text()))
+                    .map(|tier| tier.text().to_owned());
                 attempt.cache_write_hint = cache_write;
             }
         });

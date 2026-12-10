@@ -273,7 +273,7 @@ pub(crate) fn portable_files(
     let current = req
         .messages
         .iter()
-        .rposition(|message| message.role == Role::User);
+        .rposition(|message| message.role.is(Role::User));
     if let Some(index) = current {
         for block in &req.messages[index].content {
             if let Some(owner) = foreign_owner(block, target) {

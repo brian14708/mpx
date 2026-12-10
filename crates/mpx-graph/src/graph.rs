@@ -523,12 +523,12 @@ mod tests {
 
     #[test]
     fn forked_worker_history_starts_at_child_boundary() -> Result<()> {
-        let base = Message::text(Role::Developer, "base");
+        let base = Message::text(Role::System, "base");
         let request = Message::text(Role::User, "parent request");
         let answer = Message::text(Role::Assistant, "parent answer");
         let inherited = Message::text(Role::User, "parent follow-up");
         let marker = Message::text(
-            Role::Developer,
+            Role::System,
             "You are now a newly spawned child agent. The preceding conversation is inherited parent context.",
         );
         let task = Message::text(Role::User, "child task");

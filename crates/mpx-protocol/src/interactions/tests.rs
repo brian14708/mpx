@@ -223,8 +223,8 @@ async fn interactions_thinking_controls_send_only_allowed_values() {
             .reasoning
             .as_ref()
             .and_then(|reasoning| reasoning.effort.as_ref())
-            .map(AsRef::<str>::as_ref),
-        Some("high")
+            .map(crate::EnumToken::text),
+        Some("HIGH")
     );
 }
 
@@ -260,7 +260,7 @@ fn interactions_report_semantic_losses_in_shared_content_blocks() {
                 url: "https://example.test/image.png".to_owned(),
                 media_type: Some("image/png".to_owned()),
             },
-            detail: Some(crate::ImageDetail::High),
+            detail: Some(crate::ImageDetail::High.into()),
             extra: None,
         },
         ContentBlock::File {

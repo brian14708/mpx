@@ -157,7 +157,7 @@ pub(crate) fn user_text(message: &Message) -> Option<&str> {
     let [ContentBlock::Text { text, .. }] = message.content.as_slice() else {
         return None;
     };
-    (message.role == Role::User).then(|| text.trim())
+    (message.role.is(Role::User)).then(|| text.trim())
 }
 
 pub(super) fn line_block_matches(body: &str, text: &str) -> bool {

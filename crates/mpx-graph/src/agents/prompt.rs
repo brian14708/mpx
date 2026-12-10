@@ -165,7 +165,7 @@ fn observe_named_launches(
             let ContentBlock::Text { text, .. } = content else {
                 continue;
             };
-            if node.message.role != Role::User {
+            if !node.message.role.is(Role::User) {
                 continue;
             }
             let Some((child, label)) = unique(Builtin::eligible(known).filter_map(|client| {
@@ -400,7 +400,7 @@ fn root_for<'a>(
 
 fn user_text_blocks(message: &Message) -> impl Iterator<Item = &str> {
     message.content.iter().filter_map(|block| match block {
-        ContentBlock::Text { text, .. } if message.role == Role::User => Some(text.as_str()),
+        ContentBlock::Text { text, .. } if message.role.is(Role::User) => Some(text.as_str()),
         _ => None,
     })
 }

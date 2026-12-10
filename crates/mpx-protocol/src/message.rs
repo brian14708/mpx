@@ -1,9 +1,9 @@
 use core::fmt;
 
 use bon::Builder;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
-use crate::{AdapterContext, DiagnosticKind, Extra, Protocol, ReasoningSeal};
+use crate::{AdapterContext, DiagnosticKind, EnumToken, Extra, Protocol, ReasoningSeal};
 
 /// A stable identifier joining a tool call to its result.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -162,90 +162,66 @@ impl fmt::Display for ToolArguments {
     }
 }
 
-/// Conversation role in the model request history.
+/// Recognized conversation roles in the model request history.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum Role {
     /// A system instruction that remains at its conversation position.
     System,
-    /// `OpenAI` developer instructions.
-    Developer,
     /// User-provided input.
     User,
     /// Model-generated output.
     Assistant,
     /// Output from a previously requested tool.
     Tool,
-    /// A provider-defined role preserved as its wire spelling.
-    Other(String),
 }
 
 impl Role {
-    /// Returns the role's wire spelling.
+    /// Returns the canonical role name.
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub const fn as_str(&self) -> &'static str {
         match self {
             Self::System => "system",
-            Self::Developer => "developer",
             Self::User => "user",
             Self::Assistant => "assistant",
             Self::Tool => "tool",
-            Self::Other(role) => role,
         }
     }
+}
 
+impl From<String> for EnumToken<Role> {
+    fn from(text: String) -> Self {
+        Self::parse_text(text)
+    }
+}
+
+impl From<&str> for EnumToken<Role> {
+    fn from(text: &str) -> Self {
+        Self::parse_text(text.to_owned())
+    }
+}
+
+impl EnumToken<Role> {
     pub(crate) const fn is_instruction(&self) -> bool {
-        matches!(self, Self::System | Self::Developer)
-    }
-}
-
-impl From<String> for Role {
-    fn from(role: String) -> Self {
-        match role.as_str() {
-            "system" => Self::System,
-            "developer" => Self::Developer,
-            "user" => Self::User,
-            "assistant" => Self::Assistant,
-            "tool" => Self::Tool,
-            _ => Self::Other(role),
-        }
-    }
-}
-
-impl From<&str> for Role {
-    fn from(role: &str) -> Self {
-        match role {
-            "system" => Self::System,
-            "developer" => Self::Developer,
-            "user" => Self::User,
-            "assistant" => Self::Assistant,
-            "tool" => Self::Tool,
-            _ => Self::Other(role.to_owned()),
-        }
+        matches!(self.value(), Some(Role::System))
     }
 }
 
 impl fmt::Display for Role {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-impl Serialize for Role {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for Role {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        String::deserialize(deserializer).map(Self::from)
     }
 }
 
@@ -286,8 +262,20 @@ pub enum MediaSource {
 
 /// Requested fidelity for an image input.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum ImageDetail {
     /// Low-resolution processing.
     Low,
@@ -314,13 +302,44 @@ impl ImageDetail {
     /// Parses an `OpenAI` wire spelling.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "low" => Some(Self::Low),
-            "high" => Some(Self::High),
-            "auto" => Some(Self::Auto),
-            "original" => Some(Self::Original),
-            _ => None,
-        }
+        value.parse().ok()
+    }
+}
+
+/// Recognized encodings for inline audio.
+#[non_exhaustive]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum AudioFormat {
+    /// Waveform audio.
+    Wav,
+    /// Advanced Audio Coding.
+    Aac,
+    /// MPEG Layer III audio.
+    #[strum(to_string = "mp3", serialize = "mpeg")]
+    Mp3,
+    /// Free Lossless Audio Codec.
+    Flac,
+    /// Opus audio.
+    Opus,
+    /// 16-bit pulse-code modulation.
+    Pcm16,
+}
+
+impl From<String> for EnumToken<AudioFormat> {
+    fn from(text: String) -> Self {
+        Self::parse_text(text)
     }
 }
 
@@ -467,7 +486,7 @@ pub enum ContentBlock {
         /// Image location or bytes.
         source: MediaSource,
         /// Requested processing fidelity, when supplied.
-        detail: Option<ImageDetail>,
+        detail: Option<EnumToken<ImageDetail>>,
         /// Unmodeled fields on the original block.
         extra: Option<Extra>,
     },
@@ -484,6 +503,8 @@ pub enum ContentBlock {
     Audio {
         /// Audio location or bytes.
         source: MediaSource,
+        /// Explicit format token supplied by the provider, when present.
+        format: Option<EnumToken<AudioFormat>>,
         /// Unmodeled fields on the original block.
         extra: Option<Extra>,
     },
@@ -797,7 +818,8 @@ pub struct NativeCompaction<'a> {
 #[derive(Debug, Clone, PartialEq, Builder, Serialize, Deserialize)]
 pub struct Message {
     /// Message role.
-    pub role: Role,
+    #[builder(into)]
+    pub role: EnumToken<Role>,
     /// Ordered content blocks.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -854,33 +876,35 @@ impl Message {
             blocks
         };
         Ok(Self {
-            role: Role::User,
+            role: Role::User.into(),
             content,
             extra: None,
         })
     }
 
     /// Creates a plain-text message with no extra fields.
-    pub fn text(role: Role, text: impl Into<String>) -> Self {
+    pub fn text(role: impl Into<EnumToken<Role>>, text: impl Into<String>) -> Self {
         Self {
-            role,
+            role: role.into(),
             content: vec![ContentBlock::text(text)],
             extra: None,
         }
     }
 
     pub(crate) fn split_tool_results(self, source: Role, output: &mut Vec<Self>) {
-        if self.role != source {
+        if self.role.value() != Some(&source) {
             output.push(self);
             return;
         }
-        let mut role = source.clone();
+        let mut role = self.role.clone();
+        let source_role = self.role.clone();
+        let tool_role = self.role.clone().with_value(Role::Tool);
         let mut content = Vec::new();
         for block in self.content {
             let next_role = if matches!(block, ContentBlock::ToolResult { .. }) {
-                Role::Tool
+                tool_role.clone()
             } else {
-                source.clone()
+                source_role.clone()
             };
             if next_role != role && !content.is_empty() {
                 output.push(Self {
@@ -965,16 +989,13 @@ mod native_tests {
     }
 
     #[test]
-    fn arbitrary_roles_round_trip_as_strings() {
-        let role = Role::Other("critic".to_owned());
-        assert_eq!(serde_json::to_value(&role).unwrap(), json!("critic"));
+    fn arbitrary_roles_keep_their_text() {
+        let role = crate::EnumToken::<Role>::unknown("critic");
+        let wire = json!({"value":null,"text":"critic"});
+        assert_eq!(serde_json::to_value(&role).unwrap(), wire);
         assert_eq!(
-            serde_json::from_value::<Role>(json!("critic")).unwrap(),
+            serde_json::from_value::<crate::EnumToken<Role>>(wire).unwrap(),
             role
-        );
-        assert_eq!(
-            serde_json::from_value::<Role>(json!("assistant")).unwrap(),
-            Role::Assistant
         );
     }
 }

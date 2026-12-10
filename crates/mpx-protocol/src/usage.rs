@@ -1,16 +1,26 @@
 use bon::Builder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use serde_with::{DeserializeFromStr, SerializeDisplay};
-use strum::{AsRefStr, Display, EnumString};
+use strum::{AsRefStr, Display, EnumString, IntoStaticStr};
 
-use crate::{Extra, Protocol};
+use crate::{EnumToken, Extra, Protocol};
 
 /// Requested or reported processing tier.
 #[non_exhaustive]
 #[derive(
-    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    AsRefStr,
+    Display,
+    EnumString,
+    IntoStaticStr,
+    Serialize,
+    Deserialize,
 )]
+#[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum ServiceTier {
     /// Use the tier configured for the project.
@@ -31,9 +41,25 @@ pub enum ServiceTier {
     StandardOnly,
     /// Use batch processing.
     Batch,
-    /// A provider-specific label preserved for replay and pricing.
-    #[strum(default, transparent)]
-    Other(String),
+}
+
+impl From<String> for EnumToken<ServiceTier> {
+    fn from(text: String) -> Self {
+        Self::parse_text(text)
+    }
+}
+
+impl From<&str> for EnumToken<ServiceTier> {
+    fn from(text: &str) -> Self {
+        Self::parse_text(text.to_owned())
+    }
+}
+
+impl EnumToken<ServiceTier> {
+    pub(crate) fn wire_text(&self) -> &str {
+        self.value()
+            .map_or_else(|| self.text(), AsRef::<str>::as_ref)
+    }
 }
 
 /// Usage-related options read from an outbound model request.
@@ -42,7 +68,7 @@ pub struct RequestUsageHints {
     /// Model named in the request body.
     pub model: Option<String>,
     /// Requested service tier or speed.
-    pub service_tier: Option<ServiceTier>,
+    pub service_tier: Option<EnumToken<ServiceTier>>,
     /// Cache-write lifetimes allowed by the request.
     pub cache_write: CacheWriteHint,
 }

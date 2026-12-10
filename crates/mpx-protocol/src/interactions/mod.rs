@@ -54,11 +54,7 @@ impl ProtocolAdapter for InteractionsAdapter {
             req.stream,
             json::to_raw(
                 PROTOCOL,
-                &request::encode(
-                    req,
-                    client.is_none_or(|client| client.endpoint().protocol() != PROTOCOL),
-                    cx,
-                )?,
+                &request::encode(req, client.map(|client| client.endpoint().protocol()), cx)?,
             )?,
         )
     }

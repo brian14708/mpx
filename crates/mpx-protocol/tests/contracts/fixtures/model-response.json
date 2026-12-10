@@ -16,7 +16,7 @@
     {"type": "tool_call", "id": "call_2", "name": "lookup", "arguments": "{\"city\":"},
     {"type": "native", "protocol": "generate_content", "json": {"vendor": ["", null, false]}}
   ],
-  "stop_reason": "tool_use",
+  "stop_reason": {"value": "tool_use", "text": "tool_use"},
   "usage": {
     "input_tokens": 18446744073709551615,
     "output_tokens": 3,
@@ -26,7 +26,7 @@
   },
   "safety": [
     {
-      "category": "harm",
+      "category": {"value": null, "text": "harm"},
       "blocked": true,
       "extra": {"protocol": "generate_content", "fields": {"reason": "provider policy"}}
     }

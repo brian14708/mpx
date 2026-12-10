@@ -179,7 +179,7 @@ mod tests {
         assert_eq!(
             value,
             json!({
-                "model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]
+                "model":"m","messages":[{"role":{"value":"user","text":"user"},"content":[{"type":"text","text":"hi"}]}]
             })
         );
         assert_eq!(

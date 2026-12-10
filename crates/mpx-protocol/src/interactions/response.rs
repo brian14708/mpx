@@ -147,32 +147,34 @@ pub(super) enum InteractionStatus {
     Other(String),
 }
 
-pub(super) fn stop_from_status(status: &str) -> StopReason {
-    match status.parse() {
-        Ok(InteractionStatus::Completed) => StopReason::EndTurn,
-        Ok(InteractionStatus::RequiresAction) => StopReason::ToolUse,
-        Ok(InteractionStatus::Incomplete) => StopReason::Incomplete,
-        Ok(InteractionStatus::RequiresContinuation) => StopReason::RequiresContinuation,
-        _ => StopReason::Other(status.to_owned()),
-    }
+pub(super) fn stop_from_status(status: &str) -> crate::EnumToken<StopReason> {
+    let value = match status.parse() {
+        Ok(InteractionStatus::Completed) => Some(StopReason::EndTurn),
+        Ok(InteractionStatus::RequiresAction) => Some(StopReason::ToolUse),
+        Ok(InteractionStatus::Incomplete) => Some(StopReason::Incomplete),
+        Ok(InteractionStatus::RequiresContinuation) => Some(StopReason::RequiresContinuation),
+        _ => None,
+    };
+    crate::EnumToken::from_parsed(value, status.to_owned())
 }
 
 pub(super) fn status_from_stop(
-    reason: &StopReason,
+    reason: &crate::EnumToken<StopReason>,
     extra: Option<&Extra>,
     cx: &AdapterContext,
 ) -> Result<InteractionStatus> {
-    Ok(match reason {
-        StopReason::EndTurn | StopReason::StopSequence => InteractionStatus::Completed,
-        StopReason::ToolUse | StopReason::PauseTurn => InteractionStatus::RequiresAction,
-        StopReason::Incomplete | StopReason::MaxTokens | StopReason::Refusal(_) => {
+    Ok(match reason.value() {
+        Some(StopReason::EndTurn | StopReason::StopSequence) => InteractionStatus::Completed,
+        Some(StopReason::ToolUse | StopReason::PauseTurn) => InteractionStatus::RequiresAction,
+        Some(StopReason::Incomplete | StopReason::MaxTokens | StopReason::Refusal(_)) => {
             InteractionStatus::Incomplete
         }
-        StopReason::RequiresContinuation => InteractionStatus::RequiresContinuation,
-        StopReason::Other(raw) => {
+        Some(StopReason::RequiresContinuation) => InteractionStatus::RequiresContinuation,
+        None => {
+            let raw = reason.text();
             let status = raw
                 .parse()
-                .unwrap_or_else(|_| InteractionStatus::Other(raw.clone()));
+                .unwrap_or_else(|_| InteractionStatus::Other(raw.to_owned()));
             if matches!(status, InteractionStatus::Other(_))
                 && Extra::field_for(extra, PROTOCOL, "status").and_then(Value::as_str) != Some(raw)
             {

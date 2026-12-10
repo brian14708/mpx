@@ -617,7 +617,7 @@ async fn buffered_encoding_failure_keeps_partial_response_and_error()
     else {
         panic!("expected a partial response with its encoding error");
     };
-    assert_eq!(response.stop_reason, StopReason::Incomplete);
+    assert_eq!(response.stop_reason.value(), Some(&StopReason::Incomplete));
     assert_eq!(response.content[0], ContentBlock::text("first"));
     assert_eq!(error.kind, ApiErrorKind::BadResponse);
     assert_eq!(
@@ -703,7 +703,7 @@ async fn stream_completion_interruption_and_unpolled_drop_finalize_once()
     assert!(matches!(outcome(interrupted),
         CallOutcome::Interrupted { partial: Some(response), error: Some(error) }
             if error.kind == ApiErrorKind::Interrupted
-                && response.stop_reason == StopReason::Incomplete
+                && response.stop_reason.value() == Some(&StopReason::Incomplete)
                 && response.content.iter().any(|block| matches!(block,
                     ContentBlock::Text { text, .. } if text == "ok"))
     ));
@@ -993,7 +993,7 @@ async fn empty_stream_blocks_do_not_record_first_token() -> Result<(), mpx_proto
             StreamEvent::BlockStop { index: 0 },
             StreamEvent::Ping,
             StreamEvent::MessageStop {
-                stop_reason: StopReason::EndTurn,
+                stop_reason: StopReason::EndTurn.into(),
             },
         ]);
         Ok::<_, Infallible>(Response::new(ModelResponseBody::Stream(events)))

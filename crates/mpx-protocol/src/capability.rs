@@ -71,7 +71,7 @@ impl ModelCapabilities {
 }
 
 impl ReasoningLevels {
-    pub(crate) const fn gemini_level(self, effort: &ReasoningEffort) -> ThinkingLevel {
+    pub(crate) const fn gemini_level(self, effort: ReasoningEffort) -> ThinkingLevel {
         let flash = matches!(self, Self::GeminiFlash | Self::GeminiFlashExtended);
         let extended = matches!(self, Self::GeminiExtended | Self::GeminiFlashExtended);
         match effort {
@@ -178,7 +178,7 @@ impl RouteCapabilities {
         if let Some(format) = &request.output_format {
             if format.strict == Some(true) {
                 check("output_format.strict", true, self.strict_output)?;
-                if format.kind != OutputFormatKind::JsonSchema || format.schema.is_none() {
+                if !format.kind.is(OutputFormatKind::JsonSchema) || format.schema.is_none() {
                     return Err(Error::InvalidRequest {
                         protocol,
                         message: "output_format.strict requires a JSON schema".to_owned(),
@@ -187,7 +187,7 @@ impl RouteCapabilities {
             } else {
                 check(
                     "output_format",
-                    format.kind != OutputFormatKind::Text,
+                    !format.kind.is(OutputFormatKind::Text),
                     self.structured_output,
                 )?;
             }

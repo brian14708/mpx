@@ -444,13 +444,16 @@ async fn tool_use_stops_without_tool_calls_become_end_turn() {
     let ModelResponseBody::Complete(response) = decoded.into_body() else {
         panic!("expected a complete response");
     };
-    assert_eq!(response.stop_reason, StopReason::EndTurn);
+    assert_eq!(response.stop_reason.value(), Some(&StopReason::EndTurn));
 
     let mut accumulator = ResponseAccumulator::new();
     accumulator.push(StreamEvent::MessageStop {
-        stop_reason: StopReason::ToolUse,
+        stop_reason: StopReason::ToolUse.into(),
     });
-    assert_eq!(accumulator.finish().stop_reason, StopReason::EndTurn);
+    assert_eq!(
+        accumulator.finish().stop_reason.value(),
+        Some(&StopReason::EndTurn)
+    );
 }
 
 fn catalog_request(path: &str, headers: &[(&str, &str)]) -> Request<()> {

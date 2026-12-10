@@ -108,7 +108,7 @@ pub(super) fn client_launch(text: &str) -> Option<(String, Option<String>)> {
 }
 
 pub(super) fn context(message: &Message) -> Option<&str> {
-    if message.role != Role::System {
+    if !message.role.is(Role::System) {
         return None;
     }
     message.content.iter().find_map(|block| {

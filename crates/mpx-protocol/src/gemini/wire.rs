@@ -3,10 +3,7 @@ use serde_json::{Map, Value};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::{AsRefStr, Display, EnumString};
 
-use crate::{
-    SafetyCategory, SafetyProbability,
-    reasoning::{parse_provider_effort, provider_effort_label},
-};
+use crate::reasoning::provider_effort_text;
 
 #[derive(
     Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
@@ -65,19 +62,21 @@ pub(super) enum FinishReason {
     Unknown(String),
 }
 
-impl From<&crate::StopReason> for FinishReason {
-    fn from(reason: &crate::StopReason) -> Self {
-        match reason {
-            crate::StopReason::EndTurn
-            | crate::StopReason::StopSequence
-            | crate::StopReason::ToolUse => Self::Stop,
-            crate::StopReason::MaxTokens => Self::MaxTokens,
-            crate::StopReason::Refusal(_) => Self::Safety,
-            crate::StopReason::RequiresContinuation => Self::Continuation,
-            crate::StopReason::PauseTurn | crate::StopReason::Incomplete => Self::Other,
+impl From<&crate::EnumToken<crate::StopReason>> for FinishReason {
+    fn from(reason: &crate::EnumToken<crate::StopReason>) -> Self {
+        match reason.value() {
+            Some(
+                crate::StopReason::EndTurn
+                | crate::StopReason::StopSequence
+                | crate::StopReason::ToolUse,
+            ) => Self::Stop,
+            Some(crate::StopReason::MaxTokens) => Self::MaxTokens,
+            Some(crate::StopReason::Refusal(_)) => Self::Safety,
+            Some(crate::StopReason::RequiresContinuation) => Self::Continuation,
+            Some(crate::StopReason::PauseTurn | crate::StopReason::Incomplete) => Self::Other,
             // Only Gemini's own reasons pass through; a foreign one would be
             // an invalid enum value for Gemini clients.
-            crate::StopReason::Other(value) => match value.parse() {
+            None => match reason.text().parse() {
                 Ok(Self::Unknown(_)) | Err(_) => Self::Stop,
                 Ok(reason) => reason,
             },
@@ -85,12 +84,13 @@ impl From<&crate::StopReason> for FinishReason {
     }
 }
 
-impl From<&FinishReason> for crate::StopReason {
+impl From<&FinishReason> for crate::EnumToken<crate::StopReason> {
     fn from(reason: &FinishReason) -> Self {
-        match reason {
-            FinishReason::Stop | FinishReason::Unspecified => Self::EndTurn,
-            FinishReason::MaxTokens => Self::MaxTokens,
-            FinishReason::Continuation => Self::RequiresContinuation,
+        use crate::StopReason as Normalized;
+        let value = match reason {
+            FinishReason::Stop | FinishReason::Unspecified => Some(Normalized::EndTurn),
+            FinishReason::MaxTokens => Some(Normalized::MaxTokens),
+            FinishReason::Continuation => Some(Normalized::RequiresContinuation),
             FinishReason::Safety
             | FinishReason::Recitation
             | FinishReason::Language
@@ -101,18 +101,20 @@ impl From<&FinishReason> for crate::StopReason {
             | FinishReason::ImageOther
             | FinishReason::ImageProhibitedContent
             | FinishReason::ImageRecitation
-            | FinishReason::Escalation => Self::Refusal(crate::RefusalCause::ContentFilter),
+            | FinishReason::Escalation => {
+                Some(Normalized::Refusal(crate::RefusalCause::ContentFilter))
+            }
             FinishReason::MalformedFunctionCall
             | FinishReason::NoImage
             | FinishReason::UnexpectedToolCall
             | FinishReason::TooManyToolCalls
             | FinishReason::MissingThoughtSignature
-            | FinishReason::MalformedResponse => Self::Incomplete,
-            FinishReason::Other | FinishReason::PupLimitedDisabled => {
-                Self::Other(reason.to_string())
+            | FinishReason::MalformedResponse => Some(Normalized::Incomplete),
+            FinishReason::Other | FinishReason::PupLimitedDisabled | FinishReason::Unknown(_) => {
+                None
             }
-            FinishReason::Unknown(value) => Self::Other(value.clone()),
-        }
+        };
+        Self::from_parsed(value, AsRef::<str>::as_ref(reason).to_owned())
     }
 }
 
@@ -348,19 +350,16 @@ pub(crate) enum ThinkingLevel {
 
 impl ThinkingLevel {
     pub(crate) fn from_effort(
-        effort: &crate::ReasoningEffort,
+        effort: &crate::EnumToken<crate::ReasoningEffort>,
         translated: bool,
         levels: crate::ReasoningLevels,
-    ) -> Option<Self> {
-        if translated {
-            effort.is_known().then(|| levels.gemini_level(effort))
+    ) -> Option<String> {
+        let level = if translated {
+            levels.gemini_level(*effort.value()?)
         } else {
-            provider_effort_label(effort).parse().ok()
-        }
-    }
-
-    pub(crate) fn effort(self) -> crate::ReasoningEffort {
-        parse_provider_effort(self.as_ref())
+            provider_effort_text(effort).parse().ok()?
+        };
+        Some(level.to_string())
     }
 }
 
@@ -369,7 +368,7 @@ impl ThinkingLevel {
 pub(super) struct ThinkingConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "thinking_level")]
-    pub(super) thinking_level: Option<ThinkingLevel>,
+    pub(super) thinking_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "thinking_budget", deserialize_with = "present_value")]
     pub(super) thinking_budget: Option<Value>,
@@ -459,9 +458,9 @@ impl PromptFeedback {
 #[serde(rename_all = "camelCase")]
 pub(super) struct SafetyRating {
     #[serde(default)]
-    pub(super) category: SafetyCategory,
+    pub(super) category: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) probability: Option<SafetyProbability>,
+    pub(super) probability: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) blocked: Option<bool>,
     #[serde(default, flatten)]

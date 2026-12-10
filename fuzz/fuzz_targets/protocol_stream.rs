@@ -115,9 +115,7 @@ fn assert_responses_items(
 ) {
     assert!(matches!(
         events.last(),
-        Some(StreamEvent::MessageStop {
-            stop_reason: StopReason::ToolUse
-        })
+        Some(StreamEvent::MessageStop { stop_reason }) if stop_reason.value() == Some(&StopReason::ToolUse)
     ));
     let mut accumulator = ResponseAccumulator::new();
     accumulator.extend(events.iter().cloned());

@@ -15,7 +15,7 @@ use crate::{
         omitted_file_note, sniff_base64, url_source,
     },
     prompt_cache::{UnmarkedChatHints, contains_untyped_cache_fields, unmarked_chat_write_hint},
-    reasoning::{parse_provider_effort, provider_effort_label},
+    reasoning::parse_provider_effort,
     request::take_session_id,
     tool::{synthesized_tool_call_id, unique_tool_call_id},
     translator::{json_response, unix_now},
@@ -25,11 +25,11 @@ use super::{
     ChatCompletionsAdapter,
     stream::{ChatStreamDecoder, ChatStreamEncoder},
     wire::{
-        AudioFormat, AudioOutputWire, ChatObject, ChoiceWire, ChunkWire, ContentPartKind,
-        ContentPartWire, ErrorBodyWire, ErrorEnvelopeWire, ErrorType, FileWire, FinishReason,
-        FunctionCallWire, ImageDetailWire, ImageUrlObjectWire, ImageUrlWire, InputAudioWire,
-        MessageContentWire, MessageWire, RequestWire, ResponseWire, StopWire, StreamOptionsWire,
-        ToolCallKind, ToolCallWire, UsageWire, WireRole,
+        AudioOutputWire, ChatObject, ChoiceWire, ChunkWire, ContentPartKind, ContentPartWire,
+        ErrorBodyWire, ErrorEnvelopeWire, ErrorType, FileWire, FinishReason, FunctionCallWire,
+        ImageUrlObjectWire, ImageUrlWire, InputAudioWire, MessageContentWire, MessageWire,
+        RequestWire, ResponseWire, StopWire, StreamOptionsWire, ToolCallKind, ToolCallWire,
+        UsageWire, WireRole,
     },
 };
 
@@ -134,13 +134,14 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             )?;
         }
         let instructions = if messages.first().is_some_and(|message| {
-            message.role == Role::System
+            message.role.is(Role::System)
+                && message.role.text() == "system"
                 && crate::prompt_cache::carries_only_probe(
                     message.extra.as_ref(),
                     cx.cache_probe.as_deref(),
                 )
         }) {
-            // Keep subsequent instructions as turns so their boundaries survive encoding.
+            // Keep developer and subsequent system instructions in their original turns.
             let mut message = messages.remove(0);
             crate::prompt_cache::merge_message_probe(&mut message, cx.cache_probe.as_deref());
             message.content
@@ -275,8 +276,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             .finish_reason
             .filter(|reason| !reason.as_ref().is_empty());
         let mut extra = wire.extra;
-        let service_tier = take_str(&mut extra, "service_tier")
-            .and_then(|value| value.parse::<crate::ServiceTier>().ok());
+        let service_tier = take_str(&mut extra, "service_tier").map(crate::EnumToken::parse_text);
         if let Some(object) = wire.object {
             extra.insert("object".to_owned(), json!(object));
         }
@@ -315,10 +315,14 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             content: message.content,
             logprobs,
             stop_reason: finish_reason.as_ref().map_or_else(
-                || crate::response::normalize_tool_stop_reason(StopReason::EndTurn, has_tool_calls),
-                |reason| match StopReason::from(reason) {
-                    StopReason::ToolUse if !has_tool_calls => StopReason::EndTurn,
-                    reason => reason,
+                || crate::response::inferred_stop_reason(has_tool_calls),
+                |finish| {
+                    let reason = crate::EnumToken::from(finish);
+                    if reason.value() == Some(&StopReason::ToolUse) && !has_tool_calls {
+                        reason.with_value(StopReason::EndTurn)
+                    } else {
+                        reason
+                    }
                 },
             ),
             usage: decode_usage(wire.usage),
@@ -397,7 +401,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         };
         let mut extra = extra;
         if let Some(tier) = &response.service_tier {
-            extra.insert("service_tier".to_owned(), json!(tier));
+            extra.insert("service_tier".to_owned(), json!(tier.wire_text()));
         }
         let wire = ResponseWire {
             id: if response.id.is_empty() {
@@ -479,15 +483,6 @@ fn remove_extra_field(fields: &mut Map<String, Value>, path: &[&str]) -> bool {
     }
 }
 
-/// The role an instruction turn is encoded as for the given client.
-const fn instruction_role(translated: bool) -> Role {
-    if translated {
-        Role::Developer
-    } else {
-        Role::System
-    }
-}
-
 /// Encodes a request, given the client's protocol when known.
 ///
 /// Translated instructions use the developer role and keep their position.
@@ -507,7 +502,7 @@ fn encode_chat_request(
         )?;
     }
     let translated = source != Some(Protocol::ChatCompletions);
-    let mut history: std::borrow::Cow<'_, [Message]> = if req.messages.iter().any(|message| {
+    let history: std::borrow::Cow<'_, [Message]> = if req.messages.iter().any(|message| {
         message
             .content
             .iter()
@@ -519,18 +514,6 @@ fn encode_chat_request(
     } else {
         std::borrow::Cow::Borrowed(req.messages.as_slice())
     };
-    // Chat has no system role in translated histories, so rewrite each
-    // instruction turn once rather than threading an override through encoding.
-    if translated && history.iter().any(|message| message.role == Role::System) {
-        let mut messages = history.into_owned();
-        for message in &mut messages {
-            if message.role == Role::System {
-                message.role = Role::Developer;
-            }
-        }
-        history = std::borrow::Cow::Owned(messages);
-    }
-
     let mut instructions = req.instructions.clone();
     if needs_json_hint(req) {
         instructions.push(ContentBlock::text(JSON_MODE_HINT));
@@ -538,7 +521,7 @@ fn encode_chat_request(
     let mut messages = WireMessages::default();
     if !instructions.is_empty() {
         let instructions = Message {
-            role: instruction_role(translated),
+            role: Role::System.into(),
             content: instructions,
             extra: None,
         };
@@ -547,7 +530,10 @@ fn encode_chat_request(
             cx,
             "instructions",
             &mut messages.seen,
-            EncodeMode::History { after_tool: false },
+            EncodeMode::History {
+                after_tool: false,
+                translated,
+            },
         )?;
         messages.extend(encoded);
     }
@@ -558,10 +544,13 @@ fn encode_chat_request(
             cx,
             &format!("messages[{index}]"),
             &mut messages.seen,
-            EncodeMode::History { after_tool },
+            EncodeMode::History {
+                after_tool,
+                translated,
+            },
         )?;
         messages.extend(encoded);
-        after_tool = message.role == Role::Tool
+        after_tool = message.role.is(Role::Tool)
             || message
                 .content
                 .iter()
@@ -572,21 +561,28 @@ fn encode_chat_request(
     let mut tools = Vec::with_capacity(req.tools.len());
     for (index, tool) in req.tools.iter().enumerate() {
         if req
-            .tool_choice
-            .as_ref()
+            .tool_choice()
             .is_none_or(|choice| choice.allows_declaration(tool))
             && let Some(tool) = encode_tool(tool, cx, &format!("tools[{index}]"))?
         {
             tools.push(tool);
         }
     }
+    let named_kind = match req.tool_choice() {
+        Some(ToolChoice::Named(_)) => Some("function"),
+        Some(ToolChoice::NamedCustom(_)) => Some("custom"),
+        _ => None,
+    };
     ToolChoice::validate_callable(
-        req.tool_choice.as_ref(),
-        tools.iter().filter(|tool| tool.is_object()).map(|tool| {
-            tool["function"]["name"]
-                .as_str()
-                .or_else(|| tool["custom"]["name"].as_str())
-        }),
+        req.tool_choice(),
+        tools
+            .iter()
+            .filter(|tool| tool.is_object() && named_kind.is_none_or(|kind| tool["type"] == kind))
+            .map(|tool| {
+                tool["function"]["name"]
+                    .as_str()
+                    .or_else(|| tool["custom"]["name"].as_str())
+            }),
         Protocol::ChatCompletions,
         cx,
     )?;
@@ -596,14 +592,27 @@ fn encode_chat_request(
         .filter(|choice| {
             !tools.is_empty()
                 || !matches!(
-                    choice,
-                    ToolChoice::AllowedFunctions {
+                    choice.value(),
+                    Some(ToolChoice::AllowedFunctions {
                         required: false,
                         ..
-                    }
+                    })
                 )
         })
-        .map(|choice| encode_tool_choice(choice, cx))
+        .map(|choice| match choice.value() {
+            Some(value) => encode_tool_choice(value, cx),
+            None if !translated => Ok(Some(json!(choice.text()))),
+            None if source == Some(Protocol::Responses) => Ok(Some(json!("auto"))),
+            None => {
+                cx.diagnose(
+                    DiagnosticKind::Dropped,
+                    Protocol::ChatCompletions,
+                    "tool_choice",
+                    "native tool choice belongs to another protocol",
+                )?;
+                Ok(None)
+            }
+        })
         .transpose()?
         .flatten();
     let response_format = req
@@ -703,7 +712,7 @@ fn encode_chat_request(
                     .extra
                     .get("service_tier")
                     .and_then(Value::as_str)
-                    .and_then(|value| value.parse::<crate::ServiceTier>().ok()),
+                    .map(crate::EnumToken::from),
             },
         };
         request.extensions_mut().insert(hints);
@@ -730,7 +739,7 @@ fn needs_json_hint(req: &ModelRequest) -> bool {
     if req
         .output_format
         .as_ref()
-        .is_none_or(|format| format.kind != OutputFormatKind::JsonObject)
+        .is_none_or(|format| !format.kind.is(OutputFormatKind::JsonObject))
     {
         return false;
     }
@@ -980,10 +989,13 @@ fn decode_message(
     path: &str,
     position: Option<usize>,
 ) -> Result<Message> {
-    let role = decode_role(&wire.role);
+    let role = match &wire.role {
+        WireRole::Developer => crate::EnumToken::with_text(Role::System, "developer"),
+        role => AsRef::<str>::as_ref(role).into(),
+    };
     let mut extra = wire.extra;
     let mut content = Vec::new();
-    if role == Role::Tool {
+    if role.is(Role::Tool) {
         let result_content = decode_content(wire.content)?;
         content.push(ContentBlock::ToolResult {
             call_id: ToolCallId::new(wire.tool_call_id.unwrap_or_default()),
@@ -1030,10 +1042,6 @@ fn decode_message(
     })
 }
 
-fn decode_role(role: &WireRole) -> Role {
-    Role::from(AsRef::<str>::as_ref(role))
-}
-
 fn decode_content(content: Option<MessageContentWire>) -> Result<Vec<ContentBlock>> {
     match content {
         None => Ok(Vec::new()),
@@ -1065,23 +1073,20 @@ fn decode_content_part(mut part: ContentPartWire) -> Result<ContentBlock> {
                     ImageUrlWire::Url(url) => (url, None, Map::new()),
                     ImageUrlWire::Object(object) => (object.url, object.detail, object.extra),
                 };
-                let detail = match detail {
-                    Some(ImageDetailWire::Known(ImageDetail::Original)) => {
-                        image_extra.insert("detail".to_owned(), json!(ImageDetail::Original));
-                        None
-                    }
-                    Some(ImageDetailWire::Known(detail)) => Some(detail),
-                    Some(ImageDetailWire::Other(detail)) => {
-                        image_extra.insert("detail".to_owned(), Value::String(detail));
-                        None
-                    }
-                    None => None,
-                };
+                let detail = detail.map(crate::EnumToken::parse_text);
                 part.extra.append(&mut image_extra);
+                let mut extra = make_extra(part.extra);
+                if detail.as_ref().is_some_and(|detail| {
+                    matches!(detail.value(), Some(ImageDetail::Original) | None)
+                }) {
+                    extra
+                        .get_or_insert_with(|| Extra::new(Protocol::ChatCompletions))
+                        .insert_sub_object("image_url", [("detail", Value::Null)]);
+                }
                 Ok(ContentBlock::Image {
                     source: decode_image_source(url),
                     detail,
-                    extra: make_extra(part.extra),
+                    extra,
                 })
             } else {
                 native_content_part(part)
@@ -1092,9 +1097,10 @@ fn decode_content_part(mut part: ContentPartWire) -> Result<ContentBlock> {
                 part.extra.append(&mut audio.extra);
                 Ok(ContentBlock::Audio {
                     source: MediaSource::Base64 {
-                        media_type: audio_media_type(audio.format.as_ref()),
+                        media_type: audio_media_type(audio.format.as_deref().unwrap_or_default()),
                         data: audio.data.into(),
                     },
+                    format: audio.format.map(crate::EnumToken::parse_text),
                     extra: make_extra(part.extra),
                 })
             } else {
@@ -1182,33 +1188,24 @@ fn audio_media_type(format: &str) -> String {
     }
 }
 
-fn audio_format(media_type: &str) -> AudioFormat {
+fn audio_format(media_type: &str) -> String {
     match media_type.strip_prefix("audio/").unwrap_or(media_type) {
-        "*" => AudioFormat::default(),
-        other => other
-            .parse()
-            .unwrap_or_else(|_| AudioFormat::Other(other.to_owned())),
+        "*" => "",
+        "mpeg" => "mp3",
+        other => other,
     }
+    .to_owned()
 }
 
 fn decode_audio_output(audio: AudioOutputWire, content: &mut Vec<ContentBlock>) {
     if !audio.data.is_empty() {
-        let mut extra = audio.extra;
-        if let Some(format) = &audio.format {
-            extra.insert("format".to_owned(), json!(format));
-        }
         content.push(ContentBlock::Audio {
             source: MediaSource::Base64 {
-                media_type: audio_media_type(
-                    audio
-                        .format
-                        .as_ref()
-                        .map(AsRef::<str>::as_ref)
-                        .unwrap_or_default(),
-                ),
+                media_type: audio_media_type(audio.format.as_deref().unwrap_or_default()),
                 data: audio.data.into(),
             },
-            extra: make_extra(extra),
+            format: audio.format.map(crate::EnumToken::parse_text),
+            extra: make_extra(audio.extra),
         });
     }
     if let Some(transcript) = audio.transcript {
@@ -1462,7 +1459,7 @@ enum EncodeMode {
     /// A model response being returned to the client.
     Reply,
     /// Request history being replayed to the provider.
-    History { after_tool: bool },
+    History { after_tool: bool, translated: bool },
 }
 
 impl EncodeMode {
@@ -1478,10 +1475,10 @@ fn encode_message(
     seen: &mut Vec<ContentPartWire>,
     mode: EncodeMode,
 ) -> Result<Vec<MessageWire>> {
-    if message.role == Role::Tool {
+    if message.role.is(Role::Tool) {
         return encode_tool_message(message, cx, path, seen);
     }
-    if message.role == Role::User
+    if message.role.is(Role::User)
         && message
             .content
             .iter()
@@ -1491,16 +1488,10 @@ fn encode_message(
         message.clone().split_tool_results(Role::User, &mut split);
         let mut encoded = Vec::new();
         for message in &split {
-            if message.role == Role::Tool {
+            if message.role.is(Role::Tool) {
                 encoded.extend(encode_tool_message(message, cx, path, seen)?);
             } else {
-                encoded.push(encode_regular_message(
-                    message,
-                    cx,
-                    path,
-                    "\n",
-                    EncodeMode::History { after_tool: false },
-                )?);
+                encoded.push(encode_regular_message(message, cx, path, "\n", mode)?);
             }
         }
         return Ok(encoded);
@@ -1516,7 +1507,7 @@ fn encode_regular_message(
     text_separator: &str,
     mode: EncodeMode,
 ) -> Result<MessageWire> {
-    let wire_role = encode_role(&message.role);
+    let wire_role = encode_role(&message.role, mode);
     let mut parts = Vec::new();
     let mut tool_calls = Vec::new();
     let mut reasoning = Vec::new();
@@ -1614,8 +1605,8 @@ fn encode_regular_message(
             }
         }
     }
-    if let EncodeMode::History { after_tool } = mode
-        && message.role == Role::Assistant
+    if let EncodeMode::History { after_tool, .. } = mode
+        && message.role.is(Role::Assistant)
         && (after_tool || !tool_calls.is_empty())
         && reasoning.is_empty()
     {
@@ -1647,7 +1638,7 @@ fn encode_regular_message(
 
 fn encode_response_message(content: &[ContentBlock], cx: &AdapterContext) -> Result<MessageWire> {
     let message = Message {
-        role: Role::Assistant,
+        role: Role::Assistant.into(),
         content: content.to_vec(),
         extra: None,
     };
@@ -1656,13 +1647,20 @@ fn encode_response_message(content: &[ContentBlock], cx: &AdapterContext) -> Res
     encode_regular_message(&message, cx, "choices[0].message", "", EncodeMode::Reply)
 }
 
-fn encode_role(role: &Role) -> WireRole {
-    match role {
-        Role::System => WireRole::System,
-        Role::Developer => WireRole::Developer,
-        Role::User => WireRole::User,
-        Role::Assistant | Role::Tool => WireRole::Assistant,
-        Role::Other(role) => WireRole::Unknown(role.clone()),
+fn encode_role(role: &crate::EnumToken<Role>, mode: EncodeMode) -> WireRole {
+    let translated = matches!(
+        mode,
+        EncodeMode::History {
+            translated: true,
+            ..
+        }
+    );
+    match role.value() {
+        Some(Role::System) if translated || role.text() == "developer" => WireRole::Developer,
+        Some(Role::System) => WireRole::System,
+        Some(Role::User) => WireRole::User,
+        Some(Role::Assistant | Role::Tool) => WireRole::Assistant,
+        None => WireRole::Unknown(role.text().to_owned()),
     }
 }
 
@@ -1819,19 +1817,29 @@ fn encode_content_part(
             extra,
         } => {
             let mut fields = same_extra(extra.as_ref(), cx, path)?;
-            let unmodeled = take_str(&mut fields, "detail").map(ImageDetailWire::from);
+            let unmodeled = take_str(&mut fields, "detail");
             let detail = match detail {
-                // Chat has no original resolution; high is the closest.
-                Some(ImageDetail::Original) => {
+                Some(detail)
+                    if extra
+                        .as_ref()
+                        .is_some_and(|extra| extra.protocol() == Protocol::ChatCompletions)
+                        && matches!(detail.value(), Some(ImageDetail::Original) | None)
+                        && detail
+                            .value()
+                            .is_none_or(|value| value.as_str() == detail.text()) =>
+                {
+                    Some(detail.text().to_owned())
+                }
+                Some(detail) if detail.is(ImageDetail::Original) => {
                     cx.diagnose(
                         DiagnosticKind::Approximated,
                         Protocol::ChatCompletions,
                         format!("{path}.detail"),
                         "image detail original was sent as high",
                     )?;
-                    Some(ImageDetailWire::Known(ImageDetail::High))
+                    Some(ImageDetail::High.as_str().to_owned())
                 }
-                Some(detail) => Some(ImageDetailWire::Known(*detail)),
+                Some(detail) => detail.value().map(|value| value.as_str().to_owned()),
                 None => unmodeled,
             };
             let image = match source {
@@ -1870,6 +1878,7 @@ fn encode_content_part(
         ContentBlock::Audio {
             source: MediaSource::Base64 { media_type, data },
             extra,
+            ..
         } => {
             let mut fields = same_extra(extra.as_ref(), cx, path)?;
             fields.remove("format");
@@ -1877,7 +1886,7 @@ fn encode_content_part(
                 kind: ContentPartKind::InputAudio,
                 input_audio: Some(InputAudioWire {
                     data: data.to_string(),
-                    format: audio_format(media_type),
+                    format: Some(audio_format(media_type)),
                     extra: fields,
                 }),
                 ..ContentPartWire::default()
@@ -2234,23 +2243,38 @@ fn reshape_function_tool(value: &Value) -> Option<Value> {
     Some(Value::Object(rest))
 }
 
-fn decode_tool_choice(value: Value) -> ToolChoice {
-    let named = value
-        .get("function")
-        .and_then(|function| function.get("name"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    match value.as_str() {
-        Some("auto") => ToolChoice::Auto,
-        Some("none") => ToolChoice::None,
-        Some("required") => ToolChoice::Required,
-        _ => named.map_or(
-            ToolChoice::Native {
-                protocol: Protocol::ChatCompletions,
-                json: value,
-            },
-            ToolChoice::Named,
-        ),
+fn decode_tool_choice(value: Value) -> crate::EnumToken<ToolChoice> {
+    if let Value::String(text) = value {
+        let choice = match text.as_str() {
+            "auto" => Some(ToolChoice::Auto),
+            "none" => Some(ToolChoice::None),
+            "required" => Some(ToolChoice::Required),
+            _ => None,
+        };
+        return crate::EnumToken::from_parsed(choice, text);
+    }
+    let text = value.get("type").and_then(Value::as_str).map(str::to_owned);
+    let choice = match text.as_deref() {
+        Some("custom") => value
+            .as_object()
+            .filter(|fields| fields.len() == 2)
+            .and_then(|fields| fields.get("custom")?.as_object())
+            .filter(|custom| custom.len() == 1)
+            .and_then(|custom| custom.get("name")?.as_str())
+            .map(|name| ToolChoice::NamedCustom(name.to_owned())),
+        Some("function") | None if value.get("type").is_none_or(Value::is_string) => value
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .map(|name| ToolChoice::Named(name.to_owned())),
+        _ => None,
+    }
+    .unwrap_or(ToolChoice::Native {
+        protocol: Protocol::ChatCompletions,
+        json: value,
+    });
+    match text {
+        Some(text) => crate::EnumToken::with_text(choice, text),
+        None => choice.into(),
     }
 }
 
@@ -2265,6 +2289,10 @@ fn encode_tool_choice(choice: &ToolChoice, cx: &AdapterContext) -> Result<Option
         ToolChoice::Named(name) => Ok(Some(json!({
             "type": "function",
             "function": {"name": name}
+        }))),
+        ToolChoice::NamedCustom(name) => Ok(Some(json!({
+            "type": "custom",
+            "custom": {"name": name}
         }))),
         ToolChoice::Native { protocol, json } if *protocol == Protocol::ChatCompletions => {
             Ok(Some(json.clone()))
@@ -2282,94 +2310,61 @@ fn encode_tool_choice(choice: &ToolChoice, cx: &AdapterContext) -> Result<Option
 }
 
 fn decode_output_format(value: Value, cx: &AdapterContext) -> Result<Option<OutputFormat>> {
-    let kind = value
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    match kind {
-        "text" => Ok(Some(OutputFormat {
-            kind: OutputFormatKind::Text,
-            schema: None,
-            name: None,
-            strict: None,
-            extra: object_extra(value, &["type"]),
-        })),
-        "json_object" => Ok(Some(OutputFormat {
-            kind: OutputFormatKind::JsonObject,
-            schema: None,
-            name: None,
-            strict: None,
-            extra: object_extra(value, &["type"]),
-        })),
-        "json_schema" => {
-            let schema_object = value.get("json_schema").and_then(Value::as_object);
-            Ok(Some(OutputFormat {
-                kind: OutputFormatKind::JsonSchema,
-                schema: schema_object
-                    .and_then(|object| object.get("schema"))
-                    .cloned(),
-                name: schema_object
-                    .and_then(|object| object.get("name"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                strict: schema_object
-                    .and_then(|object| object.get("strict"))
-                    .and_then(Value::as_bool),
-                extra: object_extra(value, &["type"]),
-            }))
-        }
-        _ => {
-            cx.diagnose(
-                DiagnosticKind::Dropped,
-                Protocol::ChatCompletions,
-                "response_format",
-                "extra response format was omitted",
-            )?;
-            Ok(None)
-        }
-    }
-}
-
-fn object_extra(value: Value, known: &[&str]) -> Option<Extra> {
-    let Value::Object(object) = value else {
-        return None;
+    let mut fields = match value {
+        Value::Object(fields) => fields,
+        _ => Map::new(),
     };
-    make_extra(
-        object
-            .into_iter()
-            .filter(|(key, _)| !known.contains(&key.as_str()))
-            .collect(),
-    )
+    let kind = take_str(&mut fields, "type").map(crate::EnumToken::parse_text);
+    if kind.as_ref().and_then(crate::EnumToken::value).is_none() {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            Protocol::ChatCompletions,
+            "response_format",
+            "extra response format was omitted",
+        )?;
+    }
+    let Some(kind) = kind else {
+        return Ok(None);
+    };
+    let schema = if kind.is(OutputFormatKind::JsonSchema) {
+        fields.get("json_schema").and_then(Value::as_object)
+    } else {
+        None
+    };
+    Ok(Some(OutputFormat {
+        kind,
+        schema: schema.and_then(|schema| schema.get("schema")).cloned(),
+        name: schema
+            .and_then(|schema| schema.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        strict: schema
+            .and_then(|schema| schema.get("strict"))
+            .and_then(Value::as_bool),
+        extra: make_extra(fields),
+    }))
 }
 
 fn encode_output_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Option<Value>> {
     let mut extra = same_extra(format.extra.as_ref(), cx, "response_format.extra")?;
-    let value = match format.kind {
-        OutputFormatKind::Text => {
-            extra.insert("type".to_owned(), Value::String("text".to_owned()));
-            Value::Object(extra)
-        }
-        OutputFormatKind::JsonObject => {
-            extra.insert("type".to_owned(), Value::String("json_object".to_owned()));
-            Value::Object(extra)
-        }
-        OutputFormatKind::JsonSchema => {
-            let mut schema = take_object(&mut extra, "json_schema");
-            if let Some(name) = &format.name {
-                schema.insert("name".to_owned(), Value::String(name.clone()));
-            }
-            if let Some(value) = &format.schema {
-                schema.insert("schema".to_owned(), value.clone());
-            }
-            if let Some(strict) = format.strict {
-                schema.insert("strict".to_owned(), Value::Bool(strict));
-            }
-            extra.insert("type".to_owned(), Value::String("json_schema".to_owned()));
-            extra.insert("json_schema".to_owned(), Value::Object(schema));
-            Value::Object(extra)
-        }
+    let Some(kind) = format.kind.value() else {
+        return Ok(None);
     };
-    Ok(Some(value))
+    extra.insert("type".to_owned(), json!(kind));
+    if *kind == OutputFormatKind::JsonSchema {
+        let mut schema = take_object(&mut extra, "json_schema");
+        if let Some(name) = &format.name {
+            schema.insert("name".to_owned(), Value::String(name.clone()));
+        }
+        if let Some(value) = &format.schema {
+            schema.insert("schema".to_owned(), value.clone());
+        }
+        if let Some(strict) = format.strict {
+            schema.insert("strict".to_owned(), Value::Bool(strict));
+        }
+        extra.insert("json_schema".to_owned(), Value::Object(schema));
+    }
+    Ok(Some(Value::Object(extra)))
 }
 
 /// Encodes reasoning as `reasoning_effort`, the only Chat reasoning field.
@@ -2395,8 +2390,10 @@ fn encode_reasoning_params(
         )?;
     }
     let effort = match reasoning.effort.as_ref() {
-        Some(ReasoningEffort::Max) if !native => Some("xhigh"),
-        Some(effort) if native || effort.is_known() => Some(provider_effort_label(effort)),
+        Some(effort) if !native && effort.value() == Some(&ReasoningEffort::Max) => Some("xhigh"),
+        Some(effort) if native || effort.value().is_some() => {
+            Some(crate::reasoning::provider_effort_text(effort))
+        }
         _ => None,
     };
     Ok(effort.map(str::to_owned))

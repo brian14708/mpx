@@ -128,7 +128,10 @@ fn request_fields(
         ("Stream requested", Some(yes_no(request.stream))),
         (
             "Requested service tier",
-            request.service_tier.as_ref().map(ToString::to_string),
+            request
+                .service_tier
+                .as_ref()
+                .map(|token| token.text().to_owned()),
         ),
     ]
     .into_iter()
@@ -137,7 +140,14 @@ fn request_fields(
         request.reasoning.as_ref(),
     ))
     .chain([
-        ("Tool choice", request.tool_choice.as_ref().map(tool_choice)),
+        (
+            "Tool choice",
+            request.tool_choice.as_ref().map(|token| {
+                token
+                    .value()
+                    .map_or_else(|| token.text().to_owned(), tool_choice)
+            }),
+        ),
         (
             "Parallel tool calls",
             request.parallel_tool_calls.map(yes_no),
@@ -145,11 +155,11 @@ fn request_fields(
         (
             "Output format",
             format.map(|format| {
-                match format.kind {
-                    OutputFormatKind::Text => "Text",
-                    OutputFormatKind::JsonObject => "JSON object",
-                    OutputFormatKind::JsonSchema => "JSON schema",
-                    _ => "Unknown",
+                match format.kind.value() {
+                    Some(OutputFormatKind::Text) => "Text",
+                    Some(OutputFormatKind::JsonObject) => "JSON object",
+                    Some(OutputFormatKind::JsonSchema) => "JSON schema",
+                    _ => format.kind.text(),
                 }
                 .to_owned()
             }),
@@ -182,7 +192,7 @@ fn request_fields(
             request
                 .prompt_cache_retention
                 .as_ref()
-                .map(ToString::to_string),
+                .map(|token| token.text().to_owned()),
         ),
         (
             "Assistant prefill",
@@ -245,13 +255,13 @@ fn generation_fields(
             "Reasoning effort",
             reasoning
                 .and_then(|reasoning| reasoning.effort.as_ref())
-                .map(ToString::to_string),
+                .map(|token| token.text().to_owned()),
         ),
         (
             "Reasoning summary",
             reasoning
                 .and_then(|reasoning| reasoning.summary.as_ref())
-                .map(ToString::to_string),
+                .map(|token| token.text().to_owned()),
         ),
     ]
 }
@@ -315,18 +325,18 @@ fn yes_no(value: bool) -> String {
     if value { "Yes" } else { "No" }.to_owned()
 }
 
-fn stop_reason(reason: &StopReason) -> &str {
-    match reason {
-        StopReason::EndTurn => "End of turn",
-        StopReason::MaxTokens => "Output token limit",
-        StopReason::ToolUse => "Tool use",
-        StopReason::PauseTurn => "Paused",
-        StopReason::StopSequence => "Stop sequence",
-        StopReason::Refusal(RefusalCause::ContentFilter) => "Content filter",
-        StopReason::Refusal(_) => "Refusal",
-        StopReason::Incomplete => "Incomplete",
-        StopReason::RequiresContinuation => "Requires continuation",
-        StopReason::Other(reason) => reason,
+fn stop_reason(reason: &mpx_protocol::EnumToken<StopReason>) -> &str {
+    match reason.value() {
+        Some(StopReason::EndTurn) => "End of turn",
+        Some(StopReason::MaxTokens) => "Output token limit",
+        Some(StopReason::ToolUse) => "Tool use",
+        Some(StopReason::PauseTurn) => "Paused",
+        Some(StopReason::StopSequence) => "Stop sequence",
+        Some(StopReason::Refusal(RefusalCause::ContentFilter)) => "Content filter",
+        Some(StopReason::Refusal(_)) => "Refusal",
+        Some(StopReason::Incomplete) => "Incomplete",
+        Some(StopReason::RequiresContinuation) => "Requires continuation",
+        None => reason.text(),
         _ => "Unknown",
     }
 }

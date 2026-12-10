@@ -85,6 +85,7 @@ mod accumulator;
 mod anthropic_messages;
 mod capability;
 mod diagnostic;
+mod enum_token;
 mod error;
 mod extensions;
 mod extra;
@@ -151,6 +152,7 @@ pub use capability::{ModelCapabilities, ReasoningLevels, RouteCapabilities, Supp
 pub use diagnostic::{
     Diagnostic, DiagnosticKind, DiagnosticSeverity, DiagnosticStage, Diagnostics, LossPolicy,
 };
+pub use enum_token::EnumToken;
 pub use error::{ApiError, ApiErrorKind, BoxError, Error, Result};
 pub use extensions::{ChatExtension, Extensions};
 pub use extra::{Extra, ExtraProtocolMismatch, ReasoningSeal};
@@ -158,8 +160,8 @@ pub use generation::GenerationBody;
 pub use http_headers::{filtered_request_headers, strip_connection_headers};
 pub use logprobs::{Logprobs, TokenAlternative, TokenLogprob};
 pub use message::{
-    ContentBlock, ImageDetail, MediaSource, Message, NativeCompaction, Role, SearchResult,
-    ToolArguments, ToolCallId, ToolExecutor,
+    AudioFormat, ContentBlock, ImageDetail, MediaSource, Message, NativeCompaction, Role,
+    SearchResult, ToolArguments, ToolCallId, ToolExecutor,
 };
 pub use openai_responses::SocketTurn;
 pub use operation::{ModelCatalog, Operation};

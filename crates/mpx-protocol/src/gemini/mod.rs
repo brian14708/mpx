@@ -88,7 +88,7 @@ impl ProtocolAdapter for GenerateContentAdapter {
         let portable = crate::media::portable_files(req, Protocol::GenerateContent, cx)?;
         let body = conversion::encode_request(
             portable.as_ref().unwrap_or(req),
-            client.is_some_and(|client| client.endpoint().protocol() != Protocol::GenerateContent),
+            client.map(|client| client.endpoint().protocol()),
             cx,
         )?;
         let body = crate::json::to_raw(Protocol::GenerateContent, &body)?;

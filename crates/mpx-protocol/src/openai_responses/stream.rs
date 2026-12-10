@@ -124,7 +124,7 @@ pub(crate) struct ResponsesStreamDecoder {
     text: HashMap<u32, String>,
     score_counts: HashMap<u32, usize>,
     response_started: bool,
-    service_tier: Option<crate::ServiceTier>,
+    service_tier: Option<crate::EnumToken<crate::ServiceTier>>,
     message_ids: HashMap<u32, String>,
     closed_messages: HashSet<u32>,
     arguments: HashMap<u32, String>,
@@ -227,10 +227,10 @@ impl ResponsesStreamDecoder {
 
     fn update_service_tier(&mut self, tier: Option<&str>) -> Option<StreamEvent> {
         let tier = tier?;
-        if self.service_tier.as_ref().map(AsRef::<str>::as_ref) == Some(tier) {
+        if self.service_tier.as_ref().map(crate::EnumToken::text) == Some(tier) {
             return None;
         }
-        let service_tier = tier.parse().ok();
+        let service_tier = Some(tier.into());
         self.service_tier.clone_from(&service_tier);
         Some(StreamEvent::ServiceTier { service_tier })
     }
@@ -651,7 +651,13 @@ impl StreamDecoder for ResponsesStreamDecoder {
                         ),
                     });
                 }
-                let reason = adapter::stop_reason(incomplete, response.get("incomplete_details"));
+                let reason = if !incomplete
+                    && response.get("status").and_then(Value::as_str) == Some("completed")
+                {
+                    crate::EnumToken::with_text(StopReason::EndTurn, "completed")
+                } else {
+                    adapter::stop_reason(incomplete, response.get("incomplete_details"))
+                };
                 let reason = normalize_tool_stop_reason(reason, self.saw_tool_call);
                 self.stopped = true;
                 events.extend([
@@ -846,7 +852,7 @@ pub(crate) struct ResponsesStreamEncoder {
     echo: Option<ResponseEcho>,
     response_id: String,
     model: String,
-    service_tier: Option<crate::ServiceTier>,
+    service_tier: Option<crate::EnumToken<crate::ServiceTier>>,
     extra: Option<crate::Extra>,
     usage: Usage,
     sequence: u64,
@@ -1455,7 +1461,11 @@ impl ResponsesStreamEncoder {
             .collect()
     }
 
-    fn final_frame(&mut self, reason: StopReason, cx: &AdapterContext) -> Result<Frame> {
+    fn final_frame(
+        &mut self,
+        reason: crate::EnumToken<StopReason>,
+        cx: &AdapterContext,
+    ) -> Result<Frame> {
         self.stopped = true;
         let response = ModelResponse {
             id: self.response_id.clone(),
@@ -1579,7 +1589,7 @@ impl StreamEncoder for ResponsesStreamEncoder {
             Ok(Vec::new())
         } else {
             let mut frames = self.stop_messages();
-            frames.push(self.final_frame(StopReason::EndTurn, cx)?);
+            frames.push(self.final_frame(StopReason::EndTurn.into(), cx)?);
             Ok(self.send(frames))
         }
     }

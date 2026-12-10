@@ -143,12 +143,21 @@ pub fn catalog() -> Vec<Seed> {
         &[RAW, status_selector(0, OK), chat, 0],
         br#"{"id":"chat_1","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"tool_calls"}]}"#,
     ));
-    seeds.push(seed(
-        "protocol_stream",
-        "gemini-missing-tool-id",
-        &stream_header([RAW, gemini, gemini, 0], &[1, u16::MAX / 2]),
-        b"data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"lookup\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n",
-    ));
+    let missing_gemini_tool_id = b"data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"lookup\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n";
+    for (flags, name) in [
+        (0, "gemini-missing-tool-id"),
+        (
+            TranslatorFlags::REJECT_LOSS.bits(),
+            "gemini-missing-tool-id-reject",
+        ),
+    ] {
+        seeds.push(seed(
+            "protocol_stream",
+            name,
+            &stream_header([RAW, gemini, gemini, flags], &[1, u16::MAX / 2]),
+            missing_gemini_tool_id,
+        ));
+    }
     for (prefix, name) in [(2, "double-bom"), (3, "comment-before-bom")] {
         debug_assert!(prefix < STREAM_PREFIXES.len());
         seeds.push(seed(

@@ -87,7 +87,7 @@ async fn responses_retry_remembers_unsupported_cache_breakpoints_by_upstream() {
             ModelRequest::builder()
                 .model("gpt-5.6-sol")
                 .messages(vec![
-                    Message::text(Role::Developer, "Policy"),
+                    Message::text(Role::System, "Policy"),
                     Message::text(Role::User, "Transcript"),
                 ])
                 .build(),
@@ -711,7 +711,7 @@ async fn upstream_rejects_base_uri_queries_instead_of_dropping_them() {
 async fn ingress_translates_raw_client_http_through_model_service() {
     let translator = Translator::default();
     let inner = service_fn(|request: HttpRequest<ModelRequest>| async move {
-        assert_eq!(request.body().messages[0].role, Role::User);
+        assert_eq!(request.body().messages[0].role.value(), Some(&Role::User));
         Ok::<_, mpx_protocol::BoxError>(HttpResponse::new(ModelResponseBody::Complete(
             mpx_protocol::ModelResponse::builder()
                 .id("resp")

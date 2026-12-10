@@ -311,7 +311,10 @@ fn continued_input<'a>(
 // other field remains significant: a mismatch may be a distinct generation.
 fn message_fingerprint(message: &Message, replay: Option<(Builtin, &str)>) -> Result<Fingerprint> {
     Ok(mpx_protocol::json::digest_counted(&(
-        &message.role,
+        message
+            .role
+            .value()
+            .map_or_else(|| message.role.text(), |role| role.as_str()),
         comparable_blocks(replay_content(message), replay)?,
     ))?
     .0)
@@ -319,17 +322,20 @@ fn message_fingerprint(message: &Message, replay: Option<(Builtin, &str)>) -> Re
 
 /// The final assistant-origin segment is model output available for replay.
 fn replay_content(message: &Message) -> &[ContentBlock] {
+    let Some(role) = message.role.value() else {
+        return &message.content;
+    };
     if !message
         .content
         .iter()
-        .any(|block| block.is_assistant_output(&message.role))
+        .any(|block| block.is_assistant_output(role))
     {
         return &message.content;
     }
     let start = message
         .content
         .iter()
-        .rposition(|block| !block.is_assistant_output(&message.role))
+        .rposition(|block| !block.is_assistant_output(role))
         .map_or(0, |index| index + 1);
     &message.content[start..]
 }

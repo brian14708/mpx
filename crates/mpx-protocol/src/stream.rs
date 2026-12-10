@@ -177,7 +177,7 @@ pub enum StreamEvent {
     /// Reports or clears the served tier for the current upstream segment.
     ServiceTier {
         /// Served tier for the current segment, if reported.
-        service_tier: Option<ServiceTier>,
+        service_tier: Option<crate::EnumToken<ServiceTier>>,
     },
     /// Supplements response metadata learned after the stream began.
     ResponseMetadata {
@@ -192,7 +192,7 @@ pub enum StreamEvent {
     /// Ends the response after all blocks and usage.
     MessageStop {
         /// Terminal generation reason.
-        stop_reason: StopReason,
+        stop_reason: crate::EnumToken<StopReason>,
     },
     /// A provider or transport error represented in the stream.
     Error {

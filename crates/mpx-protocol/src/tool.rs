@@ -2,9 +2,9 @@ use bon::Builder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
-use strum::{AsRefStr, Display, EnumString};
+use strum::{AsRefStr, Display, EnumString, IntoStaticStr};
 
-use crate::{AdapterContext, Error, Extra, Protocol, Result as ProtocolResult};
+use crate::{AdapterContext, EnumToken, Error, Extra, Protocol, Result as ProtocolResult};
 
 pub(crate) fn synthesized_tool_call_id(index: impl std::fmt::Display) -> String {
     format!("call_{index}")
@@ -38,7 +38,17 @@ pub(crate) fn unique_tool_call_id() -> String {
 /// Requested amount of model reasoning.
 #[non_exhaustive]
 #[derive(
-    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    AsRefStr,
+    Display,
+    EnumString,
+    IntoStaticStr,
+    SerializeDisplay,
+    DeserializeFromStr,
 )]
 #[strum(serialize_all = "snake_case")]
 pub enum ReasoningEffort {
@@ -57,21 +67,22 @@ pub enum ReasoningEffort {
     XHigh,
     /// Use the highest reasoning level.
     Max,
-    /// An unknown provider effort preserved for native re-encoding.
-    #[strum(default, transparent)]
-    Other(String),
-}
-
-impl ReasoningEffort {
-    pub(crate) const fn is_known(&self) -> bool {
-        !matches!(self, Self::Other(_))
-    }
 }
 
 /// Requested presentation of model reasoning.
 #[non_exhaustive]
 #[derive(
-    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    AsRefStr,
+    Display,
+    EnumString,
+    IntoStaticStr,
+    SerializeDisplay,
+    DeserializeFromStr,
 )]
 #[strum(serialize_all = "snake_case")]
 pub enum ReasoningSummary {
@@ -85,31 +96,23 @@ pub enum ReasoningSummary {
     Summarized,
     /// Request Anthropic's progress updates.
     Updates,
-    /// Omit displayed thinking while preserving its signature when available.
-    Omitted,
     /// Disable reasoning summaries.
     None,
-    /// An unknown provider display setting preserved for native re-encoding.
-    #[strum(default, transparent)]
-    Other(String),
 }
 
 impl ReasoningSummary {
     /// Whether this setting asks to show reasoning.
     #[must_use]
     pub const fn is_visible(&self) -> bool {
-        !matches!(self, Self::None | Self::Omitted)
+        !matches!(self, Self::None)
     }
 }
 
 /// Whether a request asks for reasoning without hiding it, so a translated
 /// request should ask the target to show it.
 pub(crate) fn wants_visible_reasoning(reasoning: &ReasoningParams) -> bool {
-    reasoning.effort != Some(ReasoningEffort::Off)
-        && reasoning
-            .summary
-            .as_ref()
-            .is_none_or(ReasoningSummary::is_visible)
+    reasoning.effort() != Some(&ReasoningEffort::Off)
+        && reasoning.summary().is_none_or(ReasoningSummary::is_visible)
 }
 
 /// A client- or provider-hosted tool declaration.
@@ -282,8 +285,9 @@ fn custom_description(description: Option<&str>, format: Option<&Value>) -> Stri
 
 /// Canonical tool-selection policy.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, IntoStaticStr)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum ToolChoice {
     /// The model may call any offered tool or answer directly.
     Auto,
@@ -293,6 +297,8 @@ pub enum ToolChoice {
     Required,
     /// One named function must be called.
     Named(String),
+    /// One named free-form tool must be called.
+    NamedCustom(String),
     /// Only these functions may be called, optionally requiring a call.
     AllowedFunctions {
         /// Function names eligible for selection.
@@ -316,7 +322,7 @@ impl ToolChoice {
     #[must_use]
     pub fn name(&self) -> Option<&str> {
         match self {
-            Self::Named(name) => Some(name),
+            Self::Named(name) | Self::NamedCustom(name) => Some(name),
             Self::AllowedFunctions {
                 names,
                 required: true,
@@ -358,7 +364,7 @@ impl ToolChoice {
             Some(Self::Required) => offered
                 .into_iter()
                 .any(|tool| tool.is_none_or(|name| !name.is_empty())),
-            Some(Self::Named(name)) => {
+            Some(Self::Named(name) | Self::NamedCustom(name)) => {
                 !name.is_empty() && offered.into_iter().any(|tool| tool == Some(name))
             }
             Some(Self::AllowedFunctions {
@@ -415,7 +421,7 @@ pub struct SamplingParams {
 pub struct ReasoningParams {
     /// How much reasoning to request from the model.
     #[builder(into)]
-    pub effort: Option<ReasoningEffort>,
+    pub effort: Option<EnumToken<ReasoningEffort>>,
     /// Requested reasoning visibility, the portable display intent.
     ///
     /// Responses `reasoning.summary` (`auto`, `concise`, `detailed`),
@@ -423,15 +429,30 @@ pub struct ReasoningParams {
     /// `includeThoughts` (`auto` or `none`) all decode here. `none` and
     /// `omitted` hide reasoning; other values show it.
     #[builder(into)]
-    pub summary: Option<ReasoningSummary>,
+    pub summary: Option<EnumToken<ReasoningSummary>>,
     /// Unmodeled reasoning controls.
     pub extra: Option<Extra>,
 }
 
+impl ReasoningParams {
+    /// Returns the recognized reasoning effort, if any.
+    #[must_use]
+    pub fn effort(&self) -> Option<&ReasoningEffort> {
+        self.effort.as_ref().and_then(EnumToken::value)
+    }
+
+    /// Returns the recognized reasoning summary mode, if any.
+    #[must_use]
+    pub fn summary(&self) -> Option<&ReasoningSummary> {
+        self.summary.as_ref().and_then(EnumToken::value)
+    }
+}
+
 /// The broad shape of constrained model output.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, EnumString, IntoStaticStr)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum OutputFormatKind {
     /// Unconstrained text.
     Text,
@@ -447,7 +468,8 @@ pub enum OutputFormatKind {
 #[derive(Debug, Clone, PartialEq, Builder, Serialize, Deserialize)]
 pub struct OutputFormat {
     /// Broad output shape.
-    pub kind: OutputFormatKind,
+    #[builder(into)]
+    pub kind: EnumToken<OutputFormatKind>,
     /// Schema for [`OutputFormatKind::JsonSchema`].
     pub schema: Option<Value>,
     /// Schema name required by some `OpenAI` routes.
@@ -463,11 +485,8 @@ pub(crate) fn decode_flat_output_format(value: Value, protocol: Protocol) -> Opt
     let Value::Object(mut map) = value else {
         return None;
     };
-    let kind = match crate::json::take_string(&mut map, "type").as_deref() {
-        Some("json_schema") => OutputFormatKind::JsonSchema,
-        Some("json_object") => OutputFormatKind::JsonObject,
-        _ => OutputFormatKind::Text,
-    };
+    let kind = crate::json::take_str(&mut map, "type")
+        .map_or_else(|| OutputFormatKind::Text.into(), EnumToken::parse_text);
     Some(OutputFormat {
         kind,
         schema: map.remove("schema"),

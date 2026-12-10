@@ -190,7 +190,7 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
     );
     let replacement = format!("{CODEX_SUMMARY_PREFIX}Captured work.");
     let context = vec![
-        Message::text(Role::Developer, "Retained context prefix"),
+        Message::text(Role::System, "Retained context prefix"),
         Message::text(Role::User, &replacement),
         Message::text(Role::Assistant, "Retained reply"),
         Message::text(Role::User, "Resumed request"),

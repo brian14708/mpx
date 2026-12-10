@@ -143,7 +143,7 @@ fn restoring_compact_paths_preserves_shared_nodes() -> Result<()> {
             .nodes()
             .map(|node| node.id.as_str())
             .collect::<Vec<_>>(),
-        ["DtIc1ccGwLRIHm9jfj2gYvkYV5iklJv665f_-5P6i9o"]
+        ["j-lCwSy8muQJCtdcYYatUWlGWpu9r5kOo7BTV2toJww"]
     );
     let capture = rebuild_paths(&snapshot, |_| {})?;
     assert_eq!(capture, snapshot);
@@ -167,7 +167,7 @@ fn restoring_compact_paths_preserves_shared_nodes() -> Result<()> {
 #[test]
 fn message_node_id_uses_compact_serialization() -> Result<()> {
     let message = json!({
-        "role": "tool",
+        "role": {"value": "tool", "text": "tool"},
         "extra": {"protocol": "responses", "fields": {}, "nested": {"message": {}}},
         "content": [{
             "type": "tool_result", "call_id": "prior", "name": null, "is_error": false, "extra": null,
@@ -269,7 +269,7 @@ fn call_serde_retains_decoded_request_flags_and_partial_outcomes() {
         .unwrap()
         .into_body();
     let mut partial = response("partial", "part");
-    partial.stop_reason = StopReason::Incomplete;
+    partial.stop_reason = StopReason::Incomplete.into();
     let partial = record(
         "same",
         1,

@@ -166,7 +166,10 @@ async fn responses_accepts_string_and_array_message_content() {
     assert_eq!(
         decoded.body().messages,
         [
-            Message::text(Role::Developer, "Be concise"),
+            Message::text(
+                crate::EnumToken::with_text(Role::System, "developer"),
+                "Be concise",
+            ),
             Message::text(Role::User, "First question"),
             Message::text(Role::User, "Second question"),
         ]
@@ -205,8 +208,11 @@ fn native_input_items_use_their_reported_role() {
     let [native, user] = decoded.body().messages.as_slice() else {
         panic!("expected two input messages");
     };
-    assert_eq!(native.role, Role::Developer);
-    assert_eq!(user.role, Role::User);
+    assert_eq!(
+        native.role,
+        crate::EnumToken::with_text(Role::System, "developer")
+    );
+    assert_eq!(user.role.value(), Some(&Role::User));
     let [ContentBlock::Native { protocol, json, .. }] = native.content.as_slice() else {
         panic!("expected one native block");
     };
@@ -241,11 +247,11 @@ fn agent_messages_preserve_message_boundaries_while_output_items_merge() {
     let messages = &decoded.body().messages;
     assert_eq!(messages.len(), 4);
     assert_eq!(messages[0].content, [ContentBlock::text("before")]);
-    assert_eq!(messages[1].role, Role::User);
+    assert_eq!(messages[1].role.value(), Some(&Role::User));
     assert!(
         matches!(&messages[1].content[..], [ContentBlock::Native { fallback, .. }] if fallback == &[ContentBlock::text("task")])
     );
-    assert_eq!(messages[2].role, Role::User);
+    assert_eq!(messages[2].role.value(), Some(&Role::User));
     assert!(matches!(
         &messages[2].content[..],
         [ContentBlock::Native { fallback, .. }] if fallback.is_empty()
@@ -396,7 +402,10 @@ fn namespaced_tools_keep_local_names_through_normalized_serialization() {
         "clock__inspect"
     );
     let choice = decoded.body().tool_choice.as_ref().unwrap();
-    assert_eq!(choice.name(), Some("clock__inspect"));
+    assert_eq!(
+        choice.value().and_then(crate::ToolChoice::name),
+        Some("clock__inspect")
+    );
     let call = &decoded.body().messages[0].content[0];
     assert_eq!(
         call.native_tool_call_name(),
@@ -758,9 +767,9 @@ mod conformance {
         }
     }
 
-    const fn stop(reason: StopReason) -> StreamEvent {
+    fn stop(reason: StopReason) -> StreamEvent {
         StreamEvent::MessageStop {
-            stop_reason: reason,
+            stop_reason: reason.into(),
         }
     }
 
@@ -880,7 +889,7 @@ mod conformance {
             id: "resp_1".to_owned(),
             model: "m".to_owned(),
             content: vec![block, flat, plain],
-            stop_reason: StopReason::ToolUse,
+            stop_reason: StopReason::ToolUse.into(),
             ..ModelResponse::default()
         };
         let output = complete_output(&response);
@@ -1384,7 +1393,7 @@ mod conformance {
         let response = ModelResponse {
             id: "r".to_owned(),
             content: vec![ContentBlock::text("looking"), call("f", "{}", None)],
-            stop_reason: StopReason::ToolUse,
+            stop_reason: StopReason::ToolUse.into(),
             ..ModelResponse::default()
         };
         assert_eq!(
@@ -1721,7 +1730,7 @@ mod conformance {
         let response = ModelResponse {
             id: "r".to_owned(),
             content: vec![block],
-            stop_reason: StopReason::ToolUse,
+            stop_reason: StopReason::ToolUse.into(),
             ..ModelResponse::default()
         };
         let item = &complete_output(&response)["output"][0];
@@ -1788,7 +1797,7 @@ mod conformance {
     #[test]
     fn messages_round_trip_through_retained_turns_without_internal_fields() {
         let mut messages = vec![Message {
-            role: Role::Assistant,
+            role: Role::Assistant.into(),
             content: vec![ContentBlock::Text {
                 text: "x".to_owned(),
                 extra: Some(Extra::from_fields(

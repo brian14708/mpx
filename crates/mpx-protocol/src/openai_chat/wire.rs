@@ -3,8 +3,6 @@ use serde_json::{Map, Value};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::{AsRefStr, Display, EnumString};
 
-use crate::ImageDetail;
-
 #[derive(
     Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
 )]
@@ -15,28 +13,6 @@ pub(super) enum ChatObject {
     Chunk,
     #[strum(default, transparent)]
     Other(String),
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
-)]
-#[strum(serialize_all = "snake_case")]
-pub(super) enum AudioFormat {
-    Wav,
-    Aac,
-    #[strum(to_string = "mp3", serialize = "mpeg")]
-    Mp3,
-    Flac,
-    Opus,
-    Pcm16,
-    #[strum(default, transparent)]
-    Other(String),
-}
-
-impl Default for AudioFormat {
-    fn default() -> Self {
-        Self::Other(String::new())
-    }
 }
 
 #[derive(
@@ -135,23 +111,25 @@ pub(crate) enum FinishReason {
     Unknown(String),
 }
 
-impl From<&crate::StopReason> for FinishReason {
+impl From<&crate::EnumToken<crate::StopReason>> for FinishReason {
     /// Maps a stop reason to one of the four values the Chat contract defines.
     ///
     /// Strict clients validate `finish_reason` against `stop`, `length`,
     /// `tool_calls`, and `content_filter`, so other reasons are folded in.
-    fn from(reason: &crate::StopReason) -> Self {
-        match reason {
-            crate::StopReason::EndTurn
-            | crate::StopReason::StopSequence
-            | crate::StopReason::RequiresContinuation
-            | crate::StopReason::Incomplete
-            | crate::StopReason::PauseTurn => Self::Stop,
-            crate::StopReason::MaxTokens => Self::Length,
-            crate::StopReason::ToolUse => Self::ToolCalls,
-            crate::StopReason::Refusal(_) => Self::ContentFilter,
-            crate::StopReason::Other(value) => {
-                let value = value.to_ascii_lowercase();
+    fn from(reason: &crate::EnumToken<crate::StopReason>) -> Self {
+        match reason.value() {
+            Some(
+                crate::StopReason::EndTurn
+                | crate::StopReason::StopSequence
+                | crate::StopReason::RequiresContinuation
+                | crate::StopReason::Incomplete
+                | crate::StopReason::PauseTurn,
+            ) => Self::Stop,
+            Some(crate::StopReason::MaxTokens) => Self::Length,
+            Some(crate::StopReason::ToolUse) => Self::ToolCalls,
+            Some(crate::StopReason::Refusal(_)) => Self::ContentFilter,
+            None => {
+                let value = reason.text().to_ascii_lowercase();
                 if value.contains("context") || value.contains("length") || value.contains("token")
                 {
                     Self::Length
@@ -165,17 +143,21 @@ impl From<&crate::StopReason> for FinishReason {
     }
 }
 
-impl From<&FinishReason> for crate::StopReason {
+impl From<&FinishReason> for crate::EnumToken<crate::StopReason> {
     fn from(reason: &FinishReason) -> Self {
-        match reason {
-            FinishReason::Stop => Self::EndTurn,
-            FinishReason::Length => Self::MaxTokens,
-            FinishReason::ToolCalls => Self::ToolUse,
-            FinishReason::ContentFilter => Self::Refusal(crate::RefusalCause::ContentFilter),
-            FinishReason::Refusal => Self::Refusal(crate::RefusalCause::Unspecified),
-            FinishReason::Pause => Self::PauseTurn,
-            FinishReason::Unknown(value) => Self::Other(value.clone()),
-        }
+        use crate::StopReason as Normalized;
+        let value = match reason {
+            FinishReason::Stop => Some(Normalized::EndTurn),
+            FinishReason::Length => Some(Normalized::MaxTokens),
+            FinishReason::ToolCalls => Some(Normalized::ToolUse),
+            FinishReason::ContentFilter => {
+                Some(Normalized::Refusal(crate::RefusalCause::ContentFilter))
+            }
+            FinishReason::Refusal => Some(Normalized::Refusal(crate::RefusalCause::Unspecified)),
+            FinishReason::Pause => Some(Normalized::PauseTurn),
+            FinishReason::Unknown(_) => None,
+        };
+        Self::from_parsed(value, AsRef::<str>::as_ref(reason).to_owned())
     }
 }
 
@@ -289,24 +271,11 @@ pub(crate) enum ImageUrlWire {
     Object(ImageUrlObjectWire),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub(super) enum ImageDetailWire {
-    Known(ImageDetail),
-    Other(String),
-}
-
-impl From<String> for ImageDetailWire {
-    fn from(value: String) -> Self {
-        ImageDetail::parse(&value).map_or(Self::Other(value), Self::Known)
-    }
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ImageUrlObjectWire {
     pub(crate) url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) detail: Option<ImageDetailWire>,
+    pub(super) detail: Option<String>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }
@@ -314,8 +283,8 @@ pub(crate) struct ImageUrlObjectWire {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct InputAudioWire {
     pub(crate) data: String,
-    #[serde(default)]
-    pub(super) format: AudioFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) format: Option<String>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }
@@ -339,7 +308,7 @@ pub(crate) struct AudioOutputWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) transcript: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) format: Option<AudioFormat>,
+    pub(super) format: Option<String>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }

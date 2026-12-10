@@ -20,7 +20,7 @@ fn refusal_stops_serialize_with_their_cause() {
             .stop_reason(reason.clone())
             .build();
         let encoded = serde_json::to_value(&response).unwrap();
-        let stop = json!({"refusal": label});
+        let stop = json!({"value":{"refusal":label},"text":"refusal"});
         assert_eq!(encoded["stop_reason"], stop);
         assert_eq!(
             serde_json::from_value::<ModelResponse>(encoded).unwrap(),
@@ -29,7 +29,7 @@ fn refusal_stops_serialize_with_their_cause() {
 
         let encoded = json!({"type": "message_stop", "stop_reason": stop});
         let event = StreamEvent::MessageStop {
-            stop_reason: reason,
+            stop_reason: reason.into(),
         };
         assert_eq!(
             serde_json::from_value::<StreamEvent>(encoded.clone()).unwrap(),
@@ -122,7 +122,7 @@ fn accumulator_merges_segments_and_renumbers_independent_indices() {
             usage: Usage::builder().input_tokens(2).output_tokens(3).build(),
         },
         StreamEvent::MessageStop {
-            stop_reason: StopReason::MaxTokens,
+            stop_reason: StopReason::MaxTokens.into(),
         },
     ]);
     accumulator.next_segment();
@@ -145,7 +145,7 @@ fn accumulator_merges_segments_and_renumbers_independent_indices() {
             usage: Usage::builder().input_tokens(4).output_tokens(5).build(),
         },
         StreamEvent::MessageStop {
-            stop_reason: StopReason::EndTurn,
+            stop_reason: StopReason::EndTurn.into(),
         },
     ]);
     let response = accumulator.finish();
@@ -155,7 +155,7 @@ fn accumulator_merges_segments_and_renumbers_independent_indices() {
     );
     assert_eq!(response.usage.input_tokens, Some(6));
     assert_eq!(response.usage.output_tokens, Some(8));
-    assert_eq!(response.stop_reason, StopReason::EndTurn);
+    assert_eq!(response.stop_reason.value(), Some(&StopReason::EndTurn));
 }
 
 #[tokio::test]
@@ -301,7 +301,7 @@ async fn messages_cache_writes_keep_reported_lifetimes_and_unknown_remainder() {
     };
     assert_eq!(
         response.service_tier,
-        Some(mpx_protocol::ServiceTier::Standard)
+        Some(mpx_protocol::ServiceTier::Standard.into())
     );
     assert_eq!(response.usage.prompt_tokens(), 130);
     assert_eq!(
@@ -349,20 +349,20 @@ async fn responses_terminal_tier_overrides_the_initial_tier() {
         [
             StreamEvent::MessageStart { .. },
             StreamEvent::ServiceTier {
-                service_tier: Some(mpx_protocol::ServiceTier::Priority)
+                service_tier: Some(initial)
             },
             StreamEvent::ServiceTier {
-                service_tier: Some(mpx_protocol::ServiceTier::Default)
+                service_tier: Some(terminal)
             },
             ..
-        ]
+        ] if initial.is(mpx_protocol::ServiceTier::Priority) && terminal.is(mpx_protocol::ServiceTier::Default)
     ));
     let mut accumulator = ResponseAccumulator::new();
     accumulator.extend(events);
     let response = accumulator.finish();
     assert_eq!(
         response.service_tier,
-        Some(mpx_protocol::ServiceTier::Default)
+        Some(mpx_protocol::ServiceTier::Default.into())
     );
     let encoded = translator
         .encode_response(

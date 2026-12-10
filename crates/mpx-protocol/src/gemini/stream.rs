@@ -12,9 +12,9 @@ use super::{
         GROUNDING_METADATA, Origin, PROMPT_FEEDBACK, Target, decode_blocks,
         decode_error_from_value, decode_safety, decode_usage, encode_error_value,
         encode_finish_reason, encode_part, encode_safety, encode_seal, encode_usage,
-        grounding_block, grounding_metadata, normalized_stop_reason, prompt_feedback,
-        prompt_feedback_fields, response_chunk, response_extras, response_fields,
-        retain_finish_reason, take_candidate_extra, take_continuation_token,
+        grounding_block, grounding_metadata, mark_finish_reason, normalized_stop_reason,
+        prompt_feedback, prompt_feedback_fields, response_chunk, response_extras, response_fields,
+        take_candidate_extra, take_continuation_token,
     },
     wire::{GenerateContentResponse, Part, PromptFeedback},
 };
@@ -95,10 +95,7 @@ impl GeminiStreamDecoder {
             events.push(StreamEvent::Usage { usage });
         }
         events.push(StreamEvent::MessageStop {
-            stop_reason: crate::response::normalize_tool_stop_reason(
-                StopReason::EndTurn,
-                self.saw_tool_call,
-            ),
+            stop_reason: crate::response::inferred_stop_reason(self.saw_tool_call),
         });
         self.stopped = true;
         events
@@ -155,7 +152,7 @@ impl GeminiStreamDecoder {
             .find(|candidate| candidate.index.unwrap_or_default() == 0)
         {
             finish_reason = candidate.finish_reason;
-            retain_finish_reason(finish_reason.as_ref(), &mut candidate.extra);
+            mark_finish_reason(finish_reason.as_ref(), &mut candidate.extra);
             let search = grounding_block(&candidate.extra);
             let mut fields = Map::new();
             if let Some(token) = take_continuation_token(&mut candidate.extra) {
@@ -375,7 +372,7 @@ pub(super) struct GeminiStreamEncoder {
     searches: Vec<ContentBlock>,
     open: Option<EncoderBlock>,
     usage: Option<Usage>,
-    stop_reason: Option<StopReason>,
+    stop_reason: Option<crate::EnumToken<StopReason>>,
     finished: bool,
     errored: bool,
 }

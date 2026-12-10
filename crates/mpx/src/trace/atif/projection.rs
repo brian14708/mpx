@@ -178,8 +178,9 @@ impl Projection {
             self.update_instructions(instructions);
         }
         for message in submitted {
-            if let Some(step) = self.message(&message.role, &message.content)
-                && message.role == Role::Assistant
+            let role = message.role.value().copied().unwrap_or(Role::User);
+            if let Some(step) = self.message(role, &message.content)
+                && role == Role::Assistant
             {
                 // Assistant turns supplied in the request are history. The
                 // captured model reply is projected separately by outcome().
@@ -233,16 +234,16 @@ impl Projection {
     fn update_instructions(&mut self, blocks: &[ContentBlock]) {
         if !blocks.is_empty() && self.instructions != blocks {
             blocks.clone_into(&mut self.instructions);
-            let _ = self.message(&Role::System, blocks);
+            let _ = self.message(Role::System, blocks);
         } else if blocks.is_empty() {
             blocks.clone_into(&mut self.instructions);
         }
     }
 
-    fn message(&mut self, role: &Role, blocks: &[ContentBlock]) -> Option<usize> {
+    fn message(&mut self, role: Role, blocks: &[ContentBlock]) -> Option<usize> {
         let source = match role {
             Role::Assistant => "agent",
-            Role::System | Role::Developer => "system",
+            Role::System => "system",
             _ => "user",
         };
         let mut parts = Vec::new();
@@ -399,7 +400,7 @@ impl Projection {
         let blocks = reply.map_or(response.content.as_slice(), |message| {
             message.content.as_slice()
         });
-        let index = self.message(&Role::Assistant, blocks);
+        let index = self.message(Role::Assistant, blocks);
         let index = index.unwrap_or_else(|| {
             let index = self.steps.len();
             self.steps

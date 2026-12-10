@@ -7,10 +7,11 @@ use serde_json::{Map, Value, json};
 use crate::json::{merge_missing, nonempty};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, ContentBlock, DiagnosticKind, DiagnosticSeverity,
-    Endpoint, Error, Extra, MediaSource, Message, ModelRequest, ModelResponse, OutputFormat,
-    OutputFormatKind, Protocol, ReasoningEffort, ReasoningParams, ReasoningSeal, ReasoningSummary,
-    RefusalCause, Result, Role, SafetyRating, SamplingParams, SearchResult, StopReason, Tool,
-    ToolArguments, ToolCallId, ToolChoice, Usage, request::take_session_id,
+    Endpoint, EnumToken, Error, Extra, MediaSource, Message, ModelRequest, ModelResponse,
+    OutputFormat, OutputFormatKind, Protocol, ReasoningEffort, ReasoningParams, ReasoningSeal,
+    ReasoningSummary, RefusalCause, Result, Role, SafetyProbability, SafetyRating, SamplingParams,
+    SearchResult, StopReason, Tool, ToolArguments, ToolCallId, ToolChoice, Usage,
+    request::take_session_id,
 };
 
 use super::compat;
@@ -37,6 +38,8 @@ const CODE_EXECUTION_RESULT: &str = "codeExecutionResult";
 pub(crate) const CONTINUATION_TOKEN_FIELD: &str = "continuationToken";
 // Wire sub-objects whose unmodeled fields are kept in `Extra::nested`.
 const CANDIDATE: &str = "candidate";
+// Candidate serde consumes this field before extensions are collected.
+const ORIGINAL_FINISH_REASON: &str = "finishReason";
 pub(super) const PROMPT_FEEDBACK: &str = "promptFeedback";
 const INLINE_DATA: &str = "inlineData";
 const FILE_DATA: &str = "fileData";
@@ -49,7 +52,7 @@ pub(super) fn take_continuation_token(fields: &mut Map<String, Value>) -> Option
 }
 
 pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelResponse) -> bool {
-    if response.stop_reason != StopReason::RequiresContinuation {
+    if !response.stop_reason.is(StopReason::RequiresContinuation) {
         return false;
     }
     let Some(token) = Extra::field_for(response.extra.as_ref(), PROTOCOL, CONTINUATION_TOKEN_FIELD)
@@ -116,7 +119,7 @@ pub(super) fn decode_request(
         .unwrap_or_default();
     if output_format
         .as_ref()
-        .is_some_and(|format| format.kind == OutputFormatKind::JsonObject)
+        .is_some_and(|format| format.kind.is(OutputFormatKind::JsonObject))
     {
         // Gemini clients do not know OpenAI's rule that a json_object prompt
         // must mention JSON, so the requirement is stated in words as well.
@@ -156,13 +159,13 @@ fn normalize_tool_history(messages: Vec<Message>, cx: &AdapterContext) -> Result
     let mut split = Vec::with_capacity(messages.len());
     let mut soft_boundaries = HashSet::new();
     for message in messages {
-        if message.role == Role::Assistant && message.content.iter().any(is_tool_result) {
+        if message.role.is(Role::Assistant) && message.content.iter().any(is_tool_result) {
             // Some Gemini clients put function responses in model turns. Text in
             // such a turn does not start another exchange unless it includes a call.
             let start = split.len();
             message.split_tool_results(Role::Assistant, &mut split);
             for (offset, fragment) in split[start..].iter().enumerate() {
-                if fragment.role == Role::Assistant && !fragment.content.iter().any(is_tool_call) {
+                if fragment.role.is(Role::Assistant) && !fragment.content.iter().any(is_tool_call) {
                     soft_boundaries.insert(start + offset);
                 }
             }
@@ -200,7 +203,7 @@ fn link_tool_results(messages: &mut [Message], soft_boundaries: &HashSet<usize>)
     let mut pending = HashMap::<String, VecDeque<ToolCallId>>::new();
     let mut consecutive_model = false;
     for (index, message) in messages.iter_mut().enumerate() {
-        let model = message.role == Role::Assistant && !soft_boundaries.contains(&index);
+        let model = message.role.is(Role::Assistant) && !soft_boundaries.contains(&index);
         if model && !consecutive_model {
             pending.clear();
         }
@@ -256,7 +259,7 @@ fn defer_interrupted_model_text(
     let mut consecutive_model = false;
     for (index, mut message) in messages.into_iter().enumerate() {
         let soft = soft_boundaries.contains(&index);
-        let model = message.role == Role::Assistant && !soft;
+        let model = message.role.is(Role::Assistant) && !soft;
         if model {
             output.append(&mut held);
             if !consecutive_model {
@@ -319,9 +322,10 @@ fn defer_interrupted_model_text(
 
 pub(super) fn encode_request(
     req: &ModelRequest,
-    translated: bool,
+    source: Option<Protocol>,
     cx: &AdapterContext,
 ) -> Result<GenerateContentRequest> {
+    let translated = source.is_some_and(|source| source != PROTOCOL);
     if req.continuation.is_some() {
         return Err(Error::InvalidRequest {
             protocol: PROTOCOL,
@@ -351,7 +355,7 @@ pub(super) fn encode_request(
     if req
         .output_format
         .as_ref()
-        .is_some_and(|format| format.kind == OutputFormatKind::JsonObject)
+        .is_some_and(|format| format.kind.is(OutputFormatKind::JsonObject))
         && let [rest @ .., ContentBlock::Text { text, extra: None }] = instructions
         && text == JSON_INSTRUCTION
     {
@@ -416,7 +420,22 @@ pub(super) fn encode_request(
             None
         }
     });
-    let choice = req.tool_choice.as_ref();
+    let choice = match req.tool_choice() {
+        Some(choice) => Some(choice),
+        None if req.tool_choice.is_some() && source == Some(Protocol::Responses) => {
+            Some(&ToolChoice::Auto)
+        }
+        None if req.tool_choice.is_some() => {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                PROTOCOL,
+                "tool_choice",
+                "native tool choice belongs to another protocol",
+            )?;
+            None
+        }
+        None => None,
+    };
     let tools = encode_tools(
         req.tools.iter().filter(|tool| {
             !matches!(
@@ -509,7 +528,7 @@ pub(super) fn response_from_wire(
         // Kept on the candidate, `groundingMetadata` included, for Gemini clients.
         candidate_extra = candidate.extra;
         finish_reason = candidate.finish_reason;
-        retain_finish_reason(finish_reason.as_ref(), &mut candidate_extra);
+        mark_finish_reason(finish_reason.as_ref(), &mut candidate_extra);
         safety = decode_safety(candidate.safety_ratings);
         if let Some(candidate_content) = candidate.content {
             content = decode_blocks(
@@ -666,31 +685,35 @@ pub(super) fn normalized_stop_reason(
     finish_reason: Option<&FinishReason>,
     blocked: bool,
     has_tool_call: bool,
-) -> StopReason {
-    let reason = match finish_reason {
-        Some(reason) => StopReason::from(reason),
-        None if blocked => StopReason::Refusal(RefusalCause::ContentFilter),
-        None => StopReason::EndTurn,
-    };
-    crate::response::normalize_tool_stop_reason(reason, !blocked && has_tool_call)
+) -> EnumToken<StopReason> {
+    match finish_reason {
+        Some(reason) => {
+            crate::response::normalize_tool_stop_reason(reason.into(), !blocked && has_tool_call)
+        }
+        None if blocked => StopReason::Refusal(RefusalCause::ContentFilter).into(),
+        None => crate::response::inferred_stop_reason(has_tool_call),
+    }
 }
 
-pub(super) fn retain_finish_reason(reason: Option<&FinishReason>, fields: &mut Map<String, Value>) {
+pub(super) fn mark_finish_reason(reason: Option<&FinishReason>, fields: &mut Map<String, Value>) {
     if let Some(reason) = reason
-        && FinishReason::from(&StopReason::from(reason)) != *reason
+        && FinishReason::from(&EnumToken::from(reason)) != *reason
     {
-        fields.insert("finishReason".to_owned(), json!(reason));
+        fields.insert(ORIGINAL_FINISH_REASON.to_owned(), Value::Bool(true));
     }
 }
 
 pub(super) fn encode_finish_reason(
-    reason: &StopReason,
+    reason: &EnumToken<StopReason>,
     fields: &mut Map<String, Value>,
 ) -> FinishReason {
-    crate::json::take_str(fields, "finishReason")
-        .and_then(|reason| reason.parse::<FinishReason>().ok())
-        .filter(|original| StopReason::from(original) == *reason)
-        .unwrap_or_else(|| FinishReason::from(reason))
+    if fields.remove(ORIGINAL_FINISH_REASON) == Some(Value::Bool(true))
+        && let Ok(original) = reason.text().parse::<FinishReason>()
+        && EnumToken::from(&original).value() == reason.value()
+    {
+        return original;
+    }
+    FinishReason::from(reason)
 }
 
 pub(super) fn encode_response(
@@ -747,10 +770,10 @@ fn decode_message(
     cx: &AdapterContext,
 ) -> Result<Message> {
     let role = match content.role {
-        Some(WireRole::Model) => Role::Assistant,
-        Some(WireRole::Function) => Role::Tool,
-        Some(WireRole::User) | None => Role::User,
-        Some(WireRole::Unknown(role)) => Role::Other(role),
+        Some(WireRole::Model) => EnumToken::with_text(Role::Assistant, "model"),
+        Some(WireRole::Function) => EnumToken::with_text(Role::Tool, "function"),
+        Some(WireRole::User) | None => Role::User.into(),
+        Some(WireRole::Unknown(role)) => EnumToken::unknown(role),
     };
     Ok(Message {
         role,
@@ -989,9 +1012,9 @@ fn sign_function_calls(contents: &mut [Content]) {
 }
 
 fn encode_message(message: &Message, message_index: usize, cx: &AdapterContext) -> Result<Content> {
-    let role = match &message.role {
-        Role::Assistant => WireRole::Model,
-        Role::Other(role) => WireRole::Unknown(role.clone()),
+    let role = match message.role.value() {
+        Some(Role::Assistant) => WireRole::Model,
+        None => WireRole::Unknown(message.role.text().to_owned()),
         _ => WireRole::User,
     };
     Ok(Content {
@@ -1117,15 +1140,23 @@ pub(super) fn decode_part(
         let id = match call.id {
             Some(id) if !id.is_empty() => id,
             _ => {
-                let id = deterministic_position.map_or_else(
-                    crate::tool::unique_tool_call_id,
-                    crate::tool::synthesized_tool_call_id,
-                );
+                // Only position-derived IDs are stable enough to name in a diagnostic.
+                let (id, message) = match deterministic_position {
+                    Some(position) => {
+                        let id = crate::tool::synthesized_tool_call_id(position);
+                        let message = format!("missing tool-call id was synthesized as `{id}`");
+                        (id, message)
+                    }
+                    None => (
+                        crate::tool::unique_tool_call_id(),
+                        "missing tool-call id was synthesized".to_owned(),
+                    ),
+                };
                 cx.note(
                     DiagnosticKind::Synthesized,
                     PROTOCOL,
                     format!("{path}.functionCall.id"),
-                    format!("synthesized function-call ID `{id}`"),
+                    message,
                 )?;
                 id
             }
@@ -1248,7 +1279,11 @@ fn media_block(source: MediaSource, extra: Option<Extra>) -> ContentBlock {
             extra,
         }
     } else if media_type.is_some_and(|value| value.starts_with("audio/")) {
-        ContentBlock::Audio { source, extra }
+        ContentBlock::Audio {
+            source,
+            extra,
+            format: None,
+        }
     } else {
         ContentBlock::File {
             source,
@@ -1394,7 +1429,7 @@ pub(super) fn encode_part(
         }
         ContentBlock::Image { source, extra, .. }
         | ContentBlock::File { source, extra, .. }
-        | ContentBlock::Audio { source, extra } => {
+        | ContentBlock::Audio { source, extra, .. } => {
             let effective = crate::media::effective_media_type(source);
             if let Some(media_type) = effective.as_deref().filter(|media_type| {
                 media_type.starts_with("image/") && !compat::accepts_image_type(media_type)
@@ -1775,12 +1810,12 @@ fn wire_function_name(name: &str, cx: &AdapterContext, path: &str) -> Result<Str
     Ok(wire.into_owned())
 }
 
-fn decode_tool_config(config: ToolConfig) -> Result<ToolChoice> {
+fn decode_tool_config(config: ToolConfig) -> Result<EnumToken<ToolChoice>> {
     if !config.extra.is_empty() {
         return native_tool_choice(config);
     }
     let Some(calling) = config.function_calling_config else {
-        return Ok(ToolChoice::Auto);
+        return Ok(ToolChoice::Auto.into());
     };
     if !calling.extra.is_empty() {
         return native_tool_choice(ToolConfig {
@@ -1789,28 +1824,43 @@ fn decode_tool_config(config: ToolConfig) -> Result<ToolChoice> {
         });
     }
     let mode = calling.mode.as_ref().unwrap_or(&FunctionCallingMode::Auto);
-    match (mode, calling.allowed_function_names.as_slice()) {
-        (FunctionCallingMode::Auto, []) => Ok(ToolChoice::Auto),
-        (FunctionCallingMode::None, []) => Ok(ToolChoice::None),
-        (FunctionCallingMode::Any, []) => Ok(ToolChoice::Required),
+    let choice = match (mode, calling.allowed_function_names.as_slice()) {
+        (FunctionCallingMode::Auto, []) => ToolChoice::Auto,
+        (FunctionCallingMode::None, []) => ToolChoice::None,
+        (FunctionCallingMode::Any, []) => ToolChoice::Required,
         (FunctionCallingMode::Any | FunctionCallingMode::Auto, names) => {
-            Ok(ToolChoice::AllowedFunctions {
+            ToolChoice::AllowedFunctions {
                 names: names.to_vec(),
                 required: *mode == FunctionCallingMode::Any,
-            })
+            }
         }
-        _ => native_tool_choice(ToolConfig {
-            function_calling_config: Some(calling),
-            extra: Map::new(),
-        }),
-    }
+        _ => {
+            return native_tool_choice(ToolConfig {
+                function_calling_config: Some(calling),
+                extra: Map::new(),
+            });
+        }
+    };
+    Ok(match calling.mode {
+        Some(mode) => EnumToken::with_text(choice, mode.to_string()),
+        None => choice.into(),
+    })
 }
 
-fn native_tool_choice(config: ToolConfig) -> Result<ToolChoice> {
+fn native_tool_choice(config: ToolConfig) -> Result<EnumToken<ToolChoice>> {
+    let text = config
+        .function_calling_config
+        .as_ref()
+        .and_then(|config| config.mode.as_ref())
+        .map(ToString::to_string);
     let json = serde_json::to_value(config).map_err(|error| Error::json(PROTOCOL, error))?;
-    Ok(ToolChoice::Native {
+    let choice = ToolChoice::Native {
         protocol: PROTOCOL,
         json,
+    };
+    Ok(match text {
+        Some(text) => EnumToken::with_text(choice, text),
+        None => choice.into(),
     })
 }
 
@@ -1824,6 +1874,12 @@ fn encode_tool_choice<'a>(
         ToolChoice::None => ("NONE", Vec::new()),
         ToolChoice::Required => ("ANY", Vec::new()),
         ToolChoice::Named(name) => ("ANY", vec![wire_function_name(name, cx, "tool_choice")?]),
+        ToolChoice::NamedCustom(_) => {
+            return Err(Error::InvalidRequest {
+                protocol: PROTOCOL,
+                message: "this protocol cannot require a free-form custom tool".to_owned(),
+            });
+        }
         ToolChoice::AllowedFunctions {
             names,
             required: true,
@@ -1911,18 +1967,21 @@ fn decode_generation_config(
     let mut output_extra = Map::new();
     let output_format = match config.response_mime_type {
         Some(ResponseMimeType::Json) => Some(OutputFormat {
-            kind: if schema_value.is_some() {
-                OutputFormatKind::JsonSchema
-            } else {
-                OutputFormatKind::JsonObject
-            },
+            kind: EnumToken::with_text(
+                if schema_value.is_some() {
+                    OutputFormatKind::JsonSchema
+                } else {
+                    OutputFormatKind::JsonObject
+                },
+                "application/json",
+            ),
             schema: schema_value,
             name: schema_name,
             strict: None,
             extra: None,
         }),
         Some(ResponseMimeType::Text) => Some(OutputFormat {
-            kind: OutputFormatKind::Text,
+            kind: EnumToken::with_text(OutputFormatKind::Text, "text/plain"),
             schema: schema_value,
             name: schema_name,
             strict: None,
@@ -1936,7 +1995,7 @@ fn decode_generation_config(
             None
         }
         None => schema_value.map(|schema| OutputFormat {
-            kind: OutputFormatKind::JsonSchema,
+            kind: OutputFormatKind::JsonSchema.into(),
             schema: Some(schema),
             name: schema_name,
             strict: None,
@@ -1999,17 +2058,23 @@ fn decode_thinking_config(
             "generationConfig.thinkingConfig.thinkingBudget",
             format!("thinking budget {budget} was converted to {level} reasoning effort"),
         )?;
-        Some(level)
+        Some(match thinking.thinking_level {
+            Some(text) => EnumToken::with_text(level, text),
+            None => level.into(),
+        })
     } else {
-        thinking.thinking_level.map(ThinkingLevel::effort)
+        thinking
+            .thinking_level
+            .as_deref()
+            .map(crate::reasoning::parse_provider_effort)
     };
     Ok(ReasoningParams {
         effort,
         summary: thinking.include_thoughts.map(|include| {
             if include {
-                ReasoningSummary::Auto
+                ReasoningSummary::Auto.into()
             } else {
-                ReasoningSummary::None
+                ReasoningSummary::None.into()
             }
         }),
         extra: make_extra(thinking.extra),
@@ -2055,13 +2120,16 @@ fn encode_generation_config(
                 "Gemini structured output has no strict switch",
             )?;
         }
-        match output.kind {
-            OutputFormatKind::Text => config.response_mime_type = Some(ResponseMimeType::Text),
-            OutputFormatKind::JsonObject | OutputFormatKind::JsonSchema => {
+        match output.kind.value() {
+            Some(OutputFormatKind::Text) => {
+                config.response_mime_type = Some(ResponseMimeType::Text);
+            }
+            Some(OutputFormatKind::JsonObject | OutputFormatKind::JsonSchema) => {
                 config.response_mime_type = Some(ResponseMimeType::Json);
             }
+            None => {}
         }
-        if matches!(output.kind, OutputFormatKind::JsonSchema) {
+        if output.kind.is(OutputFormatKind::JsonSchema) {
             config.response_json_schema.clone_from(&output.schema);
         }
         merge_missing(
@@ -2090,7 +2158,7 @@ fn encode_thinking_config(
     // A translated request asking for reasoning shows it, as the client's
     // own protocol would.
     let include_thoughts = match reasoning.summary.as_ref() {
-        Some(summary) => Some(summary.is_visible()),
+        Some(summary) => Some(summary.value().is_none_or(ReasoningSummary::is_visible)),
         None if translated && crate::tool::wants_visible_reasoning(reasoning) => Some(true),
         None => None,
     };
@@ -2168,8 +2236,24 @@ pub(super) fn decode_safety(ratings: Vec<WireSafetyRating>) -> Vec<SafetyRating>
     ratings
         .into_iter()
         .map(|rating| SafetyRating {
-            category: rating.category,
-            probability: rating.probability,
+            category: rating.category.map_or_else(EnumToken::default, |text| {
+                let value = text
+                    .strip_prefix("HARM_CATEGORY_")
+                    .filter(|name| !name.bytes().any(|byte| byte.is_ascii_lowercase()))
+                    .and_then(|name| name.to_ascii_lowercase().parse().ok());
+                EnumToken::from_parsed(value, text)
+            }),
+            probability: rating.probability.map(|text| {
+                let value = match text.as_str() {
+                    "HARM_PROBABILITY_UNSPECIFIED" => Some(SafetyProbability::Unspecified),
+                    "NEGLIGIBLE" => Some(SafetyProbability::Negligible),
+                    "LOW" => Some(SafetyProbability::Low),
+                    "MEDIUM" => Some(SafetyProbability::Medium),
+                    "HIGH" => Some(SafetyProbability::High),
+                    _ => None,
+                };
+                EnumToken::from_parsed(value, text)
+            }),
             blocked: rating.blocked.unwrap_or(false),
             extra: make_extra(rating.extra),
         })
@@ -2185,8 +2269,24 @@ pub(super) fn encode_safety(
         .enumerate()
         .map(|(index, rating)| {
             Ok(WireSafetyRating {
-                category: rating.category.clone(),
-                probability: rating.probability.clone(),
+                category: Some(rating.category.value().map_or_else(
+                    || rating.category.text().to_owned(),
+                    |category| {
+                        format!(
+                            "HARM_CATEGORY_{}",
+                            <&'static str>::from(category).to_ascii_uppercase()
+                        )
+                    },
+                )),
+                probability: rating.probability.as_ref().map(|probability| {
+                    match probability.value() {
+                        Some(SafetyProbability::Unspecified) => {
+                            "HARM_PROBABILITY_UNSPECIFIED".to_owned()
+                        }
+                        Some(value) => <&'static str>::from(value).to_ascii_uppercase(),
+                        None => probability.text().to_owned(),
+                    }
+                }),
                 blocked: Some(rating.blocked),
                 extra: take_extra(rating.extra.as_ref(), cx, &format!("safety[{index}].extra"))?,
             })

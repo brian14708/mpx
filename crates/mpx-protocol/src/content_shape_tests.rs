@@ -404,7 +404,7 @@ fn non_text_instructions_become_a_developer_message() {
 fn shared_openai_fields_cross_between_chat_and_responses() {
     let fields = json!({
         "prompt_cache_key":"thread-7",
-        "prompt_cache_retention":"24h",
+        "prompt_cache_retention":"120m",
         "safety_identifier":"user-hash",
         "service_tier":"flex"
     });
@@ -427,17 +427,26 @@ fn shared_openai_fields_cross_between_chat_and_responses() {
     assert_eq!(decoded.body().prompt_cache_key.as_deref(), Some("thread-7"));
     assert_eq!(
         decoded.body().prompt_cache_retention,
-        Some(crate::PromptCacheRetention::Seconds(86_400))
+        Some(crate::EnumToken::with_text(
+            crate::PromptCacheRetention::Seconds(7_200),
+            "120m"
+        ))
     );
     let stored = serde_json::to_value(decoded.body()).expect("stores normalized request");
-    assert_eq!(stored["prompt_cache_retention"], "24h");
+    assert_eq!(
+        stored["prompt_cache_retention"],
+        json!({"value":{"seconds":7200},"text":"120m"})
+    );
     let restored: crate::ModelRequest =
         serde_json::from_value(stored).expect("reads stored request");
     assert_eq!(
         restored.prompt_cache_retention,
         decoded.body().prompt_cache_retention
     );
-    assert_eq!(decoded.body().service_tier, Some(crate::ServiceTier::Flex));
+    assert_eq!(
+        decoded.body().service_tier,
+        Some(crate::ServiceTier::Flex.into())
+    );
 }
 
 #[test]

@@ -135,7 +135,7 @@ fn native_request_fallbacks_keep_message_roles_and_nested_content() {
         let prompt = decoded.body().messages.iter().find(|message| {
             message.content.iter().any(|block| matches!(block, ContentBlock::Text { text, .. } if text.contains("before fallback")))
         }).unwrap();
-        assert_eq!(prompt.role, Role::User, "{target}");
+        assert_eq!(prompt.role.value(), Some(&Role::User), "{target}");
     }
 }
 

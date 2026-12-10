@@ -96,12 +96,15 @@ async fn client_replays_hosted_tool_blocks_when_resuming_a_buffered_pause() {
     assert_eq!(body.id, "msg-paused");
     assert_eq!(body.content.len(), 4);
     assert_eq!(body.content.last(), Some(&ContentBlock::text("done")));
-    assert_eq!(body.stop_reason, StopReason::EndTurn);
+    assert_eq!(body.stop_reason.value(), Some(&StopReason::EndTurn));
     assert_eq!(
         (body.usage.input_tokens, body.usage.output_tokens),
         (Some(7), Some(10))
     );
-    assert_eq!(body.service_tier, Some(mpx_protocol::ServiceTier::Standard));
+    assert_eq!(
+        body.service_tier,
+        Some(mpx_protocol::ServiceTier::Standard.into())
+    );
     assert_eq!(body.usage.cache_writes, [CacheWrite::new(7, Some(300))]);
 }
 
@@ -187,8 +190,8 @@ data: {"type":"message_stop"}
     assert!(rest.iter().any(|event| matches!(
         event,
         StreamEvent::ServiceTier {
-            service_tier: Some(mpx_protocol::ServiceTier::Standard)
-        }
+            service_tier: Some(tier)
+        } if tier.is(mpx_protocol::ServiceTier::Standard)
     )));
     let indices: Vec<_> = rest
         .iter()
@@ -199,8 +202,8 @@ data: {"type":"message_stop"}
         .collect();
     assert_eq!(indices, [0, 1]);
     assert!(
-        matches!(rest.as_slice(), [.., StreamEvent::Usage { usage }, StreamEvent::MessageStop { stop_reason: StopReason::EndTurn }]
-        if (usage.input_tokens, usage.output_tokens) == (Some(7), Some(7))
+        matches!(rest.as_slice(), [.., StreamEvent::Usage { usage }, StreamEvent::MessageStop { stop_reason: reason }]
+        if reason.value() == Some(&StopReason::EndTurn) && (usage.input_tokens, usage.output_tokens) == (Some(7), Some(7))
             && usage.cache_writes == [CacheWrite::new(3, Some(3600)), CacheWrite::new(2, Some(300))])
     );
 }

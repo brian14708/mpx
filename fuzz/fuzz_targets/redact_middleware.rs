@@ -377,7 +377,9 @@ fuzz_target!(|input: Input| {
             .iter()
             .any(|block| matches!(block, mpx_protocol::ContentBlock::ToolCall { .. }))
     {
-        expected.stop_reason = mpx_protocol::StopReason::ToolUse;
+        // Normalization changes the meaning while retaining the provider token.
+        expected.stop_reason =
+            mpx_protocol::EnumToken::with_text(mpx_protocol::StopReason::ToolUse, "end_turn");
     }
     let rules = Rules::new([(
         Matcher::literal(secret.clone()),

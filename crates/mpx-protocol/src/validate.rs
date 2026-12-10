@@ -127,7 +127,7 @@ fn can_merge_assistant(
     previous: &Message,
     message: &Message,
 ) -> bool {
-    prefill != Some(index) && previous.role == Role::Assistant && message.role == Role::Assistant
+    prefill != Some(index) && previous.role.is(Role::Assistant) && message.role.is(Role::Assistant)
 }
 
 /// Repairs tool history positionally while preserving exact call arguments.
@@ -156,7 +156,7 @@ pub(crate) fn repair_history(
     let mut repaired = Vec::with_capacity(request.messages.len());
     let mut exchange: Option<Exchange> = None;
     for mut message in request.messages.drain(..) {
-        if message.role == Role::Assistant {
+        if message.role.is(Role::Assistant) {
             if exchange.is_some() && is_empty_message(&message) {
                 cx.diagnose(
                     DiagnosticKind::Dropped,
@@ -264,7 +264,7 @@ impl Exchange {
             for block in &message.content {
                 if let ContentBlock::ToolResult { call_id, .. } = block {
                     if results_done
-                        || !matches!(message.role, Role::User | Role::Tool)
+                        || !matches!(message.role.value(), Some(Role::User | Role::Tool))
                         || !(single.take() == Some(call_id) || expected.remove(call_id))
                     {
                         return false;
@@ -323,8 +323,8 @@ impl Exchange {
             }
             if !rest.is_empty() {
                 held.push(Message {
-                    role: if message.role == Role::Tool {
-                        Role::User
+                    role: if message.role.is(Role::Tool) {
+                        message.role.with_value(Role::User)
                     } else {
                         message.role
                     },
@@ -363,7 +363,7 @@ impl Exchange {
             });
         }
         output.push(Message {
-            role: Role::Tool,
+            role: Role::Tool.into(),
             content,
             extra: None,
         });
@@ -402,8 +402,8 @@ fn orphans_to_text(
         }
     }
     message.content = content;
-    if message.role == Role::Tool {
-        message.role = Role::User;
+    if message.role.is(Role::Tool) {
+        message.role = message.role.with_value(Role::User);
     }
     Ok((!message.content.is_empty()).then_some(message))
 }

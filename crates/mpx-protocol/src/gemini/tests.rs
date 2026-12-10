@@ -688,7 +688,7 @@ async fn gemini_nested_modeled_fields_win_over_part_extensions() {
         .body()
         .messages
         .iter()
-        .find(|message| message.role == crate::Role::Assistant)
+        .find(|message| message.role.is(crate::Role::Assistant))
         .expect("model turn survives")
         .content;
     assert!(
@@ -721,7 +721,10 @@ async fn gemini_recognizes_tool_use_from_stop_finish_reason() {
         let ModelResponseBody::Complete(response) = decoded.into_body() else {
             panic!("expected complete response");
         };
-        assert_eq!(response.stop_reason, expected);
+        assert_eq!(
+            response.stop_reason,
+            crate::EnumToken::with_text(expected.clone(), finish_reason)
+        );
 
         let wire = http::Response::builder()
             .header(header::CONTENT_TYPE, "text/event-stream")
@@ -738,7 +741,7 @@ async fn gemini_recognizes_tool_use_from_stop_finish_reason() {
         assert_eq!(
             events.last(),
             Some(&StreamEvent::MessageStop {
-                stop_reason: expected
+                stop_reason: crate::EnumToken::with_text(expected, finish_reason)
             })
         );
     }
@@ -1109,8 +1112,8 @@ fn gemini_thinking_levels_follow_model_capabilities() {
         .as_ref()
         .expect("reasoning decodes");
     assert_eq!(
-        reasoning.effort.as_ref().map(AsRef::<str>::as_ref),
-        Some("high")
+        reasoning.effort.as_ref().map(crate::EnumToken::text),
+        Some("HIGH")
     );
     let wire = encode_to_gemini("/v1beta/models/gemini-3-pro:generateContent", &native);
     assert_eq!(config(&wire), json!({"thinkingLevel":"high"}));
@@ -1184,8 +1187,8 @@ async fn gemini_accepts_snake_case_request_fields() {
     assert_eq!(request.instructions, vec![ContentBlock::text("be brief")]);
     assert_eq!(request.tools.len(), 3);
     assert_eq!(
-        request.tool_choice,
-        Some(crate::ToolChoice::AllowedFunctions {
+        request.tool_choice(),
+        Some(&crate::ToolChoice::AllowedFunctions {
             names: vec!["a".to_owned()],
             required: true,
         })
@@ -1193,8 +1196,8 @@ async fn gemini_accepts_snake_case_request_fields() {
     assert_eq!(request.sampling.max_output_tokens, Some(7));
     assert_eq!(request.sampling.top_p, Some(0.5));
     let reasoning = request.reasoning.as_ref().expect("thinking decodes");
-    assert_eq!(reasoning.effort, Some(crate::ReasoningEffort::Low));
-    assert_eq!(reasoning.summary, Some(crate::ReasoningSummary::Auto));
+    assert_eq!(reasoning.effort(), Some(&crate::ReasoningEffort::Low));
+    assert_eq!(reasoning.summary(), Some(&crate::ReasoningSummary::Auto));
 }
 
 #[tokio::test]
@@ -1333,8 +1336,8 @@ async fn gemini_preserves_declarations_and_the_function_allowlist() {
         .collect();
     assert_eq!(names, ["a", "b", "c"]);
     assert_eq!(
-        request.tool_choice,
-        Some(crate::ToolChoice::AllowedFunctions {
+        request.tool_choice(),
+        Some(&crate::ToolChoice::AllowedFunctions {
             names: vec!["a".to_owned(), "c".to_owned()],
             required: true,
         })
@@ -1384,15 +1387,16 @@ async fn gemini_finish_reasons_map_both_ways() {
             "content":{"role":"model","parts":[{"text":"x"}]},"finishReason":gemini
         }]}))
         .await;
-        assert_eq!(response.stop_reason, expected, "{gemini}");
+        assert_eq!(response.stop_reason.value(), Some(&expected), "{gemini}");
+        assert_eq!(response.stop_reason.text(), gemini);
     }
     for (stop, expected) in [
-        (StopReason::EndTurn, "STOP"),
-        (StopReason::ToolUse, "STOP"),
-        (StopReason::MaxTokens, "MAX_TOKENS"),
-        (FILTERED, "SAFETY"),
-        (StopReason::Other("OTHER".to_owned()), "OTHER"),
-        (StopReason::Other("cancelled".to_owned()), "STOP"),
+        (StopReason::EndTurn.into(), "STOP"),
+        (StopReason::ToolUse.into(), "STOP"),
+        (StopReason::MaxTokens.into(), "MAX_TOKENS"),
+        (FILTERED.into(), "SAFETY"),
+        (crate::EnumToken::unknown("OTHER"), "OTHER"),
+        (crate::EnumToken::unknown("cancelled"), "STOP"),
     ] {
         let response = crate::ModelResponse {
             content: vec![ContentBlock::text("x")],
@@ -1402,6 +1406,23 @@ async fn gemini_finish_reasons_map_both_ways() {
         let gemini = encode_for_client(response, Protocol::GenerateContent).await;
         assert_eq!(gemini["candidates"][0]["finishReason"], expected);
     }
+}
+
+#[tokio::test]
+async fn gemini_replays_a_finish_reason_only_when_it_agrees_with_the_value() {
+    let response = decode_gemini_response(&json!({"candidates":[{
+        "content":{"role":"model","parts":[{"text":"x"}]},"finishReason":"RECITATION"
+    }]}))
+    .await;
+    let model = serde_json::to_value(&response).unwrap();
+    let response: crate::ModelResponse = serde_json::from_value(model).unwrap();
+    let replayed = encode_for_client(response.clone(), Protocol::GenerateContent).await;
+    assert_eq!(replayed["candidates"][0]["finishReason"], "RECITATION");
+
+    let mut edited = response;
+    edited.stop_reason = crate::EnumToken::with_text(StopReason::MaxTokens, "RECITATION");
+    let wire = encode_for_client(edited, Protocol::GenerateContent).await;
+    assert_eq!(wire["candidates"][0]["finishReason"], "MAX_TOKENS");
 }
 
 #[tokio::test]

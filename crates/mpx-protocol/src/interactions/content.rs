@@ -74,6 +74,7 @@ pub(super) fn decode_content(value: Value) -> Result<ContentBlock> {
                 },
                 "audio" => ContentBlock::Audio {
                     source,
+                    format: None,
                     extra: extra(fields),
                 },
                 _ => ContentBlock::File {
@@ -253,7 +254,7 @@ pub(super) fn encode_content(block: &ContentBlock, cx: &AdapterContext) -> Resul
             }
             ("image", source, extra)
         }
-        ContentBlock::Audio { source, extra } => ("audio", source, extra),
+        ContentBlock::Audio { source, extra, .. } => ("audio", source, extra),
         ContentBlock::File {
             source,
             filename,

@@ -1,6 +1,6 @@
 use std::{borrow::Cow, collections::HashSet};
 
-use mpx_protocol::{ContentBlock, ImageDetail, MediaSource, Message, Role, SearchResult, Tool};
+use mpx_protocol::{ContentBlock, EnumToken, MediaSource, Message, Role, SearchResult, Tool};
 use topcoat::{
     Result,
     context::Cx,
@@ -9,25 +9,26 @@ use topcoat::{
 
 use super::tools;
 
-pub(super) fn role_name(role: &Role) -> Cow<'static, str> {
-    match role {
-        Role::System => Cow::Borrowed("System"),
-        Role::Developer => Cow::Borrowed("Developer"),
-        Role::User => Cow::Borrowed("User"),
-        Role::Assistant => Cow::Borrowed("Assistant"),
-        Role::Tool => Cow::Borrowed("Tool"),
-        Role::Other(role) => Cow::Owned(role.clone()),
+pub(super) fn role_name(role: &EnumToken<Role>) -> Cow<'static, str> {
+    match role.value() {
+        Some(Role::System) if role.text() == "developer" => Cow::Borrowed("Developer"),
+        Some(Role::System) => Cow::Borrowed("System"),
+        Some(Role::User) => Cow::Borrowed("User"),
+        Some(Role::Assistant) => Cow::Borrowed("Assistant"),
+        Some(Role::Tool) => Cow::Borrowed("Tool"),
+        None => Cow::Owned(role.text().to_owned()),
         _ => Cow::Borrowed("Message"),
     }
 }
 
-pub(super) fn message_role(message: &Message) -> Role {
+pub(super) fn message_role(message: &Message) -> EnumToken<Role> {
     let [ContentBlock::Native { json, .. }] = message.content.as_slice() else {
         return message.role.clone();
     };
     json.get("role")
         .and_then(serde_json::Value::as_str)
-        .map_or_else(|| message.role.clone(), Role::from)
+        .filter(|text| *text != message.role.text())
+        .map_or_else(|| message.role.clone(), EnumToken::from)
 }
 
 pub(super) fn tools_view(cx: &Cx, tools: &[Tool]) -> Result<Option<BoxView<'static>>> {
@@ -100,11 +101,11 @@ impl ToolView {
 pub(super) fn message_view(
     cx: &Cx,
     (index, offset): (usize, usize),
-    role: &Role,
+    role: &EnumToken<Role>,
     elapsed: Option<String>,
     content: Option<BoxView<'static>>,
 ) -> BoxView<'static> {
-    let is_context = matches!(role, Role::System | Role::Developer);
+    let is_context = role.is(Role::System);
     let role = role_name(role);
     let timing = {
         let cx = cx.clone();
@@ -313,9 +314,13 @@ pub(super) fn block_view(cx: &Cx, block: &ContentBlock) -> Result<Option<BoxView
             let body = text_view(&cx, text);
             view! { <div class="notice">(body)</div> }.boxed()
         }
-        ContentBlock::Image { source, detail, .. } => {
-            media_view(&cx, "Image", source, None, detail.map(ImageDetail::as_str))
-        }
+        ContentBlock::Image { source, detail, .. } => media_view(
+            &cx,
+            "Image",
+            source,
+            None,
+            detail.as_ref().map(EnumToken::text),
+        ),
         ContentBlock::File {
             source, filename, ..
         } => media_view(&cx, "File", source, filename.as_deref(), None),
@@ -368,7 +373,7 @@ fn media_view(
     label: &'static str,
     source: &MediaSource,
     filename: Option<&str>,
-    detail: Option<&'static str>,
+    detail: Option<&str>,
 ) -> BoxView<'static> {
     let (kind, reference, media_type) = match source {
         MediaSource::Url { url, media_type } => ("URL", Some(url.clone()), media_type.clone()),
@@ -381,6 +386,7 @@ fn media_view(
         _ => ("Unknown source", None, None),
     };
     let filename = filename.map(str::to_owned);
+    let detail = detail.map(str::to_owned);
     let cx = cx.clone();
     view! {
         <div class="notice wrap-anywhere">

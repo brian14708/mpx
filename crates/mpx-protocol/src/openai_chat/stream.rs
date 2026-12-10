@@ -24,7 +24,7 @@ use super::{
 #[derive(Debug, Default)]
 pub(crate) struct ChatStreamDecoder {
     started: bool,
-    service_tier: Option<crate::ServiceTier>,
+    service_tier: Option<crate::EnumToken<crate::ServiceTier>>,
     stopped: bool,
     next_block: u32,
     ordinary: Option<OrdinaryBlock>,
@@ -34,7 +34,7 @@ pub(crate) struct ChatStreamDecoder {
     saw_output: bool,
     early_usage: bool,
     choice_index: Option<u32>,
-    pending_stop: Option<StopReason>,
+    pending_stop: Option<crate::EnumToken<StopReason>>,
     pending_usage: Option<Usage>,
 }
 
@@ -164,7 +164,7 @@ impl ChatStreamDecoder {
 
     fn ensure_started(&mut self, chunk: &mut ChunkWire, events: &mut Vec<StreamEvent>) {
         let service_tier = crate::json::take_str(&mut chunk.extra, "service_tier")
-            .and_then(|value| value.parse::<crate::ServiceTier>().ok());
+            .map(crate::EnumToken::parse_text);
         if !self.started {
             self.started = true;
             let mut extra = chunk.extra.clone();
@@ -243,9 +243,9 @@ impl ChatStreamDecoder {
             events.push(StreamEvent::Usage { usage });
         }
         // A `tool_calls` finish whose calls were all dropped ends the turn.
-        let stop_reason = normalize_tool_stop_reason(
-            self.pending_stop.take().unwrap_or(StopReason::EndTurn),
-            self.saw_tool_calls,
+        let stop_reason = self.pending_stop.take().map_or_else(
+            || crate::response::inferred_stop_reason(self.saw_tool_calls),
+            |reason| normalize_tool_stop_reason(reason, self.saw_tool_calls),
         );
         events.push(StreamEvent::MessageStop { stop_reason });
         self.stopped = true;
@@ -567,7 +567,7 @@ impl StreamDecoder for ChatStreamDecoder {
                 .finish_reason
                 .filter(|finish| !finish.as_ref().is_empty())
             {
-                self.pending_stop = Some(StopReason::from(&finish));
+                self.pending_stop = Some((&finish).into());
                 self.close_all(&mut events);
             }
         }
@@ -619,7 +619,7 @@ pub(crate) struct ChatStreamEncoder {
     include_usage: bool,
     id: String,
     model: String,
-    service_tier: Option<crate::ServiceTier>,
+    service_tier: Option<crate::EnumToken<crate::ServiceTier>>,
     object: ChatObject,
     created: u64,
     started: bool,
@@ -711,7 +711,10 @@ impl ChatStreamEncoder {
         choice_extra: Map<String, Value>,
     ) -> Result<SseEvent> {
         if let Some(tier) = &self.service_tier {
-            extra.insert("service_tier".to_owned(), Value::String(tier.to_string()));
+            extra.insert(
+                "service_tier".to_owned(),
+                Value::String(tier.wire_text().to_owned()),
+            );
         }
         let has_finish = finish_reason.is_some();
         let chunk = ChunkWire {
@@ -747,7 +750,11 @@ impl ChatStreamEncoder {
         )
     }
 
-    fn terminal(&mut self, reason: &StopReason, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn terminal(
+        &mut self,
+        reason: &crate::EnumToken<StopReason>,
+        cx: &AdapterContext,
+    ) -> Result<Vec<SseEvent>> {
         if self.stop_emitted {
             return Ok(Vec::new());
         }
@@ -1128,7 +1135,7 @@ impl StreamEncoder for ChatStreamEncoder {
         self.done_emitted = true;
         let mut frames = self.ensure_started(cx)?;
         if !self.stop_emitted {
-            let reason = normalize_tool_stop_reason(StopReason::EndTurn, self.saw_tool_calls);
+            let reason = crate::response::inferred_stop_reason(self.saw_tool_calls);
             frames.extend(self.terminal(&reason, cx)?);
         }
         frames.push(crate::sse::done());

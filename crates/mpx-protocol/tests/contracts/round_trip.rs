@@ -7,12 +7,12 @@ use http::{Response as HttpResponse, header};
 use http_body::Frame;
 use http_body_util::StreamBody;
 use mpx_protocol::{
-    ClientContext, ContentBlock, ModelResponse, ModelResponseBody, Protocol, ResponseAccumulator,
-    Role, Translator,
+    ClientContext, ContentBlock, EnumToken, Error, ImageDetail, ModelRequest, ModelResponse,
+    ModelResponseBody, Protocol, ResponseAccumulator, Role, ToolChoice, Translator,
 };
 use serde_json::{Value, json};
 
-use super::{body, collect_body, request, semantic_model, sse_data};
+use super::{body, collect_body, collect_json, request, semantic_model, sse_data};
 
 struct WireFixture {
     protocol: Protocol,
@@ -123,13 +123,10 @@ fn provider_defined_roles_round_trip() {
             .unwrap_or_else(|error| panic!("{protocol} fails to decode: {error}"));
         assert_eq!(
             decoded.body().messages[0].role,
-            Role::Other("critic".into()),
+            EnumToken::unknown("critic"),
             "{protocol}"
         );
-        let encoded = translator
-            .encode_http_request(&decoded, protocol)
-            .unwrap_or_else(|error| panic!("{protocol} fails to encode: {error}"));
-        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        let wire = encode_request_json(&translator, &decoded, protocol);
         assert_eq!(
             wire.pointer(role_path),
             Some(&json!("critic")),
@@ -139,87 +136,406 @@ fn provider_defined_roles_round_trip() {
 }
 
 #[test]
-fn native_enum_values_round_trip_with_canonical_known_values() {
+fn openai_developer_roles_normalize_to_system_and_replay_in_place() {
     let translator = Translator::default();
-    for (protocol, path, input, expected) in [
+    let turns = json!([
+        {"role":"developer","content":"Policy"},
+        {"role":"user","content":"Hi"},
+        {"role":"system","content":"More instructions"}
+    ]);
+    for (protocol, path, field) in [
         (
             Protocol::ChatCompletions,
             "/v1/chat/completions",
-            json!({"model":"m","messages":[{"role":"user","content":[
+            "messages",
+        ),
+        (Protocol::Responses, "/v1/responses", "input"),
+    ] {
+        let mut decoded = translator
+            .decode_http_request(request(path, &json!({"model":"m",(field):turns})))
+            .unwrap();
+        let model = serde_json::to_value(decoded.body()).unwrap();
+        assert_eq!(
+            model["messages"][0]["role"],
+            json!({"value":"system","text":"developer"})
+        );
+        assert_eq!(
+            model["messages"][2]["role"],
+            json!({"value":"system","text":"system"})
+        );
+        let restored: ModelRequest = serde_json::from_value(model).unwrap();
+        assert_eq!(&restored, decoded.body());
+        let wire = encode_request_json(&translator, &decoded, protocol);
+        let roles: Vec<_> = wire[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|turn| turn["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["developer", "user", "system"], "{protocol}");
+
+        decoded.body_mut().messages[0].role = EnumToken::with_text(Role::User, "developer");
+        let wire = encode_request_json(&translator, &decoded, protocol);
+        assert_eq!(wire[field][0]["role"], "user", "{protocol}");
+    }
+}
+
+fn encode_request_json(
+    translator: &Translator,
+    decoded: &http::Request<ModelRequest>,
+    protocol: Protocol,
+) -> Value {
+    let encoded = translator
+        .encode_http_request(decoded, protocol)
+        .unwrap_or_else(|error| panic!("{protocol} request fails to encode: {error}"));
+    serde_json::from_slice(encoded.wire.body()).expect("encoded request is JSON")
+}
+
+fn assert_enum_request_round_trip(
+    protocol: Protocol,
+    input: &Value,
+    tokens: &[(&str, Option<&str>, &str)],
+    wire_fields: &[(&str, &str)],
+) {
+    let path = WIRE_FIXTURES
+        .iter()
+        .find(|fixture| fixture.protocol == protocol)
+        .expect("protocol has a request fixture")
+        .path;
+    let translator = Translator::default();
+    let decoded = translator
+        .decode_http_request(request(path, input))
+        .unwrap_or_else(|error| panic!("{protocol} request fails to decode: {error}"));
+    let model = serde_json::to_value(decoded.body()).unwrap();
+    for &(pointer, value, text) in tokens {
+        assert_eq!(
+            model.pointer(pointer),
+            Some(&json!({"value":value,"text":text})),
+            "{protocol} model {pointer}"
+        );
+    }
+    let restored: ModelRequest = serde_json::from_value(model).unwrap();
+    assert_eq!(&restored, decoded.body(), "{protocol} model round trip");
+
+    let wire = encode_request_json(&translator, &decoded, protocol);
+    for &(pointer, text) in wire_fields {
+        assert_eq!(
+            wire.pointer(pointer).and_then(Value::as_str),
+            Some(text),
+            "{protocol} wire {pointer}"
+        );
+    }
+}
+
+#[test]
+fn chat_enum_tokens_round_trip() {
+    assert_enum_request_round_trip(
+        Protocol::ChatCompletions,
+        &json!({
+            "model":"m","reasoning_effort":"vendor_effort","service_tier":"vendor_tier",
+            "response_format":{"type":"vendor_format"},
+            "messages":[{"role":"user","content":[
                 {"type":"input_audio","input_audio":{"data":"YQ==","format":"mpeg"}},
                 {"type":"image_url","image_url":{"url":"https://example.test/image.png","detail":"vendor_detail"}}
-            ]}],"reasoning_effort":"vendor_effort","service_tier":"vendor_tier"}),
-            &[
-                ("/reasoning_effort", "vendor_effort"),
-                ("/service_tier", "vendor_tier"),
-                ("/messages/0/content/0/input_audio/format", "mp3"),
-                ("/messages/0/content/1/image_url/detail", "vendor_detail"),
-            ][..],
-        ),
-        (
+            ]}]
+        }),
+        &[
+            ("/reasoning/effort", None, "vendor_effort"),
+            ("/service_tier", None, "vendor_tier"),
+            ("/output_format/kind", None, "vendor_format"),
+            ("/messages/0/content/0/format", Some("mp3"), "mpeg"),
+            ("/messages/0/content/1/detail", None, "vendor_detail"),
+        ],
+        &[
+            ("/reasoning_effort", "vendor_effort"),
+            ("/service_tier", "vendor_tier"),
+            ("/messages/0/content/0/input_audio/format", "mp3"),
+            ("/messages/0/content/1/image_url/detail", "vendor_detail"),
+        ],
+    );
+}
+
+#[test]
+fn responses_enum_tokens_round_trip() {
+    for (summary, value, wire) in [
+        ("vendor_summary", None, "vendor_summary"),
+        ("hidden", Some("none"), "none"),
+    ] {
+        assert_enum_request_round_trip(
             Protocol::Responses,
-            "/v1/responses",
-            json!({"model":"m","input":"hi",
-                "reasoning":{"effort":"ultra","summary":"vendor_summary"}}),
+            &json!({"model":"m","input":"hi","reasoning":{"effort":"ultra","summary":summary}}),
             &[
-                ("/reasoning/effort", "max"),
-                ("/reasoning/summary", "vendor_summary"),
-            ][..],
-        ),
-        (
-            Protocol::Messages,
-            "/v1/messages",
-            json!({"model":"m","max_tokens":128,"messages":[{"role":"user","content":"hi"}],
-                "thinking":{"type":"adaptive","display":"vendor_display"},
-                "output_config":{"effort":"vendor_effort"}}),
-            &[
-                ("/thinking/display", "vendor_display"),
-                ("/output_config/effort", "vendor_effort"),
-            ][..],
-        ),
-        (
+                ("/reasoning/effort", Some("max"), "ultra"),
+                ("/reasoning/summary", value, summary),
+            ],
+            &[("/reasoning/effort", "max"), ("/reasoning/summary", wire)],
+        );
+    }
+}
+
+#[test]
+fn messages_enum_tokens_round_trip() {
+    assert_enum_request_round_trip(
+        Protocol::Messages,
+        &json!({
+            "model":"m","max_tokens":128,"messages":[{"role":"user","content":"hi"}],
+            "thinking":{"type":"adaptive","display":"vendor_display"},
+            "output_config":{"effort":"vendor_effort"}
+        }),
+        &[
+            ("/reasoning/effort", None, "vendor_effort"),
+            ("/reasoning/summary", None, "vendor_display"),
+        ],
+        &[
+            ("/thinking/display", "vendor_display"),
+            ("/output_config/effort", "vendor_effort"),
+        ],
+    );
+}
+
+#[test]
+fn gemini_enum_tokens_round_trip() {
+    for (level, value, wire) in [
+        ("HIGH", Some("high"), "high"),
+        ("vendor_level", None, "vendor_level"),
+    ] {
+        assert_enum_request_round_trip(
             Protocol::GenerateContent,
-            "/v1beta/models/m:generateContent",
-            json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],
-                "generationConfig":{"thinkingConfig":{"thinkingLevel":"vendor_level"}}}),
-            &[(
-                "/generationConfig/thinkingConfig/thinkingLevel",
-                "vendor_level",
-            )][..],
-        ),
-        (
+            &json!({
+                "contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"text":"hello"}]}],
+                "tools":[{"functionDeclarations":[{"name":"lookup","parametersJsonSchema":{"type":"object"}}]}],
+                "toolConfig":{"functionCallingConfig":{"mode":"ANY"}},
+                "generationConfig":{"thinkingConfig":{"thinkingLevel":level},"responseMimeType":"application/json"}
+            }),
+            &[
+                ("/messages/1/role", Some("assistant"), "model"),
+                ("/tool_choice", Some("required"), "ANY"),
+                (
+                    "/output_format/kind",
+                    Some("json_object"),
+                    "application/json",
+                ),
+                ("/reasoning/effort", value, level),
+            ],
+            &[("/generationConfig/thinkingConfig/thinkingLevel", wire)],
+        );
+    }
+}
+
+#[test]
+fn interactions_enum_tokens_round_trip() {
+    for (summary, value, wire) in [
+        ("AUTO", Some("auto"), "auto"),
+        ("vendor_summary", None, "vendor_summary"),
+    ] {
+        assert_enum_request_round_trip(
             Protocol::Interactions,
-            "/v1/interactions",
-            json!({"model":"m","input":"hi","generation_config":{
-                "thinking_level":"HIGH","thinking_summaries":"vendor_summary"}}),
+            &json!({"model":"m","input":"hi","generation_config":{
+                "thinking_level":"HIGH","thinking_summaries":summary,"tool_choice":"vendor_choice"
+            }}),
+            &[
+                ("/reasoning/effort", Some("high"), "HIGH"),
+                ("/reasoning/summary", value, summary),
+                ("/tool_choice", None, "vendor_choice"),
+            ],
             &[
                 ("/generation_config/thinking_level", "high"),
-                ("/generation_config/thinking_summaries", "vendor_summary"),
-            ][..],
+                ("/generation_config/thinking_summaries", wire),
+            ],
+        );
+    }
+}
+
+#[test]
+fn non_string_reasoning_fields_do_not_become_tokens() {
+    let translator = Translator::default();
+    for (path, input) in [
+        (
+            "/v1/responses",
+            json!({"model":"m","input":"hi","reasoning":{"effort":null,"summary":true}}),
+        ),
+        (
+            "/v1/messages",
+            json!({
+                "model":"m","max_tokens":128,"messages":[{"role":"user","content":"hi"}],
+                "thinking":{"type":"adaptive","display":null},"output_config":{"effort":42}
+            }),
         ),
     ] {
         let decoded = translator
             .decode_http_request(request(path, &input))
             .unwrap();
         let reasoning = decoded.body().reasoning.as_ref().unwrap();
-        let serialized = serde_json::to_value(reasoning).unwrap();
-        assert_eq!(
-            serde_json::from_value::<mpx_protocol::ReasoningParams>(serialized).unwrap(),
-            *reasoning
-        );
-        let wire = translator
-            .encode_http_request(&decoded, protocol)
-            .unwrap()
-            .wire;
-        let actual: Value = serde_json::from_slice(wire.body()).unwrap();
-        for (pointer, expected) in expected {
-            assert_eq!(
-                actual.pointer(pointer).and_then(Value::as_str),
-                Some(*expected),
-                "{protocol} {pointer}"
-            );
-        }
+        assert!(reasoning.effort.is_none(), "{path}");
+        assert!(reasoning.summary.is_none(), "{path}");
     }
+}
+
+#[tokio::test]
+async fn responses_rejects_non_string_status() {
+    let wire = HttpResponse::new(body(br#"{"id":"r","status":true,"output":[]}"#.as_slice()));
+    assert!(matches!(
+        Translator::default()
+            .decode_response(wire, Protocol::Responses)
+            .await,
+        Err(Error::Protocol {
+            protocol: Protocol::Responses,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn named_custom_tool_choices_follow_tool_translation() {
+    let translator = Translator::default();
+    let responses_choice = json!({"type":"custom","name":"edit"});
+    for (source, path, input, target, translated_choice) in [
+        (
+            Protocol::Responses,
+            "/v1/responses",
+            json!({"model":"m","input":"hi","tools":[{"type":"custom","name":"edit"}],
+                "tool_choice":responses_choice}),
+            Protocol::ChatCompletions,
+            json!({"type":"function","function":{"name":"edit"}}),
+        ),
+        (
+            Protocol::ChatCompletions,
+            "/v1/chat/completions",
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+                "tools":[{"type":"custom","custom":{"name":"edit"}}],
+                "tool_choice":{"type":"custom","custom":{"name":"edit"}}}),
+            Protocol::Responses,
+            responses_choice,
+        ),
+    ] {
+        let decoded = translator
+            .decode_http_request(request(path, &input))
+            .unwrap();
+        assert!(
+            matches!(
+                decoded.body().tool_choice(),
+                Some(ToolChoice::NamedCustom(name)) if name == "edit"
+            ),
+            "{source}"
+        );
+        assert_eq!(
+            encode_request_json(&translator, &decoded, source)["tool_choice"],
+            input["tool_choice"],
+            "{source}"
+        );
+        assert_eq!(
+            encode_request_json(&translator, &decoded, target)["tool_choice"],
+            translated_choice,
+            "{source} to {target}"
+        );
+    }
+}
+
+#[test]
+fn opaque_tool_choices_keep_their_wire_shape() {
+    let translator = Translator::default();
+    for (protocol, path, input) in [
+        (
+            Protocol::ChatCompletions,
+            "/v1/chat/completions",
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+                "tool_choice":{"type":"vendor_choice","function":{"name":"edit"},"vendor_field":true}}),
+        ),
+        (
+            Protocol::Messages,
+            "/v1/messages",
+            json!({
+                "model":"m","max_tokens":128,"messages":[{"role":"user","content":"hi"}],
+                "tools":[{"name":"edit","input_schema":{"type":"object"}}],
+                "tool_choice":{"type":42,"name":"edit"}
+            }),
+        ),
+    ] {
+        let decoded = translator
+            .decode_http_request(request(path, &input))
+            .unwrap();
+        assert!(
+            matches!(
+                decoded.body().tool_choice(),
+                Some(ToolChoice::Native { json, .. }) if json == &input["tool_choice"]
+            ),
+            "{protocol}"
+        );
+        assert_eq!(
+            encode_request_json(&translator, &decoded, protocol)["tool_choice"],
+            input["tool_choice"],
+            "{protocol}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gemini_safety_ratings_round_trip_with_recognized_values_and_wire_text() {
+    let translator = Translator::default();
+    let ratings = json!([
+        {"category":"HARM_CATEGORY_HATE_SPEECH","probability":"LOW","blocked":false},
+        {"category":"HARM_CATEGORY_VENDOR","probability":"VENDOR","blocked":false}
+    ]);
+    let wire = HttpResponse::new(body(
+        json!({"candidates":[{
+            "content":{"role":"model","parts":[{"text":"hi"}]},
+            "finishReason":"STOP","safetyRatings":ratings
+        }]})
+        .to_string(),
+    ));
+    let decoded = translator
+        .decode_response(wire, Protocol::GenerateContent)
+        .await
+        .unwrap();
+    let ModelResponseBody::Complete(response) = decoded.body() else {
+        panic!("expected a complete response");
+    };
+    let model = serde_json::to_value(response).unwrap();
+    assert_eq!(
+        model["safety"],
+        json!([
+            {
+                "category":{"value":"hate_speech","text":"HARM_CATEGORY_HATE_SPEECH"},
+                "probability":{"value":"low","text":"LOW"}
+            },
+            {
+                "category":{"value":null,"text":"HARM_CATEGORY_VENDOR"},
+                "probability":{"value":null,"text":"VENDOR"}
+            }
+        ])
+    );
+    assert_eq!(
+        &serde_json::from_value::<ModelResponse>(model).unwrap(),
+        response
+    );
+    let encoded = translator
+        .encode_response(decoded, &ClientContext::new(Protocol::GenerateContent))
+        .await
+        .unwrap();
+    let wire = collect_json(encoded.into_body()).await;
+    assert_eq!(wire["candidates"][0]["safetyRatings"], ratings);
+}
+
+#[test]
+fn chat_image_detail_replay_checks_the_stored_meaning() {
+    let translator = Translator::default();
+    let mut decoded = translator
+        .decode_http_request(request(
+            "/v1/chat/completions",
+            &json!({"model":"m","messages":[{"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"https://example.test/image.png","detail":"original"}}
+            ]}]}),
+        ))
+        .unwrap();
+    let ContentBlock::Image { detail, .. } = &mut decoded.body_mut().messages[0].content[0] else {
+        panic!("image decodes");
+    };
+    *detail = Some(EnumToken::with_text(ImageDetail::Original, "low"));
+    let wire = encode_request_json(&translator, &decoded, Protocol::ChatCompletions);
+    assert_eq!(
+        wire["messages"][0]["content"][0]["image_url"]["detail"],
+        "high"
+    );
 }
 
 #[tokio::test]
@@ -448,7 +764,7 @@ async fn editing_a_responses_text_part_retains_its_modeled_provider_fields() {
     };
     *text = "edited".to_owned();
     let response = prepared.reply.encode(response).await.unwrap();
-    let value = super::collect_json(response.into_body()).await;
+    let value = collect_json(response.into_body()).await;
     assert_eq!(value["output"][0]["content"][0]["text"], "edited");
     assert_eq!(value["output"][0]["content"][0]["vendor_part"], true);
     assert_eq!(value["vendor_data"]["flag"], true);
@@ -480,7 +796,7 @@ async fn reordering_response_parts_does_not_reassign_wire_item_metadata() {
     };
     model.content.swap(0, 1);
     let response = prepared.reply.encode(response).await.unwrap();
-    let value = super::collect_json(response.into_body()).await;
+    let value = collect_json(response.into_body()).await;
     let parts = value["output"][0]["content"].as_array().unwrap();
     assert_eq!(parts[0]["text"], "second");
     assert_eq!(parts[0]["vendor_part"], 2);

@@ -268,7 +268,7 @@ fn transcript_view(
             rendered.push(content::message_view(
                 cx,
                 (messages.len(), 0),
-                &Role::Assistant,
+                &Role::Assistant.into(),
                 timing.outcome.map(elapsed_time),
                 content::message_blocks(cx, &response.content, 0, &pairs)?,
             ));

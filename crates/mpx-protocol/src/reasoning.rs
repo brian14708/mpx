@@ -2,16 +2,14 @@
 
 use crate::{ContentBlock, Message, ReasoningEffort, ReasoningSummary, Role};
 
-pub(crate) fn parse_provider_effort(value: &str) -> ReasoningEffort {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "none" | "disabled" => ReasoningEffort::Off,
-        "extra_high" => ReasoningEffort::XHigh,
-        "ultra" => ReasoningEffort::Max,
-        label => match label.parse() {
-            Ok(ReasoningEffort::Other(_)) | Err(_) => ReasoningEffort::Other(value.to_owned()),
-            Ok(effort) => effort,
-        },
-    }
+pub(crate) fn parse_provider_effort(text: &str) -> crate::EnumToken<ReasoningEffort> {
+    let value = match text.trim().to_ascii_lowercase().as_str() {
+        "none" | "disabled" => Some(ReasoningEffort::Off),
+        "extra_high" => Some(ReasoningEffort::XHigh),
+        "ultra" => Some(ReasoningEffort::Max),
+        label => label.parse().ok(),
+    };
+    crate::EnumToken::from_parsed(value, text.to_owned())
 }
 
 pub(crate) fn provider_effort_label(effort: &ReasoningEffort) -> &str {
@@ -21,14 +19,18 @@ pub(crate) fn provider_effort_label(effort: &ReasoningEffort) -> &str {
     }
 }
 
-pub(crate) fn parse_provider_summary(value: &str) -> ReasoningSummary {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "off" | "hidden" => ReasoningSummary::None,
-        label => match label.parse() {
-            Ok(ReasoningSummary::Other(_)) | Err(_) => ReasoningSummary::Other(value.to_owned()),
-            Ok(summary) => summary,
-        },
-    }
+pub(crate) fn provider_effort_text(effort: &crate::EnumToken<ReasoningEffort>) -> &str {
+    effort
+        .value()
+        .map_or_else(|| effort.text(), provider_effort_label)
+}
+
+pub(crate) fn parse_provider_summary(text: &str) -> crate::EnumToken<ReasoningSummary> {
+    let value = match text.trim().to_ascii_lowercase().as_str() {
+        "off" | "hidden" | "omitted" => Some(ReasoningSummary::None),
+        label => label.parse().ok(),
+    };
+    crate::EnumToken::from_parsed(value, text.to_owned())
 }
 
 /// Finds the block an Anthropic invalid-signature refusal names.
@@ -104,7 +106,7 @@ pub fn strip_reasoning_from(messages: &mut Vec<Message>, message: usize, block: 
         let mut index = 0;
         messages.retain(|current| {
             let keep =
-                index < message || current.role != Role::Assistant || !current.content.is_empty();
+                index < message || !current.role.is(Role::Assistant) || !current.content.is_empty();
             index += 1;
             keep
         });
@@ -114,30 +116,40 @@ pub fn strip_reasoning_from(messages: &mut Vec<Message>, message: usize, block: 
 
 #[cfg(test)]
 mod tests {
-    use super::{invalid_signature_position, strip_reasoning_from};
-    use crate::{ContentBlock, Message, ReasoningEffort, ReasoningSeal, ReasoningSummary, Role};
+    use super::{
+        invalid_signature_position, parse_provider_effort, parse_provider_summary,
+        strip_reasoning_from,
+    };
+    use crate::{
+        ContentBlock, EnumToken, Message, ReasoningEffort, ReasoningSeal, ReasoningSummary, Role,
+    };
     use serde_json::json;
 
     #[test]
-    fn model_reasoning_values_have_one_spelling() {
-        let off = json!("off");
-        assert_eq!(serde_json::to_value(ReasoningEffort::Off).unwrap(), off);
+    fn recognized_and_unknown_tokens_round_trip_through_the_model() {
+        for (text, value, expected) in [
+            ("max", Some(ReasoningEffort::Max), json!("max")),
+            ("ultra", Some(ReasoningEffort::Max), json!("max")),
+            (" HIGH ", Some(ReasoningEffort::High), json!("high")),
+            ("vendor", None, json!(null)),
+        ] {
+            let token = parse_provider_effort(text);
+            assert_eq!(token.value().copied(), value);
+            assert_eq!(token.text(), text);
+            let model = json!({"value":expected,"text":text});
+            assert_eq!(serde_json::to_value(&token).unwrap(), model);
+            assert_eq!(
+                serde_json::from_value::<EnumToken<ReasoningEffort>>(model).unwrap(),
+                token
+            );
+        }
+        assert!(parse_provider_effort("ultra").is(ReasoningEffort::Max));
+        let token = parse_provider_summary("hidden");
         assert_eq!(
-            serde_json::from_value::<ReasoningEffort>(off).unwrap(),
-            ReasoningEffort::Off,
+            token,
+            EnumToken::with_text(ReasoningSummary::None, "hidden")
         );
-        for label in ["none", "disabled", "extra_high", "ultra", "HIGH"] {
-            assert_eq!(
-                serde_json::from_value::<ReasoningEffort>(json!(label)).unwrap(),
-                ReasoningEffort::Other(label.to_owned()),
-            );
-        }
-        for label in ["off", "hidden", "AUTO"] {
-            assert_eq!(
-                serde_json::from_value::<ReasoningSummary>(json!(label)).unwrap(),
-                ReasoningSummary::Other(label.to_owned()),
-            );
-        }
+        assert_eq!(EnumToken::from(ReasoningSummary::None).text(), "none");
     }
 
     fn thinking(text: &str) -> ContentBlock {
@@ -178,13 +190,13 @@ mod tests {
         let mut messages = vec![
             Message::text(Role::User, "q"),
             Message {
-                role: Role::Assistant,
+                role: Role::Assistant.into(),
                 content: vec![thinking("a"), ContentBlock::text("x"), thinking("b")],
                 extra: None,
             },
             Message::text(Role::User, "q2"),
             Message {
-                role: Role::Assistant,
+                role: Role::Assistant.into(),
                 content: vec![thinking("c")],
                 extra: None,
             },

@@ -308,7 +308,7 @@ async fn content_events_are_held_until_inspected_and_replayed() {
         empty,
         text,
         StreamEvent::MessageStop {
-            stop_reason: StopReason::EndTurn,
+            stop_reason: StopReason::EndTurn.into(),
         },
     ];
     let mut stream = EventStream::from_events(events.clone());

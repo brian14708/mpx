@@ -132,7 +132,7 @@ impl ResponseAccumulator {
         self.response.service_tier = None;
         self.blocks.clear();
         self.stopped = false;
-        self.continue_last_block = self.response.stop_reason == StopReason::MaxTokens;
+        self.continue_last_block = self.response.stop_reason.is(StopReason::MaxTokens);
     }
 
     /// Returns the first stream error, if one occurred.

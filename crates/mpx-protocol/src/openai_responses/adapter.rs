@@ -10,11 +10,11 @@ use http::StatusCode;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
-use crate::json::{insert_option, take_array, take_object};
+use crate::json::{insert_option, take_array, take_object, take_str};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, CacheWrite, ClientContext, ContentBlock, Continuation,
     Diagnostic, DiagnosticKind, DiagnosticStage, Endpoint, Error, Extra, MediaSource, Message,
-    ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, PromptBoundary, Protocol,
+    ModelRequest, ModelResponse, OutputFormat, PromptBoundary, Protocol,
     ProtocolAdapter, ReasoningEffort, ReasoningParams, ReasoningSeal, ReasoningSummary,
     RefusalCause, RequestContext, RequestExt, ResponseId, Result, Role, SamplingParams,
     SearchResult, StopReason, StreamDecoder, StreamEncoder, Tool, ToolArguments, ToolCallId,
@@ -166,7 +166,7 @@ impl ProtocolAdapter for ResponsesAdapter {
             }
             Value::Null => Vec::new(),
             value => vec![Message {
-                role: Role::User,
+                role: Role::User.into(),
                 content: vec![ContentBlock::native(Protocol::Responses, value, vec![])],
                 extra: None,
             }],
@@ -226,8 +226,12 @@ impl ProtocolAdapter for ResponsesAdapter {
                 message: "response must be a JSON object".to_owned(),
             });
         };
-        let status = wire::take_string(&mut map, "status")
-            .and_then(|value| value.parse::<ResponseStatus>().ok());
+        let status = map
+            .remove("status")
+            .map(serde_json::from_value::<Option<ResponseStatus>>)
+            .transpose()
+            .map_err(wire::json_error)?
+            .flatten();
         if status == Some(ResponseStatus::Failed) {
             let message = map
                 .get("error")
@@ -242,8 +246,7 @@ impl ProtocolAdapter for ResponsesAdapter {
         }
         let id = wire::take_string(&mut map, "id").unwrap_or_default();
         let model = wire::take_string(&mut map, "model").unwrap_or_default();
-        let service_tier = crate::json::take_str(&mut map, "service_tier")
-            .and_then(|value| value.parse::<crate::ServiceTier>().ok());
+        let service_tier = take_str(&mut map, "service_tier").map(crate::EnumToken::parse_text);
         let output = take_array(&mut map, "output");
         let mut content = Vec::new();
         let mut logprobs = std::collections::BTreeMap::new();
@@ -263,15 +266,19 @@ impl ProtocolAdapter for ResponsesAdapter {
             .transpose()?
             .map(decode_usage)
             .unwrap_or_default();
-        let mut stop_reason = match status {
-            None | Some(ResponseStatus::Completed) => StopReason::EndTurn,
+        let has_tool_calls = has_tool_calls(&content);
+        let stop_reason = match status {
+            None => crate::response::inferred_stop_reason(has_tool_calls),
+            Some(ResponseStatus::Completed) => {
+                crate::EnumToken::with_text(StopReason::EndTurn, "completed")
+            }
             Some(ResponseStatus::Incomplete) => stop_reason(true, map.get("incomplete_details")),
             Some(status) => {
                 map.insert("status".to_owned(), json!(status));
-                StopReason::Other(status.to_string())
+                crate::EnumToken::unknown(status.to_string())
             }
         };
-        stop_reason = normalize_tool_stop_reason(stop_reason, has_tool_calls(&content));
+        let stop_reason = normalize_tool_stop_reason(stop_reason, has_tool_calls);
         Ok(ModelResponse {
             id,
             model,
@@ -350,7 +357,7 @@ pub(super) fn take_logprobs(block: &mut ContentBlock) -> Vec<crate::TokenLogprob
 
 #[derive(Debug)]
 pub(crate) struct DecodedItem(
-    pub(crate) Role,
+    pub(crate) crate::EnumToken<Role>,
     pub(crate) Vec<ContentBlock>,
     pub(crate) Option<Extra>,
 );
@@ -395,24 +402,36 @@ fn encode_responses_request(
                 .flat_map(|item| crate::json::array(item.get("tools"))),
         )
         .filter(|tool| tool.is_object());
+    let named_kind = match req.tool_choice() {
+        Some(ToolChoice::Named(_) | ToolChoice::AllowedFunctions { .. }) => Some("function"),
+        Some(ToolChoice::NamedCustom(_)) => Some("custom"),
+        _ => None,
+    };
     ToolChoice::validate_callable(
-        req.tool_choice.as_ref(),
-        declared.clone().map(|tool| {
-            if matches!(req.tool_choice, Some(ToolChoice::AllowedFunctions { .. }))
-                && tool["type"] != "function"
-            {
-                None
-            } else {
-                tool["name"].as_str()
-            }
-        }),
+        req.tool_choice(),
+        declared
+            .clone()
+            .filter(|tool| named_kind.is_none_or(|kind| tool["type"] == kind))
+            .map(|tool| tool["name"].as_str()),
         Protocol::Responses,
         cx,
     )?;
     if let Some(choice) = &req.tool_choice {
         object.insert(
             "tool_choice".to_owned(),
-            encode_tool_choice(choice, declared, cx)?,
+            match choice.value() {
+                Some(choice) => encode_tool_choice(choice, declared, cx)?,
+                None if !translated => json!("auto"),
+                None => {
+                    cx.diagnose(
+                        DiagnosticKind::Dropped,
+                        Protocol::Responses,
+                        "tool_choice",
+                        "native tool choice belongs to another protocol",
+                    )?;
+                    json!("auto")
+                }
+            },
         );
     }
     if let Some(item) = additional_tools {
@@ -475,9 +494,9 @@ fn decode_input_items(items: Vec<Value>) -> Vec<Message> {
     let mut messages: Vec<Message> = Vec::new();
     for item in items {
         let DecodedItem(role, blocks, extra) = decode_item(item);
-        if matches!(role, Role::Assistant | Role::Tool)
+        if matches!(role.value(), Some(Role::Assistant | Role::Tool))
             && let Some(last) = messages.last_mut()
-            && last.role == role
+            && last.role.value() == role.value()
         {
             last.content.extend(blocks);
             continue;
@@ -528,7 +547,7 @@ enum ResponseItemKind {
 pub(crate) fn decode_item(value: Value) -> DecodedItem {
     let Value::Object(mut map) = value else {
         return DecodedItem(
-            Role::Assistant,
+            Role::Assistant.into(),
             vec![ContentBlock::native(Protocol::Responses, value, vec![])],
             None,
         );
@@ -536,7 +555,13 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
     let kind = wire::take_string(&mut map, "type").unwrap_or_else(|| "message".to_owned());
     match kind.parse::<ResponseItemKind>().ok() {
         Some(ResponseItemKind::Message) => {
-            let role = wire::take_string(&mut map, "role").map_or(Role::User, Role::from);
+            let role = match take_str(&mut map, "role") {
+                Some(role) if role == "developer" => {
+                    crate::EnumToken::with_text(Role::System, "developer")
+                }
+                Some(role) => role.into(),
+                None => Role::User.into(),
+            };
             let content = match map.remove("content") {
                 Some(Value::String(text)) => vec![ContentBlock::text(text)],
                 Some(Value::Array(parts)) => parts.into_iter().map(decode_content_part).collect(),
@@ -559,7 +584,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                 })
                 .unwrap_or_default();
             DecodedItem(
-                Role::User,
+                Role::User.into(),
                 vec![ContentBlock::native(Protocol::Responses, json, fallback)],
                 None,
             )
@@ -576,7 +601,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
             };
             let name = wire::take_string(&mut map, "name").unwrap_or_default();
             DecodedItem(
-                Role::Assistant,
+                Role::Assistant.into(),
                 vec![ContentBlock::ToolCall {
                     executor: crate::ToolExecutor::Client,
                     id: ToolCallId::new(call_id),
@@ -600,7 +625,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
             };
             map.insert("type".to_owned(), Value::String(kind));
             DecodedItem(
-                Role::Assistant,
+                Role::Assistant.into(),
                 vec![ContentBlock::ToolCall {
                     executor: crate::ToolExecutor::Client,
                     id: ToolCallId::new(call_id),
@@ -630,7 +655,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                 declarations.map(|tools| additional_tools::decode_tools(tools, &mut extra));
             let text = search_found(discovered_tools.as_deref().unwrap_or_default());
             DecodedItem(
-                Role::Tool,
+                Role::Tool.into(),
                 vec![ContentBlock::ToolResult {
                     call_id: ToolCallId::new(call_id),
                     name: Some(super::namespace::TOOL_SEARCH.to_owned()),
@@ -656,7 +681,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                 other => vec![ContentBlock::native(Protocol::Responses, other, vec![])],
             };
             DecodedItem(
-                Role::Tool,
+                Role::Tool.into(),
                 vec![ContentBlock::ToolResult {
                     call_id: ToolCallId::new(call_id),
                     name: wire::take_string(&mut map, "name"),
@@ -682,7 +707,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                 // A seal this adapter carried for another protocol: the block
                 // goes back as that provider wrote it.
                 return DecodedItem(
-                    Role::Assistant,
+                    Role::Assistant.into(),
                     vec![ContentBlock::Reasoning {
                         text: foreign.text,
                         summary: Vec::new(),
@@ -699,7 +724,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                 seal
             });
             DecodedItem(
-                Role::Assistant,
+                Role::Assistant.into(),
                 vec![ContentBlock::Reasoning {
                     text,
                     summary,
@@ -735,7 +760,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                 })
                 .unwrap_or_default();
             DecodedItem(
-                Role::Assistant,
+                Role::Assistant.into(),
                 vec![ContentBlock::WebSearchResult {
                     query,
                     results,
@@ -747,7 +772,11 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
         _ => {
             map.insert("type".to_owned(), Value::String(kind));
             let json = Value::Object(map);
-            let role = json["role"].as_str().map_or(Role::Assistant, Role::from);
+            let role = match json["role"].as_str() {
+                Some("developer") => crate::EnumToken::with_text(Role::System, "developer"),
+                Some(role) => role.into(),
+                None => Role::Assistant.into(),
+            };
             DecodedItem(
                 role,
                 vec![ContentBlock::native(Protocol::Responses, json, vec![])],
@@ -815,23 +844,26 @@ pub(crate) fn decode_content_part(value: Value) -> ContentBlock {
                 decode_url_source(url)
             };
             let detail = match map.remove("detail") {
-                Some(Value::String(detail)) => {
-                    let parsed = crate::ImageDetail::parse(&detail);
-                    if parsed.is_none() {
-                        map.insert("detail".to_owned(), Value::String(detail));
-                    }
-                    parsed
-                }
+                Some(Value::String(detail)) => Some(crate::EnumToken::parse_text(detail)),
                 Some(other) => {
                     map.insert("detail".to_owned(), other);
                     None
                 }
                 None => None,
             };
+            let mut extra = wire::extra_fields(map);
+            if detail
+                .as_ref()
+                .is_some_and(|detail| detail.value().is_none())
+            {
+                extra
+                    .get_or_insert_with(|| Extra::new(Protocol::Responses))
+                    .insert_sub_object("input_image", [("detail", Value::Null)]);
+            }
             ContentBlock::Image {
                 source,
                 detail,
-                extra: wire::extra_fields(map),
+                extra,
             }
         }
         Some(ContentPartKind::InputFile | ContentPartKind::File) => {
@@ -874,12 +906,13 @@ pub(crate) fn decode_content_part(value: Value) -> ContentBlock {
         }
         Some(ContentPartKind::InputAudio | ContentPartKind::Audio) => {
             let data = wire::take_string(&mut map, "data").unwrap_or_default();
-            let format = wire::take_string(&mut map, "format").unwrap_or_else(|| "wav".to_owned());
+            let format = take_str(&mut map, "format");
             ContentBlock::Audio {
                 source: MediaSource::Base64 {
-                    media_type: format!("audio/{format}"),
+                    media_type: format!("audio/{}", format.as_deref().unwrap_or("wav")),
                     data: data.into(),
                 },
+                format: format.map(crate::EnumToken::parse_text),
                 extra: wire::extra_fields(map),
             }
         }
@@ -958,11 +991,15 @@ fn encode_message_items_with_scores(
 ) -> Result<Vec<Value>> {
     let mut items = Vec::new();
     let mut ordinary = Vec::new();
-    let assistant = message.role == Role::Assistant;
+    let assistant = message.role.is(Role::Assistant);
     let flush =
         |items: &mut Vec<Value>, ordinary: &mut Vec<Value>, cx: &AdapterContext| -> Result<()> {
             if !ordinary.is_empty() {
-                let role = message.role.as_str();
+                let role = match message.role.value() {
+                    Some(Role::System) if message.role.text() == "developer" => "developer",
+                    Some(role) => role.as_str(),
+                    None => message.role.text(),
+                };
                 let mut value =
                     json!({"type":"message","role":role,"content":std::mem::take(ordinary)});
                 if let Some(extra) = &message.extra {
@@ -1106,7 +1143,16 @@ fn encode_content_part(
             }
             // Strict Responses servers require `detail`; `auto` is the default.
             if let Some(detail) = detail {
-                value["detail"] = json!(detail.as_str());
+                if let Some(value_detail) = detail.value() {
+                    value["detail"] = json!(value_detail.as_str());
+                } else if extra
+                    .as_ref()
+                    .is_some_and(|extra| extra.protocol() == Protocol::Responses)
+                {
+                    value["detail"] = json!(detail.text());
+                } else {
+                    value["detail"] = json!(crate::ImageDetail::Auto.as_str());
+                }
             } else if Extra::field_for(extra.as_ref(), Protocol::Responses, "detail").is_none() {
                 value["detail"] = json!(crate::ImageDetail::Auto.as_str());
             }
@@ -1158,7 +1204,7 @@ fn encode_content_part(
             }
             Ok(Some(with_extra(value, extra.as_ref(), cx, "content.file")?))
         }
-        ContentBlock::Audio { source, extra } => {
+        ContentBlock::Audio { source, extra, .. } => {
             let MediaSource::Base64 { media_type, data } = source else {
                 cx.diagnose(
                     DiagnosticKind::Dropped,
@@ -1575,23 +1621,40 @@ pub(super) fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Val
     }
 }
 
-fn decode_tool_choice(value: Value) -> ToolChoice {
-    if let Value::String(choice) = value {
-        return match choice.as_str() {
-            "none" => ToolChoice::None,
-            "required" => ToolChoice::Required,
-            _ => ToolChoice::Auto,
+fn decode_tool_choice(value: Value) -> crate::EnumToken<ToolChoice> {
+    if let Value::String(text) = value {
+        let value = match text.as_str() {
+            "auto" => Some(ToolChoice::Auto),
+            "none" => Some(ToolChoice::None),
+            "required" => Some(ToolChoice::Required),
+            _ => None,
         };
+        return crate::EnumToken::from_parsed(value, text);
     }
-    if let Value::Object(fields) = &value
-        && !fields.contains_key("namespace")
-        && let Some(name) = fields.get("name").and_then(Value::as_str)
-    {
-        return ToolChoice::Named(name.to_owned());
+    let text = value.get("type").and_then(Value::as_str).map(str::to_owned);
+    let choice = match &value {
+        Value::Object(fields) if text.as_deref() == Some("custom") && fields.len() == 2 => fields
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| ToolChoice::NamedCustom(name.to_owned())),
+        Value::Object(fields)
+            if !fields.contains_key("namespace")
+                && (!fields.contains_key("type") || text.as_deref() == Some("function")) =>
+        {
+            fields
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|name| ToolChoice::Named(name.to_owned()))
+        }
+        _ => None,
     }
-    ToolChoice::Native {
+    .unwrap_or(ToolChoice::Native {
         protocol: Protocol::Responses,
         json: value,
+    });
+    match text {
+        Some(text) => crate::EnumToken::with_text(choice, text),
+        None => choice.into(),
     }
 }
 
@@ -1605,6 +1668,7 @@ fn encode_tool_choice<'a>(
         ToolChoice::None => Ok(Value::String("none".to_owned())),
         ToolChoice::Required => Ok(Value::String("required".to_owned())),
         ToolChoice::Named(name) => Ok(json!({"type":"function","name":name})),
+        ToolChoice::NamedCustom(name) => Ok(json!({"type":"custom","name":name})),
         ToolChoice::AllowedFunctions { names, required } => {
             let tools: Vec<_> = declared
                 .filter_map(|tool| {
@@ -1641,10 +1705,10 @@ fn decode_reasoning(value: Value) -> Option<ReasoningParams> {
         return None;
     };
     Some(ReasoningParams {
-        effort: wire::take_string(&mut map, "effort")
+        effort: take_str(&mut map, "effort")
             .as_deref()
             .map(parse_provider_effort),
-        summary: wire::take_string(&mut map, "summary")
+        summary: take_str(&mut map, "summary")
             .as_deref()
             .map(parse_provider_summary),
         extra: wire::extra_fields(map),
@@ -1686,25 +1750,30 @@ fn encode_reasoning(
             DiagnosticKind::Dropped,
             Protocol::Responses,
             "reasoning.effort",
-            format!("extra effort `{label}` was omitted"),
+            format!("extra effort `{}` was omitted", label.text()),
         )?;
     }
     if let Some(effort) = effort {
-        map.insert("effort".to_owned(), json!(provider_effort_label(&effort)));
+        map.insert(
+            "effort".to_owned(),
+            json!(crate::reasoning::provider_effort_text(&effort)),
+        );
     }
     if let Some(summary) = &reasoning.summary {
         // Responses has no hidden mode: hiding is leaving the summary out.
-        let summary = match (native, summary) {
-            (true, _)
+        let summary = match (native, summary.value()) {
+            (_, None) => Some(summary.text()),
+            (true, Some(value))
             | (
                 _,
-                ReasoningSummary::Auto
-                | ReasoningSummary::Concise
-                | ReasoningSummary::Detailed
-                | ReasoningSummary::Other(_),
-            ) => Some(summary),
-            (_, ReasoningSummary::None | ReasoningSummary::Omitted) => None,
-            _ => Some(&ReasoningSummary::Auto),
+                Some(
+                    value @ (ReasoningSummary::Auto
+                    | ReasoningSummary::Concise
+                    | ReasoningSummary::Detailed),
+                ),
+            ) => Some(value.as_ref()),
+            (_, Some(ReasoningSummary::None)) => None,
+            _ => Some("auto"),
         };
         if let Some(summary) = summary {
             map.insert("summary".to_owned(), json!(summary));
@@ -1719,15 +1788,14 @@ fn wire_effort(
     reasoning: &ReasoningParams,
     native: bool,
     retry_as_is: bool,
-) -> Option<ReasoningEffort> {
+) -> Option<crate::EnumToken<ReasoningEffort>> {
     let effort = reasoning.effort.as_ref()?;
     if native || retry_as_is {
         return Some(effort.clone());
     }
-    match effort {
-        ReasoningEffort::Max => Some(ReasoningEffort::XHigh),
-        effort if effort.is_known() => Some(effort.clone()),
-        _ => None,
+    match effort.value()? {
+        ReasoningEffort::Max => Some(ReasoningEffort::XHigh.into()),
+        _ => Some(effort.clone()),
     }
 }
 
@@ -1745,8 +1813,8 @@ const EFFORTS: [ReasoningEffort; 7] = [
 struct SupportedEfforts([bool; EFFORTS.len()]);
 
 impl SupportedEfforts {
-    fn replacement(self, effort: &ReasoningEffort) -> Option<ReasoningEffort> {
-        let index = EFFORTS.iter().position(|candidate| candidate == effort)?;
+    fn replacement(self, effort: ReasoningEffort) -> Option<ReasoningEffort> {
+        let index = EFFORTS.iter().position(|candidate| *candidate == effort)?;
         if self.0[index] {
             return None;
         }
@@ -1765,7 +1833,7 @@ impl ResponsesAdapter {
         upstream: Option<&UpstreamScope>,
     ) -> bool {
         let Some(allowed) =
-            request_wire_effort(request).and_then(|rejected| supported_efforts(error, &rejected))
+            request_wire_effort(request).and_then(|rejected| supported_efforts(error, rejected))
         else {
             return false;
         };
@@ -1784,7 +1852,8 @@ fn request_wire_effort(request: &http::Request<ModelRequest>) -> Option<Reasonin
         request
             .context()
             .is_some_and(RequestContext::retry_effort_as_is),
-    )
+    )?
+    .into_value()
 }
 
 fn responses_source(request: &http::Request<ModelRequest>) -> bool {
@@ -1808,7 +1877,7 @@ fn repair_effort(
     let Some(rejected) = request_wire_effort(request) else {
         return false;
     };
-    let Some(replacement) = allowed.replacement(&rejected) else {
+    let Some(replacement) = allowed.replacement(rejected) else {
         return false;
     };
     let rejected_label = provider_effort_label(&rejected);
@@ -1832,9 +1901,9 @@ fn repair_effort(
             .expect("wire effort has reasoning");
         if preserve_visibility && reasoning.summary.is_none() {
             // Preserve the client's original visibility on the repaired turn.
-            reasoning.summary = Some(ReasoningSummary::None);
+            reasoning.summary = Some(ReasoningSummary::None.into());
         }
-        reasoning.effort = Some(replacement);
+        reasoning.effort = Some(replacement.into());
     });
     if retry_as_is {
         // The provider explicitly advertised max, so retry it verbatim.
@@ -1852,8 +1921,8 @@ fn repair_effort(
     true
 }
 
-fn supported_efforts(error: &ApiError, rejected: &ReasoningEffort) -> Option<SupportedEfforts> {
-    if error.kind != ApiErrorKind::InvalidRequest || !EFFORTS.contains(rejected) {
+fn supported_efforts(error: &ApiError, rejected: ReasoningEffort) -> Option<SupportedEfforts> {
+    if error.kind != ApiErrorKind::InvalidRequest || !EFFORTS.contains(&rejected) {
         return None;
     }
     let effort_param = match error.param.as_deref() {
@@ -1870,7 +1939,7 @@ fn supported_efforts(error: &ApiError, rejected: &ReasoningEffort) -> Option<Sup
     if refusal.trim_start().starts_with("unsupported value:")
         && refusal.contains("is not supported with the")
     {
-        if refusal.split(['\'', '"', '`']).nth(1) != Some(provider_effort_label(rejected)) {
+        if refusal.split(['\'', '"', '`']).nth(1) != Some(provider_effort_label(&rejected)) {
             return None;
         }
     } else if !effort_param {
@@ -1903,17 +1972,7 @@ fn decode_text(value: Value) -> (Option<OutputFormat>, Map<String, Value>) {
 
 fn encode_output_format(format: &OutputFormat) -> Value {
     let mut map = Extra::owned_fields(format.extra.as_ref(), Protocol::Responses);
-    map.insert(
-        "type".to_owned(),
-        Value::String(
-            match format.kind {
-                OutputFormatKind::Text => "text",
-                OutputFormatKind::JsonObject => "json_object",
-                OutputFormatKind::JsonSchema => "json_schema",
-            }
-            .to_owned(),
-        ),
-    );
+    map.insert("type".to_owned(), json!(format.kind.text()));
     if let Some(schema) = &format.schema {
         map.insert("schema".to_owned(), schema.clone());
     }
@@ -2055,7 +2114,7 @@ pub(crate) fn response_object(
 ) -> Result<Map<String, Value>> {
     let mut object = response_header(response, client.responses_echo(), cx)?;
     let message = Message {
-        role: Role::Assistant,
+        role: Role::Assistant.into(),
         content: response.content.clone(),
         extra: None,
     };
@@ -2107,35 +2166,46 @@ pub(super) fn output_id(response_id: &str, prefix: &str, index: impl std::fmt::D
     }
 }
 
-pub(crate) fn stop_reason(incomplete: bool, details: Option<&Value>) -> StopReason {
+pub(crate) fn stop_reason(
+    incomplete: bool,
+    details: Option<&Value>,
+) -> crate::EnumToken<StopReason> {
     if !incomplete {
-        return StopReason::EndTurn;
+        return StopReason::EndTurn.into();
     }
-    match details
+    let text = details
         .and_then(|details| details.get("reason"))
-        .and_then(Value::as_str)
-        .and_then(|value| value.parse::<IncompleteReason>().ok())
-    {
-        Some(IncompleteReason::MaxOutputTokens) => StopReason::MaxTokens,
-        Some(IncompleteReason::ContentFilter) => StopReason::Refusal(RefusalCause::ContentFilter),
+        .and_then(Value::as_str);
+    let Some(text) = text else {
+        return crate::EnumToken::with_text(StopReason::Incomplete, "incomplete");
+    };
+    let reason = match text.parse::<IncompleteReason>() {
+        Ok(IncompleteReason::MaxOutputTokens) => StopReason::MaxTokens,
+        Ok(IncompleteReason::ContentFilter) => StopReason::Refusal(RefusalCause::ContentFilter),
         _ => StopReason::Incomplete,
-    }
+    };
+    crate::EnumToken::with_text(reason, text.to_owned())
 }
 
-pub(crate) const fn is_incomplete(reason: &StopReason) -> bool {
+pub(crate) const fn is_incomplete(reason: &crate::EnumToken<StopReason>) -> bool {
     matches!(
-        reason,
-        StopReason::Incomplete
-            | StopReason::RequiresContinuation
-            | StopReason::MaxTokens
-            | StopReason::Refusal(RefusalCause::ContentFilter)
+        reason.value(),
+        Some(
+            StopReason::Incomplete
+                | StopReason::RequiresContinuation
+                | StopReason::MaxTokens
+                | StopReason::Refusal(RefusalCause::ContentFilter)
+        )
     )
 }
 
-pub(crate) fn apply_incomplete_details(reason: &StopReason, object: &mut Map<String, Value>) {
-    let reason = match reason {
-        StopReason::MaxTokens => IncompleteReason::MaxOutputTokens,
-        StopReason::Refusal(RefusalCause::ContentFilter) => IncompleteReason::ContentFilter,
+pub(crate) fn apply_incomplete_details(
+    reason: &crate::EnumToken<StopReason>,
+    object: &mut Map<String, Value>,
+) {
+    let reason = match reason.value() {
+        Some(StopReason::MaxTokens) => IncompleteReason::MaxOutputTokens,
+        Some(StopReason::Refusal(RefusalCause::ContentFilter)) => IncompleteReason::ContentFilter,
         _ => return,
     };
     object.insert("incomplete_details".to_owned(), json!({"reason":reason}));
@@ -2151,7 +2221,7 @@ pub(crate) fn response_header(
         object.insert(key, value);
     }
     if let Some(tier) = &response.service_tier {
-        object.insert("service_tier".to_owned(), json!(tier));
+        object.insert("service_tier".to_owned(), json!(tier.wire_text()));
     }
     object.insert("id".to_owned(), Value::String(response.id.clone()));
     object.insert("object".to_owned(), Value::String("response".to_owned()));
@@ -2165,9 +2235,9 @@ pub(crate) fn response_header(
     ] {
         object.entry(field).or_insert(default);
     }
-    let original_status = crate::json::take_str(&mut object, "status");
+    let original_status = take_str(&mut object, "status");
     let status = match (&response.stop_reason, original_status) {
-        (StopReason::Other(reason), Some(status)) if reason == &status => {
+        (reason, Some(status)) if reason.value().is_none() && reason.text() == status => {
             status.parse().unwrap_or(ResponseStatus::Other(status))
         }
         (reason, _) if is_incomplete(reason) => ResponseStatus::Incomplete,
@@ -2320,7 +2390,7 @@ fn encode_instructions(
         )?;
         return encode_message_items(
             &Message {
-                role: Role::Developer,
+                role: crate::EnumToken::with_text(Role::System, "developer"),
                 content: instructions.to_vec(),
                 extra: None,
             },
@@ -2429,7 +2499,7 @@ fn translated_defaults(req: &ModelRequest, object: &mut Map<String, Value>) {
     let reasoning = req
         .reasoning
         .as_ref()
-        .is_some_and(|reasoning| reasoning.effort != Some(ReasoningEffort::Off))
+        .is_some_and(|reasoning| reasoning.effort() != Some(&ReasoningEffort::Off))
         || req
             .messages
             .iter()

@@ -4,14 +4,15 @@ use std::{
     fmt,
     future::Future,
     pin::Pin,
+    str::FromStr,
     sync::Arc,
     task::{Context, Poll},
 };
 
 use futures_util::StreamExt;
 use mpx_protocol::{
-    ApiError, ApiErrorKind, BlockDelta, BoxError, ContentBlock, Error, EventStream, Extra,
-    ModelRequest, ModelResponseBody, PromptBoundary, RequestContext, StreamEvent, Tool,
+    ApiError, ApiErrorKind, BlockDelta, BoxError, ContentBlock, EnumToken, Error, EventStream,
+    Extra, ModelRequest, ModelResponseBody, PromptBoundary, RequestContext, StreamEvent, Tool,
     ToolArguments, ToolChoice, prelude::*,
 };
 use serde_json::Value;
@@ -340,6 +341,17 @@ trait FieldWalker {
                 Ok(changed)
             }
             ContentBlock::Json { value, .. } => self.json_value(value),
+            ContentBlock::Image {
+                detail: Some(detail),
+                ..
+            } if detail.value().is_none() => {
+                let mut text = detail.text().to_owned();
+                let changed = self.string(&mut text)?;
+                if changed {
+                    *detail = EnumToken::unknown(text);
+                }
+                Ok(changed)
+            }
             ContentBlock::Native { json, fallback, .. } => {
                 let mut changed = self.json_value(json)?;
                 changed |= self.blocks(fallback)?;
@@ -401,17 +413,15 @@ trait FieldWalker {
         text.as_mut().map_or(Ok(false), |text| self.string(text))
     }
 
-    fn service_tier(
+    fn enum_text<T: FromStr>(
         &mut self,
-        tier: &mut Option<mpx_protocol::ServiceTier>,
+        token: &mut Option<EnumToken<T>>,
     ) -> Result<bool, Self::Error> {
-        let Some(tier) = tier else { return Ok(false) };
-        let mut value = tier.to_string();
-        let changed = self.string(&mut value)?;
+        let Some(token) = token else { return Ok(false) };
+        let mut text = token.text().to_owned();
+        let changed = self.string(&mut text)?;
         if changed {
-            *tier = value
-                .parse()
-                .unwrap_or(mpx_protocol::ServiceTier::Other(value));
+            *token = EnumToken::parse_text(text);
         }
         Ok(changed)
     }
@@ -513,12 +523,8 @@ impl RequestFieldVisitor<'_> {
         ] {
             changed |= self.optional_string(field)?;
         }
-        changed |= self.service_tier(&mut request.service_tier)?;
-        if let Some(mpx_protocol::PromptCacheRetention::Other(value)) =
-            &mut request.prompt_cache_retention
-        {
-            changed |= self.string(value)?;
-        }
+        changed |= self.enum_text(&mut request.service_tier)?;
+        changed |= self.enum_text(&mut request.prompt_cache_retention)?;
         if let Some(output_format) = &mut request.output_format {
             if let Some(schema) = &mut output_format.schema {
                 changed |= self.json_value(schema)?;
@@ -529,11 +535,13 @@ impl RequestFieldVisitor<'_> {
         if let Some(reasoning) = &mut request.reasoning {
             changed |= self.extra(reasoning.extra.as_mut())?;
         }
-        if let Some(ToolChoice::Native {
-            protocol: mpx_protocol::Protocol::Responses,
-            json,
-        }) = &mut request.tool_choice
+        if let Some(choice) = request.tool_choice.as_mut()
+            && let Some(ToolChoice::Native {
+                protocol: mpx_protocol::Protocol::Responses,
+                json,
+            }) = choice.value_mut()
         {
+            let mut choice_changed = false;
             if json["type"] == "allowed_tools" {
                 for choice in json
                     .get_mut("tools")
@@ -542,12 +550,13 @@ impl RequestFieldVisitor<'_> {
                     .flatten()
                 {
                     if choice["namespace"].is_string() {
-                        changed |= self.json_value(choice)?;
+                        choice_changed |= self.json_value(choice)?;
                     }
                 }
             } else if json["namespace"].is_string() {
-                changed |= self.json_value(json)?;
+                choice_changed |= self.json_value(json)?;
             }
+            changed |= choice_changed;
         }
         changed |= self.extra(request.extra.as_mut())?;
         Ok(changed)
@@ -579,7 +588,7 @@ fn restore_response(
         ModelResponseBody::Complete(mut response) if has_replacements => {
             let mut restore = restoring(&session);
             restore.blocks(&mut response.content)?;
-            restore.service_tier(&mut response.service_tier)?;
+            restore.enum_text(&mut response.service_tier)?;
             restore.extra(response.extra.as_mut())?;
             restore.extra(response.usage.extra.as_mut())?;
             restore_safety_extras(&session, &mut response.safety)?;
@@ -842,7 +851,7 @@ fn restore_event(
             restoring(session).extra(Some(extra))?;
         }
         StreamEvent::ServiceTier { service_tier } => {
-            restoring(session).service_tier(service_tier)?;
+            restoring(session).enum_text(service_tier)?;
         }
         StreamEvent::UsageUpdate { usage } | StreamEvent::Usage { usage } => {
             restoring(session).extra(usage.extra.as_mut())?;
@@ -1140,7 +1149,7 @@ mod tests {
                 });
             } else {
                 let stop = StreamEvent::MessageStop {
-                    stop_reason: mpx_protocol::StopReason::EndTurn,
+                    stop_reason: mpx_protocol::StopReason::EndTurn.into(),
                 };
                 events.push(stop.clone());
                 expected.push(stop);

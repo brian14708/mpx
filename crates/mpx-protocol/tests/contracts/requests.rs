@@ -263,7 +263,14 @@ async fn supported_request_fields_survive_every_protocol_pair() {
             canonical.messages,
             [
                 Message::text(Role::User, "First question"),
-                Message::text(Role::Assistant, "First answer"),
+                Message::text(
+                    if *origin == Protocol::GenerateContent {
+                        mpx_protocol::EnumToken::with_text(Role::Assistant, "model")
+                    } else {
+                        Role::Assistant.into()
+                    },
+                    "First answer",
+                ),
                 Message::text(Role::User, "Second question"),
             ]
         );

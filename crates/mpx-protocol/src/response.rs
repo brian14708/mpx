@@ -1,10 +1,9 @@
 use bon::Builder;
 use serde::{Deserialize, Serialize};
-use serde_with::{DeserializeFromStr, SerializeDisplay};
 use std::collections::BTreeMap;
-use strum::{AsRefStr, Display, EnumString};
+use strum::{EnumString, IntoStaticStr};
 
-use crate::{ContentBlock, Extra, Message, Role, ServiceTier, StreamEvent, Usage};
+use crate::{ContentBlock, EnumToken, Extra, Message, Role, ServiceTier, StreamEvent, Usage};
 
 /// The cause reported for a refusal stop.
 #[non_exhaustive]
@@ -19,8 +18,9 @@ pub enum RefusalCause {
 
 /// Why model generation stopped.
 #[non_exhaustive]
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum StopReason {
     /// The model completed its turn.
     #[default]
@@ -39,20 +39,22 @@ pub enum StopReason {
     Refusal(RefusalCause),
     /// A Responses turn ended incomplete for another reason.
     Incomplete,
-    /// A provider value not yet modeled explicitly.
-    Other(String),
 }
 
 /// Whether `content` is an uncounted reply with nothing but reasoning.
-pub(crate) fn is_empty_reply(content: &[ContentBlock], usage: &Usage, stop: &StopReason) -> bool {
+pub(crate) fn is_empty_reply(
+    content: &[ContentBlock],
+    usage: &Usage,
+    stop: &EnumToken<StopReason>,
+) -> bool {
     let said_something = content.iter().any(|block| match block {
         ContentBlock::Text { text, .. } | ContentBlock::Refusal { text, .. } => !text.is_empty(),
         ContentBlock::Reasoning { .. } => false,
         _ => true,
     });
     matches!(
-        stop,
-        StopReason::EndTurn | StopReason::StopSequence | StopReason::ToolUse
+        stop.value(),
+        Some(StopReason::EndTurn | StopReason::StopSequence | StopReason::ToolUse)
     ) && !said_something
         && usage.visible_output_tokens() == 0
 }
@@ -64,82 +66,70 @@ pub(crate) fn has_tool_calls(content: &[ContentBlock]) -> bool {
         .any(|block| block.tool_executor() == Some(crate::ToolExecutor::Client))
 }
 
+pub(crate) fn inferred_stop_reason(has_tool_calls: bool) -> EnumToken<StopReason> {
+    if has_tool_calls {
+        StopReason::ToolUse.into()
+    } else {
+        StopReason::EndTurn.into()
+    }
+}
+
 /// Reconciles a stop reason with whether the turn produced client tool calls.
 ///
 /// A completed turn with calls stops for tool use, and a tool-use stop with
 /// no calls is a completed turn: clients wait for results that never come
 /// otherwise.
-pub(crate) fn normalize_tool_stop_reason(reason: StopReason, has_tool_calls: bool) -> StopReason {
-    match reason {
-        StopReason::EndTurn if has_tool_calls => StopReason::ToolUse,
-        StopReason::ToolUse if !has_tool_calls => StopReason::EndTurn,
-        reason => reason,
+pub(crate) fn normalize_tool_stop_reason(
+    reason: EnumToken<StopReason>,
+    has_tool_calls: bool,
+) -> EnumToken<StopReason> {
+    match reason.value() {
+        Some(StopReason::EndTurn) if has_tool_calls => reason.with_value(StopReason::ToolUse),
+        Some(StopReason::ToolUse) if !has_tool_calls => reason.with_value(StopReason::EndTurn),
+        _ => reason,
     }
 }
 
 /// Harm category carried by Gemini safety ratings.
 #[non_exhaustive]
 #[derive(
-    Default,
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    AsRefStr,
-    Display,
-    EnumString,
-    SerializeDisplay,
-    DeserializeFromStr,
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, EnumString, IntoStaticStr,
 )]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum SafetyCategory {
     /// The provider supplied no category.
     #[default]
-    #[strum(to_string = "HARM_CATEGORY_UNSPECIFIED")]
     Unspecified,
     /// Harassment.
-    #[strum(to_string = "HARM_CATEGORY_HARASSMENT")]
     Harassment,
     /// Hate speech.
-    #[strum(to_string = "HARM_CATEGORY_HATE_SPEECH")]
     HateSpeech,
     /// Sexually explicit content.
-    #[strum(to_string = "HARM_CATEGORY_SEXUALLY_EXPLICIT")]
     SexuallyExplicit,
     /// Dangerous content.
-    #[strum(to_string = "HARM_CATEGORY_DANGEROUS_CONTENT")]
     DangerousContent,
     /// Attempts to bypass a model's safety guidelines.
-    #[strum(to_string = "HARM_CATEGORY_JAILBREAK")]
     Jailbreak,
     /// Civic integrity.
-    #[strum(to_string = "HARM_CATEGORY_CIVIC_INTEGRITY")]
     CivicIntegrity,
     /// Hateful image content.
-    #[strum(to_string = "HARM_CATEGORY_IMAGE_HATE")]
     ImageHate,
     /// Dangerous image content.
-    #[strum(to_string = "HARM_CATEGORY_IMAGE_DANGEROUS_CONTENT")]
     ImageDangerousContent,
     /// Harassing image content.
-    #[strum(to_string = "HARM_CATEGORY_IMAGE_HARASSMENT")]
     ImageHarassment,
     /// Sexually explicit image content.
-    #[strum(to_string = "HARM_CATEGORY_IMAGE_SEXUALLY_EXPLICIT")]
     ImageSexuallyExplicit,
-    /// A provider category preserved with its original spelling.
-    #[strum(default, transparent)]
-    Other(String),
 }
 
 /// Probability of harm reported by a Gemini safety rating.
 #[non_exhaustive]
-#[derive(
-    Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
-)]
-#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, IntoStaticStr)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum SafetyProbability {
     /// The provider supplied no probability.
-    #[strum(to_string = "HARM_PROBABILITY_UNSPECIFIED")]
     Unspecified,
     /// Negligible probability.
     Negligible,
@@ -149,9 +139,6 @@ pub enum SafetyProbability {
     Medium,
     /// High probability.
     High,
-    /// A provider probability preserved with its original spelling.
-    #[strum(default, transparent)]
-    Other(String),
 }
 
 /// One provider safety rating associated with a response.
@@ -160,9 +147,11 @@ pub enum SafetyProbability {
 #[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
 pub struct SafetyRating {
     /// Provider safety category.
-    pub category: SafetyCategory,
+    #[builder(into)]
+    pub category: EnumToken<SafetyCategory>,
     /// Estimated probability of harm.
-    pub probability: Option<SafetyProbability>,
+    #[builder(into)]
+    pub probability: Option<EnumToken<SafetyProbability>>,
     /// Whether this rating blocked output.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -187,7 +176,7 @@ pub struct ModelResponse {
     pub model: String,
     /// Processing tier actually used by the provider, when reported.
     #[builder(into)]
-    pub service_tier: Option<ServiceTier>,
+    pub service_tier: Option<EnumToken<ServiceTier>>,
     /// Ordered model output blocks.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -198,8 +187,8 @@ pub struct ModelResponse {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub logprobs: BTreeMap<usize, Vec<crate::TokenLogprob>>,
     /// Terminal generation reason.
-    #[builder(default)]
-    pub stop_reason: StopReason,
+    #[builder(default, into)]
+    pub stop_reason: EnumToken<StopReason>,
     /// Token accounting.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "crate::json::is_default")]
@@ -243,7 +232,7 @@ impl ModelResponse {
             Extra::from_unknown(extra.protocol, fields)
         });
         Message {
-            role: Role::Assistant,
+            role: Role::Assistant.into(),
             content: self.content.clone(),
             extra,
         }

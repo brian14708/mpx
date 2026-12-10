@@ -1,12 +1,12 @@
-use std::fmt;
+use std::{fmt, str::FromStr};
 
 use bon::Builder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
-    ContentBlock, Extensions, Extra, Message, ModelResponse, OutputFormat, ReasoningParams, Role,
-    SamplingParams, ServiceTier, Tool, ToolChoice, json::nonempty,
+    ContentBlock, EnumToken, Extensions, Extra, Message, ModelResponse, OutputFormat,
+    ReasoningParams, Role, SamplingParams, ServiceTier, Tool, ToolChoice, json::nonempty,
 };
 
 pub(crate) fn session_id_field(fields: &Map<String, Value>) -> Option<String> {
@@ -21,45 +21,46 @@ pub(crate) fn take_session_id(fields: &mut Map<String, Value>) -> Option<String>
 
 /// A client's prompt-cache retention preference.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "String", into = "String")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PromptCacheRetention {
     /// Use the provider's short-lived in-memory cache.
     InMemory,
     /// Request a specific lifetime in seconds.
     Seconds(u64),
-    /// A provider value the translator does not interpret.
-    Other(String),
 }
 
-impl From<String> for PromptCacheRetention {
-    fn from(value: String) -> Self {
-        if value == "in_memory" {
-            return Self::InMemory;
+impl FromStr for PromptCacheRetention {
+    type Err = strum::ParseError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == "in_memory" {
+            return Ok(Self::InMemory);
         }
-        let duration = [("h", 3600), ("m", 60), ("s", 1)]
+        [("h", 3600), ("m", 60), ("s", 1)]
             .into_iter()
             .find_map(|(unit, seconds)| {
-                value
-                    .strip_suffix(unit)?
+                text.strip_suffix(unit)?
                     .parse::<u64>()
                     .ok()?
                     .checked_mul(seconds)
             })
-            .map(Self::Seconds);
-        // Preserve provider strings that do not round-trip in canonical form.
-        match duration {
-            Some(duration) if duration.to_string() == value => duration,
-            _ => Self::Other(value),
-        }
+            .map(Self::Seconds)
+            .ok_or(strum::ParseError::VariantNotFound)
     }
 }
 
-impl From<PromptCacheRetention> for String {
-    fn from(retention: PromptCacheRetention) -> Self {
-        match retention {
-            PromptCacheRetention::Other(value) => value,
-            retention => retention.to_string(),
+impl From<String> for EnumToken<PromptCacheRetention> {
+    fn from(text: String) -> Self {
+        Self::parse_text(text)
+    }
+}
+
+impl From<PromptCacheRetention> for EnumToken<PromptCacheRetention> {
+    fn from(value: PromptCacheRetention) -> Self {
+        match value {
+            PromptCacheRetention::InMemory => Self::with_text(value, "in_memory"),
+            PromptCacheRetention::Seconds(_) => Self::with_text(value, value.to_string()),
         }
     }
 }
@@ -77,7 +78,6 @@ impl fmt::Display for PromptCacheRetention {
                     write!(f, "{seconds}s")
                 }
             }
-            Self::Other(value) => f.write_str(value),
         }
     }
 }
@@ -156,7 +156,7 @@ impl AssistantPrefill {
     pub(crate) fn infer(messages: &[Message]) -> Option<Self> {
         let message = messages
             .last()
-            .filter(|message| message.role == Role::Assistant)?;
+            .filter(|message| message.role.is(Role::Assistant))?;
         if message.content.iter().any(|block| {
             matches!(
                 block,
@@ -207,7 +207,8 @@ pub struct ModelRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<Tool>,
     /// Tool-selection policy, if explicitly supplied.
-    pub tool_choice: Option<ToolChoice>,
+    #[builder(into)]
+    pub tool_choice: Option<EnumToken<ToolChoice>>,
     /// Generation controls.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "crate::json::is_default")]
@@ -240,13 +241,13 @@ pub struct ModelRequest {
     /// How long a provider keeps the prompt cache, such as `in_memory` or
     /// `24h` (`prompt_cache_retention`).
     #[builder(into)]
-    pub prompt_cache_retention: Option<PromptCacheRetention>,
+    pub prompt_cache_retention: Option<EnumToken<PromptCacheRetention>>,
     /// Stable, hashed end-user identifier for abuse detection (`safety_identifier`).
     #[builder(into)]
     pub safety_identifier: Option<String>,
     /// Requested processing tier, such as `auto`, `default`, `flex`, or `priority`.
     #[builder(into)]
-    pub service_tier: Option<ServiceTier>,
+    pub service_tier: Option<EnumToken<ServiceTier>>,
     /// Optional server-side continuation.
     pub continuation: Option<Continuation>,
     /// Unknown request fields retained for same-protocol replay.
@@ -254,15 +255,21 @@ pub struct ModelRequest {
 }
 
 impl ModelRequest {
+    /// Returns the recognized tool choice, if any.
+    #[must_use]
+    pub fn tool_choice(&self) -> Option<&ToolChoice> {
+        self.tool_choice.as_ref().and_then(EnumToken::value)
+    }
+
     /// Moves the string fields Chat Completions and Responses share out of
     /// a decoded body's unknown fields.
     pub(crate) fn take_openai_shared(&mut self, fields: &mut Map<String, Value>) {
         if let Some(Value::String(value)) = fields.get("prompt_cache_retention") {
-            self.prompt_cache_retention = Some(value.clone().into());
+            self.prompt_cache_retention = Some(EnumToken::parse_text(value.clone()));
             fields.remove("prompt_cache_retention");
         }
         if let Some(Value::String(value)) = fields.get("service_tier") {
-            self.service_tier = value.parse().ok();
+            self.service_tier = Some(value.as_str().into());
             fields.remove("service_tier");
         }
         if let Some(Value::String(value)) = fields.get("prompt_cache_key") {
@@ -284,12 +291,15 @@ impl ModelRequest {
             fields.insert("safety_identifier".to_owned(), Value::String(value.clone()));
         }
         if let Some(tier) = &self.service_tier {
-            fields.insert("service_tier".to_owned(), serde_json::json!(tier));
+            fields.insert(
+                "service_tier".to_owned(),
+                serde_json::json!(tier.wire_text()),
+            );
         }
         if let Some(retention) = &self.prompt_cache_retention {
             fields.insert(
                 "prompt_cache_retention".to_owned(),
-                Value::String(retention.to_string()),
+                Value::String(retention.text().to_owned()),
             );
         }
     }

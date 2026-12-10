@@ -64,7 +64,7 @@ enum DeltaKind {
 /// Stateful Anthropic SSE decoder.
 #[derive(Debug)]
 pub(crate) struct MessagesStreamDecoder {
-    stop_reason: StopReason,
+    stop_reason: Option<crate::EnumToken<StopReason>>,
     saw_tool_call: bool,
     stopped: bool,
     complete_arguments: HashSet<u32>,
@@ -74,7 +74,7 @@ pub(crate) struct MessagesStreamDecoder {
 impl MessagesStreamDecoder {
     pub(crate) fn new() -> Self {
         Self {
-            stop_reason: StopReason::EndTurn,
+            stop_reason: None,
             saw_tool_call: false,
             stopped: false,
             complete_arguments: HashSet::new(),
@@ -88,7 +88,10 @@ impl MessagesStreamDecoder {
         }
         self.stopped = true;
         vec![StreamEvent::MessageStop {
-            stop_reason: normalize_tool_stop_reason(self.stop_reason.clone(), self.saw_tool_call),
+            stop_reason: self.stop_reason.take().map_or_else(
+                || crate::response::inferred_stop_reason(self.saw_tool_call),
+                |reason| normalize_tool_stop_reason(reason, self.saw_tool_call),
+            ),
         }]
     }
 }
@@ -202,7 +205,7 @@ impl StreamDecoder for MessagesStreamDecoder {
                     .and_then(Value::as_str)
                     .and_then(|reason| reason.parse::<wire::StopReason>().ok())
                 {
-                    self.stop_reason = (&wire_reason).into();
+                    self.stop_reason = Some((&wire_reason).into());
                 }
                 let mut events = Vec::new();
                 if let Some(usage) = value.get_mut("usage").map(Value::take) {
@@ -253,8 +256,8 @@ impl StreamDecoder for MessagesStreamDecoder {
 }
 
 fn push_usage(events: &mut Vec<StreamEvent>, mut usage: WireUsage) {
-    let service_tier = crate::json::take_str(&mut usage.extra, "service_tier")
-        .and_then(|value| value.parse::<crate::ServiceTier>().ok());
+    let service_tier =
+        crate::json::take_str(&mut usage.extra, "service_tier").map(crate::EnumToken::parse_text);
     if service_tier.is_some() {
         events.push(StreamEvent::ServiceTier { service_tier });
     }
@@ -289,7 +292,7 @@ pub(crate) struct MessagesStreamEncoder {
     final_delta: serde_json::Map<String, Value>,
     /// Whether `message_start` was sent.
     started: bool,
-    service_tier: Option<crate::ServiceTier>,
+    service_tier: Option<crate::EnumToken<crate::ServiceTier>>,
     /// A received start held until its input usage is known.
     pending_start: Option<(String, String, Option<crate::Extra>)>,
     /// The client's requested model, for a synthesized `message_start`.
@@ -596,7 +599,10 @@ impl MessagesStreamEncoder {
         }
     }
 
-    fn final_delta(&mut self, reason: &StopReason) -> serde_json::Map<String, Value> {
+    fn final_delta(
+        &mut self,
+        reason: &crate::EnumToken<StopReason>,
+    ) -> serde_json::Map<String, Value> {
         let mut delta = std::mem::take(&mut self.final_delta);
         delta.insert(
             "stop_reason".to_owned(),
@@ -628,7 +634,7 @@ impl MessagesStreamEncoder {
 
     fn terminal_frames(&mut self) -> Vec<SseEvent> {
         self.stopped = true;
-        let reason = normalize_tool_stop_reason(StopReason::EndTurn, self.saw_tool_call);
+        let reason = crate::response::inferred_stop_reason(self.saw_tool_call);
         vec![
             frame(
                 EventKind::MessageDelta,

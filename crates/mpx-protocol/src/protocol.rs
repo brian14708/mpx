@@ -102,7 +102,7 @@ impl Protocol {
             model: string("model"),
             service_tier: speed
                 .or_else(|| string("service_tier"))
-                .and_then(|value| value.parse::<crate::ServiceTier>().ok()),
+                .map(crate::EnumToken::parse_text),
             cache_write,
         }
     }

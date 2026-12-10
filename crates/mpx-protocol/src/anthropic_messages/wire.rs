@@ -11,7 +11,6 @@ pub(crate) enum WireRole {
     User,
     Assistant,
     System,
-    Developer,
     #[strum(default, transparent)]
     Unknown(String),
 }
@@ -32,36 +31,42 @@ pub(crate) enum StopReason {
     Unknown(String),
 }
 
-impl From<&crate::StopReason> for StopReason {
-    fn from(reason: &crate::StopReason) -> Self {
-        match reason {
-            crate::StopReason::MaxTokens => Self::MaxTokens,
-            crate::StopReason::ToolUse => Self::ToolUse,
-            crate::StopReason::PauseTurn => Self::PauseTurn,
-            crate::StopReason::StopSequence => Self::StopSequence,
-            crate::StopReason::Refusal(_) => Self::Refusal,
+impl From<&crate::EnumToken<crate::StopReason>> for StopReason {
+    fn from(reason: &crate::EnumToken<crate::StopReason>) -> Self {
+        match reason.value() {
+            Some(crate::StopReason::MaxTokens) => Self::MaxTokens,
+            Some(crate::StopReason::ToolUse) => Self::ToolUse,
+            Some(crate::StopReason::PauseTurn) => Self::PauseTurn,
+            Some(crate::StopReason::StopSequence) => Self::StopSequence,
+            Some(crate::StopReason::Refusal(_)) => Self::Refusal,
             // Anthropic clients reject stop reasons outside the documented set.
-            crate::StopReason::EndTurn
-            | crate::StopReason::RequiresContinuation
-            | crate::StopReason::Incomplete
-            | crate::StopReason::Other(_) => Self::EndTurn,
+            Some(
+                crate::StopReason::EndTurn
+                | crate::StopReason::RequiresContinuation
+                | crate::StopReason::Incomplete,
+            )
+            | None => Self::EndTurn,
         }
     }
 }
 
-impl From<&StopReason> for crate::StopReason {
+impl From<&StopReason> for crate::EnumToken<crate::StopReason> {
     fn from(reason: &StopReason) -> Self {
-        match reason {
+        use crate::StopReason as Normalized;
+        let value = match reason {
             // The context window ran out before max_tokens: the reply is cut
             // short all the same.
-            StopReason::MaxTokens | StopReason::ModelContextWindowExceeded => Self::MaxTokens,
-            StopReason::ToolUse => Self::ToolUse,
-            StopReason::PauseTurn => Self::PauseTurn,
-            StopReason::StopSequence => Self::StopSequence,
-            StopReason::Refusal => Self::Refusal(crate::RefusalCause::Unspecified),
-            StopReason::EndTurn => Self::EndTurn,
-            StopReason::Unknown(value) => Self::Other(value.clone()),
-        }
+            StopReason::MaxTokens | StopReason::ModelContextWindowExceeded => {
+                Some(Normalized::MaxTokens)
+            }
+            StopReason::ToolUse => Some(Normalized::ToolUse),
+            StopReason::PauseTurn => Some(Normalized::PauseTurn),
+            StopReason::StopSequence => Some(Normalized::StopSequence),
+            StopReason::Refusal => Some(Normalized::Refusal(crate::RefusalCause::Unspecified)),
+            StopReason::EndTurn => Some(Normalized::EndTurn),
+            StopReason::Unknown(_) => None,
+        };
+        Self::from_parsed(value, AsRef::<str>::as_ref(reason).to_owned())
     }
 }
 

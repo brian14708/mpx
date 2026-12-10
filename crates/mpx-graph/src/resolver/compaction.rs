@@ -65,10 +65,8 @@ pub(crate) fn replacement<'a>(
 }
 
 fn retained_context(message: &Message) -> bool {
-    matches!(
-        message.role,
-        Role::Assistant | Role::Developer | Role::System
-    ) && !message.content.is_empty()
+    matches!(message.role.value(), Some(Role::Assistant | Role::System))
+        && !message.content.is_empty()
         && message.content.iter().all(|block| {
             matches!(
                 block,
@@ -327,7 +325,7 @@ fn compatible(left: Option<&str>, right: Option<&str>) -> bool {
 }
 
 fn produced_summary(reply: &Message, agent: Builtin) -> Option<(usize, &str)> {
-    if reply.role != Role::Assistant {
+    if !reply.role.is(Role::Assistant) {
         return None;
     }
     let mut visible = reply

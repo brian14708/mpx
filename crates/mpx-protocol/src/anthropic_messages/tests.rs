@@ -50,7 +50,7 @@ mod conformance {
 
     fn reasoning(effort: &str) -> ReasoningParams {
         ReasoningParams::builder()
-            .effort(effort.parse::<crate::ReasoningEffort>().unwrap())
+            .effort(crate::reasoning::parse_provider_effort(effort))
             .build()
     }
 
@@ -134,7 +134,10 @@ mod conformance {
             "messages":[{"role":"user","content":"hi"}]
         }));
         assert_eq!(
-            req.reasoning.unwrap().effort,
+            req.reasoning
+                .unwrap()
+                .effort
+                .and_then(crate::EnumToken::into_value),
             Some(crate::ReasoningEffort::Off)
         );
     }
@@ -261,7 +264,7 @@ mod conformance {
         req.metadata.insert("user_id".to_owned(), json!("u1"));
         req.metadata.insert("trace".to_owned(), json!("t"));
         req.output_format = Some(OutputFormat {
-            kind: OutputFormatKind::JsonSchema,
+            kind: OutputFormatKind::JsonSchema.into(),
             schema: Some(json!({"type":"object"})),
             name: Some("answer".to_owned()),
             strict: Some(true),
@@ -275,7 +278,7 @@ mod conformance {
         );
 
         req.output_format = Some(OutputFormat {
-            kind: OutputFormatKind::JsonObject,
+            kind: OutputFormatKind::JsonObject.into(),
             schema: None,
             name: None,
             strict: None,
@@ -295,13 +298,13 @@ mod conformance {
     #[test]
     fn tool_choice_follows_declared_tools() {
         let mut req = request("claude", vec![user("hi")]);
-        req.tool_choice = Some(ToolChoice::None);
+        req.tool_choice = Some(ToolChoice::None.into());
         req.parallel_tool_calls = Some(false);
         req.tools = vec![Tool::function("a", "", json!({"type":"object"}))];
         assert_eq!(encode(&req)["tool_choice"], json!({"type":"none"}));
 
         req.tools.clear();
-        req.tool_choice = Some(ToolChoice::Required);
+        req.tool_choice = Some(ToolChoice::Required.into());
         assert!(
             MessagesAdapter
                 .encode_request(&req, None, &AdapterContext::default())
@@ -348,21 +351,25 @@ mod conformance {
 
     #[test]
     fn stop_reasons_map_to_the_documented_set() {
-        let decode = |reason: &str| StopReason::from(&reason.parse::<wire::StopReason>().unwrap());
+        let decode =
+            |reason: &str| crate::EnumToken::from(&reason.parse::<wire::StopReason>().unwrap());
         assert_eq!(
-            decode("model_context_window_exceeded"),
-            StopReason::MaxTokens
+            decode("model_context_window_exceeded").into_value(),
+            Some(StopReason::MaxTokens)
         );
         assert_eq!(
-            decode("refusal"),
-            StopReason::Refusal(RefusalCause::Unspecified)
+            decode("refusal").into_value(),
+            Some(StopReason::Refusal(RefusalCause::Unspecified))
         );
         assert_eq!(
-            wire::StopReason::from(&StopReason::Refusal(RefusalCause::ContentFilter)).as_ref(),
+            wire::StopReason::from(&crate::EnumToken::from(StopReason::Refusal(
+                RefusalCause::ContentFilter
+            )))
+            .as_ref(),
             "refusal"
         );
         assert_eq!(
-            wire::StopReason::from(&StopReason::Other("RECITATION".to_owned())).as_ref(),
+            wire::StopReason::from(&crate::EnumToken::unknown("RECITATION")).as_ref(),
             "end_turn"
         );
     }
@@ -448,7 +455,7 @@ mod conformance {
             },
             StreamEvent::BlockStop { index: 0 },
             StreamEvent::MessageStop {
-                stop_reason: StopReason::EndTurn,
+                stop_reason: StopReason::EndTurn.into(),
             },
         ]);
         let json = crate::adapter_test_support::json_frames(&frames);
@@ -689,7 +696,7 @@ mod conformance {
             buffered.content[0].tool_executor(),
             Some(crate::ToolExecutor::Provider)
         );
-        assert_eq!(buffered.stop_reason, StopReason::EndTurn);
+        assert_eq!(buffered.stop_reason.value(), Some(&StopReason::EndTurn));
         let wire = encode_response(&buffered);
         assert_eq!(wire["content"][0], call);
         assert_eq!(wire["stop_reason"], "end_turn");
@@ -751,7 +758,8 @@ mod conformance {
         assert_eq!(
             req.reasoning
                 .as_ref()
-                .and_then(|reasoning| reasoning.effort.as_ref()),
+                .and_then(|reasoning| reasoning.effort.as_ref())
+                .and_then(crate::EnumToken::value),
             Some(&crate::ReasoningEffort::Low)
         );
         let body = encode(&req);
@@ -916,7 +924,8 @@ mod conformance {
         });
         let req = decode(&hidden);
         let reasoning = req.reasoning.as_ref().unwrap();
-        assert_eq!(reasoning.summary, Some(crate::ReasoningSummary::Omitted));
+        assert_eq!(reasoning.summary(), Some(&crate::ReasoningSummary::None));
+        assert_eq!(reasoning.summary.as_ref().unwrap().text(), "omitted");
         // The client's own display returns unchanged.
         assert_eq!(
             encode_with(&req, Some(Protocol::Messages), &AdapterContext::default())["thinking"],

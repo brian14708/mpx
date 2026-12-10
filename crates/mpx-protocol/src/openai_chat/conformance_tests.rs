@@ -141,7 +141,7 @@ fn ping_is_an_sse_comment_and_never_follows_the_stop() {
         vec![
             StreamEvent::Ping,
             StreamEvent::MessageStop {
-                stop_reason: StopReason::EndTurn,
+                stop_reason: StopReason::EndTurn.into(),
             },
             StreamEvent::Ping,
         ],
@@ -185,9 +185,7 @@ fn null_logprobs_keep_one_text_block() {
     assert!(matches!(starts[0], ContentBlock::Text { .. }));
     assert!(matches!(
         events.last(),
-        Some(StreamEvent::MessageStop {
-            stop_reason: StopReason::EndTurn
-        })
+        Some(StreamEvent::MessageStop { stop_reason }) if stop_reason.value() == Some(&StopReason::EndTurn)
     ));
 }
 
@@ -325,7 +323,10 @@ fn reasoning_is_sent_as_reasoning_effort_only() {
         "reasoning_effort":"none"}),
     );
     let reasoning = decoded.reasoning.unwrap();
-    assert_eq!(reasoning.effort, Some(crate::ReasoningEffort::Off));
+    assert_eq!(
+        reasoning.effort.unwrap(),
+        crate::EnumToken::with_text(crate::ReasoningEffort::Off, "none")
+    );
 
     let wire = chat_wire(
         CHAT,
@@ -429,7 +430,7 @@ fn early_prompt_usage_is_reported() {
 // 8. Only the four contract finish reasons are encoded.
 #[test]
 fn finish_reasons_use_contract_values() {
-    let encoded = |stop_reason: StopReason, content: Vec<ContentBlock>| {
+    let encoded = |stop_reason: crate::EnumToken<StopReason>, content: Vec<ContentBlock>| {
         encode_response(&ModelResponse {
             content,
             stop_reason,
@@ -439,34 +440,37 @@ fn finish_reasons_use_contract_values() {
     };
     for cause in [RefusalCause::ContentFilter, RefusalCause::Unspecified] {
         assert_eq!(
-            encoded(StopReason::Refusal(cause), vec![]),
+            encoded(StopReason::Refusal(cause).into(), vec![]),
             "content_filter"
         );
     }
-    assert_eq!(encoded(StopReason::PauseTurn, vec![]), "stop");
-    assert_eq!(
-        encoded(StopReason::Other("weird".to_owned()), vec![]),
-        "stop"
-    );
+    assert_eq!(encoded(StopReason::PauseTurn.into(), vec![]), "stop");
+    assert_eq!(encoded(crate::EnumToken::unknown("weird"), vec![]), "stop");
     assert_eq!(
         encoded(
-            StopReason::Other("model_context_window_exceeded".to_owned()),
+            crate::EnumToken::unknown("model_context_window_exceeded"),
             vec![]
         ),
         "length"
     );
     assert_eq!(
-        encoded(StopReason::ToolUse, vec![ContentBlock::text("no calls")]),
+        encoded(
+            StopReason::ToolUse.into(),
+            vec![ContentBlock::text("no calls")]
+        ),
         "stop"
     );
     assert_eq!(
-        encoded(StopReason::ToolUse, vec![tool_call("call_1", "a", None)]),
+        encoded(
+            StopReason::ToolUse.into(),
+            vec![tool_call("call_1", "a", None)]
+        ),
         "tool_calls"
     );
 
     let frames = encode_events(
         vec![StreamEvent::MessageStop {
-            stop_reason: StopReason::ToolUse,
+            stop_reason: StopReason::ToolUse.into(),
         }],
         false,
     );
@@ -802,9 +806,7 @@ async fn nameless_calls_and_results_are_dropped() {
     assert_eq!(tool_calls(&events).len(), 0);
     assert!(matches!(
         events.last(),
-        Some(StreamEvent::MessageStop {
-            stop_reason: StopReason::EndTurn
-        })
+        Some(StreamEvent::MessageStop { stop_reason }) if stop_reason.value() == Some(&StopReason::EndTurn)
     ));
 }
 
@@ -853,7 +855,7 @@ fn server_tool_calls_are_not_sent_to_chat_clients() {
             },
             ContentBlock::text("answer"),
         ],
-        stop_reason: StopReason::EndTurn,
+        stop_reason: StopReason::EndTurn.into(),
         ..ModelResponse::default()
     };
     let wire = encode_response(&response);
@@ -873,7 +875,7 @@ fn server_tool_calls_are_not_sent_to_chat_clients() {
             },
             StreamEvent::BlockStop { index: 0 },
             StreamEvent::MessageStop {
-                stop_reason: StopReason::EndTurn,
+                stop_reason: StopReason::EndTurn.into(),
             },
         ],
         false,
@@ -971,7 +973,7 @@ fn gemini_signatures_are_native_only() {
             },
             StreamEvent::BlockStop { index: 0 },
             StreamEvent::MessageStop {
-                stop_reason: StopReason::ToolUse,
+                stop_reason: StopReason::ToolUse.into(),
             },
         ],
         false,
@@ -1038,7 +1040,7 @@ fn response_text_blocks_join_without_separator() {
             ContentBlock::text("in 2015"),
             ContentBlock::text("."),
         ],
-        stop_reason: StopReason::EndTurn,
+        stop_reason: StopReason::EndTurn.into(),
         ..ModelResponse::default()
     };
     let wire = encode_response(&response);

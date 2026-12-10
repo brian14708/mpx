@@ -72,7 +72,7 @@ fn detached_start<'a>(branch: &History<'a>) -> Option<&'a str> {
 fn inherited_worker_history_starts_at_the_child_boundary() {
     let parent_reply = Message::text(Role::Assistant, "parent reply");
     let nodes = BTreeMap::from([
-        ("base", node(None, Message::text(Role::Developer, "base"))),
+        ("base", node(None, Message::text(Role::System, "base"))),
         (
             "request",
             node(Some("base"), Message::text(Role::User, "parent request")),
@@ -87,7 +87,7 @@ fn inherited_worker_history_starts_at_the_child_boundary() {
             node(
                 Some("tail"),
                 Message::text(
-                    Role::Developer,
+                    Role::System,
                     "You are now a newly spawned child agent. The preceding conversation is inherited parent context.",
                 ),
             ),
@@ -1000,7 +1000,7 @@ fn codex_compaction_follows_retained_context_and_has_a_detached_fallback() {
         ("prompt", node(None, prompt)),
         (
             "instructions",
-            node(None, Message::text(Role::Developer, "Fixture instructions")),
+            node(None, Message::text(Role::System, "Fixture instructions")),
         ),
         (
             "retained",
