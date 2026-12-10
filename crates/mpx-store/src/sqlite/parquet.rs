@@ -1,12 +1,14 @@
 use std::path::{Path, PathBuf};
 
+use futures_util::TryStreamExt as _;
 use mpx_graph::snapshot::CallPath;
-use rusqlite::{Connection, Row, params_from_iter};
+use sqlx::{
+    Connection as _, QueryBuilder, Row as _, Sqlite as Database,
+    sqlite::{SqliteConnection as Connection, SqliteRow},
+};
 
-use super::{Sqlite, graph::TranscriptDecoder, read_logs, read_size, run, time};
+use super::{READ_BATCH_SIZE, Sqlite, graph::TranscriptDecoder, read_logs, read_size, time};
 use crate::{ConversationKey, Error, Result, key_part, parquet::ArchiveWriter};
-
-const SELECTED_SCOPES: &str = "SELECT scope FROM conversations WHERE owner = ?1 AND conversation IN (SELECT value FROM json_each(?2))";
 
 struct Selection {
     owner: String,
@@ -57,133 +59,190 @@ impl Sqlite {
         output: PathBuf,
         selection: Option<Selection>,
     ) -> Result<()> {
-        run(&self.readers, move |db| {
-            let tx = db.transaction()?;
+        let store = self.clone();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || runtime.block_on(async move {
+            let mut db = store.reader().await?;
+            let mut tx = db.begin().await?;
             let selection = selection.as_ref();
             if let Some(selection) = selection {
-                let missing: bool = tx.query_row(
-                    "SELECT EXISTS (SELECT value FROM json_each(?2) EXCEPT
-                       SELECT conversation FROM conversations WHERE owner = ?1 AND started IS NOT NULL)",
-                    [&selection.owner, &selection.sessions],
-                    |row| row.get(0),
-                )?;
+                let missing = sqlx::query_scalar!(
+                    r#"SELECT EXISTS (SELECT value FROM json_each(?2) EXCEPT
+                           SELECT conversation FROM conversations WHERE owner = ?1 AND started IS NOT NULL)
+                       AS "missing!: bool""#,
+                    selection.owner, selection.sessions,
+                ).fetch_one(&mut *tx).await?;
                 if missing {
                     return Err(Error::Invalid("one or more trace sessions do not exist"));
                 }
             }
             let mut archive = ArchiveWriter::new(output)?;
-            export_requests(&tx, &mut archive, selection)?;
-            export_sessions(&tx, &mut archive, selection)?;
-            export_transcripts(&tx, &mut archive, selection)?;
-            tx.commit()?;
+            export_requests(&mut tx, &mut archive, selection).await?;
+            export_sessions(&mut tx, &mut archive, selection).await?;
+            export_transcripts(&mut tx, &mut archive, selection).await?;
+            tx.commit().await?;
+            drop(db);
             archive.finish()
-        })
-        .await
+        })).await.map_err(|error| Error::Backend(Box::new(error)))?
     }
 }
 
-fn scope_filter(selection: Option<&Selection>, column: &str) -> String {
-    selection.map_or_else(String::new, |_| {
-        format!(" AND {column} IN ({SELECTED_SCOPES})")
-    })
+fn filter_scope(query: &mut QueryBuilder<Database>, selection: Option<&Selection>, column: &str) {
+    if let Some(selection) = selection {
+        query
+            .push(format!(
+                " AND {column} IN (SELECT scope FROM conversations WHERE owner = "
+            ))
+            .push_bind(&selection.owner)
+            .push(" AND conversation IN (SELECT value FROM json_each(")
+            .push_bind(&selection.sessions)
+            .push(")))");
+    }
 }
 
-fn parameters(selection: Option<&Selection>) -> impl rusqlite::Params {
-    params_from_iter(
-        selection
-            .into_iter()
-            .flat_map(|filter| [&filter.owner, &filter.sessions]),
-    )
-}
-
-fn key(row: &Row<'_>) -> rusqlite::Result<ConversationKey> {
+fn key(row: &SqliteRow) -> sqlx::Result<ConversationKey> {
     Ok(ConversationKey {
-        owner: row.get(0)?,
-        conversation: row.get(1)?,
+        owner: row.try_get(0)?,
+        conversation: row.try_get(1)?,
     })
 }
 
-fn export_sessions(
-    db: &Connection,
+async fn export_sessions(
+    db: &mut Connection,
     archive: &mut ArchiveWriter,
     selection: Option<&Selection>,
 ) -> Result<()> {
-    let filter = scope_filter(selection, "c.scope");
-    let mut statement = db.prepare(&format!(
+    let mut query = QueryBuilder::new(
         "SELECT c.owner, c.conversation,
                 (SELECT max(r.started) FROM requests r WHERE r.scope = c.scope)
-         FROM conversations c WHERE c.started IS NOT NULL{filter}
-         ORDER BY c.owner, c.conversation",
-    ))?;
-    let mut rows = statement.query(parameters(selection))?;
-    while let Some(row) = rows.next()? {
-        archive.write_session(&key(row)?, row.get::<_, Option<i64>>(2)?.map(time))?;
+         FROM conversations c WHERE c.started IS NOT NULL",
+    );
+    filter_scope(&mut query, selection, "c.scope");
+    query.push(" ORDER BY c.owner, c.conversation");
+    let mut rows = query.build().fetch(db);
+    while let Some(row) = rows.try_next().await? {
+        archive.write_session(&key(&row)?, row.try_get::<Option<i64>, _>(2)?.map(time))?;
     }
     Ok(())
 }
 
-fn export_requests(
-    db: &Connection,
+struct RequestCursor {
+    scope: Option<Vec<u8>>,
+    started: i64,
+    id: String,
+    key: Vec<u8>,
+}
+
+async fn export_requests(
+    db: &mut Connection,
     archive: &mut ArchiveWriter,
     selection: Option<&Selection>,
 ) -> Result<()> {
-    let filter = scope_filter(selection, "r.scope");
-    let mut requests = db.prepare(&format!(
-        "SELECT r.key, json(r.payload) FROM requests r
-         WHERE 1{filter} ORDER BY r.scope, r.started, r.id",
-    ))?;
-    let mut rows = requests.query(parameters(selection))?;
-    while let Some(row) = rows.next()? {
-        let key = row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
-        let payload = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
-        let (request, attempts) = read_logs(db, key, payload, true)?;
-        archive.write_request(request, attempts)?;
+    let mut cursor = None::<RequestCursor>;
+    loop {
+        let mut query =
+            QueryBuilder::new("SELECT r.scope, r.started, r.id, r.key FROM requests r WHERE 1");
+        filter_scope(&mut query, selection, "r.scope");
+        if let Some(cursor) = &cursor {
+            // NULL scopes sort first, but SQLite row comparisons with NULL are unknown.
+            if let Some(scope) = &cursor.scope {
+                query
+                    .push(" AND (r.scope, r.started, r.id, r.key) > (")
+                    .push_bind(scope)
+                    .push(", ");
+            } else {
+                query.push(" AND (r.scope IS NOT NULL OR (r.scope IS NULL AND (r.started, r.id, r.key) > (");
+            }
+            query
+                .push_bind(cursor.started)
+                .push(", ")
+                .push_bind(&cursor.id)
+                .push(", ")
+                .push_bind(&cursor.key)
+                .push(")");
+            if cursor.scope.is_none() {
+                query.push("))");
+            }
+        }
+        query
+            .push(" ORDER BY r.scope, r.started, r.id, r.key LIMIT ")
+            .push_bind(READ_BATCH_SIZE);
+        let rows = query.build().fetch_all(&mut *db).await?;
+        let more = rows.len() == usize::from(READ_BATCH_SIZE);
+        for row in rows {
+            let row = RequestCursor {
+                scope: row.try_get(0)?,
+                started: row.try_get(1)?,
+                id: row.try_get(2)?,
+                key: row.try_get(3)?,
+            };
+            let payload = sqlx::query_scalar!(
+                r#"SELECT json(payload) AS "payload!: String" FROM requests WHERE key = ?"#,
+                row.key,
+            )
+            .fetch_one(&mut *db)
+            .await?;
+            let (request, attempts) = read_logs(db, &row.key, &payload, true).await?;
+            archive.write_request(request, attempts)?;
+            cursor = Some(row);
+        }
+        if !more {
+            break;
+        }
     }
     Ok(())
 }
 
-fn transcript_frame<'a>(row: &'a Row<'_>, column: usize) -> Result<&'a [u8]> {
-    Ok(row
-        .get_ref(column)?
-        .as_blob()
-        .map_err(rusqlite::Error::from)?)
+fn transcript_frame(row: &SqliteRow, column: usize) -> Result<&[u8]> {
+    row.try_get::<Option<&[u8]>, _>(column)?
+        .ok_or(Error::Invalid("missing transcript frame"))
 }
 
-fn export_transcripts(
-    db: &Connection,
+async fn export_transcripts(
+    db: &mut Connection,
     archive: &mut ArchiveWriter,
     selection: Option<&Selection>,
 ) -> Result<()> {
-    let filter = scope_filter(selection, "a.scope");
-    let mut calls = db.prepare(&format!(
+    let mut query = QueryBuilder::new(
         "SELECT c.owner, c.conversation, a.payload, a.bytes
-         FROM calls a JOIN conversations c ON c.scope = a.scope
-         WHERE 1{filter} ORDER BY a.scope, a.id",
-    ))?;
-    let mut rows = calls.query(parameters(selection))?;
+         FROM calls a JOIN conversations c ON c.scope = a.scope WHERE 1",
+    );
+    filter_scope(&mut query, selection, "a.scope");
+    query.push(" ORDER BY a.scope, a.id");
     let mut decoder = TranscriptDecoder::default();
-    while let Some(row) = rows.next()? {
-        let call: CallPath = decoder.decode(transcript_frame(row, 2)?, read_size(row, 3)?)?;
-        archive.write_call(&key(row)?, &call.envelope, call.tip.as_deref(), call.length)?;
+    {
+        let mut rows = query.build().fetch(&mut *db);
+        while let Some(row) = rows.try_next().await? {
+            let call: CallPath = decoder.decode(transcript_frame(&row, 2)?, read_size(&row, 3)?)?;
+            archive.write_call(
+                &key(&row)?,
+                &call.envelope,
+                call.tip.as_deref(),
+                call.length,
+            )?;
+        }
     }
 
-    let mut messages = db.prepare(&format!(
+    let mut query = QueryBuilder::new(
         "WITH RECURSIVE reachable(scope, id) AS (
-             SELECT a.scope, a.tip FROM calls a WHERE a.tip IS NOT NULL{filter}
-             UNION
+             SELECT a.scope, a.tip FROM calls a WHERE a.tip IS NOT NULL",
+    );
+    filter_scope(&mut query, selection, "a.scope");
+    query.push(
+        " UNION
              SELECT n.scope, n.parent FROM reachable r JOIN nodes n USING (scope, id)
              WHERE n.parent IS NOT NULL
          )
          SELECT c.owner, c.conversation, r.id, n.parent, n.payload, n.bytes
          FROM reachable r JOIN conversations c ON c.scope = r.scope
          LEFT JOIN nodes n ON n.scope = r.scope AND n.id = r.id",
-    ))?;
-    let mut rows = messages.query(parameters(selection))?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(2)?;
-        let parent: Option<String> = row.get(3)?;
-        let message = decoder.decode(transcript_frame(row, 4)?, read_size(row, 5)?)?;
-        archive.write_message(&key(row)?, &id, parent.as_deref(), &message)?;
+    );
+    let mut rows = query.build().fetch(db);
+    while let Some(row) = rows.try_next().await? {
+        let id: &str = row.try_get(2)?;
+        let parent: Option<&str> = row.try_get(3)?;
+        let message = decoder.decode(transcript_frame(&row, 4)?, read_size(&row, 5)?)?;
+        archive.write_message(&key(&row)?, id, parent, &message)?;
     }
     Ok(())
 }

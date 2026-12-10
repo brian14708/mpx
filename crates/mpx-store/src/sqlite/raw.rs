@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
-use rusqlite::{Connection, Row, params};
+use futures_util::TryStreamExt as _;
 use sha2::{Digest as _, Sha256};
+use sqlx::sqlite::SqliteConnection as Connection;
 use zstd::{DEFAULT_COMPRESSION_LEVEL, bulk::Compressor, zstd_safe};
 
 use super::{BodyPart, REQUEST_ORDINAL};
@@ -144,8 +145,8 @@ impl StoredExchange {
     }
 }
 
-pub(super) fn write(
-    db: &Connection,
+pub(super) async fn write(
+    db: &mut Connection,
     key: &[u8],
     ordinal: i64,
     exchange: Option<&StoredExchange>,
@@ -153,33 +154,32 @@ pub(super) fn write(
     if let Some(exchange) = exchange {
         let request = exchange.request.as_ref();
         let response = exchange.response.as_ref();
-        db.prepare_cached(
+        sqlx::query!(
             "INSERT INTO raw_exchanges (
                 request_key, ordinal, request_frame, request_complete, response_frame, response_complete
              ) VALUES (?, ?, ?, ?, ?, ?)",
-        )?
-        .execute(params![
             key,
             ordinal,
             request.and_then(|body| body.frame.as_deref()),
             request.map(|body| body.complete),
             response.and_then(|body| body.frame.as_deref()),
             response.map(|body| body.complete),
-        ])?;
+        ).execute(db).await?;
     }
     Ok(())
 }
 
-pub(super) fn read(db: &Connection, key: &[u8]) -> Result<BTreeMap<i64, RawExchange>> {
-    let mut statement = db.prepare_cached(
-        "SELECT ordinal, request_frame, request_complete, response_frame, response_complete
-         FROM raw_exchanges WHERE request_key = ? ORDER BY ordinal",
-    )?;
-    let mut rows = statement.query([key])?;
+pub(super) async fn read(db: &mut Connection, key: &[u8]) -> Result<BTreeMap<i64, RawExchange>> {
+    let mut rows = sqlx::query!(
+        r#"SELECT ordinal AS "ordinal!: i64", request_frame, request_complete AS "request_complete?: bool",
+                  response_frame, response_complete AS "response_complete?: bool"
+           FROM raw_exchanges WHERE request_key = ? ORDER BY ordinal"#,
+        key,
+    ).fetch(db);
     let mut exchanges = BTreeMap::<i64, RawExchange>::new();
     let mut remaining = MAX_INGEST_BYTES;
-    while let Some(row) = rows.next()? {
-        let ordinal: i64 = row.get(0)?;
+    while let Some(row) = rows.try_next().await? {
+        let ordinal = row.ordinal;
         let previous = exchanges
             .get(&(ordinal - 1))
             .and_then(|exchange| exchange.request.as_ref());
@@ -187,145 +187,207 @@ pub(super) fn read(db: &Connection, key: &[u8]) -> Result<BTreeMap<i64, RawExcha
             .get(&REQUEST_ORDINAL)
             .and_then(|exchange| exchange.request.as_ref());
         let request = read_body(
-            blob(row, 1)?,
-            row.get(2)?,
+            row.request_frame.as_deref(),
+            row.request_complete,
             previous,
             gateway,
             &mut remaining,
         )?;
-        let response = read_body(blob(row, 3)?, row.get(4)?, None, None, &mut remaining)?;
+        let response = read_body(
+            row.response_frame.as_deref(),
+            row.response_complete,
+            None,
+            None,
+            &mut remaining,
+        )?;
         exchanges.insert(ordinal, RawExchange { request, response });
     }
     Ok(exchanges)
 }
 
-pub(super) fn read_exchange(
-    db: &Connection,
+pub(super) async fn read_exchange(
+    db: &mut Connection,
     key: &[u8],
     ordinal: i64,
 ) -> Result<Option<RawExchange>> {
-    let mut statement = db.prepare_cached(
-        "SELECT request_frame, request_complete, response_frame, response_complete
-         FROM raw_exchanges WHERE request_key = ? AND ordinal = ?",
-    )?;
-    let mut rows = statement.query(params![key, ordinal])?;
-    let Some(row) = rows.next()? else {
+    let Some(row) = sqlx::query!(
+        r#"SELECT request_frame, request_complete AS "request_complete?: bool",
+                  response_frame, response_complete AS "response_complete?: bool"
+           FROM raw_exchanges WHERE request_key = ? AND ordinal = ?"#,
+        key,
+        ordinal,
+    )
+    .fetch_optional(&mut *db)
+    .await?
+    else {
         return Ok(None);
     };
     let mut remaining = MAX_INGEST_BYTES;
-    let request = decode_request(db, key, ordinal, row, &mut remaining)?;
-    let response = read_body(blob(row, 2)?, row.get(3)?, None, None, &mut remaining)?;
+    let request = decode_request(
+        db,
+        key,
+        ordinal,
+        row.request_frame.as_deref(),
+        row.request_complete,
+        &mut remaining,
+    )
+    .await?;
+    let response = read_body(
+        row.response_frame.as_deref(),
+        row.response_complete,
+        None,
+        None,
+        &mut remaining,
+    )?;
     Ok(Some(RawExchange { request, response }))
 }
 
-pub(super) fn read_exchange_body(
-    db: &Connection,
+pub(super) async fn read_exchange_body(
+    db: &mut Connection,
     key: &[u8],
     owner: &str,
     ordinal: i64,
     part: BodyPart,
 ) -> Result<Option<RawBody>> {
     let request = matches!(part, BodyPart::Request);
-    let mut statement = db.prepare_cached(
-        "SELECT CASE WHEN ?4 THEN e.request_frame ELSE e.response_frame END,
-                CASE WHEN ?4 THEN e.request_complete ELSE e.response_complete END
-         FROM raw_exchanges e JOIN requests r ON r.key = e.request_key
-         WHERE e.request_key = ?1 AND r.owner = ?2 AND e.ordinal = ?3",
-    )?;
-    let mut rows = statement.query(params![key, owner, ordinal, request])?;
-    let Some(row) = rows.next()? else {
+    let Some(row) = sqlx::query!(
+        r#"SELECT CASE WHEN ?4 THEN e.request_frame ELSE e.response_frame END AS "frame?: Vec<u8>",
+                  CASE WHEN ?4 THEN e.request_complete ELSE e.response_complete END AS "complete?: bool"
+           FROM raw_exchanges e JOIN requests r ON r.key = e.request_key
+           WHERE e.request_key = ?1 AND r.owner = ?2 AND e.ordinal = ?3"#,
+        key, owner, ordinal, request,
+    ).fetch_optional(&mut *db).await? else {
         return Ok(None);
     };
     let mut remaining = MAX_INGEST_BYTES;
     match part {
-        BodyPart::Request => decode_request(db, key, ordinal, row, &mut remaining),
-        BodyPart::Response => read_body(blob(row, 0)?, row.get(1)?, None, None, &mut remaining),
+        BodyPart::Request => {
+            decode_request(
+                db,
+                key,
+                ordinal,
+                row.frame.as_deref(),
+                row.complete,
+                &mut remaining,
+            )
+            .await
+        }
+        BodyPart::Response => read_body(
+            row.frame.as_deref(),
+            row.complete,
+            None,
+            None,
+            &mut remaining,
+        ),
     }
 }
 
-pub(super) fn read_attempt_request(
-    db: &Connection,
+pub(super) async fn read_attempt_request(
+    db: &mut Connection,
     key: &[u8],
     ordinal: i64,
 ) -> Result<(Event, RawBody)> {
-    let mut statement = db.prepare_cached(
-        "SELECT e.request_frame, e.request_complete, a.payload -> '$.event'
-         FROM raw_exchanges e JOIN attempts a
-           ON a.request_key = e.request_key AND a.ordinal = e.ordinal
-         WHERE e.request_key = ? AND e.ordinal = ? AND e.request_complete = 1",
-    )?;
-    let mut rows = statement.query(params![key, ordinal])?;
-    let Some(row) = rows.next()? else {
-        return Err(Error::Invalid("missing captured attempt request"));
-    };
+    let row = sqlx::query!(
+        r#"SELECT e.request_frame, a.payload -> '$.event' AS "event?: String"
+           FROM raw_exchanges e JOIN attempts a
+             ON a.request_key = e.request_key AND a.ordinal = e.ordinal
+           WHERE e.request_key = ? AND e.ordinal = ? AND e.request_complete = 1"#,
+        key,
+        ordinal,
+    )
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or(Error::Invalid("missing captured attempt request"))?;
     let mut remaining = MAX_INGEST_BYTES;
-    let request = decode_request(db, key, ordinal, row, &mut remaining)?
-        .ok_or(Error::Invalid("missing captured attempt body"))?;
-    let event = row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?;
+    let request = decode_request(
+        db,
+        key,
+        ordinal,
+        row.request_frame.as_deref(),
+        Some(true),
+        &mut remaining,
+    )
+    .await?
+    .ok_or(Error::Invalid("missing captured attempt body"))?;
+    let event = row
+        .event
+        .as_deref()
+        .ok_or(Error::Invalid("missing captured attempt event"))?;
     Ok((serde_json::from_str(event)?, request))
 }
 
-fn decode_request(
-    db: &Connection,
+async fn decode_request(
+    db: &mut Connection,
     key: &[u8],
     ordinal: i64,
-    row: &Row<'_>,
+    frame: Option<&[u8]>,
+    complete: Option<bool>,
     remaining: &mut usize,
 ) -> Result<Option<RawBody>> {
-    let frame = blob(row, 0)?;
-    let complete = row.get(1)?;
     match (frame, complete) {
         (_, None) => Ok(None),
-        (None, Some(complete)) => repeated_request(db, key, ordinal, complete, remaining),
-        (Some(frame), Some(complete)) => read_request_frame(db, key, frame, complete, remaining),
+        (None, Some(complete)) => repeated_request(db, key, ordinal, complete, remaining).await,
+        (Some(frame), Some(complete)) => {
+            read_request_frame(db, key, frame, complete, remaining).await
+        }
     }
 }
 
-fn repeated_request(
-    db: &Connection,
+async fn repeated_request(
+    db: &mut Connection,
     key: &[u8],
     mut ordinal: i64,
     complete: bool,
     remaining: &mut usize,
 ) -> Result<Option<RawBody>> {
-    let mut statement = db.prepare_cached(
-        "SELECT request_frame, request_complete FROM raw_exchanges
-         WHERE request_key = ? AND ordinal = ?",
-    )?;
     // Follow consecutive repeats back to the stored frame and retain the selected completion flag.
     loop {
         ordinal -= 1;
-        let mut rows = statement.query(params![key, ordinal])?;
-        let row = rows
-            .next()?
+        let row = request_frame(db, key, ordinal)
+            .await?
+            .filter(|row| row.complete.is_some())
             .ok_or(Error::Invalid("missing previous raw request body"))?;
-        if row.get::<_, Option<bool>>(1)?.is_none() {
-            return Err(Error::Invalid("missing previous raw request body"));
-        }
-        if let Some(frame) = blob(row, 0)? {
-            return read_request_frame(db, key, frame, complete, remaining);
+        if let Some(frame) = row.frame {
+            return read_request_frame(db, key, &frame, complete, remaining).await;
         }
     }
 }
 
-fn read_request_frame(
-    db: &Connection,
+struct RequestFrame {
+    frame: Option<Vec<u8>>,
+    complete: Option<bool>,
+}
+
+async fn request_frame(
+    db: &mut Connection,
+    key: &[u8],
+    ordinal: i64,
+) -> Result<Option<RequestFrame>> {
+    Ok(sqlx::query_as!(
+        RequestFrame,
+        r#"SELECT request_frame AS frame, request_complete AS "complete?: bool"
+           FROM raw_exchanges WHERE request_key = ? AND ordinal = ?"#,
+        key,
+        ordinal,
+    )
+    .fetch_optional(db)
+    .await?)
+}
+
+async fn read_request_frame(
+    db: &mut Connection,
     key: &[u8],
     frame: &[u8],
     complete: bool,
     remaining: &mut usize,
 ) -> Result<Option<RawBody>> {
-    let mut gateway = None;
-    if frame.first() == Some(&ZSTD_WITH_PREFIX) {
-        let mut statement = db.prepare_cached(
-            "SELECT request_frame, request_complete FROM raw_exchanges
-             WHERE request_key = ? AND ordinal = ?",
-        )?;
-        let mut rows = statement.query(params![key, REQUEST_ORDINAL])?;
-        if let Some(row) = rows.next()? {
-            gateway = read_body(blob(row, 0)?, row.get(1)?, None, None, remaining)?;
-        }
-    }
+    let gateway = if frame.first() == Some(&ZSTD_WITH_PREFIX)
+        && let Some(row) = request_frame(db, key, REQUEST_ORDINAL).await?
+    {
+        read_body(row.frame.as_deref(), row.complete, None, None, remaining)?
+    } else {
+        None
+    };
     read_body(
         Some(frame),
         Some(complete),
@@ -333,13 +395,6 @@ fn read_request_frame(
         gateway.as_ref(),
         remaining,
     )
-}
-
-fn blob<'row>(row: &'row Row<'_>, index: usize) -> Result<Option<&'row [u8]>> {
-    Ok(row
-        .get_ref(index)?
-        .as_blob_or_null()
-        .map_err(rusqlite::Error::from)?)
 }
 
 fn read_body(

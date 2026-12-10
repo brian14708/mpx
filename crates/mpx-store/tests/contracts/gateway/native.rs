@@ -41,7 +41,7 @@ where
 #[tokio::test]
 async fn bundle_sink_receives_native_responses_options() -> Result<(), mpx_protocol::BoxError> {
     const REPLY: &[u8] = br#"{"id":"resp_1","model":"served","status":"completed","output":[],"usage":{"input_tokens":8500,"output_tokens":200,"input_tokens_details":{"cached_tokens":500,"cache_write_tokens":7000}}}"#;
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let transport = service_fn(|request: Request<Body>| async {
         request.into_body().collect().await?;
@@ -178,7 +178,7 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}
         } else {
             "/v1/messages"
         };
-        let db = Sqlite::memory()?;
+        let db = Sqlite::memory().await?;
         let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
         let transport = service_fn({
             let reply = reply.clone();
@@ -324,7 +324,7 @@ async fn native_observation_builds_trajectories_without_changing_streams()
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
         "data: {\"type\":\"message_stop\"}\n\n",
     );
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let translator = Translator::default();
     let transport = service_fn(|request: Request<Body>| async move {
@@ -518,7 +518,7 @@ fn assert_session(bundle: &Bundle, session: &str) {
 }
 
 async fn assert_hashed_claude_observation(claude: Bundle) -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let key = claude.request.conversation.clone().unwrap();
     let request_id = claude.request.request_id.clone();
     let captured = claude.call.as_ref().unwrap().clone();

@@ -53,7 +53,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
 data: {"type":"message_stop"}
 
 "#;
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let transport = service_fn(|_: Request<Body>| async {
         Response::builder()
@@ -130,7 +130,7 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}
 
 "#;
     const SECOND: &[u8] = br#"{"id":"second","model":"served","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2,"cache_creation_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":0}}}"#;
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let dispatches = Arc::new(AtomicUsize::new(0));
     let transport = service_fn(move |_: Request<Body>| {
@@ -192,7 +192,7 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}
 async fn captures_outbound_cache_lifetimes_without_raw_bodies() -> Result<(), mpx_protocol::BoxError>
 {
     const REPLY: &[u8] = br#"{"id":"msg_1","type":"message","role":"assistant","model":"served","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":20,"cache_creation_input_tokens":24806}}"#;
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let transport = service_fn(|_: Request<Body>| async {
         Response::builder()
@@ -285,7 +285,7 @@ fn request(raw: &[u8]) -> Request<Full<Bytes>> {
 
 #[tokio::test]
 async fn session_ids_group_captured_requests() -> Result<(), mpx_protocol::BoxError> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let gateway = IngressLayer::new(Translator::default())
         .with_store_capture(StoreCapture::new(recorder.clone()).with_fallback_session("launch"))
@@ -382,7 +382,7 @@ async fn session_ids_group_captured_requests() -> Result<(), mpx_protocol::BoxEr
 async fn retried_requests_preserve_capture_metadata_and_round_trip()
 -> Result<(), mpx_protocol::BoxError> {
     const RETRY_REPLY: &[u8] = b"{ \"error\": { \"message\": \"provider-private\" } }\n";
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let dispatches = Arc::new(Mutex::new(Vec::new()));
     let reported_dispatches = Arc::clone(&dispatches);
@@ -504,7 +504,7 @@ fn assert_retry_metadata(request: &RequestLog, attempts: &[AttemptLog]) {
 
 #[tokio::test]
 async fn rejected_requests_capture_http_bodies() -> Result<(), mpx_protocol::BoxError> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let gateway = IngressLayer::new(Translator::default())
         .with_store_capture(StoreCapture::new(recorder.clone()))
@@ -551,7 +551,7 @@ async fn buffered_upstream_preserves_client_streaming_and_explicit_zero_usage()
         }
     }"#;
 
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let transport = service_fn(|_: Request<Body>| async {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(OUTPUT))))
@@ -585,7 +585,7 @@ async fn buffered_upstream_preserves_client_streaming_and_explicit_zero_usage()
 #[tokio::test]
 async fn buffered_encoding_failure_keeps_partial_response_and_error()
 -> Result<(), mpx_protocol::BoxError> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let service = service_fn(|_: Request<ModelRequest>| async {
         let reply = ModelResponse::builder()
@@ -630,7 +630,7 @@ async fn buffered_encoding_failure_keeps_partial_response_and_error()
 #[tokio::test]
 async fn stream_completion_interruption_and_unpolled_drop_finalize_once()
 -> Result<(), mpx_protocol::BoxError> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let dispatches = Arc::new(AtomicUsize::new(0));
     let transport = service_fn(move |_: Request<Body>| {
@@ -731,7 +731,7 @@ async fn stream_completion_interruption_and_unpolled_drop_finalize_once()
 async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_protocol::BoxError> {
     const CONTENT_TYPE: &str = "multipart/mixed; boundary=\"mpx-test\"";
     const MULTIPART: &[u8] = b"--mpx-test\r\nContent-Type: text/plain\r\n\r\nhello\r\n--mpx-test\r\nContent-Type: application/octet-stream\r\n\r\n\0\xff\r\n--mpx-test--\r\n";
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let translator = Translator::builder()
         .routes(vec![Route::new(|parts| {
@@ -790,7 +790,7 @@ async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_pr
 
 #[tokio::test]
 async fn concurrent_exchanges_share_the_capture_budget() -> Result<(), mpx_protocol::BoxError> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let transport = service_fn(|_: Request<Body>| async {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(REPLY))))
@@ -827,12 +827,14 @@ async fn concurrent_exchanges_share_the_capture_budget() -> Result<(), mpx_proto
         }
     }
     let count = db
-        .fold_session_attempt_requests("owner", "conversation", 0, |count, attempt| {
-            let (_, request) = attempt.read()?;
-            assert!(request.complete);
-            assert_eq!(request.bytes, REQUEST);
-            *count += 1;
-            Ok(())
+        .fold_session_attempt_requests("owner", "conversation", 0, |count, mut attempt| {
+            Box::pin(async move {
+                let (_, request) = attempt.read().await?;
+                assert!(request.complete);
+                assert_eq!(request.bytes, REQUEST);
+                *count += 1;
+                Ok(())
+            })
         })
         .await?;
     assert_eq!(count, 2);
@@ -842,7 +844,7 @@ async fn concurrent_exchanges_share_the_capture_budget() -> Result<(), mpx_proto
 #[tokio::test]
 async fn raw_size_limit_keeps_attempt_metadata_and_normalized_call()
 -> Result<(), mpx_protocol::BoxError> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let transport = service_fn(|_: Request<Body>| async {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(REPLY))))
@@ -891,7 +893,7 @@ fn assert_chat_reply_semantics(actual: &[u8], expected: &[u8]) {
 #[tokio::test]
 async fn stream_transcript_limit_keeps_response_and_metadata() -> Result<(), mpx_protocol::BoxError>
 {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let service = service_fn(|_: Request<ModelRequest>| async {
         let reply = ModelResponse::builder()
@@ -928,7 +930,7 @@ async fn stream_transcript_limit_keeps_response_and_metadata() -> Result<(), mpx
 #[tokio::test]
 async fn translated_compaction_is_tagged_before_projection() -> Result<(), mpx_protocol::BoxError> {
     const COMPACT: &[u8] = br#"{"model":"example","messages":[{"role":"user","content":"You are performing a CONTEXT CHECKPOINT COMPACTION. Create a summary."}]}"#;
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let service = service_fn(|_: Request<ModelRequest>| async {
         let response = ModelResponse::builder()
@@ -975,7 +977,7 @@ async fn translated_compaction_is_tagged_before_projection() -> Result<(), mpx_p
 
 #[tokio::test]
 async fn empty_stream_blocks_do_not_record_first_token() -> Result<(), mpx_protocol::BoxError> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let service = service_fn(|_: Request<ModelRequest>| async {
         let events = EventStream::from_events(vec![

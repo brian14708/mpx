@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -21,6 +21,14 @@ use parquet::{
     record::{Row, RowAccessor as _},
 };
 use sha2::{Digest as _, Sha256};
+use sqlx::{
+    AssertSqlSafe, ConnectOptions as _,
+    sqlite::{SqliteConnectOptions, SqliteConnection},
+};
+
+async fn inspect(path: &Path) -> mpx_store::Result<SqliteConnection> {
+    Ok(SqliteConnectOptions::new().filename(path).connect().await?)
+}
 
 fn key(owner: &str) -> ConversationKey {
     ConversationKey {
@@ -101,7 +109,7 @@ fn bundle(scope: &ConversationKey, id: &str, sequence: u64, messages: Vec<Messag
 
 #[tokio::test]
 async fn conversation_call_timestamps_include_only_matching_calls() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let scope = key("owner");
     let mut captured = bundle(&scope, "captured", 1, vec![]);
     captured.request.event.observed_at = u64::MAX;
@@ -127,7 +135,7 @@ async fn conversation_call_timestamps_include_only_matching_calls() -> mpx_store
 
 #[tokio::test]
 async fn session_pages_require_a_non_title_generation_request() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let scope = |session: &str| ConversationKey {
         conversation: session.to_owned(),
         ..key("owner")
@@ -207,7 +215,7 @@ async fn session_pages_require_a_non_title_generation_request() -> mpx_store::Re
             .kind,
         CallKind::Auxiliary
     );
-    let restored = Sqlite::memory()?;
+    let restored = Sqlite::memory().await?;
     restored.restore(snapshot.clone()).await?;
     assert_eq!(
         restored.conversation(&scope).await?.transcript,
@@ -218,7 +226,7 @@ async fn session_pages_require_a_non_title_generation_request() -> mpx_store::Re
 
 #[tokio::test]
 async fn session_model_tracks_latest_upstream_generation() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let scope = key("owner");
     let mut initial = bundle(&scope, "initial", 1, vec![]);
     initial.attempts[0].event.model = Some("first-route".into());
@@ -250,7 +258,7 @@ async fn session_model_tracks_latest_upstream_generation() -> mpx_store::Result<
 #[tokio::test]
 async fn compact_truncates_the_wal_after_vacuum() -> mpx_store::Result<()> {
     let tmp = tempfile::tempdir()?;
-    let db = Sqlite::open(tmp.path().join("compact.sqlite3"))?;
+    let db = Sqlite::open(tmp.path().join("compact.sqlite3")).await?;
     let scope = key("owner");
     db.ingest(vec![bundle(
         &scope,
@@ -266,7 +274,7 @@ async fn compact_truncates_the_wal_after_vacuum() -> mpx_store::Result<()> {
 
 #[tokio::test]
 async fn scored_transcripts_round_trip_through_store() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let scope = key("owner");
     let mut complete = bundle(&scope, "complete", 1, vec![]);
     let mut interrupted = bundle(&scope, "interrupted", 2, vec![]);
@@ -305,7 +313,7 @@ async fn scored_transcripts_round_trip_through_store() -> mpx_store::Result<()> 
 
 #[tokio::test]
 async fn summaries_preserve_typed_usage_and_request_pagination() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let scope = key("owner");
     let mut older = bundle(&scope, "a-old", 2, vec![]);
     older.call = None;
@@ -336,7 +344,7 @@ async fn summaries_preserve_typed_usage_and_request_pagination() -> mpx_store::R
 
 #[tokio::test]
 async fn summaries_preserve_recorded_costs() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let unavailable = mpx_store::CostSummary {
         unavailable: 1,
         ..mpx_store::CostSummary::default()
@@ -367,7 +375,7 @@ async fn summaries_preserve_recorded_costs() -> mpx_store::Result<()> {
 
 #[tokio::test]
 async fn bundle_export_pages_through_one_owners_trace() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let owner = key("owner");
     let trace_id = [7; 16];
     let traced = |scope: &ConversationKey, id, started| {
@@ -404,7 +412,7 @@ async fn bundle_export_pages_through_one_owners_trace() -> mpx_store::Result<()>
 
 #[tokio::test]
 async fn usage_summary_counts_requests_once_and_preserves_missing_usage() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let owner = key("owner");
     let mut first = bundle(&owner, "first", 1, vec![]);
     first.request.event.usage.input_tokens = Some(u64::MAX);
@@ -443,7 +451,7 @@ async fn usage_summary_counts_requests_once_and_preserves_missing_usage() -> mpx
 
 #[tokio::test]
 async fn bundle_reads_preserve_raw_exchanges() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let mut record = bundle(&key("owner"), "id", 1, vec![]);
     record.call = None;
     record.request.raw = Some(RawExchange {
@@ -481,7 +489,7 @@ async fn bundle_reads_preserve_raw_exchanges() -> mpx_store::Result<()> {
 
 #[tokio::test]
 async fn shared_paths_support_exact_queries_and_pruning() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let scope = key("owner");
     let a = Message::text(Role::User, "first");
     let b = Message::text(Role::Assistant, "ok");
@@ -560,14 +568,16 @@ async fn shared_paths_support_exact_queries_and_pruning() -> mpx_store::Result<(
 async fn pruning_a_large_graph_defers_cleanup_and_allows_revival() -> mpx_store::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store.sqlite3");
-    let db = Sqlite::open(&path)?;
+    let db = Sqlite::open(&path).await?;
     let scope = key("owner");
     let message = Message::text(Role::User, "message");
     db.ingest(vec![bundle(&scope, "old", 1, vec![message.clone(); 1027])])
         .await?;
     assert_eq!(db.prune("owner", 2, 1).await?, 1);
-    let inspector = rusqlite::Connection::open(&path)?;
-    let nodes: i64 = inspector.query_row("SELECT count(*) FROM nodes", [], |row| row.get(0))?;
+    let mut inspector = inspect(&path).await?;
+    let nodes: i64 = sqlx::query_scalar("SELECT count(*) FROM nodes")
+        .fetch_one(&mut inspector)
+        .await?;
     assert_eq!(nodes, 3);
     assert_eq!(db.storage_stats().await?.pending_nodes, 1);
     assert_eq!(db.conversations("owner", None, 10).await?, []);
@@ -581,7 +591,7 @@ async fn pruning_a_large_graph_defers_cleanup_and_allows_revival() -> mpx_store:
             .is_none()
     );
 
-    let reopened = Sqlite::open(&path)?;
+    let reopened = Sqlite::open(&path).await?;
     let revived = bundle(&scope, "new", 2, vec![message; 2]);
     reopened.ingest(vec![revived.clone()]).await?;
     reopened.checkpoint().await?;
@@ -589,15 +599,16 @@ async fn pruning_a_large_graph_defers_cleanup_and_allows_revival() -> mpx_store:
     assert_eq!(reopened.conversations("owner", None, 10).await?.len(), 1);
     assert_eq!(reopened.call(&scope, "new").await?, revived.call);
     assert_eq!(reopened.prune("owner", 3, 1).await?, 1);
-    let scopes: i64 =
-        inspector.query_row("SELECT count(*) FROM conversations", [], |row| row.get(0))?;
+    let scopes: i64 = sqlx::query_scalar("SELECT count(*) FROM conversations")
+        .fetch_one(&mut inspector)
+        .await?;
     assert_eq!(scopes, 0);
     Ok(())
 }
 
 #[tokio::test]
 async fn restores_and_ingests_are_atomic_on_conflicts() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let scope = key("owner");
     let first = bundle(&scope, "same", 1, vec![Message::text(Role::User, "old")]);
     db.ingest(vec![first.clone()]).await?;
@@ -628,7 +639,7 @@ async fn restores_and_ingests_are_atomic_on_conflicts() -> mpx_store::Result<()>
 
 #[tokio::test]
 async fn recorder_shutdown_drains_partial_batch() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     assert!(recorder.try_record(bundle(&key("owner"), "req", 1, Vec::new())));
     assert_eq!(recorder.shutdown().await.committed, 1);
@@ -648,11 +659,11 @@ async fn committed_calls_survive_reopen() -> mpx_store::Result<()> {
         vec![Message::text(Role::User, "content")],
     );
     {
-        let db = Sqlite::open(&path)?;
+        let db = Sqlite::open(&path).await?;
         db.ingest(vec![logged.clone()]).await?;
         db.checkpoint().await?;
     }
-    let reopened = Sqlite::open(&path)?;
+    let reopened = Sqlite::open(&path).await?;
     assert_eq!(reopened.call(&scope, "saved").await?, logged.call);
     Ok(())
 }
@@ -662,7 +673,7 @@ async fn call_reads_reject_a_mismatched_tip() -> mpx_store::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store.sqlite3");
     let scope = key("owner");
-    let db = Sqlite::open(&path)?;
+    let db = Sqlite::open(&path).await?;
     db.ingest(vec![bundle(
         &scope,
         "saved",
@@ -670,7 +681,9 @@ async fn call_reads_reject_a_mismatched_tip() -> mpx_store::Result<()> {
         vec![Message::text(Role::User, "content")],
     )])
     .await?;
-    rusqlite::Connection::open(&path)?.execute("UPDATE calls SET tip = NULL", [])?;
+    sqlx::query("UPDATE calls SET tip = NULL")
+        .execute(&mut inspect(&path).await?)
+        .await?;
 
     assert!(matches!(
         db.call(&scope, "saved").await,
@@ -685,7 +698,7 @@ async fn call_reads_reject_a_mismatched_tip() -> mpx_store::Result<()> {
 
 #[tokio::test]
 async fn common_prefix_storage_grows_with_distinct_nodes() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let scope = key("owner");
     let mut history = Vec::new();
     let mut records = Vec::new();
@@ -716,13 +729,13 @@ async fn common_prefix_storage_grows_with_distinct_nodes() -> mpx_store::Result<
 
 #[tokio::test]
 async fn log_only_requests_do_not_acquire_restored_transcripts() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let scope = key("owner");
     let previous = bundle(&scope, "shared", 1, vec![]);
     let mut observed = previous.clone();
     observed.call = None;
     observed.request.transcript_omission = Some("projection".into());
-    let duplicate = Sqlite::memory()?;
+    let duplicate = Sqlite::memory().await?;
     duplicate.ingest(vec![previous.clone()]).await?;
     let conversation = duplicate.conversation(&scope).await?;
     db.restore(conversation).await?;
@@ -739,7 +752,7 @@ async fn log_only_requests_do_not_acquire_restored_transcripts() -> mpx_store::R
 #[cfg(feature = "conformance")]
 #[tokio::test]
 async fn conforms_to_backend_contract() -> mpx_store::Result<()> {
-    mpx_store::conformance::check(&Sqlite::memory()?).await
+    mpx_store::conformance::check(&Sqlite::memory().await?).await
 }
 
 #[tokio::test]
@@ -757,64 +770,64 @@ async fn sqlite_stores_jsonb_metadata_and_zstd_transcripts() -> mpx_store::Resul
         user_thread_matches_session: Some(true),
         ..ThreadMetadata::new("codex:chat")
     });
-    let db = Sqlite::open(&path)?;
+    let db = Sqlite::open(&path).await?;
     db.ingest(vec![record.clone()]).await?;
 
-    let inspector = rusqlite::Connection::open(&path)?;
-    let version: i32 = inspector.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let mut inspector = inspect(&path).await?;
+    let version: i32 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut inspector)
+        .await?;
     assert_eq!(version, mpx_store::SCHEMA_VERSION);
-    let valid_jsonb: i64 = inspector.query_row(
+    let valid_jsonb: i64 = sqlx::query_scalar(
         "SELECT sum(json_valid(value, 8)) FROM (
             SELECT payload AS value FROM requests
             UNION ALL SELECT cache_writes FROM requests
             UNION ALL SELECT payload FROM attempts
         )",
-        [],
-        |row| row.get(0),
-    )?;
+    )
+    .fetch_one(&mut inspector)
+    .await?;
     assert_eq!(valid_jsonb, 3);
-    {
-        let mut statement = inspector.prepare(
-            "SELECT payload, bytes FROM calls UNION ALL SELECT payload, bytes FROM nodes",
-        )?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let frame: Vec<u8> = row.get(0)?;
-            let bytes = usize::try_from(row.get::<_, i64>(1)?).unwrap();
-            let payload = zstd::bulk::decompress(&frame, bytes)?;
-            assert_eq!(payload.len(), bytes);
-            assert!(serde_json::from_slice::<serde_json::Value>(&payload)?.is_object());
-            assert!(frame.len() < bytes);
-        }
+    let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT payload, bytes FROM calls UNION ALL SELECT payload, bytes FROM nodes",
+    )
+    .fetch_all(&mut inspector)
+    .await?;
+    for (frame, bytes) in rows {
+        let bytes = usize::try_from(bytes).unwrap();
+        let payload = zstd::bulk::decompress(&frame, bytes)?;
+        assert_eq!(payload.len(), bytes);
+        assert!(serde_json::from_slice::<serde_json::Value>(&payload)?.is_object());
+        assert!(frame.len() < bytes);
     }
 
-    let reopened = Sqlite::open(&path)?;
+    let reopened = Sqlite::open(&path).await?;
     let snapshot = reopened.conversation(&scope).await?;
-    let read_only = Sqlite::open_read_only(&path)?;
+    let read_only = Sqlite::open_read_only(&path).await?;
     assert_eq!(read_only.conversation(&scope).await?, snapshot);
-    let (frame, bytes): (Vec<u8>, i64) =
-        inspector.query_row("SELECT payload, bytes FROM calls", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
+    let (frame, bytes): (Vec<u8>, i64) = sqlx::query_as("SELECT payload, bytes FROM calls")
+        .fetch_one(&mut inspector)
+        .await?;
     let payload = zstd::bulk::decompress(&frame, usize::try_from(bytes).unwrap())?;
     let mut compressor = zstd::bulk::Compressor::new(1)?;
     compressor.include_checksum(true)?;
     let reencoded = compressor.compress(&payload)?;
     assert_ne!(frame, reencoded);
-    inspector.execute("UPDATE calls SET payload = ?", [&reencoded])?;
+    sqlx::query("UPDATE calls SET payload = ?")
+        .bind(&reencoded)
+        .execute(&mut inspector)
+        .await?;
     reopened.restore(snapshot.clone()).await?;
 
     let mut legacy: serde_json::Value = serde_json::from_slice(&payload)?;
     legacy["envelope"]["request"]["messages"] = serde_json::json!([]);
     legacy["envelope"]["request"]["extra"] = serde_json::Value::Null;
     let legacy = serde_json::to_vec(&legacy)?;
-    inspector.execute(
-        "UPDATE calls SET payload = ?, bytes = ?",
-        rusqlite::params![
-            compressor.compress(&legacy)?,
-            i64::try_from(legacy.len()).unwrap()
-        ],
-    )?;
+    sqlx::query("UPDATE calls SET payload = ?, bytes = ?")
+        .bind(compressor.compress(&legacy)?)
+        .bind(i64::try_from(legacy.len()).unwrap())
+        .execute(&mut inspector)
+        .await?;
     assert_eq!(reopened.conversation(&scope).await?, snapshot);
     reopened.restore(snapshot).await?;
     assert_eq!(
@@ -826,31 +839,35 @@ async fn sqlite_stores_jsonb_metadata_and_zstd_transcripts() -> mpx_store::Resul
     Ok(())
 }
 
-#[test]
-fn mismatched_sqlite_version_requires_a_fresh_file() -> mpx_store::Result<()> {
+#[tokio::test]
+async fn mismatched_sqlite_version_requires_a_fresh_file() -> mpx_store::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store.sqlite3");
-    drop(Sqlite::open(&path)?);
-    let inspector = rusqlite::Connection::open(&path)?;
+    drop(Sqlite::open(&path).await?);
+    let mut inspector = inspect(&path).await?;
     for version in [
         0,
         mpx_store::SCHEMA_VERSION - 1,
         mpx_store::SCHEMA_VERSION + 1,
     ] {
-        inspector.pragma_update(None, "user_version", version)?;
+        sqlx::query(AssertSqlSafe(format!("PRAGMA user_version = {version}")))
+            .execute(&mut inspector)
+            .await?;
         assert!(matches!(
-            Sqlite::open(&path),
+            Sqlite::open(&path).await,
             Err(Error::Invalid(
                 "SQLite schema version mismatch, open a fresh database"
             ))
         ));
         assert!(matches!(
-            Sqlite::open_read_only(&path),
+            Sqlite::open_read_only(&path).await,
             Err(Error::Invalid(
                 "SQLite schema version mismatch, open a fresh database"
             ))
         ));
-        let actual: i32 = inspector.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let actual: i32 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut inspector)
+            .await?;
         assert_eq!(actual, version);
     }
     Ok(())
@@ -860,7 +877,7 @@ fn mismatched_sqlite_version_requires_a_fresh_file() -> mpx_store::Result<()> {
 async fn deleting_a_conversation_cascades_to_its_requests_and_graph() -> mpx_store::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store.sqlite3");
-    let db = Sqlite::open(&path)?;
+    let db = Sqlite::open(&path).await?;
     let scope = key("owner");
     let mut captured = bundle(
         &scope,
@@ -886,14 +903,14 @@ async fn deleting_a_conversation_cascades_to_its_requests_and_graph() -> mpx_sto
         db.bundles("owner", RequestQuery::default()).await?,
         vec![unscoped]
     );
-    let inspector = rusqlite::Connection::open(&path)?;
-    let remaining: i64 = inspector.query_row(
+    let mut inspector = inspect(&path).await?;
+    let remaining: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM conversations) + (SELECT count(*) FROM calls)
               + (SELECT count(*) FROM nodes) + (SELECT count(*) FROM raw_exchanges)
               + (SELECT count(*) FROM attempts) - 1",
-        [],
-        |row| row.get(0),
-    )?;
+    )
+    .fetch_one(&mut inspector)
+    .await?;
     assert_eq!(remaining, 0);
     Ok(())
 }
@@ -902,7 +919,7 @@ async fn deleting_a_conversation_cascades_to_its_requests_and_graph() -> mpx_sto
 async fn raw_bodies_use_adaptive_compression_and_keep_wire_bytes() -> mpx_store::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store.sqlite3");
-    let db = Sqlite::open(&path)?;
+    let db = Sqlite::open(&path).await?;
     let mut record = bundle(&key("owner"), "id", 1, vec![]);
     let incompressible: Vec<u8> = (0_u32..64)
         .flat_map(|seed| Sha256::digest(seed.to_le_bytes()))
@@ -932,21 +949,19 @@ async fn raw_bodies_use_adaptive_compression_and_keep_wire_bytes() -> mpx_store:
     db.ingest(vec![record.clone()]).await?;
     db.ingest(vec![record.clone()]).await?;
 
-    let inspector = rusqlite::Connection::open(&path)?;
-    {
-        let mut statement = inspector.prepare(
-            "SELECT hex(substr(request_frame, 1, 1)), hex(substr(response_frame, 1, 1))
-             FROM raw_exchanges ORDER BY ordinal",
-        )?;
-        let mut rows = statement.query([])?;
-        for (request, response) in [("01", "00"), ("00", ""), ("", "")] {
-            let row = rows.next()?.unwrap();
-            assert_eq!(row.get::<_, String>(0)?, request);
-            assert_eq!(row.get::<_, String>(1)?, response);
-        }
-        assert!(rows.next()?.is_none());
-    }
-    let reopened = Sqlite::open(&path)?;
+    let mut inspector = inspect(&path).await?;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT hex(substr(request_frame, 1, 1)), hex(substr(response_frame, 1, 1))
+         FROM raw_exchanges ORDER BY ordinal",
+    )
+    .fetch_all(&mut inspector)
+    .await?;
+    let codecs: Vec<_> = rows
+        .iter()
+        .map(|(request, response)| (request.as_str(), response.as_str()))
+        .collect();
+    assert_eq!(codecs, [("01", "00"), ("00", ""), ("", "")]);
+    let reopened = Sqlite::open(&path).await?;
     assert_eq!(
         reopened.request("owner", "id").await?.unwrap(),
         (record.request.clone(), record.attempts.clone())
@@ -955,10 +970,9 @@ async fn raw_bodies_use_adaptive_compression_and_keep_wire_bytes() -> mpx_store:
         reopened.bundles("owner", RequestQuery::default()).await?,
         vec![record]
     );
-    inspector.execute(
-        "UPDATE raw_exchanges SET request_frame = x'ff' WHERE ordinal = -1",
-        [],
-    )?;
+    sqlx::query("UPDATE raw_exchanges SET request_frame = x'ff' WHERE ordinal = -1")
+        .execute(&mut inspector)
+        .await?;
     assert!(matches!(
         db.request("owner", "id").await,
         Err(Error::Invalid("stored raw body frame"))
@@ -970,7 +984,7 @@ async fn raw_bodies_use_adaptive_compression_and_keep_wire_bytes() -> mpx_store:
 async fn repeated_raw_requests_reuse_only_the_preceding_capture() -> mpx_store::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store.sqlite3");
-    let db = Sqlite::open(&path)?;
+    let db = Sqlite::open(&path).await?;
     let scope = key("owner");
     let mut record = bundle(&scope, "id", 1, vec![]);
     let body = vec![b'a'; 1024];
@@ -1007,19 +1021,10 @@ async fn repeated_raw_requests_reuse_only_the_preceding_capture() -> mpx_store::
     db.ingest(vec![record.clone()]).await?;
     db.ingest(vec![record.clone()]).await?;
 
-    let inspector = rusqlite::Connection::open(&path)?;
-    let mut statement = inspector.prepare(
+    let mut inspector = inspect(&path).await?;
+    let rows: Vec<(i64, bool, Option<bool>)> = sqlx::query_as(
         "SELECT ordinal, request_frame IS NULL, request_complete FROM raw_exchanges ORDER BY ordinal",
-    )?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, bool>(1)?,
-                row.get::<_, Option<bool>>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ).fetch_all(&mut inspector).await?;
     assert_eq!(
         rows,
         [
@@ -1042,10 +1047,9 @@ async fn repeated_raw_requests_reuse_only_the_preceding_capture() -> mpx_store::
         db.bundles("owner", RequestQuery::default()).await?,
         vec![record]
     );
-    inspector.execute(
-        "UPDATE raw_exchanges SET request_frame = NULL WHERE ordinal = 3",
-        [],
-    )?;
+    sqlx::query("UPDATE raw_exchanges SET request_frame = NULL WHERE ordinal = 3")
+        .execute(&mut inspector)
+        .await?;
     assert!(matches!(
         db.request("owner", "id").await,
         Err(Error::Invalid("missing previous raw request body"))
@@ -1057,7 +1061,7 @@ async fn repeated_raw_requests_reuse_only_the_preceding_capture() -> mpx_store::
 async fn upstream_request_frames_can_reuse_the_gateway_request() -> mpx_store::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store.sqlite3");
-    let db = Sqlite::open(&path)?;
+    let db = Sqlite::open(&path).await?;
     let mut record = bundle(&key("owner"), "id", 1, vec![]);
     let gateway: Vec<u8> = (0_u32..256)
         .flat_map(|seed| Sha256::digest(seed.to_le_bytes()))
@@ -1082,11 +1086,10 @@ async fn upstream_request_frames_can_reuse_the_gateway_request() -> mpx_store::R
     });
     db.ingest(vec![record.clone()]).await?;
 
-    let size: i64 = rusqlite::Connection::open(&path)?.query_row(
-        "SELECT length(request_frame) FROM raw_exchanges WHERE ordinal = 0",
-        [],
-        |row| row.get(0),
-    )?;
+    let size: i64 =
+        sqlx::query_scalar("SELECT length(request_frame) FROM raw_exchanges WHERE ordinal = 0")
+            .fetch_one(&mut inspect(&path).await?)
+            .await?;
     assert!(usize::try_from(size).unwrap() < upstream.len() / 8);
     let retry = db.request_exchange("owner", "id", Some(1)).await?.unwrap();
     assert_eq!(retry.raw, record.attempts[1].raw);
@@ -1129,7 +1132,7 @@ fn archive_price_estimate() -> mpx_store::AttemptCost {
 }
 
 #[cfg(feature = "parquet")]
-fn archive_row(directory: &std::path::Path, name: &str) -> mpx_store::Result<Row> {
+fn archive_row(directory: &Path, name: &str) -> mpx_store::Result<Row> {
     let reader = SerializedFileReader::new(std::fs::File::open(directory.join(name))?)?;
     let schema_version = mpx_store::SCHEMA_VERSION.to_string();
     let metadata = reader
@@ -1159,7 +1162,7 @@ fn column(row: &Row, name: &str) -> usize {
 #[tokio::test]
 #[cfg(feature = "parquet")]
 async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_store::Result<()> {
-    let db = Sqlite::memory()?;
+    let db = Sqlite::memory().await?;
     let scope = key("owner");
     let mut selected = bundle(
         &scope,
@@ -1259,10 +1262,12 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
 async fn bundle_reads_reject_invalid_request_metadata() -> mpx_store::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store.sqlite3");
-    let db = Sqlite::open(&path)?;
+    let db = Sqlite::open(&path).await?;
     db.ingest(vec![bundle(&key("owner"), "id", 1, vec![])])
         .await?;
-    rusqlite::Connection::open(&path)?.execute("UPDATE requests SET payload = jsonb('{}')", [])?;
+    sqlx::query("UPDATE requests SET payload = jsonb('{}')")
+        .execute(&mut inspect(&path).await?)
+        .await?;
 
     assert!(matches!(
         db.bundles("owner", RequestQuery::default()).await,
@@ -1315,7 +1320,7 @@ async fn processes_share_one_file() -> mpx_store::Result<()> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let db = Sqlite::open(tmp.path().join("shared.sqlite3"))?;
+    let db = Sqlite::open(tmp.path().join("shared.sqlite3")).await?;
     let owner = "shared-owner";
     let requests = FILE_WORKERS * usize::try_from(REQUESTS_PER_WORKER).unwrap() + 1;
     assert_eq!(
@@ -1339,7 +1344,7 @@ async fn shared_file_worker() -> mpx_store::Result<()> {
     let worker = std::env::var("MPX_SQLITE_TEST_WORKER").unwrap();
     std::fs::write(directory.join(format!("ready-{worker}")), [])?;
     wait_for(|| directory.join("start").exists());
-    let db = Sqlite::open(directory.join("shared.sqlite3"))?;
+    let db = Sqlite::open(directory.join("shared.sqlite3")).await?;
     let scope = key("shared-owner");
     let messages = vec![Message::text(Role::User, "shared history")];
     let replay = bundle(&scope, "replay", 1, messages.clone());
@@ -1349,5 +1354,129 @@ async fn shared_file_worker() -> mpx_store::Result<()> {
         db.ingest(vec![replay.clone(), entry.clone()]).await?;
         assert_eq!(db.call(&scope, &id).await?, entry.call);
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_opens_literal_file_paths() -> mpx_store::Result<()> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    let tmp = tempfile::tempdir()?;
+    let path = tmp
+        .path()
+        .join(OsStr::from_bytes(b"trace%2F?#\xff.sqlite3"));
+    let store = Sqlite::open(&path).await?;
+    assert!(path.is_file());
+
+    let reader = Sqlite::open_read_only(&path).await?;
+    let changes = reader.change_reader().await?;
+    let version = changes.data_version().await?;
+    let record = bundle(&key("owner"), "record", 1, vec![]);
+    store.ingest(vec![record.clone()]).await?;
+    assert_ne!(changes.data_version().await?, version);
+    assert_eq!(
+        reader.bundles("owner", RequestQuery::default()).await?,
+        [record]
+    );
+    assert!(matches!(
+        reader.ingest(vec![]).await,
+        Err(Error::Invalid("database is read-only"))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn lazy_attempt_scan_keeps_order_and_snapshot_across_pages() -> mpx_store::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = Sqlite::open(tmp.path().join("trace.sqlite3")).await?;
+    let scope = key("owner");
+    let mut records = Vec::new();
+    for id in ["b", "a"] {
+        let mut record = bundle(&scope, id, 1, vec![]);
+        record.attempts = (0..300)
+            .map(|ordinal| AttemptLog {
+                ordinal,
+                raw: Some(RawExchange {
+                    request: Some(RawBody {
+                        bytes: id.as_bytes().to_vec(),
+                        complete: true,
+                    }),
+                    response: None,
+                }),
+                ..record.attempts[0].clone()
+            })
+            .collect();
+        records.push(record);
+    }
+    let mut extra = records[0].clone();
+    extra.request.request_id = "c".into();
+    extra.call = None;
+    store.ingest(records).await?;
+
+    let (_, _, rows) = store
+        .fold_session_attempt_requests(
+            "owner",
+            "chat",
+            (store.clone(), Some(extra), Vec::new()),
+            |(writer, pending, rows), mut capture| {
+                Box::pin(async move {
+                    if let Some(extra) = pending.take() {
+                        writer.ingest(vec![extra]).await?;
+                    }
+                    let (_, body) = capture.read().await?;
+                    assert_eq!(body.bytes, capture.request_id.as_bytes());
+                    rows.push((capture.request_id.to_owned(), capture.ordinal));
+                    Ok(())
+                })
+            },
+        )
+        .await?;
+    let expected: Vec<_> = ["a", "b"]
+        .into_iter()
+        .flat_map(|id| (0..300).map(move |ordinal| (id.to_owned(), ordinal)))
+        .collect();
+    assert_eq!(rows, expected);
+    assert!(store.request("owner", "c").await?.is_some());
+    Ok(())
+}
+
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn parquet_export_pages_through_unscoped_and_scoped_requests() -> mpx_store::Result<()> {
+    use std::collections::BTreeSet;
+
+    let store = Sqlite::memory().await?;
+    let archive = tempfile::tempdir()?;
+    let mut expected = BTreeSet::new();
+    let mut records = Vec::new();
+    for owner in ["first", "second"] {
+        let scope = key(owner);
+        for sequence in 0..300 {
+            let id = format!("request-{sequence}");
+            let mut record = bundle(&scope, &id, sequence, vec![]);
+            record.call = None;
+            if sequence < 150 {
+                record.request.conversation = None;
+            }
+            expected.insert((owner.to_owned(), id));
+            records.push(record);
+        }
+    }
+    store.ingest(records).await?;
+    store.export_parquet(archive.path()).await?;
+    let reader = SerializedFileReader::new(std::fs::File::open(
+        archive.path().join("requests.parquet"),
+    )?)?;
+    let mut count = 0;
+    for row in reader.get_row_iter(None)? {
+        let row = row?;
+        let owner = row.get_string(column(&row, "owner"))?;
+        let id = row.get_string(column(&row, "request_id"))?;
+        assert!(expected.remove(&(owner.clone(), id.clone())));
+        count += 1;
+    }
+    assert_eq!(count, 600);
+    assert!(expected.is_empty());
     Ok(())
 }

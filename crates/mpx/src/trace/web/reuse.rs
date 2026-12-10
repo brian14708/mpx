@@ -41,15 +41,21 @@ pub(super) async fn load(
             ..PrefixReuse::default()
         },
     };
-    let mut block_encodings = BlockEncodings::new();
-    let mut state = store
-        .fold_session_attempt_requests(OWNER, session, state, move |state, capture| {
-            let (event, body) = capture.read()?;
-            if let Some(prompt) = parse_prompt(&event, &body.bytes, &mut block_encodings) {
-                state.observe(capture.request_id, capture.ordinal, &prompt);
-            }
-            Ok(())
-        })
+    let (mut state, _) = store
+        .fold_session_attempt_requests(
+            OWNER,
+            session,
+            (state, BlockEncodings::new()),
+            |(state, block_encodings), mut capture| {
+                Box::pin(async move {
+                    let (event, body) = capture.read().await?;
+                    if let Some(prompt) = parse_prompt(&event, &body.bytes, block_encodings) {
+                        state.observe(capture.request_id, capture.ordinal, &prompt);
+                    }
+                    Ok(())
+                })
+            },
+        )
         .await?;
     for attempts in state.reuse.rows.values_mut() {
         attempts.sort_unstable_by_key(|attempt| attempt.ordinal);

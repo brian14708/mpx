@@ -13,7 +13,6 @@ store = ["dep:mpx-graph", "dep:mpx-store", "dep:uuid", "dep:tokio"]
 
 [dependencies]
 async-stream.workspace = true
-base64.workspace = true
 bytes.workspace = true
 flate2.workspace = true
 futures-timer.workspace = true

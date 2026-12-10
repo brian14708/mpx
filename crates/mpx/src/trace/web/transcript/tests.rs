@@ -33,7 +33,7 @@ const CODEX_SUMMARY_PREFIX: &str = concat!(
 
 #[tokio::test]
 async fn conversation_download_serves_one_document_as_json() {
-    let store = Sqlite::memory().unwrap();
+    let store = Sqlite::memory().await.unwrap();
     store
         .ingest(vec![
             codex_call("main", 1, "session", "user", "/root", None),
@@ -49,7 +49,7 @@ async fn conversation_download_serves_one_document_as_json() {
         ])
         .await
         .unwrap();
-    let router = viewer_router(&store);
+    let router = viewer_router(&store).await;
     for path in [
         "/conversation?id=session",
         "/conversation?id=session&branch=child",
@@ -69,11 +69,11 @@ async fn conversation_download_serves_one_document_as_json() {
 
 #[tokio::test]
 async fn conversation_download_rejects_invalid_or_unavailable_sessions() {
-    let store = Sqlite::memory().unwrap();
+    let store = Sqlite::memory().await.unwrap();
     let mut log_only = captured_prompt("log", 1, "prompt", 10, None);
     log_only.request.conversation.as_mut().unwrap().conversation = "log-only".into();
     store.ingest(vec![log_only]).await.unwrap();
-    let router = viewer_router(&store);
+    let router = viewer_router(&store).await;
 
     for (id, status) in [
         ("", StatusCode::BAD_REQUEST),
@@ -87,7 +87,7 @@ async fn conversation_download_rejects_invalid_or_unavailable_sessions() {
 
 #[tokio::test]
 async fn conversation_download_uses_jsonl_for_multiple_trajectories() {
-    let store = Sqlite::memory().unwrap();
+    let store = Sqlite::memory().await.unwrap();
     store
         .ingest(vec![
             bundle("first", 1, vec![Message::text(Role::User, "First")]),
@@ -96,7 +96,7 @@ async fn conversation_download_uses_jsonl_for_multiple_trajectories() {
         .await
         .unwrap();
 
-    let body = atif_download(&viewer_router(&store), "jsonl").await;
+    let body = atif_download(&viewer_router(&store).await, "jsonl").await;
     let documents = atif_documents(&body);
     let mut ids: Vec<_> = documents
         .iter()
@@ -177,7 +177,7 @@ fn atif_documents(body: &[u8]) -> Vec<Value> {
 
 #[tokio::test]
 async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
-    let store = Sqlite::memory().unwrap();
+    let store = Sqlite::memory().await.unwrap();
     let mut first = codex_call("first", 1, "session", "user", "Main", None);
     first.call.as_mut().unwrap().outcome = reply_with_id("before", "Main reply before reset");
     let worker = codex_call(
@@ -202,7 +202,7 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
     call.request.instructions = vec![ContentBlock::text("Persistent instructions")];
     call.outcome = reply_with_id("resumed", "First resumed reply");
     store.ingest(vec![first, worker, resume]).await.unwrap();
-    let router = viewer_router(&store);
+    let router = viewer_router(&store).await;
 
     let session = "/conversation?id=session";
     let continuation_url = "/conversation?id=session&branch=resume";
@@ -284,7 +284,7 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
 
 #[tokio::test]
 async fn requests_link_to_their_conversation_or_individual_transcript() {
-    let store = Sqlite::memory().unwrap();
+    let store = Sqlite::memory().await.unwrap();
     let mut title = bundle(
         "title",
         2,
@@ -302,7 +302,7 @@ async fn requests_link_to_their_conversation_or_individual_transcript() {
         ])
         .await
         .unwrap();
-    let router = viewer_router(&store);
+    let router = viewer_router(&store).await;
     let request = page(&router, "/request?id=original").await;
     assert!(request.contains(r#"href="/conversation?id=session">View conversation</a>"#));
     let initial = page(&router, "/conversation?id=session").await;
@@ -335,7 +335,7 @@ async fn requests_link_to_their_conversation_or_individual_transcript() {
 
 #[tokio::test]
 async fn transcript_preserves_renderable_block_order_and_skips_unknown_native_blocks() {
-    let store = Sqlite::memory().unwrap();
+    let store = Sqlite::memory().await.unwrap();
     let protocols = [
         Protocol::ChatCompletions,
         Protocol::Responses,
@@ -382,7 +382,7 @@ async fn transcript_preserves_renderable_block_order_and_skips_unknown_native_bl
         )])
         .await
         .unwrap();
-    let router = viewer_router(&store);
+    let router = viewer_router(&store).await;
     let html = page(&router, "/transcript?id=mixed-content").await;
 
     let ordered = [
@@ -429,13 +429,13 @@ async fn conversation_renders_agent_message_fallback_with_its_role() {
         )
         .unwrap()
         .into_body();
-    let store = Sqlite::memory().unwrap();
+    let store = Sqlite::memory().await.unwrap();
     store
         .ingest(vec![bundle("worker", 1, request.messages)])
         .await
         .unwrap();
     let html = page(
-        &viewer_router(&store),
+        &viewer_router(&store).await,
         "/conversation?id=session&branch=worker",
     )
     .await;
@@ -457,7 +457,7 @@ async fn conversation_renders_agent_message_fallback_with_its_role() {
 
 #[tokio::test]
 async fn latest_main_tip_is_selected_without_linked_workers() {
-    let store = Sqlite::memory().unwrap();
+    let store = Sqlite::memory().await.unwrap();
     let mut earlier = codex_call("earlier-main", 1, "session", "user", "Main", None);
     earlier.call.as_mut().unwrap().request.messages =
         vec![Message::text(Role::User, "Longer main history"); 4];
@@ -474,7 +474,7 @@ async fn latest_main_tip_is_selected_without_linked_workers() {
         .await
         .unwrap();
 
-    let html = page(&viewer_router(&store), "/conversation?id=session").await;
+    let html = page(&viewer_router(&store).await, "/conversation?id=session").await;
     assert!(html.contains("Latest main question"));
     assert!(!html.contains("Longer main history"));
     assert!(!html.contains("Newest unrelated call"));
@@ -482,10 +482,10 @@ async fn latest_main_tip_is_selected_without_linked_workers() {
 
 #[tokio::test]
 async fn antigravity_main_stays_selected_as_subagents_advance() {
-    let store = Sqlite::memory().unwrap();
+    let store = Sqlite::memory().await.unwrap();
     let (calls, child) = antigravity_calls();
     store.ingest(calls.into()).await.unwrap();
-    let router = viewer_router(&store);
+    let router = viewer_router(&store).await;
 
     let html = page(&router, "/conversation?id=session").await;
     assert!(html.contains(">Main conversation</h1>"));
@@ -596,7 +596,7 @@ fn antigravity_calls() -> ([Bundle; 4], Message) {
 
 #[tokio::test]
 async fn claude_worker_is_selectable_without_a_parent_link() {
-    let store = Sqlite::memory().unwrap();
+    let store = Sqlite::memory().await.unwrap();
     let mut worker = bundle(
         "worker",
         2,
@@ -604,7 +604,7 @@ async fn claude_worker_is_selectable_without_a_parent_link() {
     );
     worker.call.as_mut().unwrap().thread = Some(ThreadMetadata::new("claude:a1234567890abcdef"));
     store.ingest(vec![worker]).await.unwrap();
-    let router = viewer_router(&store);
+    let router = viewer_router(&store).await;
 
     let session_url = "/conversation?id=session";
     let worker_only = page(&router, session_url).await;
@@ -632,7 +632,7 @@ async fn claude_worker_is_selectable_without_a_parent_link() {
 
 #[tokio::test]
 async fn codex_navigation_distinguishes_workers_from_side_requests() {
-    let store = Sqlite::memory().unwrap();
+    let store = Sqlite::memory().await.unwrap();
     let mut main = codex_call("main", 1, "session", "user", "/root", None);
     main.call.as_mut().unwrap().outcome = reply_with_id("initial-response", "First main reply");
     let mut replay = codex_call("replay", 6, "session", "user", "/root", None);
@@ -679,7 +679,7 @@ async fn codex_navigation_distinguishes_workers_from_side_requests() {
         ])
         .await
         .unwrap();
-    let router = viewer_router(&store);
+    let router = viewer_router(&store).await;
 
     let html = page(&router, "/conversation?id=session").await;
     assert!(html.contains(">Main conversation</h1>"));
@@ -699,7 +699,7 @@ async fn codex_navigation_distinguishes_workers_from_side_requests() {
 
 #[tokio::test]
 async fn transcript_displays_thread_labels() {
-    let store = Sqlite::memory().unwrap();
+    let store = Sqlite::memory().await.unwrap();
     let mut main = codex_call("main", 1, "session", "user", "/root", None);
     let labels = &mut main.call.as_mut().unwrap().thread.as_mut().unwrap().labels;
     labels.insert("source".into(), "user".into());
@@ -723,7 +723,7 @@ async fn transcript_displays_thread_labels() {
     labels.insert("kind".into(), "thread_spawn".into());
     labels.insert("agent_path".into(), "/root/reviewer".into());
     store.ingest(vec![main, worker]).await.unwrap();
-    let router = viewer_router(&store);
+    let router = viewer_router(&store).await;
 
     let main = page(&router, "/conversation?id=session").await;
     assert!(main.contains("Thread labels"));
@@ -790,9 +790,9 @@ fn bundle(id: &str, sequence: u64, messages: Vec<Message>) -> Bundle {
     bundle
 }
 
-fn viewer_router(store: &Sqlite) -> Router {
+async fn viewer_router(store: &Sqlite) -> Router {
     Router::builder()
-        .with(Viewer::new(store.clone()))
+        .with(Viewer::new(store.clone()).await)
         .layer(topcoat::router::LayerFn::new(None::<&str>, viewer_headers))
         .page(conversation_page)
         .page(transcript)
@@ -849,7 +849,7 @@ fn assert_conversation_renders(html: &str) {
 
 #[tokio::test]
 async fn conversation_reply_is_an_open_disclosure_without_a_header_link() {
-    let store = Sqlite::memory().unwrap();
+    let store = Sqlite::memory().await.unwrap();
     let wire_request = serde_json::json!({
         "model": "test",
         "instructions": "Persistent system instructions",
@@ -923,7 +923,7 @@ async fn conversation_reply_is_an_open_disclosure_without_a_header_link() {
         ])
         .await
         .unwrap();
-    let router = viewer_router(&store);
+    let router = viewer_router(&store).await;
     assert_conversation_renders(&page(&router, "/conversation?id=complete").await);
     for path in [
         "/conversation?id=interrupted",
@@ -948,17 +948,17 @@ async fn conversation_snapshot_cache_reloads_after_a_commit() {
     let path = directory.path().join("trace.db");
     let with_call = |id, sequence| bundle(id, sequence, vec![Message::text(Role::User, "hello")]);
     {
-        let store = Sqlite::open(&path).unwrap();
+        let store = Sqlite::open(&path).await.unwrap();
         store.ingest(vec![with_call("first", 1)]).await.unwrap();
     }
-    let viewer = Viewer::new(Sqlite::open_read_only(&path).unwrap());
+    let viewer = Viewer::new(Sqlite::open_read_only(&path).await.unwrap()).await;
     let key = ConversationKey::from_session(crate::OWNER, "session").unwrap();
     let first = viewer.conversation(&key).await.unwrap();
     assert_eq!(first.transcript.snapshot().calls().len(), 1);
     let cached = viewer.conversation(&key).await.unwrap();
     assert!(std::sync::Arc::ptr_eq(&first, &cached));
 
-    let store = Sqlite::open(&path).unwrap();
+    let store = Sqlite::open(&path).await.unwrap();
     store.ingest(vec![with_call("second", 2)]).await.unwrap();
     let refreshed = viewer.conversation(&key).await.unwrap();
     assert_eq!(refreshed.transcript.snapshot().calls().len(), 2);

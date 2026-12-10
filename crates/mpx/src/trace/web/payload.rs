@@ -215,7 +215,7 @@ mod tests {
 
     #[tokio::test]
     async fn request_previews_load_captured_parts_on_demand() {
-        let store = Sqlite::memory().unwrap();
+        let store = Sqlite::memory().await.unwrap();
         let mut bundle = captured_prompt("preview", 1, "hello", 5, None);
         let text = "<script>captured text</script>";
         let prefix = format!("{text}{}", "x".repeat(PREVIEW_BYTES - text.len() - 1));
@@ -235,7 +235,7 @@ mod tests {
         });
         store.ingest(vec![bundle]).await.unwrap();
         let router = Router::builder()
-            .with(Viewer::new(store))
+            .with(Viewer::new(store).await)
             .page(request_page)
             .route(body_preview)
             .route(download_exchange)

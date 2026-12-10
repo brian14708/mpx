@@ -16,8 +16,8 @@ use mpx_protocol::Translator;
 use mpx_store::{Recorder, RecorderConfig, Sqlite};
 use mpx_tower::{IngressLayer, StoreCapture};
 
-fn setup_capture() -> mpx_store::Result<(Sqlite, Recorder, IngressLayer)> {
-    let db = Sqlite::open("requests.sqlite3")?;
+async fn setup_capture() -> mpx_store::Result<(Sqlite, Recorder, IngressLayer)> {
+    let db = Sqlite::open("requests.sqlite3").await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let ingress = IngressLayer::new(Translator::default())
         .with_store_capture(StoreCapture::new(recorder.clone()));
@@ -63,6 +63,9 @@ database if MPX reports an incompatible schema.
 
 To use a custom `StoreBackend`, disable default features and enable
 `conformance` when testing the backend.
+
+When the SQLite feature is enabled, Cargo creates a schema database in its
+build output directory. SQLx uses it to check fixed queries during compilation.
 
 ### Migrating from `async-trait`
 

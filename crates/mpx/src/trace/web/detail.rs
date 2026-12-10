@@ -516,7 +516,7 @@ mod tests {
             "{\"index\":1,\"delta\":{\"content\":\"other\"},\"finish_reason\":\"stop\"}]}",
             "\n\ndata: [DONE]\n\n",
         );
-        let store = Sqlite::memory().unwrap();
+        let store = Sqlite::memory().await.unwrap();
         let recorder = Recorder::new(store.clone(), RecorderConfig::default()).unwrap();
         let transport = service_fn(|_: Request<Body>| async {
             Ok::<_, Infallible>(
@@ -549,7 +549,7 @@ mod tests {
 
         let warned_id = add_warning_fixtures(&store).await;
         let router = Router::builder()
-            .with(Viewer::new(store))
+            .with(Viewer::new(store).await)
             .page(request_page)
             .build();
         for (id, has_warnings) in [

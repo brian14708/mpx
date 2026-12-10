@@ -48,9 +48,9 @@ struct Viewer {
 }
 
 impl Viewer {
-    fn new(store: Sqlite) -> Self {
+    async fn new(store: Sqlite) -> Self {
         Self {
-            changes: store.change_reader().ok(),
+            changes: store.change_reader().await.ok(),
             store,
             snapshots: Mutex::default(),
         }
@@ -118,12 +118,13 @@ impl Snapshots {
 
 pub(super) async fn serve(path: &Path, address: SocketAddr) -> std::result::Result<(), BoxError> {
     let store = Sqlite::open_read_only(path)
+        .await
         .map_err(|error| io::Error::other(format!("could not open {}: {error}", path.display())))?;
     let listener = TcpListener::bind(address).await?;
     let address = listener.local_addr()?;
     let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
     let mut router = Router::builder()
-        .with(Viewer::new(store))
+        .with(Viewer::new(store).await)
         .layer(LayerFn::new(None::<&str>, viewer_headers))
         .page(browse::home)
         .page(browse::requests_page)

@@ -5,17 +5,27 @@ mod raw;
 
 use std::{
     collections::BTreeMap,
+    future::Future,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    thread,
+    pin::Pin,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use async_channel::{Receiver, Sender};
-use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior, params,
-    params_from_iter, types::Value,
-};
+use futures_util::TryStreamExt as _;
+use percent_encoding::{NON_ALPHANUMERIC, percent_encode};
 use sha2::{Digest as _, Sha256};
+use sqlx::{
+    AssertSqlSafe, ConnectOptions as _, Connection as _, QueryBuilder, Row as _,
+    Sqlite as Database,
+    pool::PoolConnection,
+    sqlite::{
+        SqliteConnectOptions, SqliteConnection as Connection, SqlitePool, SqlitePoolOptions,
+        SqliteRow,
+    },
+};
+use tokio::sync::{Mutex, MutexGuard};
 
 use self::graph::{
     collect, exact_call, prune, read_conversation, restore, update_scope, write_transcript,
@@ -33,7 +43,7 @@ use mpx_protocol::json::digest_counted;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_ORDINAL: i64 = -1;
 
-type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+const READ_BATCH_SIZE: u16 = 256;
 
 const SUMMARY_COLUMNS: &str =
     "id, started, observed, duration_ns, protocol, operation, model, service_tier,
@@ -49,8 +59,7 @@ const SUMMARY_COLUMNS: &str =
      ) END";
 
 /// The predicate selecting the requests that define a listed session and its model.
-const GENERATION_REQUEST: &str =
-    "r.operation = 'generate' AND r.call_kind IS NOT 'auxiliary'";
+const GENERATION_REQUEST: &str = "r.operation = 'generate' AND r.call_kind IS NOT 'auxiliary'";
 
 fn session_model() -> String {
     // Prefer the newest upstream attempt model in the scope, then fall back to
@@ -101,13 +110,13 @@ fn session_columns() -> String {
     )
 }
 
-fn session_summary_row(row: &Row<'_>) -> rusqlite::Result<SessionSummary> {
+fn session_summary_row(row: &SqliteRow) -> sqlx::Result<SessionSummary> {
     Ok(SessionSummary {
-        id: row.get(0)?,
-        started_at: time(row.get(1)?),
-        requests: row.get::<_, i64>(2)?.cast_unsigned(),
-        model: row.get(3)?,
-        user_agent: row.get(4)?,
+        id: row.try_get(0)?,
+        started_at: time(row.try_get(1)?),
+        requests: row.try_get::<i64, _>(2)?.cast_unsigned(),
+        model: row.try_get(3)?,
+        user_agent: row.try_get(4)?,
     })
 }
 
@@ -147,7 +156,7 @@ pub struct CapturedAttemptRequest<'a> {
     pub request_id: &'a str,
     /// Dispatch order within the gateway request.
     pub ordinal: u32,
-    db: &'a Connection,
+    db: &'a mut Connection,
     request_key: &'a [u8],
 }
 
@@ -156,109 +165,142 @@ impl CapturedAttemptRequest<'_> {
     ///
     /// # Errors
     /// Returns an error if the metadata or body cannot be read.
-    pub fn read(&self) -> Result<(Event, RawBody)> {
-        raw::read_attempt_request(self.db, self.request_key, i64::from(self.ordinal))
+    pub async fn read(&mut self) -> Result<(Event, RawBody)> {
+        raw::read_attempt_request(self.db, self.request_key, i64::from(self.ordinal)).await
     }
 }
 
 /// Reads SQLite's change counter on a dedicated connection.
 #[derive(Debug)]
 pub struct SqliteChangeReader {
-    reader: Sender<Job>,
+    reader: Mutex<Connection>,
 }
 
 impl SqliteChangeReader {
     /// Return a value that changes when another connection commits.
     ///
     /// Compare values from the same reader only.
-    ///
     /// # Errors
     /// Returns an error if SQLite cannot read the counter.
     pub async fn data_version(&self) -> Result<i64> {
-        run(&self.reader, |db| {
-            Ok(db.query_row("PRAGMA data_version", [], |row| row.get(0))?)
-        })
-        .await
+        let mut reader = self.reader.lock().await;
+        Ok(sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(&mut *reader)
+            .await?)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Readers {
+    File(SqlitePool),
+    Memory(Arc<Mutex<Connection>>),
+}
+
+enum Reader<'a> {
+    File(PoolConnection<Database>),
+    Memory(MutexGuard<'a, Connection>),
+}
+
+impl Deref for Reader<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::File(connection) => connection,
+            Self::Memory(connection) => connection,
+        }
+    }
+}
+
+impl DerefMut for Reader<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        match self {
+            Self::File(connection) => connection,
+            Self::Memory(connection) => connection,
+        }
     }
 }
 
 /// SQLite backend for a local database shared by processes on one host.
 #[derive(Debug, Clone)]
 pub struct Sqlite {
-    writer: Option<Sender<Job>>,
-    readers: Sender<Job>,
+    writer: Option<Arc<Mutex<Connection>>>,
+    readers: Readers,
     path: Option<PathBuf>,
 }
 
 impl Sqlite {
-    /// Open a local file in WAL mode with durable commits and a five-second busy timeout.
-    ///
+    /// Open a local file in WAL mode with a five-second busy timeout.
     /// # Errors
-    /// Returns an error if the file, schema, or workers cannot be opened.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let mut writer = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-        )?;
-        configure(&writer)?;
-        initialize(&mut writer)?;
-        enable_wal(&writer)?;
-        let readers = open_readers(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        let writer = Some(start_writer(writer)?);
+    /// Returns an error if the file, schema, or connections cannot be opened.
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = std::path::absolute(path)?;
+        let mut writer = file_options(&path)?
+            .create_if_missing(true)
+            .connect()
+            .await?;
+        initialize(&mut writer).await?;
+        enable_wal(&mut writer).await?;
+        let readers = open_readers(&path, false).await?;
         Ok(Self {
-            writer,
-            readers,
+            writer: Some(Arc::new(Mutex::new(writer))),
+            readers: Readers::File(readers),
             path: Some(path),
         })
     }
 
     /// Open an existing MPX database for queries without initializing its schema.
-    ///
     /// # Errors
-    /// Returns an error if the file, schema, or reader workers cannot be opened.
-    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let readers = open_readers(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    /// Returns an error if the file, schema, or connections cannot be opened.
+    pub async fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let path = std::path::absolute(path)?;
+        let readers = open_readers(&path, true).await?;
         Ok(Self {
             writer: None,
-            readers,
+            readers: Readers::File(readers),
             path: Some(path),
         })
     }
 
     /// Open a dedicated read-only connection to detect commits to this file.
-    ///
     /// # Errors
     /// Returns an error if the store is in memory or the reader cannot open.
-    pub fn change_reader(&self) -> Result<SqliteChangeReader> {
+    pub async fn change_reader(&self) -> Result<SqliteChangeReader> {
         let path = self
             .path
             .as_deref()
             .ok_or(Error::Invalid("store has no file"))?;
-        let connection = open_reader(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let (reader, jobs) = async_channel::bounded(1);
-        start_worker(connection, jobs, "mpx-sqlite-changes")?;
-        Ok(SqliteChangeReader { reader })
+        let mut reader = reader_options(path, true)?.connect().await?;
+        check_schema(schema_version(&mut reader).await?)?;
+        Ok(SqliteChangeReader {
+            reader: Mutex::new(reader),
+        })
     }
 
-    fn writer(&self) -> Result<&Sender<Job>> {
-        self.writer
-            .as_ref()
-            .ok_or(Error::Invalid("database is read-only"))
+    async fn writer(&self) -> Result<MutexGuard<'_, Connection>> {
+        let writer = self
+            .writer
+            .as_deref()
+            .ok_or(Error::Invalid("database is read-only"))?;
+        Ok(writer.lock().await)
+    }
+
+    async fn reader(&self) -> Result<Reader<'_>> {
+        Ok(match &self.readers {
+            Readers::File(pool) => Reader::File(pool.acquire().await?),
+            Readers::Memory(connection) => Reader::Memory(connection.lock().await),
+        })
     }
 
     /// Open an in-memory database.
-    ///
     /// # Errors
-    /// Returns an error if the database or worker cannot be created.
-    pub fn memory() -> Result<Self> {
-        let mut db = Connection::open_in_memory()?;
-        configure(&db)?;
-        initialize(&mut db)?;
-        let writer = start_writer(db)?;
+    /// Returns an error if the database or connection cannot be created.
+    pub async fn memory() -> Result<Self> {
+        let mut db = connection_options().in_memory(true).connect().await?;
+        initialize(&mut db).await?;
+        let writer = Arc::new(Mutex::new(db));
         Ok(Self {
-            readers: writer.clone(),
+            readers: Readers::Memory(Arc::clone(&writer)),
             writer: Some(writer),
             path: None,
         })
@@ -273,13 +315,11 @@ impl Sqlite {
         owner: &str,
         query: RequestQuery,
     ) -> Result<Vec<RequestSummary>> {
-        let (sql, args) =
-            request_query(owner, query, SUMMARY_COLUMNS, Some(PageOrder::Descending))?;
-        self.read_summaries(sql, args).await
+        let query = request_query(owner, query, SUMMARY_COLUMNS, Some(PageOrder::Descending))?;
+        self.read_summaries(query).await
     }
 
     /// Read the nearest requests newer than the cursor, in ascending start time and ID order.
-    ///
     /// # Errors
     /// Returns an error if the cursor is missing, filters are invalid, or the query fails.
     pub async fn newer_request_summaries(
@@ -290,12 +330,11 @@ impl Sqlite {
         if query.cursor.is_none() {
             return Err(Error::Invalid("newer requests require a cursor"));
         }
-        let (sql, args) = request_query(owner, query, SUMMARY_COLUMNS, Some(PageOrder::Ascending))?;
-        self.read_summaries(sql, args).await
+        let query = request_query(owner, query, SUMMARY_COLUMNS, Some(PageOrder::Ascending))?;
+        self.read_summaries(query).await
     }
 
     /// Read a limited snapshot ordered by completion observation time and ID, newest first.
-    ///
     /// # Errors
     /// Returns an error if the query uses a start-time cursor, has invalid filters, or fails.
     pub async fn recent_request_summaries(
@@ -309,24 +348,27 @@ impl Sqlite {
             ));
         }
         let limit = page_limit(query.limit);
-        let (mut sql, mut args) = request_query(owner, query, SUMMARY_COLUMNS, None)?;
+        let mut query = request_query(owner, query, SUMMARY_COLUMNS, None)?;
         // Observation times are stored as signed bit patterns for unsigned nanoseconds.
-        sql.push_str(" ORDER BY (observed < 0) DESC, observed DESC, id DESC LIMIT ?");
-        args.push(limit.into());
-        self.read_summaries(sql, args).await
+        query
+            .push(" ORDER BY (observed < 0) DESC, observed DESC, id DESC LIMIT ")
+            .push_bind(limit);
+        self.read_summaries(query).await
     }
 
-    async fn read_summaries(&self, sql: String, args: Vec<Value>) -> Result<Vec<RequestSummary>> {
-        run(&self.readers, move |db| {
-            let mut statement = db.prepare_cached(&sql)?;
-            let mut rows = statement.query(params_from_iter(args))?;
-            let mut result = Vec::new();
-            while let Some(row) = rows.next()? {
-                result.push(read_summary(row)?);
-            }
-            Ok(result)
-        })
-        .await
+    async fn read_summaries(
+        &self,
+        mut query: QueryBuilder<Database>,
+    ) -> Result<Vec<RequestSummary>> {
+        let mut db = self.reader().await?;
+        let mut rows = query.build().fetch(&mut *db);
+        let mut result = Vec::new();
+        while let Some(row) = rows.try_next().await? {
+            result.push(read_summary(&row)?);
+        }
+        drop(rows);
+        drop(db);
+        Ok(result)
     }
 
     /// Read one request and its ordered attempts without loading captured HTTP bodies.
@@ -347,21 +389,17 @@ impl Sqlite {
     /// Returns an error if either identifier is invalid or the query fails.
     pub async fn gateway_request(&self, owner: &str, id: &str) -> Result<Option<RequestLog>> {
         let (key, owner) = request_lookup(owner, id)?;
-        run(&self.readers, move |db| {
-            let Some(payload) = request_payload(db, &key, &owner)? else {
-                return Ok(None);
-            };
-            let mut request: RequestLog = serde_json::from_str(&payload)?;
-            request.raw = None;
-            Ok(Some(request))
-        })
-        .await
+        let mut db = self.reader().await?;
+        let Some(payload) = request_payload(&mut db, &key, &owner).await? else {
+            return Ok(None);
+        };
+        let mut request: RequestLog = serde_json::from_str(&payload)?;
+        request.raw = None;
+        Ok(Some(request))
     }
 
     /// List captured bodies without reading their contents.
-    ///
     /// The gateway exchange is keyed by `None`; upstream exchanges are keyed by attempt ordinal.
-    ///
     /// # Errors
     /// Returns an error if either identifier is invalid or the query fails.
     pub async fn request_bodies(
@@ -370,28 +408,35 @@ impl Sqlite {
         id: &str,
     ) -> Result<BTreeMap<Option<u32>, BodyAvailability>> {
         let (key, owner) = request_lookup(owner, id)?;
-        run(&self.readers, move |db| {
-            let mut statement = db.prepare_cached(
-                "SELECT e.ordinal, e.request_complete IS NOT NULL, e.response_complete IS NOT NULL
-                 FROM raw_exchanges e JOIN requests r ON r.key = e.request_key
-                 WHERE e.request_key = ? AND r.owner = ?",
-            )?;
-            let rows = statement.query_map(params![key, owner], |row| {
-                let ordinal = match row.get::<_, i64>(0)? {
-                    REQUEST_ORDINAL => None,
-                    _ => Some(row.get::<_, u32>(0)?),
-                };
-                Ok((
-                    ordinal,
-                    BodyAvailability {
-                        request: row.get(1)?,
-                        response: row.get(2)?,
-                    },
-                ))
-            })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
-        .await
+        let mut db = self.reader().await?;
+        let mut rows = sqlx::query!(
+            r#"SELECT e.ordinal AS "ordinal!: i64",
+                      e.request_complete IS NOT NULL AS "request!: bool",
+                      e.response_complete IS NOT NULL AS "response!: bool"
+               FROM raw_exchanges e JOIN requests r ON r.key = e.request_key
+               WHERE e.request_key = ? AND r.owner = ?"#,
+            key,
+            owner,
+        )
+        .fetch(&mut *db);
+        let mut result = BTreeMap::new();
+        while let Some(row) = rows.try_next().await? {
+            let ordinal = match row.ordinal {
+                REQUEST_ORDINAL => None,
+                ordinal => Some(
+                    u32::try_from(ordinal)
+                        .map_err(|_| Error::Invalid("stored attempt ordinal out of range"))?,
+                ),
+            };
+            result.insert(
+                ordinal,
+                BodyAvailability {
+                    request: row.request,
+                    response: row.response,
+                },
+            );
+        }
+        Ok(result)
     }
 
     /// Read one gateway exchange or upstream attempt, including its captured bodies.
@@ -407,25 +452,28 @@ impl Sqlite {
         attempt: Option<u32>,
     ) -> Result<Option<HttpExchange>> {
         let (key, owner) = request_lookup(owner, id)?;
-        run(&self.readers, move |db| {
-            let tx = db.transaction()?;
-            let (payload, ordinal) = match attempt {
-                Some(attempt) => {
-                    let payload = tx
-                        .prepare_cached(
-                            "SELECT json(a.payload) FROM attempts a
-                             JOIN requests r ON r.key = a.request_key
-                             WHERE a.request_key = ? AND r.owner = ? AND a.ordinal = ?",
-                        )?
-                        .query_row(params![key, owner, attempt], |row| row.get::<_, String>(0))
-                        .optional()?;
-                    (payload, i64::from(attempt))
-                }
-                None => (request_payload(&tx, &key, &owner)?, REQUEST_ORDINAL),
-            };
-            let Some(payload) = payload else {
-                return Ok(None);
-            };
+        let mut db = self.reader().await?;
+        let mut tx = db.begin().await?;
+        let (payload, ordinal) = match attempt {
+            Some(attempt) => {
+                let payload = sqlx::query_scalar!(
+                    r#"SELECT json(a.payload) AS "payload!: String" FROM attempts a
+                       JOIN requests r ON r.key = a.request_key
+                       WHERE a.request_key = ? AND r.owner = ? AND a.ordinal = ?"#,
+                    key,
+                    owner,
+                    attempt,
+                )
+                .fetch_optional(&mut *tx)
+                .await?;
+                (payload, i64::from(attempt))
+            }
+            None => (
+                request_payload(&mut tx, &key, &owner).await?,
+                REQUEST_ORDINAL,
+            ),
+        };
+        let result = if let Some(payload) = payload {
             let (event, raw_omission) = if attempt.is_some() {
                 let log: AttemptLog = serde_json::from_str(&payload)?;
                 (log.event, log.raw_omission)
@@ -433,14 +481,18 @@ impl Sqlite {
                 let log: RequestLog = serde_json::from_str(&payload)?;
                 (log.event, log.raw_omission)
             };
-            let raw = raw::read_exchange(&tx, &key, ordinal)?;
-            Ok(Some(HttpExchange {
+            let raw = raw::read_exchange(&mut tx, &key, ordinal).await?;
+            Some(HttpExchange {
                 event,
                 raw,
                 raw_omission,
-            }))
-        })
-        .await
+            })
+        } else {
+            None
+        };
+        tx.commit().await?;
+        drop(db);
+        Ok(result)
     }
 
     /// Read one captured body without loading exchange metadata or the opposite body.
@@ -458,11 +510,12 @@ impl Sqlite {
     ) -> Result<Option<RawBody>> {
         let (key, owner) = request_lookup(owner, id)?;
         let ordinal = attempt.map_or(REQUEST_ORDINAL, i64::from);
-        run(&self.readers, move |db| {
-            let tx = db.transaction()?;
-            raw::read_exchange_body(&tx, &key, &owner, ordinal, part)
-        })
-        .await
+        let mut db = self.reader().await?;
+        let mut tx = db.begin().await?;
+        let body = raw::read_exchange_body(&mut tx, &key, &owner, ordinal, part).await?;
+        tx.commit().await?;
+        drop(db);
+        Ok(body)
     }
 
     async fn request_logs(
@@ -472,13 +525,16 @@ impl Sqlite {
         include_raw: bool,
     ) -> Result<Option<(RequestLog, Vec<AttemptLog>)>> {
         let (key, owner) = request_lookup(owner, id)?;
-        run(&self.readers, move |db| {
-            let tx = db.transaction()?;
-            request_payload(&tx, &key, &owner)?
-                .map(|payload| read_logs(&tx, &key, &payload, include_raw))
-                .transpose()
-        })
-        .await
+        let mut db = self.reader().await?;
+        let mut tx = db.begin().await?;
+        let logs = if let Some(payload) = request_payload(&mut tx, &key, &owner).await? {
+            Some(read_logs(&mut tx, &key, &payload, include_raw).await?)
+        } else {
+            None
+        };
+        tx.commit().await?;
+        drop(db);
+        Ok(logs)
     }
 
     /// Read gateway observation times for calls in the given conversation.
@@ -491,19 +547,20 @@ impl Sqlite {
     ) -> Result<Vec<(String, u64)>> {
         key.validate()?;
         let scope = digest_key(key)?;
-        let owner = key.owner.clone();
-        run(&self.readers, move |db| {
-            let mut statement = db.prepare_cached(
-                "SELECT r.id, r.observed FROM requests r
-                 JOIN calls c ON c.scope = r.scope AND c.id = r.id
-                 WHERE r.scope = ? AND r.owner = ?",
-            )?;
-            let rows = statement.query_map(params![scope, owner], |row| {
-                Ok((row.get(0)?, row.get::<_, i64>(1)?.cast_unsigned()))
-            })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
-        .await
+        let mut db = self.reader().await?;
+        let mut rows = sqlx::query!(
+            r#"SELECT r.id, r.observed AS "observed!: i64" FROM requests r
+               JOIN calls c ON c.scope = r.scope AND c.id = r.id
+               WHERE r.scope = ? AND r.owner = ?"#,
+            scope,
+            key.owner,
+        )
+        .fetch(&mut *db);
+        let mut result = Vec::new();
+        while let Some(row) = rows.try_next().await? {
+            result.push((row.id, row.observed.cast_unsigned()));
+        }
+        Ok(result)
     }
 
     /// Find the conversation if the supplied session has a captured non-side-request transcript.
@@ -521,19 +578,19 @@ impl Sqlite {
         };
         key.validate()?;
         let scope = digest_key(&key)?;
-        run(&self.readers, move |db| {
-            let exists: bool = db
-                .prepare_cached(
-                    "SELECT EXISTS (
-                         SELECT 1 FROM calls c
-                         JOIN requests r ON r.scope = c.scope AND r.id = c.id
-                         WHERE c.scope = ? AND r.owner = ? AND r.call_kind IS NOT 'auxiliary'
-                     )",
-                )?
-                .query_row(params![scope, key.owner.as_str()], |row| row.get(0))?;
-            Ok(exists.then_some(key))
-        })
-        .await
+        let mut db = self.reader().await?;
+        let exists = sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                   SELECT 1 FROM calls c
+                   JOIN requests r ON r.scope = c.scope AND r.id = c.id
+                   WHERE c.scope = ? AND r.owner = ? AND r.call_kind IS NOT 'auxiliary'
+               ) AS "present!: bool""#,
+            scope,
+            key.owner,
+        )
+        .fetch_one(&mut *db)
+        .await?;
+        Ok(exists.then_some(key))
     }
 
     /// Read one listed session by identifier.
@@ -547,22 +604,20 @@ impl Sqlite {
     ) -> Result<Option<SessionSummary>> {
         key_part(owner)?;
         key_part(session_id)?;
-        let owner = owner.to_owned();
-        let session_id = session_id.to_owned();
-        run(&self.readers, move |db| {
-            let mut statement = db.prepare_cached(&format!(
-                "SELECT {} FROM conversations c
-                 WHERE c.owner = ?1 AND c.conversation = ?2
-                   AND c.started IS NOT NULL AND {}",
-                session_columns(),
-                listed_session()
-            ))?;
-            statement
-                .query_row(params![owner, session_id], session_summary_row)
-                .optional()
-                .map_err(Into::into)
-        })
-        .await
+        let sql = format!(
+            "SELECT {} FROM conversations c
+             WHERE c.owner = ? AND c.conversation = ?
+               AND c.started IS NOT NULL AND {}",
+            session_columns(),
+            listed_session(),
+        );
+        let mut db = self.reader().await?;
+        Ok(sqlx::query(AssertSqlSafe(sql))
+            .bind(owner)
+            .bind(session_id)
+            .try_map(|row| session_summary_row(&row))
+            .fetch_optional(&mut *db)
+            .await?)
     }
 
     /// Read a page of sessions ordered by their latest request start and then by ID.
@@ -607,34 +662,35 @@ impl Sqlite {
         if let Some((_, id)) = &cursor {
             key_part(id)?;
         }
-        let owner = owner.to_owned();
-        run(&self.readers, move |db| {
-            let (comparison, order) = order.sql();
-            let mut args = vec![Value::Text(owner), page_limit(limit).into()];
-            // A separate cursor query lets SQLite seek directly to the page boundary.
-            let boundary = if let Some((started, id)) = cursor {
-                args.extend([ordered(started).into(), Value::Text(id)]);
-                format!("AND (started, conversation) {comparison} (?3, ?4)")
-            } else {
-                String::new()
-            };
-            let mut statement = db.prepare_cached(&format!(
-                "WITH page AS (
-                     SELECT scope, conversation, started
-                     FROM conversations c
-                     WHERE owner = ?1 AND started IS NOT NULL
-                       {boundary}
-                       AND {}
-                     ORDER BY started {order}, conversation {order} LIMIT ?2
-                 )
-                 SELECT {} FROM page c ORDER BY started {order}, conversation {order}",
-                listed_session(),
-                session_columns(),
-            ))?;
-            let entries = statement.query_map(params_from_iter(args), session_summary_row)?;
-            Ok(entries.collect::<rusqlite::Result<_>>()?)
-        })
-        .await
+        let (comparison, order) = order.sql();
+        // A separate cursor query lets SQLite seek directly to the page boundary.
+        let boundary = cursor.as_ref().map_or_else(String::new, |_| {
+            format!("AND (started, conversation) {comparison} (?3, ?4)")
+        });
+        let sql = format!(
+            "WITH page AS (
+                 SELECT scope, conversation, started
+                 FROM conversations c
+                 WHERE owner = ?1 AND started IS NOT NULL
+                   {boundary}
+                   AND {}
+                 ORDER BY started {order}, conversation {order} LIMIT ?2
+             )
+             SELECT {} FROM page c ORDER BY started {order}, conversation {order}",
+            listed_session(),
+            session_columns(),
+        );
+        let mut query = sqlx::query(AssertSqlSafe(sql))
+            .bind(owner)
+            .bind(page_limit(limit));
+        if let Some((started, id)) = cursor {
+            query = query.bind(ordered(started)).bind(id);
+        }
+        let mut db = self.reader().await?;
+        Ok(query
+            .try_map(|row| session_summary_row(&row))
+            .fetch_all(&mut *db)
+            .await?)
     }
 
     /// Aggregate outcomes and token counts for all matching requests.
@@ -644,88 +700,100 @@ impl Sqlite {
     pub async fn usage_summary(&self, owner: &str, query: RequestQuery) -> Result<UsageSummary> {
         let columns = "outcome, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                        reasoning_tokens, cost_summary";
-        let (sql, args) = request_query(owner, query, columns, None)?;
-        run(&self.readers, move |db| {
-            let mut statement = db.prepare_cached(&sql)?;
-            let mut rows = statement.query(params_from_iter(args))?;
-            let mut total = UsageSummary::default();
-            while let Some(row) = rows.next()? {
-                total.requests += 1;
-                if let Some(cost) = read_cost(row, 6)? {
-                    total.cost.add(&cost);
-                }
-                match row
-                    .get_ref(0)?
-                    .as_str()
-                    .map_err(rusqlite::Error::from)?
-                    .parse()?
-                {
-                    crate::Outcome::Complete => total.complete += 1,
-                    crate::Outcome::Error => total.errors += 1,
-                    crate::Outcome::Interrupted => total.interrupted += 1,
-                }
-                for (column, sum) in [
-                    &mut total.input_tokens,
-                    &mut total.output_tokens,
-                    &mut total.cache_read_tokens,
-                    &mut total.cache_write_tokens,
-                    &mut total.reasoning_tokens,
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if let Some(value) = token_count(row, column + 1)? {
-                        *sum.get_or_insert(0) += u128::from(value);
-                    }
+        let mut query = request_query(owner, query, columns, None)?;
+        let mut db = self.reader().await?;
+        let mut rows = query.build().fetch(&mut *db);
+        let mut total = UsageSummary::default();
+        while let Some(row) = rows.try_next().await? {
+            total.requests += 1;
+            if let Some(cost) = read_cost(&row, 6)? {
+                total.cost.add(&cost);
+            }
+            match row.try_get::<&str, _>(0)?.parse()? {
+                crate::Outcome::Complete => total.complete += 1,
+                crate::Outcome::Error => total.errors += 1,
+                crate::Outcome::Interrupted => total.interrupted += 1,
+            }
+            for (column, sum) in [
+                &mut total.input_tokens,
+                &mut total.output_tokens,
+                &mut total.cache_read_tokens,
+                &mut total.cache_write_tokens,
+                &mut total.reasoning_tokens,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if let Some(value) = token_count(&row, column + 1)? {
+                    *sum.get_or_insert(0) += u128::from(value);
                 }
             }
-            Ok(total)
-        })
-        .await
+        }
+        drop(rows);
+        drop(db);
+        Ok(total)
     }
 
     /// Fold a session's upstream attempts with complete captured request bodies in dispatch time order.
-    ///
-    /// The callback runs on a SQLite reader and can load each request body on demand.
-    ///
+    /// Use [`CapturedAttemptRequest::read`] in the callback to load a body from the same
+    /// read snapshot. The fold holds a reader until all callbacks complete.
     /// # Errors
     /// Returns an error if an identifier is invalid or the captures cannot be read.
-    pub async fn fold_session_attempt_requests<T: Send + 'static>(
+    pub async fn fold_session_attempt_requests<T: Send>(
         &self,
         owner: &str,
         session_id: &str,
         mut state: T,
-        mut fold: impl FnMut(&mut T, CapturedAttemptRequest<'_>) -> Result<()> + Send + 'static,
+        mut fold: impl for<'a> FnMut(
+            &'a mut T,
+            CapturedAttemptRequest<'a>,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>
+        + Send,
     ) -> Result<T> {
         key_part(owner)?;
         key_part(session_id)?;
-        let owner = owner.to_owned();
-        let session_id = session_id.to_owned();
-        run(&self.readers, move |db| {
-            let mut statement = db.prepare_cached(
-                "SELECT r.id, a.request_key, a.ordinal
-                 FROM conversations c JOIN requests r ON r.scope = c.scope
-                 JOIN attempts a ON a.request_key = r.key
-                 JOIN raw_exchanges e ON e.request_key = a.request_key AND e.ordinal = a.ordinal
-                 WHERE c.owner = ?1 AND c.conversation = ?2 AND r.owner = ?1
-                   AND e.request_complete = 1
-                 ORDER BY a.payload ->> '$.event.started_at', r.id, a.ordinal",
-            )?;
-            let mut rows = statement.query(params![owner, session_id])?;
-            while let Some(row) = rows.next()? {
+        let mut db = self.reader().await?;
+        let mut tx = db.begin().await?;
+        let mut offset = 0_i64;
+        loop {
+            let rows = sqlx::query!(
+                r#"SELECT r.id, a.request_key, a.ordinal AS "ordinal!: i64"
+                   FROM conversations c JOIN requests r ON r.scope = c.scope
+                   JOIN attempts a ON a.request_key = r.key
+                   JOIN raw_exchanges e ON e.request_key = a.request_key AND e.ordinal = a.ordinal
+                   WHERE c.owner = ?1 AND c.conversation = ?2 AND r.owner = ?1
+                     AND e.request_complete = 1
+                   ORDER BY a.payload ->> '$.event.started_at', r.id, a.ordinal
+                   LIMIT ?3 OFFSET ?4"#,
+                owner,
+                session_id,
+                READ_BATCH_SIZE,
+                offset,
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let more = rows.len() == usize::from(READ_BATCH_SIZE);
+            for row in rows {
                 fold(
                     &mut state,
                     CapturedAttemptRequest {
-                        request_id: row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?,
-                        request_key: row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?,
-                        ordinal: row.get(2)?,
-                        db,
+                        request_id: &row.id,
+                        request_key: &row.request_key,
+                        ordinal: u32::try_from(row.ordinal)
+                            .map_err(|_| Error::Invalid("stored attempt ordinal out of range"))?,
+                        db: &mut tx,
                     },
-                )?;
+                )
+                .await?;
             }
-            Ok(state)
-        })
-        .await
+            if !more {
+                break;
+            }
+            offset += i64::from(READ_BATCH_SIZE);
+        }
+        tx.commit().await?;
+        drop(db);
+        Ok(state)
     }
 
     /// Inspect file sizes, reusable database pages, and pending node cleanup.
@@ -733,83 +801,75 @@ impl Sqlite {
     /// # Errors
     /// Returns an error if storage state cannot be read.
     pub async fn storage_stats(&self) -> Result<StorageStats> {
-        let path = self.path.clone();
-        run(&self.readers, move |db| {
-            let wal = path.as_ref().map(|path| {
-                let mut name = path.as_os_str().to_os_string();
-                name.push("-wal");
-                PathBuf::from(name)
-            });
-            let (free_bytes, pending_nodes) = db.query_row(
-                "SELECT (SELECT freelist_count FROM pragma_freelist_count)
-                      * (SELECT page_size FROM pragma_page_size),
-                        (SELECT count(*) FROM gc)",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?.cast_unsigned(),
-                        row.get::<_, i64>(1)?.cast_unsigned(),
-                    ))
-                },
-            )?;
-            Ok(StorageStats {
-                database_bytes: file_size(path.as_deref())?,
-                wal_bytes: file_size(wal.as_deref())?,
-                free_bytes,
-                pending_nodes,
-            })
+        let wal = self.path.as_ref().map(|path| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push("-wal");
+            PathBuf::from(name)
+        });
+        let mut db = self.reader().await?;
+        let stats = sqlx::query!(
+            r#"SELECT (SELECT freelist_count FROM pragma_freelist_count)
+                        * (SELECT page_size FROM pragma_page_size) AS "free_bytes!: i64",
+                      (SELECT count(*) FROM gc) AS "pending_nodes!: i64""#,
+        )
+        .fetch_one(&mut *db)
+        .await?;
+        Ok(StorageStats {
+            database_bytes: file_size(self.path.as_deref())?,
+            wal_bytes: file_size(wal.as_deref())?,
+            free_bytes: stats.free_bytes.cast_unsigned(),
+            pending_nodes: stats.pending_nodes.cast_unsigned(),
         })
-        .await
     }
 
     /// Drain pending node cleanup and truncate the write-ahead log.
-    ///
     /// # Errors
     /// Returns an error if maintenance fails or another connection prevents truncation.
     pub async fn checkpoint(&self) -> Result<()> {
-        run(self.writer()?, checkpoint_database).await
+        let mut db = self.writer().await?;
+        checkpoint_database(&mut db).await
     }
 
     /// Reclaim free pages, truncate the write-ahead log, and refresh SQLite query statistics.
     ///
     /// This is an offline maintenance operation. It can return `SQLITE_BUSY` while another
     /// connection has an active read transaction.
-    ///
     /// # Errors
     /// Returns an error if maintenance fails or another connection prevents compaction.
     pub async fn compact(&self) -> Result<()> {
-        run(self.writer()?, |db| {
-            checkpoint_database(db)?;
-            db.execute_batch("VACUUM; PRAGMA optimize;")?;
-            checkpoint_database(db)?;
-            Ok(())
-        })
-        .await
+        let mut db = self.writer().await?;
+        checkpoint_database(&mut db).await?;
+        sqlx::query!("VACUUM").execute(&mut *db).await?;
+        sqlx::query("PRAGMA optimize").execute(&mut *db).await?;
+        checkpoint_database(&mut db).await?;
+        drop(db);
+        Ok(())
     }
 }
 
-impl From<rusqlite::Error> for Error {
-    fn from(error: rusqlite::Error) -> Self {
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
         Self::Backend(Box::new(error))
     }
 }
 
-fn checkpoint_database(db: &mut Connection) -> Result<()> {
+async fn checkpoint_database(db: &mut Connection) -> Result<()> {
     loop {
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let cleaned = collect(&tx)?;
-        tx.commit()?;
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+        let cleaned = collect(&mut tx).await?;
+        tx.commit().await?;
         if !cleaned {
             break;
         }
     }
-    let busy: bool = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
-    if busy {
-        return Err(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-            Some("SQLite WAL checkpoint is busy".into()),
-        )
-        .into());
+    let busy = sqlx::query_scalar::<_, i64>("PRAGMA wal_checkpoint(TRUNCATE)")
+        .fetch_one(db)
+        .await?;
+    if busy != 0 {
+        return Err(Error::Backend(Box::new(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "SQLITE_BUSY: SQLite WAL checkpoint is busy",
+        ))));
     }
     Ok(())
 }
@@ -825,38 +885,79 @@ fn file_size(path: Option<&Path>) -> Result<u64> {
     }
 }
 
-fn configure(db: &Connection) -> Result<()> {
-    db.busy_timeout(BUSY_TIMEOUT)?;
-    db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")?;
-    Ok(())
+fn connection_options() -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .busy_timeout(BUSY_TIMEOUT)
+        .foreign_keys(true)
+        .row_buffer_size(1)
 }
 
-fn initialize(db: &mut Connection) -> Result<()> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let version = schema_version(&tx)?;
+fn file_options(path: &Path) -> Result<SqliteConnectOptions> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.contains(&0) {
+        return Err(Error::Invalid("SQLite path contains a NUL byte"));
+    }
+    // SQLite decodes URI escapes back into filename bytes. Escaping the whole
+    // absolute path also keeps characters such as '?' and '#' literal.
+    let uri = format!("file:{}", percent_encode(bytes, NON_ALPHANUMERIC));
+    Ok(connection_options().filename(uri))
+}
+
+fn reader_options(path: &Path, read_only: bool) -> Result<SqliteConnectOptions> {
+    Ok(file_options(path)?
+        .read_only(read_only)
+        .pragma("query_only", "ON"))
+}
+
+async fn open_readers(path: &Path, read_only: bool) -> Result<SqlitePool> {
+    let pool = SqlitePoolOptions::new()
+        .min_connections(2)
+        .max_connections(2)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .connect_with(reader_options(path, read_only)?)
+        .await?;
+    let mut reader = pool.acquire().await?;
+    check_schema(schema_version(&mut reader).await?)?;
+    drop(reader);
+    Ok(pool)
+}
+
+async fn initialize(db: &mut Connection) -> Result<()> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let version = schema_version(&mut tx).await?;
     if version == 0
-        && tx.query_row(
-            "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema)",
-            [],
-            |row| row.get(0),
-        )?
+        && sqlx::query_scalar!(
+            r#"SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema) AS "empty!: bool""#
+        )
+        .fetch_one(&mut *tx)
+        .await?
     {
-        tx.execute_batch(include_str!("sqlite/schema.sql"))?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        sqlx::raw_sql(include_str!("sqlite/schema.sql"))
+            .execute(&mut *tx)
+            .await?;
+        // PRAGMA assignments cannot take bound parameters.
+        sqlx::query(AssertSqlSafe(format!(
+            "PRAGMA user_version = {SCHEMA_VERSION}"
+        )))
+        .execute(&mut *tx)
+        .await?;
     } else {
         check_schema(version)?;
     }
-    tx.commit()?;
-    db.execute_batch("PRAGMA optimize;")?;
+    tx.commit().await?;
+    sqlx::query("PRAGMA optimize").execute(db).await?;
     Ok(())
 }
 
-fn schema_version(db: &Connection) -> Result<i32> {
-    Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
+async fn schema_version(db: &mut Connection) -> Result<i64> {
+    Ok(sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(db)
+        .await?)
 }
 
-const fn check_schema(version: i32) -> Result<()> {
-    if version != SCHEMA_VERSION {
+fn check_schema(version: i64) -> Result<()> {
+    if version != i64::from(SCHEMA_VERSION) {
         return Err(Error::Invalid(
             "SQLite schema version mismatch, open a fresh database",
         ));
@@ -864,74 +965,33 @@ const fn check_schema(version: i32) -> Result<()> {
     Ok(())
 }
 
-fn enable_wal(db: &Connection) -> Result<()> {
+async fn enable_wal(db: &mut Connection) -> Result<()> {
     let started = Instant::now();
     loop {
-        // A concurrent first open can hold a lock while SQLite changes journal mode.
-        match db.query_row("PRAGMA journal_mode = WAL", [], |row| {
-            row.get::<_, String>(0)
-        }) {
+        // Concurrent first opens can hold a lock while SQLite changes journal mode.
+        match sqlx::query_scalar::<_, String>("PRAGMA journal_mode = WAL")
+            .fetch_one(&mut *db)
+            .await
+        {
             Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
             Ok(_) => return Err(Error::Invalid("SQLite could not enable WAL mode")),
-            Err(error)
-                if matches!(
-                    error.sqlite_error_code(),
-                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-                ) && started.elapsed() < BUSY_TIMEOUT =>
-            {
-                thread::sleep(Duration::from_millis(10));
+            Err(error) if sqlite_busy(&error) && started.elapsed() < BUSY_TIMEOUT => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             Err(error) => return Err(error.into()),
         }
     }
 }
 
-fn start_writer(db: Connection) -> Result<Sender<Job>> {
-    let (sender, jobs) = async_channel::bounded(16);
-    start_worker(db, jobs, "mpx-sqlite-writer")?;
-    Ok(sender)
-}
-
-fn open_readers(path: &Path, flags: OpenFlags) -> Result<Sender<Job>> {
-    let (readers, jobs) = async_channel::bounded(16);
-    for _ in 0..2 {
-        let reader = open_reader(path, flags)?;
-        start_worker(reader, jobs.clone(), "mpx-sqlite-reader")?;
-    }
-    Ok(readers)
-}
-
-fn open_reader(path: &Path, flags: OpenFlags) -> Result<Connection> {
-    let reader = Connection::open_with_flags(path, flags)?;
-    reader.busy_timeout(BUSY_TIMEOUT)?;
-    reader.pragma_update(None, "query_only", true)?;
-    check_schema(schema_version(&reader)?)?;
-    Ok(reader)
-}
-
-fn start_worker(mut db: Connection, jobs: Receiver<Job>, name: &str) -> Result<()> {
-    thread::Builder::new()
-        .name(name.to_owned())
-        .spawn(move || {
-            while let Ok(job) = jobs.recv_blocking() {
-                job(&mut db);
-            }
-        })?;
-    Ok(())
-}
-
-async fn run<T: Send + 'static>(
-    queue: &Sender<Job>,
-    task: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let (sender, receiver) = futures_channel::oneshot::channel();
-    queue
-        .send(Box::new(move |db| {
-            let _ = sender.send(task(db));
-        }))
-        .await
-        .map_err(|_| Error::Closed)?;
-    receiver.await.map_err(|_| Error::Closed)?
+fn sqlite_busy(error: &sqlx::Error) -> bool {
+    let code = error
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code);
+    matches!(
+        code.and_then(|code| code.parse::<i32>().ok())
+            .map(|code| code & 0xff),
+        Some(5 | 6)
+    )
 }
 
 fn request_lookup(owner: &str, id: &str) -> Result<(Vec<u8>, String)> {
@@ -957,39 +1017,50 @@ const fn time(value: i64) -> u64 {
     (value ^ i64::MIN).cast_unsigned()
 }
 
-fn token_count(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<u64>> {
-    Ok(row.get::<_, Option<i64>>(column)?.map(i64::cast_unsigned))
+fn token_count(row: &SqliteRow, column: usize) -> sqlx::Result<Option<u64>> {
+    Ok(row
+        .try_get::<Option<i64>, _>(column)?
+        .map(i64::cast_unsigned))
 }
 
 fn sql_size(size: usize) -> i64 {
     i64::try_from(size).unwrap_or(i64::MAX)
 }
 
-fn read_size(row: &Row<'_>, column: usize) -> rusqlite::Result<usize> {
-    let value = row.get::<_, i64>(column)?;
-    usize::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+fn read_size(row: &SqliteRow, column: usize) -> Result<usize> {
+    let value = row
+        .try_get::<Option<i64>, _>(column)?
+        .ok_or(Error::Invalid("missing stored size"))?;
+    decoded_size(value)
+}
+
+fn decoded_size(value: i64) -> Result<usize> {
+    usize::try_from(value).map_err(|_| Error::Invalid("stored size out of range"))
 }
 
 impl StoreBackend for Sqlite {
     async fn ingest(&self, bundles: Vec<Bundle>) -> Result<()> {
-        run(self.writer()?, move |db| ingest(db, bundles)).await
+        let mut db = self.writer().await?;
+        if bundles.is_empty() {
+            return Ok(());
+        }
+        let prepared = tokio::task::spawn_blocking(move || prepare_bundles(bundles))
+            .await
+            .map_err(|error| Error::Backend(Box::new(error)))??;
+        ingest(&mut db, prepared).await
     }
 
     async fn requests(&self, owner: &str, query: RequestQuery) -> Result<Vec<RequestLog>> {
-        let (sql, args) =
-            request_query(owner, query, "json(payload)", Some(PageOrder::Descending))?;
-        run(&self.readers, move |db| {
-            let mut statement = db.prepare_cached(&sql)?;
-            let mut rows = statement.query(params_from_iter(args))?;
-            let mut result = Vec::new();
-            while let Some(row) = rows.next()? {
-                result.push(serde_json::from_str(
-                    row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?,
-                )?);
-            }
-            Ok(result)
-        })
-        .await
+        let mut query = request_query(owner, query, "json(payload)", Some(PageOrder::Descending))?;
+        let mut db = self.reader().await?;
+        let mut rows = query.build().fetch(&mut *db);
+        let mut result = Vec::new();
+        while let Some(row) = rows.try_next().await? {
+            result.push(serde_json::from_str(row.try_get(0)?)?);
+        }
+        drop(rows);
+        drop(db);
+        Ok(result)
     }
 
     async fn conversations(
@@ -999,39 +1070,43 @@ impl StoreBackend for Sqlite {
         limit: usize,
     ) -> Result<Vec<ConversationEntry>> {
         key_part(owner)?;
-        let mut sql = format!(
+        let mut query = QueryBuilder::new(format!(
             "SELECT owner, conversation, started, {}
-             FROM conversations c WHERE owner = ? AND started IS NOT NULL",
+             FROM conversations c WHERE owner = ",
             session_model()
-        );
-        let mut args = vec![Value::Text(owner.to_owned())];
+        ));
+        query
+            .push_bind(owner.to_owned())
+            .push(" AND started IS NOT NULL");
         if let Some(cursor) = after {
             if cursor.key.owner != owner {
                 return Err(Error::Invalid("conversation cursor owner mismatch"));
             }
-            sql.push_str(" AND (started, conversation) < (?, ?)");
-            args.extend([
-                ordered(cursor.started_at).into(),
-                cursor.key.conversation.into(),
-            ]);
+            query
+                .push(" AND (started, conversation) < (")
+                .push_bind(ordered(cursor.started_at))
+                .push(", ")
+                .push_bind(cursor.key.conversation)
+                .push(")");
         }
-        sql.push_str(" ORDER BY started DESC, conversation DESC LIMIT ?");
-        args.push(page_limit(limit).into());
-        run(&self.readers, move |db| {
-            let mut statement = db.prepare_cached(&sql)?;
-            let entries = statement.query_map(params_from_iter(args), |row| {
+        query
+            .push(" ORDER BY started DESC, conversation DESC LIMIT ")
+            .push_bind(page_limit(limit));
+        let mut db = self.reader().await?;
+        Ok(query
+            .build()
+            .try_map(|row: SqliteRow| {
                 Ok(ConversationEntry {
                     key: ConversationKey {
-                        owner: row.get(0)?,
-                        conversation: row.get(1)?,
+                        owner: row.try_get(0)?,
+                        conversation: row.try_get(1)?,
                     },
-                    started_at: time(row.get(2)?),
-                    model: row.get(3)?,
+                    started_at: time(row.try_get(2)?),
+                    model: row.try_get(3)?,
                 })
-            })?;
-            Ok(entries.collect::<rusqlite::Result<_>>()?)
-        })
-        .await
+            })
+            .fetch_all(&mut *db)
+            .await?)
     }
 
     async fn request(
@@ -1043,61 +1118,71 @@ impl StoreBackend for Sqlite {
     }
 
     async fn bundles(&self, owner: &str, query: RequestQuery) -> Result<Vec<Bundle>> {
-        let (filter, args) = request_filter(owner, query, Some(PageOrder::Descending))?;
-        run(&self.readers, move |db| {
-            let tx = db.transaction()?;
-            read_bundles(&tx, &filter, &args)
-        })
-        .await
+        let query = request_query(
+            owner,
+            query,
+            "key, has_call, json(payload)",
+            Some(PageOrder::Descending),
+        )?;
+        let mut db = self.reader().await?;
+        let mut tx = db.begin().await?;
+        let bundles = read_bundles(&mut tx, query).await?;
+        tx.commit().await?;
+        drop(db);
+        Ok(bundles)
     }
 
     async fn restore(&self, conversation: Conversation) -> Result<()> {
-        run(self.writer()?, move |db| restore(db, &conversation)).await
+        let mut db = self.writer().await?;
+        restore(&mut db, &conversation).await
     }
 
     async fn conversation(&self, key: &ConversationKey) -> Result<Conversation> {
         key.validate()?;
-        let key = key.clone();
-        run(&self.readers, move |db| {
-            let tx = db.transaction()?;
-            read_conversation(&tx, key)
-        })
-        .await
+        let mut db = self.reader().await?;
+        let mut tx = db.begin().await?;
+        let conversation = read_conversation(&mut tx, key.clone()).await?;
+        tx.commit().await?;
+        drop(db);
+        Ok(conversation)
     }
 
     async fn call(&self, key: &ConversationKey, id: &str) -> Result<Option<CallRecord>> {
         key.validate()?;
         key_part(id)?;
-        let (key, id) = (key.clone(), id.to_owned());
-        run(&self.readers, move |db| {
-            let tx = db.transaction()?;
-            exact_call(&tx, &key, &id)
-        })
-        .await
+        let mut db = self.reader().await?;
+        let mut tx = db.begin().await?;
+        let call = exact_call(&mut tx, key, id).await?;
+        tx.commit().await?;
+        drop(db);
+        Ok(call)
     }
 
     async fn delete_conversation(&self, key: &ConversationKey) -> Result<usize> {
         key.validate()?;
         let scope = digest_key(key)?;
-        run(self.writer()?, move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let deleted = tx.query_row(
-                "SELECT count(*) FROM requests WHERE scope = ?",
-                [&scope],
-                |row| read_size(row, 0),
-            )?;
-            tx.execute("DELETE FROM conversations WHERE scope = ?", [&scope])?;
-            tx.commit()?;
-            Ok(deleted)
-        })
-        .await
+        let mut db = self.writer().await?;
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+        let deleted = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "deleted!: i64" FROM requests WHERE scope = ?"#,
+            scope,
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query!("DELETE FROM conversations WHERE scope = ?", scope)
+            .execute(&mut *tx)
+            .await?;
+        let deleted = decoded_size(deleted)?;
+        tx.commit().await?;
+        drop(db);
+        Ok(deleted)
     }
 
     async fn prune(&self, owner: &str, before: u64, limit: usize) -> Result<usize> {
         key_part(owner)?;
-        let owner = owner.to_owned();
         let limit = i64::try_from(limit.min(1024)).expect("bounded limit");
-        run(self.writer()?, move |db| prune(db, &owner, before, limit)).await
+        let mut db = self.writer().await?;
+        prune(&mut db, owner, before, limit).await
     }
 }
 
@@ -1118,121 +1203,107 @@ impl PageOrder {
 
 fn request_query(
     owner: &str,
-    query: RequestQuery,
+    filters: RequestQuery,
     projection: &str,
     order: Option<PageOrder>,
-) -> Result<(String, Vec<Value>)> {
-    let (filter, args) = request_filter(owner, query, order)?;
-    Ok((format!("SELECT {projection} {filter}"), args))
-}
-
-fn request_filter(
-    owner: &str,
-    query: RequestQuery,
-    order: Option<PageOrder>,
-) -> Result<(String, Vec<Value>)> {
-    use std::fmt::Write;
+) -> Result<QueryBuilder<Database>> {
     key_part(owner)?;
-    let scope = if let Some(scope) = query.conversation {
-        scope.validate()?;
-        if scope.owner != owner {
-            return Err(Error::Invalid("conversation owner mismatch"));
-        }
-        Some(digest_key(&scope)?)
-    } else {
-        None
-    };
-    let mut sql = "FROM requests WHERE owner = ?".to_owned();
-    let mut args = vec![Value::Text(owner.to_owned())];
-    if let Some(session_id) = query.session_id {
+    let mut query = QueryBuilder::new(format!("SELECT {projection} FROM requests WHERE owner = "));
+    query.push_bind(owner.to_owned());
+    if let Some(session_id) = filters.session_id {
         key_part(&session_id)?;
         let session = ConversationKey {
             owner: owner.to_owned(),
             conversation: session_id,
         };
-        sql.push_str(" AND scope = ?");
-        args.push(Value::Blob(digest_key(&session)?));
+        query.push(" AND scope = ").push_bind(digest_key(&session)?);
     }
-    for (filter, value) in [
-        (" AND started >= ?", query.since.map(|v| ordered(v).into())),
-        (" AND started < ?", query.before.map(|v| ordered(v).into())),
-        (" AND scope = ?", scope.map(Value::Blob)),
-        (" AND protocol = ?", query.protocol.map(Value::Text)),
-        (" AND operation = ?", query.operation.map(Value::Text)),
-        (" AND model = ?", query.model.map(Value::Text)),
+    if let Some(scope) = filters.conversation {
+        scope.validate()?;
+        if scope.owner != owner {
+            return Err(Error::Invalid("conversation owner mismatch"));
+        }
+        query.push(" AND scope = ").push_bind(digest_key(&scope)?);
+    }
+    if let Some(since) = filters.since {
+        query.push(" AND started >= ").push_bind(ordered(since));
+    }
+    if let Some(before) = filters.before {
+        query.push(" AND started < ").push_bind(ordered(before));
+    }
+    for (predicate, value) in [
+        (" AND protocol = ", filters.protocol),
+        (" AND operation = ", filters.operation),
+        (" AND model = ", filters.model),
         (
-            " AND outcome = ?",
-            query.outcome.map(|v| Value::Text(v.as_str().into())),
-        ),
-        (" AND status = ?", query.status.map(|v| i64::from(v).into())),
-        (
-            " AND trace = ?",
-            query.trace_id.map(|v| Value::Blob(v.to_vec())),
+            " AND outcome = ",
+            filters.outcome.map(|value| value.as_str().to_owned()),
         ),
     ] {
         if let Some(value) = value {
-            sql.push_str(filter);
-            args.push(value);
+            query.push(predicate).push_bind(value);
         }
+    }
+    if let Some(status) = filters.status {
+        query.push(" AND status = ").push_bind(i64::from(status));
+    }
+    if let Some(trace_id) = filters.trace_id {
+        query.push(" AND trace = ").push_bind(trace_id.to_vec());
     }
     if let Some(order) = order {
         let (comparison, order) = order.sql();
-        if let Some(cursor) = query.cursor {
-            write!(sql, " AND (started, id) {comparison} (?, ?)").expect("write to String");
-            args.extend([ordered(cursor.started_at).into(), cursor.request_id.into()]);
+        if let Some(cursor) = filters.cursor {
+            query
+                .push(format!(" AND (started, id) {comparison} ("))
+                .push_bind(ordered(cursor.started_at))
+                .push(", ")
+                .push_bind(cursor.request_id)
+                .push(")");
         }
-        write!(sql, " ORDER BY started {order}, id {order} LIMIT ?").expect("write to String");
-        args.push(page_limit(query.limit).into());
+        query
+            .push(format!(" ORDER BY started {order}, id {order} LIMIT "))
+            .push_bind(page_limit(filters.limit));
     }
-    Ok((sql, args))
+    Ok(query)
 }
 
-fn read_cost(row: &Row<'_>, column: usize) -> Result<Option<CostSummary>> {
-    let json = row
-        .get_ref(column)?
-        .as_str_or_null()
-        .map_err(rusqlite::Error::from)?;
+fn read_cost(row: &SqliteRow, column: usize) -> Result<Option<CostSummary>> {
+    let json = row.try_get::<Option<&str>, _>(column)?;
     Ok(json.map(serde_json::from_str).transpose()?)
 }
 
-fn read_summary(row: &Row<'_>) -> Result<RequestSummary> {
+fn read_summary(row: &SqliteRow) -> Result<RequestSummary> {
     let (upstream_model, upstream_protocol) = row
-        .get::<_, Option<String>>(17)?
+        .try_get::<Option<String>, _>(17)?
         .as_deref()
         .map(serde_json::from_str)
         .transpose()?
         .unwrap_or_default();
     Ok(RequestSummary {
-        request_id: row.get(0)?,
-        session_id: row.get(16)?,
-        started_at: time(row.get(1)?),
-        observed_at: row.get::<_, i64>(2)?.cast_unsigned(),
-        duration_ns: row.get::<_, i64>(3)?.cast_unsigned(),
-        protocol: row.get(4)?,
-        operation: row.get(5)?,
-        model: row.get(6)?,
+        request_id: row.try_get(0)?,
+        session_id: row.try_get(16)?,
+        started_at: time(row.try_get(1)?),
+        observed_at: row.try_get::<i64, _>(2)?.cast_unsigned(),
+        duration_ns: row.try_get::<i64, _>(3)?.cast_unsigned(),
+        protocol: row.try_get(4)?,
+        operation: row.try_get(5)?,
+        model: row.try_get(6)?,
         upstream_model,
         upstream_protocol,
-        service_tier: row.get(7)?,
-        status: row.get(8)?,
-        outcome: row
-            .get_ref(9)?
-            .as_str()
-            .map_err(rusqlite::Error::from)?
-            .parse()?,
+        service_tier: row.try_get(7)?,
+        status: row.try_get(8)?,
+        outcome: row.try_get::<&str, _>(9)?.parse()?,
         usage: mpx_protocol::Usage::builder()
             .maybe_input_tokens(token_count(row, 10)?)
             .maybe_output_tokens(token_count(row, 11)?)
             .maybe_cached_input_tokens(token_count(row, 12)?)
-            .cache_writes(serde_json::from_str(
-                row.get_ref(13)?.as_str().map_err(rusqlite::Error::from)?,
-            )?)
+            .cache_writes(serde_json::from_str(row.try_get(13)?)?)
             .maybe_reasoning_tokens(token_count(row, 14)?)
             .build(),
         cost: read_cost(row, 18)?,
         diagnostic_count: read_size(row, 19)?,
-        has_translation_warnings: row.get(20)?,
-        has_call: row.get(15)?,
+        has_translation_warnings: row.try_get(20)?,
+        has_call: row.try_get(15)?,
     })
 }
 
@@ -1307,70 +1378,69 @@ fn prepare_bundles(bundles: Vec<Bundle>) -> Result<Vec<PreparedBundle>> {
     Ok(prepared)
 }
 
-fn ingest(db: &mut Connection, bundles: Vec<Bundle>) -> Result<()> {
-    if bundles.is_empty() {
-        return Ok(());
-    }
-    let prepared = prepare_bundles(bundles)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+async fn ingest(db: &mut Connection, prepared: Vec<PreparedBundle>) -> Result<()> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut snapshots = BTreeMap::<_, Snapshot>::new();
+    for PreparedBundle {
+        bundle,
+        key,
+        digest,
+        request_raw,
+        attempt_raw,
+    } in prepared
     {
-        let mut known = tx.prepare_cached("SELECT bundle_digest FROM requests WHERE key = ?")?;
-        let mut snapshots = BTreeMap::<_, Snapshot>::new();
-        for PreparedBundle {
-            bundle,
-            key,
-            digest,
-            request_raw,
-            attempt_raw,
-        } in prepared
-        {
-            let previous: Option<Vec<u8>> = known.query_row([&key], |row| row.get(0)).optional()?;
-            if let Some(previous) = previous {
-                if digest != previous {
-                    return Err(Error::Conflict(bundle.request.request_id));
-                }
-                continue;
+        let previous = sqlx::query_scalar!("SELECT bundle_digest FROM requests WHERE key = ?", key)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(previous) = previous {
+            if digest != previous {
+                return Err(Error::Conflict(bundle.request.request_id));
             }
-            let scope = bundle
-                .request
-                .conversation
-                .as_ref()
-                .map(|conversation| {
-                    let scope = digest_key(conversation)?;
-                    update_scope(&tx, &scope, conversation, bundle.request.event.started_at)?;
-                    Ok::<_, Error>(scope)
-                })
-                .transpose()?;
-            write_request(
-                &tx,
-                &key,
-                &digest,
-                scope.as_deref(),
-                &bundle,
-                request_raw.as_ref(),
-            )?;
-            for (attempt, raw) in bundle.attempts.iter().zip(&attempt_raw) {
-                write_attempt(&tx, &key, attempt, raw.as_ref())?;
-            }
-            if let (Some(scope), Some(conversation), Some(call)) =
-                (scope, bundle.request.conversation, bundle.call)
-            {
-                snapshots
-                    .entry(scope)
-                    .or_insert_with(|| Snapshot::empty(conversation.conversation))
-                    .push(call)?;
-            }
+            continue;
         }
-        for (scope, snapshot) in snapshots {
-            write_transcript(&tx, &scope, &snapshot)?;
+        let scope = if let Some(conversation) = &bundle.request.conversation {
+            let scope = digest_key(conversation)?;
+            update_scope(
+                &mut tx,
+                &scope,
+                conversation,
+                bundle.request.event.started_at,
+            )
+            .await?;
+            Some(scope)
+        } else {
+            None
+        };
+        write_request(
+            &mut tx,
+            &key,
+            &digest,
+            scope.as_deref(),
+            &bundle,
+            request_raw.as_ref(),
+        )
+        .await?;
+        for (attempt, raw) in bundle.attempts.iter().zip(&attempt_raw) {
+            write_attempt(&mut tx, &key, attempt, raw.as_ref()).await?;
+        }
+        if let (Some(scope), Some(conversation), Some(call)) =
+            (scope, bundle.request.conversation, bundle.call)
+        {
+            snapshots
+                .entry(scope)
+                .or_insert_with(|| Snapshot::empty(conversation.conversation))
+                .push(call)?;
         }
     }
-    tx.commit()?;
+    for (scope, snapshot) in snapshots {
+        write_transcript(&mut tx, &scope, &snapshot).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
-fn write_request(
-    db: &Connection,
+async fn write_request(
+    db: &mut Connection,
     key: &[u8],
     digest: &[u8],
     scope: Option<&[u8]>,
@@ -1381,7 +1451,7 @@ fn write_request(
     let payload = serde_json::to_string(request)?;
     let event = &request.event;
     let usage = &event.usage;
-    db.prepare_cached(
+    sqlx::query!(
         "INSERT INTO requests (
             key, owner, id, scope, started, observed, duration_ns, protocol, operation, model,
             status, outcome, call_kind, trace, service_tier, has_call, diagnostic_count, input_tokens, output_tokens,
@@ -1390,8 +1460,6 @@ fn write_request(
          ) VALUES (
             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, jsonb(?), ?, ?, ?, ?, jsonb(?), ?
          )",
-    )?
-    .execute(params![
         key,
         request.owner,
         request.request_id,
@@ -1421,57 +1489,59 @@ fn write_request(
         digest,
         payload,
         sql_size(payload.len() + raw.map_or(0, |raw| raw.json_bytes)),
-    ])?;
-    raw::write(db, key, REQUEST_ORDINAL, raw)
+    ).execute(&mut *db).await?;
+    raw::write(db, key, REQUEST_ORDINAL, raw).await
 }
 
-fn write_attempt(
-    db: &Connection,
+async fn write_attempt(
+    db: &mut Connection,
     key: &[u8],
     attempt: &AttemptLog,
     raw: Option<&StoredExchange>,
 ) -> Result<()> {
     let payload = serde_json::to_string(attempt)?;
-    db.prepare_cached(
+    sqlx::query!(
         "INSERT INTO attempts (request_key, ordinal, payload, bytes) VALUES (?, ?, jsonb(?), ?)",
-    )?
-    .execute(params![
         key,
         attempt.ordinal,
         payload,
         sql_size(payload.len() + raw.map_or(0, |raw| raw.json_bytes)),
-    ])?;
-    raw::write(db, key, i64::from(attempt.ordinal), raw)
+    )
+    .execute(&mut *db)
+    .await?;
+    raw::write(db, key, i64::from(attempt.ordinal), raw).await
 }
 
-fn request_payload(db: &Connection, key: &[u8], owner: &str) -> Result<Option<String>> {
-    Ok(db
-        .prepare_cached("SELECT json(payload) FROM requests WHERE key = ? AND owner = ?")?
-        .query_row(params![key, owner], |row| row.get(0))
-        .optional()?)
+async fn request_payload(db: &mut Connection, key: &[u8], owner: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT json(payload) AS "payload!: String" FROM requests WHERE key = ? AND owner = ?"#,
+        key,
+        owner,
+    )
+    .fetch_optional(db)
+    .await?)
 }
 
-fn read_logs(
-    db: &Connection,
+async fn read_logs(
+    db: &mut Connection,
     key: &[u8],
     payload: &str,
     include_raw: bool,
 ) -> Result<(RequestLog, Vec<AttemptLog>)> {
     let mut raw = if include_raw {
-        raw::read(db, key)?
+        raw::read(db, key).await?
     } else {
         BTreeMap::new()
     };
     let mut request: RequestLog = serde_json::from_str(payload)?;
     request.raw = raw.remove(&REQUEST_ORDINAL);
-    let mut statement = db.prepare_cached(
-        "SELECT json(payload) FROM attempts WHERE request_key = ? ORDER BY ordinal",
-    )?;
-    let mut rows = statement.query([key])?;
+    let mut rows = sqlx::query_scalar!(
+        r#"SELECT json(payload) AS "payload!: String" FROM attempts WHERE request_key = ? ORDER BY ordinal"#,
+        key,
+    ).fetch(db);
     let mut attempts = Vec::new();
-    while let Some(row) = rows.next()? {
-        let mut attempt: AttemptLog =
-            serde_json::from_str(row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?)?;
+    while let Some(payload) = rows.try_next().await? {
+        let mut attempt: AttemptLog = serde_json::from_str(&payload)?;
         attempt.raw = raw.remove(&i64::from(attempt.ordinal));
         attempts.push(attempt);
     }
@@ -1483,21 +1553,24 @@ fn read_logs(
     Ok((request, attempts))
 }
 
-fn read_bundles(db: &Connection, filter: &str, args: &[Value]) -> Result<Vec<Bundle>> {
-    let sql = format!("SELECT key, has_call, json(payload) {filter}");
-    let mut statement = db.prepare_cached(&sql)?;
-    let mut rows = statement.query(params_from_iter(args))?;
-    let mut bundles = Vec::new();
-    while let Some(row) = rows.next()? {
-        let key = row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
-        let payload = row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?;
-        let (request, attempts) = read_logs(db, key, payload, true)?;
-        let call = if row.get(1)? {
+async fn read_bundles(
+    db: &mut Connection,
+    mut query: QueryBuilder<Database>,
+) -> Result<Vec<Bundle>> {
+    // The request query already caps the page size. Finish it before issuing the
+    // per-request queries on this connection.
+    let rows = query.build().fetch_all(&mut *db).await?;
+    let mut bundles = Vec::with_capacity(rows.len());
+    for row in rows {
+        let key = row.try_get(0)?;
+        let payload = row.try_get(2)?;
+        let (request, attempts) = read_logs(db, key, payload, true).await?;
+        let call = if row.try_get(1)? {
             let scope = request
                 .conversation
                 .as_ref()
                 .ok_or(Error::Invalid("missing conversation for call"))?;
-            exact_call(db, scope, &request.request_id)?
+            exact_call(db, scope, &request.request_id).await?
         } else {
             None
         };

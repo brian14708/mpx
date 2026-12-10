@@ -383,7 +383,7 @@ mod tests {
                 .unwrap();
         });
         let db_dir = tempfile::tempdir().unwrap();
-        let database = Sqlite::open(db_dir.path().join("traces.db")).unwrap();
+        let database = Sqlite::open(db_dir.path().join("traces.db")).await.unwrap();
         let recorder = Recorder::new(database.clone(), RecorderConfig::default()).unwrap();
         let (_pricing, prices) = watch::channel(crate::pricing::Pricing::default());
         let gateway = build(

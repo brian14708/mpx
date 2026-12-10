@@ -121,11 +121,7 @@ impl Projection<'_> {
     }
 
     /// Projects `block`, formatting its diagnostic path only when it changes.
-    fn project(
-        &self,
-        block: ContentBlock,
-        path: impl FnOnce() -> String,
-    ) -> Result<Projected> {
+    fn project(&self, block: ContentBlock, path: impl FnOnce() -> String) -> Result<Projected> {
         if !self.has_foreign(std::slice::from_ref(&block)) {
             return Ok(Projected::Kept(block));
         }
@@ -244,8 +240,10 @@ impl StreamProjection {
                     )?;
                 } else {
                     let mapped = mapped.unwrap_or_else(|| self.allocate(index));
-                    self.pending
-                        .push(StreamEvent::BlockDelta { index: mapped, delta });
+                    self.pending.push(StreamEvent::BlockDelta {
+                        index: mapped,
+                        delta,
+                    });
                 }
             }
             StreamEvent::BlockStop { index } => {

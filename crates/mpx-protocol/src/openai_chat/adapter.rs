@@ -1505,9 +1505,7 @@ fn encode_message(
         }
         return Ok(encoded);
     }
-    Ok(vec![encode_regular_message(
-        message, cx, path, "\n", mode,
-    )?])
+    Ok(vec![encode_regular_message(message, cx, path, "\n", mode)?])
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1655,13 +1653,7 @@ fn encode_response_message(content: &[ContentBlock], cx: &AdapterContext) -> Res
     };
     // Join model response text directly because providers can split an answer
     // into blocks mid-sentence, as with Anthropic citations.
-    encode_regular_message(
-        &message,
-        cx,
-        "choices[0].message",
-        "",
-        EncodeMode::Reply,
-    )
+    encode_regular_message(&message, cx, "choices[0].message", "", EncodeMode::Reply)
 }
 
 fn encode_role(role: &Role) -> WireRole {

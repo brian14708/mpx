@@ -26,7 +26,7 @@ const fn projection_offset(call: &ThreadCall<'_>) -> usize {
     }
 }
 
-pub(crate) fn create(path: Option<PathBuf>) -> Result<(PathBuf, Sqlite), BoxError> {
+pub(crate) async fn create(path: Option<PathBuf>) -> Result<(PathBuf, Sqlite), BoxError> {
     let path = path.map_or_else(default_path, Ok)?;
     let directory = path
         .parent()
@@ -44,7 +44,7 @@ pub(crate) fn create(path: Option<PathBuf>) -> Result<(PathBuf, Sqlite), BoxErro
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
-    let database = Sqlite::open(&path)?;
+    let database = Sqlite::open(&path).await?;
     Ok((path, database))
 }
 
@@ -57,9 +57,11 @@ pub(crate) async fn inspect(action: TraceAction) -> Result<(), BoxError> {
     let terminal = stdout.is_terminal();
     let mut writer = io::BufWriter::new(stdout);
     match action {
-        TraceAction::List { path } => list_sessions(&open(path)?, &mut writer, terminal).await?,
+        TraceAction::List { path } => {
+            list_sessions(&open(path).await?, &mut writer, terminal).await?;
+        }
         TraceAction::Requests { path } => {
-            list_requests(&open(path)?, &mut writer, terminal).await?;
+            list_requests(&open(path).await?, &mut writer, terminal).await?;
         }
         TraceAction::Export {
             scope,
@@ -80,7 +82,7 @@ pub(crate) async fn inspect(action: TraceAction) -> Result<(), BoxError> {
                     }
                 }
             }
-            let store = open(path)?;
+            let store = open(path).await?;
             match (format, output) {
                 (ExportFormat::Atif, Some(output)) => {
                     return export_atif_files(&store, &output, &sessions).await;
@@ -102,8 +104,8 @@ pub(crate) async fn inspect(action: TraceAction) -> Result<(), BoxError> {
     Ok(())
 }
 
-fn open(path: Option<PathBuf>) -> Result<Sqlite, BoxError> {
-    Ok(Sqlite::open_read_only(path.map_or_else(default_path, Ok)?)?)
+async fn open(path: Option<PathBuf>) -> Result<Sqlite, BoxError> {
+    Ok(Sqlite::open_read_only(path.map_or_else(default_path, Ok)?).await?)
 }
 
 async fn export_parquet(store: &Sqlite, output: &Path, sessions: &[&str]) -> Result<(), BoxError> {

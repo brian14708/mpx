@@ -7,24 +7,38 @@ publish.workspace = true
 
 [features]
 default = ["sqlite"]
-sqlite = ["dep:rusqlite", "dep:futures-channel", "dep:zstd"]
+sqlite = [
+    "dep:futures-util",
+    "dep:percent-encoding",
+    "dep:sqlx",
+    "dep:tokio",
+    "dep:zstd",
+    "tokio/sync",
+    "tokio/time",
+]
 parquet = ["sqlite", "dep:parquet"]
 conformance = []
 
 [dependencies]
 async-channel = { workspace = true }
 base64.workspace = true
-futures-channel = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 mpx-graph.workspace = true
 mpx-protocol.workspace = true
 parquet = { workspace = true, features = ["zstd"], optional = true }
-rusqlite = { workspace = true, features = ["bundled"], optional = true }
+percent-encoding = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
+sqlx = { workspace = true, features = ["macros"], optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 zstd = { workspace = true, optional = true }
+
+[build-dependencies]
+percent-encoding = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt"], optional = true }
 
 [dev-dependencies]
 bytes.workspace = true

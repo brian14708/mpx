@@ -261,7 +261,7 @@ pub(crate) async fn run(run: Run) -> Result<ExitCode, BoxError> {
     )?;
     let mut interrupt = Interrupt::new()?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let (path, database) = trace::create(run.trace_db)?;
+    let (path, database) = trace::create(run.trace_db).await?;
     let recorder = Recorder::new(database, RecorderConfig::default())?;
     let (pricing_updates, prices) = watch::channel(pricing::Pricing::default());
     let gateway = gateway::build(target, protocol, &token, session, recorder.clone(), prices)?;

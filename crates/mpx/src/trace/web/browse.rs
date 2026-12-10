@@ -603,7 +603,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn requests_page_links_warnings_to_request_details() {
-        let store = Sqlite::memory().unwrap();
+        let store = Sqlite::memory().await.unwrap();
         let diagnostic = Diagnostic::builder()
             .stage(DiagnosticStage::ClientResponseEncode)
             .kind(DiagnosticKind::Dropped)
@@ -631,7 +631,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         let router = Router::builder()
-            .with(Viewer::new(store))
+            .with(Viewer::new(store).await)
             .page(requests_page)
             .build();
         let response = router
@@ -660,7 +660,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn session_pagination_and_retry_links_land_on_their_targets() {
-        let store = Sqlite::memory().unwrap();
+        let store = Sqlite::memory().await.unwrap();
         let mut bundles: Vec<_> = (1..=PAGE_SIZE + 1)
             .map(|n| captured_prompt(&format!("req-{n}"), n as u64, "abc", 100, Some(50)))
             .collect();
@@ -671,7 +671,7 @@ pub(super) mod tests {
         let latest_id = latest.request.request_id.clone();
         store.ingest(bundles).await.unwrap();
         let router = Router::builder()
-            .with(Viewer::new(store))
+            .with(Viewer::new(store).await)
             .page(session_page)
             .page(super::super::detail::request_page)
             .build();
@@ -696,12 +696,12 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn session_page_shows_agent_and_model() {
-        let store = Sqlite::memory().unwrap();
+        let store = Sqlite::memory().await.unwrap();
         let mut bundle = captured_prompt("request", 1, "abc", 10, None);
         bundle.request.event.http.user_agent = Some("Codex-TUI/0.174.0 (Linux)".into());
         store.ingest(vec![bundle]).await.unwrap();
         let router = Router::builder()
-            .with(Viewer::new(store))
+            .with(Viewer::new(store).await)
             .page(session_page)
             .build();
         let response = router
@@ -720,7 +720,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn session_compares_visible_attempts_against_the_full_session() {
-        let store = Sqlite::memory().unwrap();
+        let store = Sqlite::memory().await.unwrap();
         let mut first = captured_prompt("first", 1, "abcd", 14_000, Some(0));
         let mut second = captured_prompt("second", 5, "abcde", 8_000, Some(12_000));
         for (bundle, limit) in [(&mut first, 100), (&mut second, 200)] {
@@ -745,7 +745,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         let router = Router::builder()
-            .with(Viewer::new(store))
+            .with(Viewer::new(store).await)
             .page(session_page)
             .build();
         let response = router
@@ -777,7 +777,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn reuse_stops_at_the_first_difference_and_requires_a_completed_match_in_scope() {
-        let store = Sqlite::memory().unwrap();
+        let store = Sqlite::memory().await.unwrap();
         let mut overlapping = captured_prompt("overlapping", 1, "abcd", 101, Some(0));
         overlapping.attempts[0].event.observed_at = 12;
         let mut failed = captured_prompt("failed", 2, "abcd", 101, Some(0));

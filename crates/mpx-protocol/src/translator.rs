@@ -1161,15 +1161,12 @@ impl Translator {
                 let stream = client.endpoint().stream();
                 if stream {
                     // A complete response already knows the prompt counts Messages emits up front.
-                    let opening_usage =
-                        (protocol == Protocol::Messages).then(|| {
-                            crate::Usage {
-                                input_tokens: response.usage.input_tokens,
-                                cached_input_tokens: response.usage.cached_input_tokens,
-                                cache_writes: response.usage.cache_writes.clone(),
-                                ..crate::Usage::default()
-                            }
-                        });
+                    let opening_usage = (protocol == Protocol::Messages).then(|| crate::Usage {
+                        input_tokens: response.usage.input_tokens,
+                        cached_input_tokens: response.usage.cached_input_tokens,
+                        cache_writes: response.usage.cache_writes.clone(),
+                        ..crate::Usage::default()
+                    });
                     let stream_events =
                         response.into_stream_events_with_opening_usage(opening_usage);
                     let frames = encode_events(stream_events, adapter.stream_encoder(client), &cx)?;
