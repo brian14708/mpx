@@ -48,16 +48,33 @@ const SUMMARY_COLUMNS: &str =
          WHERE diagnostic.value ->> '$.severity' IS NOT 'info'
      ) END";
 
-const SESSION_MODEL: &str = "coalesce(
-    (SELECT a.payload ->> '$.event.model'
-     FROM requests r JOIN attempts a ON a.request_key = r.key
-     WHERE r.scope = c.scope AND r.operation = 'generate' AND r.call_kind IS NOT 'auxiliary'
-       AND nullif(a.payload ->> '$.event.model', '') IS NOT NULL
-     ORDER BY r.started DESC, r.id DESC, a.ordinal DESC LIMIT 1),
-    (SELECT r.model FROM requests r
-     WHERE r.scope = c.scope AND r.operation = 'generate' AND r.call_kind IS NOT 'auxiliary'
-       AND nullif(r.model, '') IS NOT NULL
-     ORDER BY r.started DESC, r.id DESC LIMIT 1))";
+/// The predicate selecting the requests that define a listed session and its model.
+const GENERATION_REQUEST: &str =
+    "r.operation = 'generate' AND r.call_kind IS NOT 'auxiliary'";
+
+fn session_model() -> String {
+    // Prefer the newest upstream attempt model in the scope, then fall back to
+    // the newest request's model. Scanning requests in start order lets SQLite
+    // stop at the first match instead of joining every request with every
+    // attempt.
+    format!(
+        "coalesce(
+             (SELECT (SELECT a.payload ->> '$.event.model'
+                      FROM attempts a WHERE a.request_key = r.key
+                        AND nullif(a.payload ->> '$.event.model', '') IS NOT NULL
+                      ORDER BY a.ordinal DESC LIMIT 1)
+              FROM requests r
+              WHERE r.scope = c.scope AND {GENERATION_REQUEST}
+                AND EXISTS (
+                    SELECT 1 FROM attempts a WHERE a.request_key = r.key
+                      AND nullif(a.payload ->> '$.event.model', '') IS NOT NULL)
+              ORDER BY r.started DESC, r.id DESC LIMIT 1),
+             (SELECT nullif(r.model, '') FROM requests r
+              WHERE r.scope = c.scope AND {GENERATION_REQUEST}
+                AND nullif(r.model, '') IS NOT NULL
+              ORDER BY r.started DESC, r.id DESC LIMIT 1))"
+    )
+}
 
 const SESSION_USER_AGENT: &str = "(SELECT json_extract(r.payload, '$.event.http.user_agent')
   FROM requests r
@@ -65,17 +82,22 @@ const SESSION_USER_AGENT: &str = "(SELECT json_extract(r.payload, '$.event.http.
     AND json_extract(r.payload, '$.event.http.user_agent') IS NOT NULL
   ORDER BY r.started DESC, r.id DESC LIMIT 1)";
 
-const LISTED_SESSION: &str = "EXISTS (
-    SELECT 1 FROM requests r
-    WHERE r.scope = c.scope AND r.operation = 'generate' AND r.call_kind IS NOT 'auxiliary'
-)";
+fn listed_session() -> String {
+    format!(
+        "EXISTS (
+            SELECT 1 FROM requests r
+            WHERE r.scope = c.scope AND {GENERATION_REQUEST}
+        )"
+    )
+}
 
 /// The projected columns shared by single-session and paged session queries.
 fn session_columns() -> String {
     format!(
         "conversation, started, (
              SELECT count(*) FROM requests r WHERE r.scope = c.scope AND r.owner = ?1
-         ), {SESSION_MODEL}, {SESSION_USER_AGENT}"
+         ), {}, {SESSION_USER_AGENT}",
+        session_model()
     )
 }
 
@@ -531,8 +553,9 @@ impl Sqlite {
             let mut statement = db.prepare_cached(&format!(
                 "SELECT {} FROM conversations c
                  WHERE c.owner = ?1 AND c.conversation = ?2
-                   AND c.started IS NOT NULL AND {LISTED_SESSION}",
-                session_columns()
+                   AND c.started IS NOT NULL AND {}",
+                session_columns(),
+                listed_session()
             ))?;
             statement
                 .query_row(params![owner, session_id], session_summary_row)
@@ -601,10 +624,11 @@ impl Sqlite {
                      FROM conversations c
                      WHERE owner = ?1 AND started IS NOT NULL
                        {boundary}
-                       AND {LISTED_SESSION}
+                       AND {}
                      ORDER BY started {order}, conversation {order} LIMIT ?2
                  )
                  SELECT {} FROM page c ORDER BY started {order}, conversation {order}",
+                listed_session(),
                 session_columns(),
             ))?;
             let entries = statement.query_map(params_from_iter(args), session_summary_row)?;
@@ -976,8 +1000,9 @@ impl StoreBackend for Sqlite {
     ) -> Result<Vec<ConversationEntry>> {
         key_part(owner)?;
         let mut sql = format!(
-            "SELECT owner, conversation, started, {SESSION_MODEL}
-             FROM conversations c WHERE owner = ? AND started IS NOT NULL"
+            "SELECT owner, conversation, started, {}
+             FROM conversations c WHERE owner = ? AND started IS NOT NULL",
+            session_model()
         );
         let mut args = vec![Value::Text(owner.to_owned())];
         if let Some(cursor) = after {

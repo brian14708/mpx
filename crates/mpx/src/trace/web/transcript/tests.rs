@@ -52,7 +52,7 @@ async fn conversation_download_serves_one_document_as_json() {
     let router = viewer_router(&store);
     for path in [
         "/conversation?id=session",
-        "/conversation?id=session&call=child",
+        "/conversation?id=session&branch=child",
     ] {
         let html = page(&router, path).await;
         assert!(html.contains(&format!(r#"href="{ATIF_PATH}">Download session ATIF</a>"#)));
@@ -205,12 +205,12 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
     let router = viewer_router(&store);
 
     let session = "/conversation?id=session";
-    let continuation_url = "/conversation?id=session&call=resume";
+    let continuation_url = "/conversation?id=session&branch=resume";
     let main = page(&router, session).await;
     assert!(main.contains("Main reply before reset"));
-    let primary = main.find("amp;call=first").unwrap();
-    let continuation = main.find("amp;call=resume").unwrap();
-    let worker = main.find("amp;call=worker").unwrap();
+    let primary = main.find("amp;branch=first").unwrap();
+    let continuation = main.find("amp;branch=resume").unwrap();
+    let worker = main.find("amp;branch=worker").unwrap();
     assert!(primary < continuation && continuation < worker);
     let detached = page(&router, continuation_url).await;
     assert!(detached.contains(">Continuation</h1>"));
@@ -226,7 +226,7 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
     let pinned = page(&router, continuation_url).await;
     assert!(pinned.contains("First resumed reply"));
     assert!(!pinned.contains("Latest resumed request"));
-    assert!(page(&router, session).await.contains("amp;call=later"));
+    assert!(page(&router, session).await.contains("amp;branch=later"));
 
     let mut summary = codex_call("summary", 3, "session", "user", "Main", None);
     let call = summary.call.as_mut().unwrap();
@@ -313,7 +313,7 @@ async fn requests_link_to_their_conversation_or_individual_transcript() {
     assert!(title.contains(">View transcript</a>"));
     assert!(!title.contains(">View conversation</a>"));
     for path in [
-        "/conversation?call=original",
+        "/conversation?branch=original",
         "/conversation?id=session&agent=original",
         "/conversation?id=session&from=original",
     ] {
@@ -322,12 +322,12 @@ async fn requests_link_to_their_conversation_or_individual_transcript() {
             StatusCode::BAD_REQUEST
         );
     }
-    let missing = get("/conversation?id=session&call=missing");
+    let missing = get("/conversation?id=session&branch=missing");
     assert_eq!(router.handle(missing).await.status(), StatusCode::NOT_FOUND);
 
     store.ingest(vec![bundle("side", 3, vec![])]).await.unwrap();
     assert!(
-        page(&router, "/conversation?id=session&call=side")
+        page(&router, "/conversation?id=session&branch=side")
             .await
             .contains(">Conversation branch</h1>")
     );
@@ -436,7 +436,7 @@ async fn conversation_renders_agent_message_fallback_with_its_role() {
         .unwrap();
     let html = page(
         &viewer_router(&store),
-        "/conversation?id=session&call=worker",
+        "/conversation?id=session&branch=worker",
     )
     .await;
     let (_, message) = html.split_once(r#"data-role="User""#).unwrap();
@@ -490,14 +490,14 @@ async fn antigravity_main_stays_selected_as_subagents_advance() {
     let html = page(&router, "/conversation?id=session").await;
     assert!(html.contains(">Main conversation</h1>"));
     assert!(html.contains("Summarize the findings"));
-    assert!(html.contains("amp;call=child\""));
+    assert!(html.contains("amp;branch=child\""));
 
-    let pinned_main = page(&router, "/conversation?id=session&call=launch-parent").await;
+    let pinned_main = page(&router, "/conversation?id=session&branch=launch-parent").await;
     assert!(pinned_main.contains(">Main conversation</h1>"));
     assert!(!pinned_main.contains("Conversation branch"));
-    assert!(pinned_main.contains("amp;call=launch-parent\""));
+    assert!(pinned_main.contains("amp;branch=launch-parent\""));
     assert!(!pinned_main.contains("Summarize the findings"));
-    assert!(pinned_main.contains("amp;call=child\""));
+    assert!(pinned_main.contains("amp;branch=child\""));
 
     store
         .ingest(vec![bundle(
@@ -510,15 +510,15 @@ async fn antigravity_main_stays_selected_as_subagents_advance() {
     let html = page(&router, "/conversation?id=session").await;
     assert!(html.contains(">Main conversation</h1>"));
     assert!(html.contains("Summarize the findings"));
-    assert!(html.contains("amp;call=child-later\""));
+    assert!(html.contains("amp;branch=child-later\""));
 
-    let pinned = page(&router, "/conversation?id=session&call=child").await;
+    let pinned = page(&router, "/conversation?id=session&branch=child").await;
     assert!(pinned.contains(">Reviewer</h1>"));
     assert!(!pinned.contains("Later worker request"));
-    let child = page(&router, "/conversation?id=session&call=child-later").await;
+    let child = page(&router, "/conversation?id=session&branch=child-later").await;
     assert!(child.contains(">Reviewer</h1>"));
     assert!(child.contains("Later worker request"));
-    assert!(child.contains("amp;call=latest-main\""));
+    assert!(child.contains("amp;branch=latest-main\""));
 
     let session = page(&router, "/session?id=session").await;
     let (_, heading) = session
@@ -527,7 +527,7 @@ async fn antigravity_main_stays_selected_as_subagents_advance() {
     let (heading, _) = heading.split_once("</header>").unwrap();
     assert!(heading.contains(r#"href="/conversation?id=session">Transcript</a>"#));
     assert!(!session.contains("conversations-title"));
-    assert!(!session.contains("amp;call="));
+    assert!(!session.contains("amp;branch="));
 }
 
 fn antigravity_calls() -> ([Bundle; 4], Message) {
@@ -620,14 +620,14 @@ async fn claude_worker_is_selectable_without_a_parent_link() {
     assert!(summary.contains("Run the review skill"));
     assert!(!summary.contains("Longer Claude worker history"));
     assert!(summary.contains(">Conversation</h1>"));
-    assert!(summary.contains(r#"href="/conversation?id=session&amp;call=worker""#));
+    assert!(summary.contains(r#"href="/conversation?id=session&amp;branch=worker""#));
 
-    let worker = page(&router, "/conversation?id=session&call=worker").await;
+    let worker = page(&router, "/conversation?id=session&branch=worker").await;
     assert!(worker.contains(">Claude subagent · a1234567</h1>"));
     assert!(worker.contains("<title>Claude subagent · a1234567 · MPX</title>"));
     assert!(worker.contains("Longer Claude worker history"));
     assert!(!worker.contains("Run the review skill"));
-    assert!(worker.contains(r#"href="/conversation?id=session&amp;call=main""#));
+    assert!(worker.contains(r#"href="/conversation?id=session&amp;branch=main""#));
 }
 
 #[tokio::test]
@@ -684,15 +684,15 @@ async fn codex_navigation_distinguishes_workers_from_side_requests() {
     let html = page(&router, "/conversation?id=session").await;
     assert!(html.contains(">Main conversation</h1>"));
     for id in ["replay", "child", "nested", "orphan"] {
-        assert!(html.contains(&format!("amp;call={id}\"")));
+        assert!(html.contains(&format!("amp;branch={id}\"")));
     }
-    assert!(!html.contains("amp;call=title\""));
+    assert!(!html.contains("amp;branch=title\""));
     assert_eq!(html.matches("First main reply").count(), 1);
     assert!(html.contains("Final main question"));
     assert!(!html.contains("trajectory-metrics-title"));
     assert!(!html.contains("est. tokens"));
 
-    let child = page(&router, "/conversation?id=session&call=child").await;
+    let child = page(&router, "/conversation?id=session&branch=child").await;
     assert!(child.contains(">/root/check</h1>"));
     assert!(!child.contains("First main reply"));
 }
@@ -730,7 +730,7 @@ async fn transcript_displays_thread_labels() {
     assert!(main.contains(r#"<dt class="thread-label-key">source</dt>"#));
     assert!(main.contains(r#"<dd class="thread-label-value">user</dd>"#));
 
-    let worker = page(&router, "/conversation?id=session&call=worker").await;
+    let worker = page(&router, "/conversation?id=session&branch=worker").await;
     for (key, value) in [
         ("agent_path", "/root/reviewer"),
         ("kind", "thread_spawn"),

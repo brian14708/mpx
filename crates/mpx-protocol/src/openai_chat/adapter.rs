@@ -507,7 +507,7 @@ fn encode_chat_request(
         )?;
     }
     let translated = source != Some(Protocol::ChatCompletions);
-    let history = if req.messages.iter().any(|message| {
+    let mut history: std::borrow::Cow<'_, [Message]> = if req.messages.iter().any(|message| {
         message
             .content
             .iter()
@@ -519,6 +519,17 @@ fn encode_chat_request(
     } else {
         std::borrow::Cow::Borrowed(req.messages.as_slice())
     };
+    // Chat has no system role in translated histories, so rewrite each
+    // instruction turn once rather than threading an override through encoding.
+    if translated && history.iter().any(|message| message.role == Role::System) {
+        let mut messages = history.into_owned();
+        for message in &mut messages {
+            if message.role == Role::System {
+                message.role = Role::Developer;
+            }
+        }
+        history = std::borrow::Cow::Owned(messages);
+    }
 
     let mut instructions = req.instructions.clone();
     if needs_json_hint(req) {
@@ -533,7 +544,6 @@ fn encode_chat_request(
         };
         let encoded = encode_message(
             &instructions,
-            &instructions.role,
             cx,
             "instructions",
             &mut messages.seen,
@@ -543,14 +553,8 @@ fn encode_chat_request(
     }
     let mut after_tool = false;
     for (index, message) in history.iter().enumerate() {
-        let role = if message.role == Role::System {
-            instruction_role(translated)
-        } else {
-            message.role.clone()
-        };
         let encoded = encode_message(
             message,
-            &role,
             cx,
             &format!("messages[{index}]"),
             &mut messages.seen,
@@ -1469,16 +1473,15 @@ impl EncodeMode {
 
 fn encode_message(
     message: &Message,
-    role: &Role,
     cx: &AdapterContext,
     path: &str,
     seen: &mut Vec<ContentPartWire>,
     mode: EncodeMode,
 ) -> Result<Vec<MessageWire>> {
-    if role == &Role::Tool {
+    if message.role == Role::Tool {
         return encode_tool_message(message, cx, path, seen);
     }
-    if role == &Role::User
+    if message.role == Role::User
         && message
             .content
             .iter()
@@ -1493,7 +1496,6 @@ fn encode_message(
             } else {
                 encoded.push(encode_regular_message(
                     message,
-                    &message.role,
                     cx,
                     path,
                     "\n",
@@ -1504,20 +1506,19 @@ fn encode_message(
         return Ok(encoded);
     }
     Ok(vec![encode_regular_message(
-        message, role, cx, path, "\n", mode,
+        message, cx, path, "\n", mode,
     )?])
 }
 
 #[allow(clippy::too_many_lines)]
 fn encode_regular_message(
     message: &Message,
-    role: &Role,
     cx: &AdapterContext,
     path: &str,
     text_separator: &str,
     mode: EncodeMode,
 ) -> Result<MessageWire> {
-    let wire_role = encode_role(role);
+    let wire_role = encode_role(&message.role);
     let mut parts = Vec::new();
     let mut tool_calls = Vec::new();
     let mut reasoning = Vec::new();
@@ -1616,7 +1617,7 @@ fn encode_regular_message(
         }
     }
     if let EncodeMode::History { after_tool } = mode
-        && role == &Role::Assistant
+        && message.role == Role::Assistant
         && (after_tool || !tool_calls.is_empty())
         && reasoning.is_empty()
     {
@@ -1656,7 +1657,6 @@ fn encode_response_message(content: &[ContentBlock], cx: &AdapterContext) -> Res
     // into blocks mid-sentence, as with Anthropic citations.
     encode_regular_message(
         &message,
-        &message.role,
         cx,
         "choices[0].message",
         "",

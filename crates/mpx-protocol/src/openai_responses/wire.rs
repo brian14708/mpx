@@ -54,6 +54,13 @@ pub(super) enum MessagePhase {
     FinalAnswer,
 }
 
+/// The plain-text view of an agent message, used as cross-protocol fallback.
+///
+/// `author` and `recipient` are required on purpose: an item missing either is
+/// not an agent message, and the whole fallback is dropped. `content` accepts
+/// only `input_text` parts for the same reason: an agent message carrying
+/// sealed or unknown parts has no text that is meaningful on its own, so it
+/// must not be replayed partially to another protocol.
 #[derive(Debug, Deserialize)]
 pub(super) struct PlainAgentMessage<'a> {
     #[serde(rename = "author")]

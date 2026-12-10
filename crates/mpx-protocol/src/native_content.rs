@@ -13,7 +13,9 @@ pub(crate) fn project_request(
 ) -> Result<()> {
     let projection = Projection { target, cx };
     if projection.has_foreign(&request.instructions) {
-        projection.content(&mut request.to_mut().instructions, "instructions")?;
+        projection.content(&mut request.to_mut().instructions, || {
+            "instructions".to_owned()
+        })?;
     }
     if !request
         .messages
@@ -22,28 +24,22 @@ pub(crate) fn project_request(
     {
         return Ok(());
     }
-    let messages = &mut request.to_mut().messages;
-    let mut visited = 0;
-    let mut index = 0;
-    while index < messages.len() {
-        let message = &mut messages[index];
-        let position = visited;
-        visited += 1;
+    let messages = std::mem::take(&mut request.to_mut().messages);
+    let mut kept = Vec::with_capacity(messages.len());
+    for (position, mut message) in messages.into_iter().enumerate() {
         if !projection.has_foreign(&message.content) {
-            index += 1;
+            kept.push(message);
             continue;
         }
-        let had_content = !message.content.is_empty();
-        projection.content(
-            &mut message.content,
-            &format!("messages[{position}].content"),
-        )?;
-        if had_content && message.content.is_empty() {
-            messages.remove(index);
-        } else {
-            index += 1;
+        projection.content(&mut message.content, || {
+            format!("messages[{position}].content")
+        })?;
+        // A message whose only content was foreign is dropped entirely.
+        if !message.content.is_empty() {
+            kept.push(message);
         }
     }
+    request.to_mut().messages = kept;
     Ok(())
 }
 
@@ -63,13 +59,9 @@ pub(crate) fn project_response(
     {
         let position = response.content.len();
         let projected = projection.project(block, || format!("response.content[{index}]"))?;
-        let foreign = matches!(&projected, Projected::Replaced(_));
-        match projected {
-            Projected::Kept(block) => response.content.push(block),
-            Projected::Replaced(blocks) => response.content.extend(blocks),
-        }
+        let replaced = append(&mut response.content, projected);
         if let Some(scores) = scores.remove(&index) {
-            if foreign {
+            if replaced {
                 cx.diagnose(
                     DiagnosticKind::Dropped,
                     target,
@@ -94,6 +86,21 @@ enum Projected {
     Kept(ContentBlock),
     /// A foreign native block was replaced by its fallback content.
     Replaced(Vec<ContentBlock>),
+}
+
+/// Appends the projected block or replacement blocks, returning whether the
+/// original block was replaced.
+fn append(content: &mut Vec<ContentBlock>, projected: Projected) -> bool {
+    match projected {
+        Projected::Kept(block) => {
+            content.push(block);
+            false
+        }
+        Projected::Replaced(blocks) => {
+            content.extend(blocks);
+            true
+        }
+    }
 }
 
 struct Projection<'a> {
@@ -125,15 +132,18 @@ impl Projection<'_> {
         self.block(block, &path())
     }
 
-    fn content(&self, content: &mut Vec<ContentBlock>, path: &str) -> Result<()> {
+    fn content(
+        &self,
+        content: &mut Vec<ContentBlock>,
+        path: impl FnOnce() -> String,
+    ) -> Result<()> {
         if !self.has_foreign(content) {
             return Ok(());
         }
+        let path = path();
         for (index, block) in std::mem::take(content).into_iter().enumerate() {
-            match self.project(block, || format!("{path}[{index}]"))? {
-                Projected::Kept(block) => content.push(block),
-                Projected::Replaced(blocks) => content.extend(blocks),
-            }
+            let projected = self.project(block, || format!("{path}[{index}]"))?;
+            append(content, projected);
         }
         Ok(())
     }
@@ -145,7 +155,7 @@ impl Projection<'_> {
                 mut fallback,
                 ..
             } if protocol != self.target => {
-                self.content(&mut fallback, &format!("{path}.fallback"))?;
+                self.content(&mut fallback, || format!("{path}.fallback"))?;
                 let (kind, detail) = if fallback.is_empty() {
                     (DiagnosticKind::Dropped, "has no fallback content")
                 } else {
@@ -162,7 +172,7 @@ impl Projection<'_> {
             ContentBlock::ToolResult {
                 ref mut content, ..
             } => {
-                self.content(content, &format!("{path}.content"))?;
+                self.content(content, || format!("{path}.content"))?;
                 Ok(Projected::Kept(block))
             }
             block => Ok(Projected::Kept(block)),
@@ -172,11 +182,19 @@ impl Projection<'_> {
 
 pub(crate) struct StreamProjection {
     target: Protocol,
-    indices: HashMap<u32, Option<u32>>,
+    indices: HashMap<u32, BlockIndex>,
     next_index: u32,
     changed: bool,
     saw_tool_call: bool,
     pending: Vec<StreamEvent>,
+}
+
+/// What happened to an upstream stream block index.
+enum BlockIndex {
+    /// The block was dropped and its deltas must not be forwarded.
+    Dropped,
+    /// The block was forwarded under a client index.
+    Mapped(u32),
 }
 
 impl StreamProjection {
@@ -210,14 +228,14 @@ impl StreamProjection {
             StreamEvent::BlockStart { index, block } => self.start(index, block, cx)?,
             StreamEvent::BlockDelta { index, delta } => {
                 let mapped = match self.indices.get(&index) {
-                    Some(None) => return Ok(()),
-                    Some(Some(mapped)) => Some(*mapped),
+                    Some(BlockIndex::Dropped) => return Ok(()),
+                    Some(BlockIndex::Mapped(mapped)) => Some(*mapped),
                     None => None,
                 };
                 if let BlockDelta::Native { protocol, .. } = &delta
                     && *protocol != self.target
                 {
-                    self.indices.insert(index, None);
+                    self.indices.insert(index, BlockIndex::Dropped);
                     cx.diagnose(
                         DiagnosticKind::Dropped,
                         self.target,
@@ -254,7 +272,7 @@ impl StreamProjection {
             Projected::Kept(block) => self.forward_start(index, block),
             Projected::Replaced(blocks) => {
                 self.changed = true;
-                self.indices.insert(index, None);
+                self.indices.insert(index, BlockIndex::Dropped);
                 for block in blocks {
                     let index = self.next();
                     let (block, delta) = into_stream_block(block);
@@ -281,15 +299,16 @@ impl StreamProjection {
 
     /// Returns the client index for an upstream block, allocating one if needed.
     fn mapped(&mut self, index: u32) -> Option<u32> {
-        if let Some(mapped) = self.indices.get(&index) {
-            return *mapped;
+        match self.indices.get(&index) {
+            Some(BlockIndex::Dropped) => None,
+            Some(BlockIndex::Mapped(mapped)) => Some(*mapped),
+            None => Some(self.allocate(index)),
         }
-        Some(self.allocate(index))
     }
 
     fn allocate(&mut self, index: u32) -> u32 {
         let mapped = self.next();
-        self.indices.insert(index, Some(mapped));
+        self.indices.insert(index, BlockIndex::Mapped(mapped));
         mapped
     }
 

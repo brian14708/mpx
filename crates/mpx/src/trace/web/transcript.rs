@@ -37,14 +37,14 @@ mod tools;
 #[derive(Debug, Deserialize)]
 struct TranscriptQuery {
     id: String,
-    call: Option<String>,
+    branch: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConversationQuery {
     id: String,
-    call: Option<String>,
+    branch: Option<String>,
 }
 
 enum TranscriptPage {
@@ -54,8 +54,8 @@ enum TranscriptPage {
 
 #[page("/transcript")]
 pub(super) async fn transcript(cx: &Cx) -> Result<impl View> {
-    let TranscriptQuery { id, call } = query(cx)?;
-    let selected = call.unwrap_or_else(|| id.clone());
+    let TranscriptQuery { id, branch } = query(cx)?;
+    let selected = branch.unwrap_or_else(|| id.clone());
     identifier(&selected)?;
     identifier(&id)?;
     let viewer = context::<Viewer>(cx);
@@ -117,10 +117,10 @@ pub(super) async fn transcript(cx: &Cx) -> Result<impl View> {
 
 #[page("/conversation")]
 pub(super) async fn conversation_page(cx: &Cx) -> Result<impl View> {
-    let ConversationQuery { id, call } = query(cx)?;
+    let ConversationQuery { id, branch } = query(cx)?;
     identifier(&id)?;
-    if let Some(call) = &call {
-        identifier(call)?;
+    if let Some(branch) = &branch {
+        identifier(branch)?;
     }
     let key = ConversationKey {
         owner: OWNER.to_owned(),
@@ -141,8 +141,8 @@ pub(super) async fn conversation_page(cx: &Cx) -> Result<impl View> {
     )?;
     let trajectory = &snapshot.transcript;
     let primary = selection::primary(trajectory)?.ok_or_else(not_found)?;
-    let thread = match call {
-        Some(call) => trajectory.thread(&call)?.ok_or_else(not_found)?,
+    let thread = match branch {
+        Some(branch) => trajectory.thread(&branch)?.ok_or_else(not_found)?,
         None => primary,
     };
     let selected = thread.tip();
@@ -597,9 +597,9 @@ fn elapsed_time(nanos: u64) -> String {
     format!("+{}", compact_duration(nanos))
 }
 
-pub(super) fn conversation_url(key: &ConversationKey, call: Option<&str>) -> String {
+pub(super) fn conversation_url(key: &ConversationKey, branch: Option<&str>) -> String {
     url(
         "/conversation",
-        std::iter::once(("id", key.conversation.as_str())).chain(call.map(|id| ("call", id))),
+        std::iter::once(("id", key.conversation.as_str())).chain(branch.map(|id| ("branch", id))),
     )
 }
