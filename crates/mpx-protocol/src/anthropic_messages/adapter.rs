@@ -774,7 +774,7 @@ enum BlockKind {
 
 pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentBlock> {
     let Value::Object(mut map) = value else {
-        return Ok(ContentBlock::native(Protocol::Messages, value, None));
+        return Ok(ContentBlock::native(Protocol::Messages, value, vec![]));
     };
     let kind = wire::take_string(&mut map, "type").unwrap_or_default();
     match kind.parse::<BlockKind>().ok() {
@@ -910,7 +910,7 @@ pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentB
             Ok(ContentBlock::native(
                 Protocol::Messages,
                 Value::Object(map),
-                None,
+                vec![],
             ))
         }
     }

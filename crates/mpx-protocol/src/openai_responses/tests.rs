@@ -7,8 +7,8 @@ use crate::test_support::{
 };
 use crate::{
     ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Endpoint, Error, EventStream,
-    Extra, LossPolicy, Message, MessageOrigin, ModelResponse, ModelResponseBody, Protocol, Role,
-    StreamEvent, Tool, Translator, UpstreamScope, prelude::*,
+    Extra, LossPolicy, Message, ModelResponse, ModelResponseBody, Protocol, Role, StreamEvent,
+    Tool, Translator, UpstreamScope, prelude::*,
 };
 
 #[test]
@@ -224,6 +224,9 @@ fn agent_messages_preserve_message_boundaries_while_output_items_merge() {
         ]},
         {"type":"agent_message","author":"/root","recipient":"/root/worker",
          "content":[{"type":"input_text","text":"task"}]},
+        {"type":"agent_message","author":"/root","recipient":"/root/worker",
+         "content":[{"type":"input_text","text":"Message Type: NEW_TASK\nPayload:\n"},
+                    {"type":"encrypted_content","encrypted_content":"sealed"}]},
         {"type":"message","role":"assistant","content":[
             {"type":"output_text","text":"after"}
         ]},
@@ -236,14 +239,19 @@ fn agent_messages_preserve_message_boundaries_while_output_items_merge() {
         ))
         .unwrap();
     let messages = &decoded.body().messages;
-    assert_eq!(messages.len(), 3);
+    assert_eq!(messages.len(), 4);
     assert_eq!(messages[0].content, [ContentBlock::text("before")]);
-    assert_eq!(
-        messages[1].content[0].message_origin(),
-        Some(MessageOrigin::AgentInput)
+    assert_eq!(messages[1].role, Role::User);
+    assert!(
+        matches!(&messages[1].content[..], [ContentBlock::Native { fallback, .. }] if fallback == &[ContentBlock::text("task")])
     );
+    assert_eq!(messages[2].role, Role::User);
     assert!(matches!(
         &messages[2].content[..],
+        [ContentBlock::Native { fallback, .. }] if fallback.is_empty()
+    ));
+    assert!(matches!(
+        &messages[3].content[..],
         [ContentBlock::Text { text, .. }, ContentBlock::ToolCall { name, .. }]
             if text == "after" && name == "lookup"
     ));
@@ -253,6 +261,30 @@ fn agent_messages_preserve_message_boundaries_while_output_items_merge() {
         .unwrap();
     let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
     assert_eq!(wire["input"], input);
+}
+
+#[test]
+fn chat_translation_uses_agent_message_fallback_and_skips_unknown_items() {
+    let translator = Translator::default();
+    let task = "Message Type: NEW_TASK\nPayload:\nReview the patch.";
+    let body = json!({"model":"test", "input":[
+        {"role":"user", "content":"Earlier prompt"},
+        {"role":"assistant", "content":"Earlier reply"},
+        {"type":"unrecognized_item", "id":"opaque_1"},
+        {"type":"agent_message", "id":"amsg_1", "author":"/root", "recipient":"/root/worker",
+         "content":[{"type":"input_text", "text":task}]}
+    ]});
+    let decoded = translator
+        .decode_http_request(request("/v1/responses", &body))
+        .unwrap();
+    let translated = translator
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(translated.wire.body()).unwrap();
+    let messages = wire["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[2]["role"], "user");
+    assert_eq!(messages[2]["content"], task);
 }
 
 #[test]

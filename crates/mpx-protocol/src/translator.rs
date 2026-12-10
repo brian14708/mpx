@@ -9,16 +9,16 @@ use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use serde_json::{Value, value::RawValue};
 
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, ClientContext, Diagnostic, DiagnosticKind,
-    DiagnosticStage, Diagnostics, Endpoint, Error, GenerationBody, LossPolicy, ModelRequest,
-    ModelResponseBody, Protocol, ProtocolAdapter, RequestContext, ResponseStreamDecoder, Result,
-    Route, RouteCapabilities, Support, TokenCount, UpstreamScope,
+    AdapterContext, ApiError, ApiErrorKind, ClientContext, ContentBlock, Diagnostic,
+    DiagnosticKind, DiagnosticStage, Diagnostics, Endpoint, Error, GenerationBody, LossPolicy,
+    ModelRequest, ModelResponseBody, Protocol, ProtocolAdapter, RequestContext,
+    ResponseStreamDecoder, Result, Route, RouteCapabilities, Support, TokenCount, UpstreamScope,
     anthropic_messages::MessagesAdapter,
     gemini::GenerateContentAdapter,
     generation::{decode_complete, decode_error},
     http_headers::{forward_header, is_forbidden_request_header, request_headers},
     interactions::InteractionsAdapter,
-    json,
+    json, native_content,
     openai_chat::ChatCompletionsAdapter,
     openai_responses::{ResponsesAdapter, ToolAliases},
     operation::Operation,
@@ -770,12 +770,16 @@ impl Translator {
                     message: "the adapter does not support this assistant prefill".to_owned(),
                 });
             }
-            if needs_media_normalization(&prepared) {
-                normalize_inline_media(prepared.to_mut(), protocol, &cx);
-            }
-            let wrap_custom_tools = !matches!(protocol, Protocol::ChatCompletions | Protocol::Responses)
-                && (prepared.tools.iter().any(|tool| matches!(tool, crate::Tool::Custom { .. }))
-                    || prepared.messages.iter().flat_map(|message| &message.content).any(|block| matches!(block, crate::ContentBlock::ToolCall { arguments, .. } if arguments.is_text())));
+            let wrap_custom_tools =
+                !matches!(protocol, Protocol::ChatCompletions | Protocol::Responses)
+                    && (prepared
+                        .tools
+                        .iter()
+                        .any(|tool| matches!(tool, crate::Tool::Custom { .. }))
+                        || prepared
+                            .messages
+                            .iter()
+                            .any(|message| has_custom_tool_call(&message.content, protocol)));
             if protocol != Protocol::Responses
                 && (source_protocol == Protocol::Responses
                     || wrap_custom_tools
@@ -785,6 +789,10 @@ impl Translator {
                 if !mappings.is_empty() {
                     tool_aliases = Some(Arc::new(mappings));
                 }
+            }
+            native_content::project_request(&mut prepared, protocol, &cx)?;
+            if needs_media_normalization(&prepared) {
+                normalize_inline_media(prepared.to_mut(), protocol, &cx);
             }
             if self.inner.options.repair_history
                 && needs_repair(source_protocol, protocol)
@@ -1101,50 +1109,51 @@ impl Translator {
 
     async fn encode_model_payload(
         &self,
-        parts: http::response::Parts,
+        mut parts: http::response::Parts,
         body: ModelResponseBody,
         client: &ClientContext,
     ) -> Result<http::Response<GenerationBody>> {
-        let client_adapter = || self.protocol_adapter(client.endpoint().protocol());
+        let protocol = client.endpoint().protocol();
+        let client_adapter = || self.protocol_adapter(protocol);
         let diagnostics = parts
             .extensions
-            .get::<Diagnostics>()
-            .cloned()
-            .unwrap_or_default();
+            .get_or_insert_default::<Diagnostics>()
+            .clone();
         let cx = AdapterContext::new(Arc::clone(&self.inner.options), diagnostics)
             .with_stage(DiagnosticStage::ClientResponseEncode);
         match body {
             ModelResponseBody::Passthrough(_) => Err(Error::InvalidRequest {
-                protocol: client.endpoint().protocol(),
+                protocol,
                 message: "the caller handles passthrough responses".to_owned(),
             }),
             ModelResponseBody::TokenCount(count) => {
                 if !client.endpoint().is_count_tokens() {
                     return Err(Error::InvalidRequest {
-                        protocol: client.endpoint().protocol(),
+                        protocol,
                         message: "count returned for an endpoint that does not accept token counts"
                             .to_owned(),
                     });
                 }
                 let count = serde_json::json!({
-                    self.count_tokens_field(client.endpoint().protocol()): count.value()
+                    self.count_tokens_field(protocol): count.value()
                 });
                 let mut response = json_response(
                     parts.status,
-                    GenerationBody::Json(json::to_raw(client.endpoint().protocol(), &count)?),
+                    GenerationBody::Json(json::to_raw(protocol, &count)?),
                 );
                 response.extensions_mut().extend(parts.extensions);
                 Ok(response)
             }
-            ModelResponseBody::Complete(response) => {
+            ModelResponseBody::Complete(mut response) => {
                 let adapter = client_adapter()?;
+                native_content::project_response(&mut response, protocol, &cx)?;
                 if !client.endpoint().stream()
                     && !response.logprobs.is_empty()
                     && !adapter.capabilities().buffered_logprobs
                 {
                     cx.diagnose(
                         DiagnosticKind::Dropped,
-                        client.endpoint().protocol(),
+                        protocol,
                         "response.logprobs",
                         "the client adapter cannot emit token scores",
                     )?;
@@ -1153,7 +1162,7 @@ impl Translator {
                 if stream {
                     // A complete response already knows the prompt counts Messages emits up front.
                     let opening_usage =
-                        (client.endpoint().protocol() == Protocol::Messages).then(|| {
+                        (protocol == Protocol::Messages).then(|| {
                             crate::Usage {
                                 input_tokens: response.usage.input_tokens,
                                 cached_input_tokens: response.usage.cached_input_tokens,
@@ -1185,6 +1194,7 @@ impl Translator {
                 let adapter = client_adapter()?;
                 if !client.endpoint().stream() {
                     let mut accumulator = crate::ResponseAccumulator::new();
+                    let mut projection = native_content::StreamProjection::new(protocol);
                     let limit = self.inner.options.max_response_bytes;
                     let mut bytes = 0_usize;
                     while let Some(event) = events.try_next().await? {
@@ -1196,7 +1206,7 @@ impl Translator {
                                 ),
                             });
                         }
-                        accumulator.push(event);
+                        accumulator.extend(projection.push(event, &cx)?);
                     }
                     let encoded = if let Some(error) = accumulator.error() {
                         encode_response_error(
@@ -1216,7 +1226,8 @@ impl Translator {
                     };
                     return Ok(encoded);
                 }
-                let frames = encode_event_stream(events, adapter.stream_encoder(client), cx);
+                let frames =
+                    encode_event_stream(events, adapter.stream_encoder(client), protocol, cx);
                 Ok(stream_response(parts, GenerationBody::Sse(frames)))
             }
         }
@@ -1517,9 +1528,16 @@ fn estimate_input_tokens(request: &ModelRequest) -> u64 {
         .saturating_add(media)
 }
 
-/// Rewrites URL-safe or unpadded inline base64 media as standard base64.
-///
-/// The rewrite is lossless, so it is recorded without consulting the loss policy.
+fn has_custom_tool_call(content: &[ContentBlock], target: Protocol) -> bool {
+    content.iter().any(|block| match block {
+        ContentBlock::ToolCall { arguments, .. } => arguments.is_text(),
+        ContentBlock::Native {
+            protocol, fallback, ..
+        } if *protocol != target => has_custom_tool_call(fallback, target),
+        _ => false,
+    })
+}
+
 /// Whether any inline media in `request` needs base64 normalization.
 fn needs_media_normalization(request: &ModelRequest) -> bool {
     any_media_source(request, crate::MediaSource::needs_base64_normalization)
@@ -1529,15 +1547,12 @@ fn any_media_source(
     request: &ModelRequest,
     predicate: impl Fn(&crate::MediaSource) -> bool,
 ) -> bool {
-    fn any(
-        blocks: &[crate::ContentBlock],
-        predicate: &impl Fn(&crate::MediaSource) -> bool,
-    ) -> bool {
+    fn any(blocks: &[ContentBlock], predicate: &impl Fn(&crate::MediaSource) -> bool) -> bool {
         blocks.iter().any(|block| match block {
-            crate::ContentBlock::Image { source, .. }
-            | crate::ContentBlock::File { source, .. }
-            | crate::ContentBlock::Audio { source, .. } => predicate(source),
-            crate::ContentBlock::ToolResult { content, .. } => any(content, predicate),
+            ContentBlock::Image { source, .. }
+            | ContentBlock::File { source, .. }
+            | ContentBlock::Audio { source, .. } => predicate(source),
+            ContentBlock::ToolResult { content, .. } => any(content, predicate),
             _ => false,
         })
     }

@@ -339,8 +339,11 @@ trait FieldWalker {
                 }
                 Ok(changed)
             }
-            ContentBlock::Json { value, .. } | ContentBlock::Native { json: value, .. } => {
-                self.json_value(value)
+            ContentBlock::Json { value, .. } => self.json_value(value),
+            ContentBlock::Native { json, fallback, .. } => {
+                let mut changed = self.json_value(json)?;
+                changed |= self.blocks(fallback)?;
+                Ok(changed)
             }
             _ => Ok(false),
         }

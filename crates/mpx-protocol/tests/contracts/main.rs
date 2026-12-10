@@ -7,6 +7,7 @@ mod history_repair;
 mod http;
 mod model;
 mod model_translation;
+mod native_content;
 mod properties;
 mod requests;
 mod responses_output;

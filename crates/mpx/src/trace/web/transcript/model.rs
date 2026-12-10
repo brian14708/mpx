@@ -68,13 +68,12 @@ pub(super) fn details(
         ),
     ];
     let error_message = error.map(|error| error.message.clone());
-    let has_instructions = !request.instructions.is_empty();
     let cx = cx.clone();
     Ok(view! {
         <section class="panel inspection-panel">
             <h2 class="section-title">"MPX request"</h2>
             (fields(cx, request_fields))
-            if has_instructions {
+            if let Some(instructions) = instructions {
                 <details class="disclosure">
                     <summary>"Instructions"</summary>
                     <div class="disclosure-body">(instructions)</div>

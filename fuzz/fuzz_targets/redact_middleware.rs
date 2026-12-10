@@ -178,10 +178,11 @@ fn build_request(input: &Input, secret: &str) -> ModelRequest {
                 ],
                 extra: None,
             }),
-            Place::Native => blocks.push(ContentBlock::Native {
-                protocol: Protocol::Responses,
-                json: value.clone(),
-            }),
+            Place::Native => blocks.push(ContentBlock::native(
+                Protocol::Responses,
+                value.clone(),
+                vec![],
+            )),
             Place::Metadata => {
                 request.metadata.insert("nested".to_owned(), value.clone());
             }

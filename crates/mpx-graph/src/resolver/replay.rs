@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use mpx_protocol::{ContentBlock, Message, MessageOrigin, Protocol};
+use mpx_protocol::{ContentBlock, Message, Protocol};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -322,14 +322,14 @@ fn replay_content(message: &Message) -> &[ContentBlock] {
     if !message
         .content
         .iter()
-        .any(|block| block.message_origin_for(&message.role) == MessageOrigin::Assistant)
+        .any(|block| block.is_assistant_output(&message.role))
     {
         return &message.content;
     }
     let start = message
         .content
         .iter()
-        .rposition(|block| block.message_origin_for(&message.role) != MessageOrigin::Assistant)
+        .rposition(|block| !block.is_assistant_output(&message.role))
         .map_or(0, |index| index + 1);
     &message.content[start..]
 }
@@ -412,27 +412,27 @@ fn normalize_replay_reasoning(block: &mut ContentBlock) {
 
 #[cfg(test)]
 mod tests {
-    use mpx_protocol::{MessageOrigin, Protocol, Role};
-    use serde_json::json;
+    use mpx_protocol::{Role, ToolCallId};
 
     use super::{ContentBlock, Message, replay_content};
 
     #[test]
     fn replay_content_is_the_final_assistant_origin_segment() {
-        let agent_input = |text: &str| {
-            ContentBlock::native(
-                Protocol::Responses,
-                json!({"type": "agent_message", "text": text}),
-                Some(MessageOrigin::AgentInput),
-            )
+        let tool_result = |text: &str| ContentBlock::ToolResult {
+            call_id: ToolCallId::new("call"),
+            name: None,
+            content: vec![ContentBlock::text(text)],
+            discovered_tools: None,
+            is_error: false,
+            extra: None,
         };
         let message = Message::builder()
             .role(Role::Assistant)
             .content(vec![
                 ContentBlock::reasoning(),
-                agent_input("first"),
+                tool_result("first"),
                 ContentBlock::text("working"),
-                agent_input("second"),
+                tool_result("second"),
             ])
             .build();
         assert_eq!(replay_content(&message), []);
@@ -441,7 +441,7 @@ mod tests {
             .role(Role::Assistant)
             .content(vec![
                 ContentBlock::text("prefix"),
-                agent_input("task"),
+                tool_result("task"),
                 ContentBlock::text("working"),
             ])
             .build();

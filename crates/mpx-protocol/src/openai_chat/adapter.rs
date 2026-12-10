@@ -1153,7 +1153,11 @@ fn decode_content_part(mut part: ContentPartWire) -> Result<ContentBlock> {
 fn native_content_part(part: ContentPartWire) -> Result<ContentBlock> {
     let json = serde_json::to_value(part)
         .map_err(|error| Error::json(Protocol::ChatCompletions, error))?;
-    Ok(ContentBlock::native(Protocol::ChatCompletions, json, None))
+    Ok(ContentBlock::native(
+        Protocol::ChatCompletions,
+        json,
+        vec![],
+    ))
 }
 
 fn decode_image_source(url: String) -> MediaSource {
@@ -2650,7 +2654,7 @@ fn client_visible_content(content: &[ContentBlock]) -> Vec<ContentBlock> {
 pub(crate) fn delta_for_native(fields: Map<String, Value>) -> (ContentBlock, BlockDelta) {
     let json = Value::Object(fields);
     (
-        ContentBlock::native(Protocol::ChatCompletions, json.clone(), None),
+        ContentBlock::native(Protocol::ChatCompletions, json.clone(), vec![]),
         BlockDelta::Native {
             protocol: Protocol::ChatCompletions,
             json,

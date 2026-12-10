@@ -168,7 +168,7 @@ pub(super) fn result_view(
 ) -> Result<BoxView<'static>> {
     let blocks = body
         .iter()
-        .map(|block| output_block(cx, block))
+        .filter_map(|block| output_block(cx, block).transpose())
         .collect::<Result<Vec<_>>>()?;
     let standalone = standalone.map(|(name, id)| (name.map(str::to_owned), id.to_owned()));
     let cx = cx.clone();
@@ -191,20 +191,20 @@ pub(super) fn result_view(
     .boxed())
 }
 
-fn output_block(cx: &Cx, block: &ContentBlock) -> Result<BoxView<'static>> {
-    Ok(match block {
-        ContentBlock::Text { text, .. } => {
-            expandable_output(cx, text).unwrap_or_else(|| content::text_view(cx, text))
-        }
+fn output_block(cx: &Cx, block: &ContentBlock) -> Result<Option<BoxView<'static>>> {
+    match block {
+        ContentBlock::Text { text, .. } => Ok(Some(
+            expandable_output(cx, text).unwrap_or_else(|| content::text_view(cx, text)),
+        )),
         ContentBlock::Json { value, .. } => {
             let text = serde_json::to_string_pretty(value)?;
-            expandable_output(cx, &text).unwrap_or_else(|| {
+            Ok(Some(expandable_output(cx, &text).unwrap_or_else(|| {
                 let cx = cx.clone();
                 view! { <pre class="tool-output-text" role="region" tabindex="0" aria-label="Tool output"><code>(text)</code></pre> }.boxed()
-            })
+            })))
         }
-        _ => return content::block_view(cx, block),
-    })
+        _ => content::block_view(cx, block),
+    }
 }
 
 fn expandable_output(cx: &Cx, text: &str) -> Option<BoxView<'static>> {

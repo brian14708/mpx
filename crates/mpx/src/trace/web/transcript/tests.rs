@@ -334,7 +334,7 @@ async fn requests_link_to_their_conversation_or_individual_transcript() {
 }
 
 #[tokio::test]
-async fn protocol_neutral_transcript_preserves_block_order_and_origin_labels() {
+async fn transcript_preserves_renderable_block_order_and_skips_unknown_native_blocks() {
     let store = Sqlite::memory().unwrap();
     let protocols = [
         Protocol::ChatCompletions,
@@ -366,9 +366,14 @@ async fn protocol_neutral_transcript_preserves_block_order_and_origin_labels() {
         ContentBlock::native(
             protocol,
             json!({"type":"future_item","origin":protocol.as_str()}),
-            None,
+            vec![],
         )
     }));
+    content.push(ContentBlock::native(
+        Protocol::Messages,
+        json!({"type":"provider_item"}),
+        vec![ContentBlock::text("Readable provider message")],
+    ));
     store
         .ingest(vec![bundle(
             "mixed-content",
@@ -385,11 +390,7 @@ async fn protocol_neutral_transcript_preserves_block_order_and_origin_labels() {
         "Image",
         "between media and reasoning",
         "Reasoning redacted by the provider",
-        "Native (chat_completions)",
-        "Native (responses)",
-        "Native (messages)",
-        "Native (generate_content)",
-        "Native (interactions)",
+        "Readable provider message",
     ];
     let mut cursor = 0;
     for text in ordered {
@@ -401,6 +402,57 @@ async fn protocol_neutral_transcript_preserves_block_order_and_origin_labels() {
     assert!(html.contains("MPX transcript"));
     assert!(html.contains("MPX request"));
     assert!(!html.contains("Normalized"));
+    assert!(!html.contains("future_item"));
+    assert!(!html.contains("provider_item"));
+}
+
+#[tokio::test]
+async fn conversation_renders_agent_message_fallback_with_its_role() {
+    let wire = json!({
+        "model": "test",
+        "input": [{
+            "type": "agent_message",
+            "id": "amsg_1",
+            "author": "/root",
+            "recipient": "/root/reviewer",
+            "content": [
+                {"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\nReview <the patch>."},
+                {"type": "input_text", "text": "Report findings."}
+            ]
+        }]
+    });
+    let request = Translator::default()
+        .decode_http_request(
+            Request::post("/v1/responses")
+                .body(bytes::Bytes::from(wire.to_string()))
+                .unwrap(),
+        )
+        .unwrap()
+        .into_body();
+    let store = Sqlite::memory().unwrap();
+    store
+        .ingest(vec![bundle("worker", 1, request.messages)])
+        .await
+        .unwrap();
+    let html = page(
+        &viewer_router(&store),
+        "/conversation?id=session&call=worker",
+    )
+    .await;
+    let (_, message) = html.split_once(r#"data-role="User""#).unwrap();
+    let mut remaining = message;
+    for text in [
+        r#"<h3 class="message-role">User</h3>"#,
+        r#"<div class="plain-text">Message Type: NEW_TASK"#,
+        "Review &lt;the patch&gt;.",
+        "Report findings.",
+    ] {
+        (_, remaining) = remaining
+            .split_once(text)
+            .unwrap_or_else(|| panic!("missing {text:?}"));
+    }
+    assert!(!message.contains("From /root to /root/reviewer"));
+    assert!(!message.contains("amsg_1"));
 }
 
 #[tokio::test]
@@ -769,19 +821,12 @@ fn assert_conversation_renders(html: &str) {
     let system = html.find(r#"data-role="System""#).unwrap();
     assert!(html[system..].contains("Persistent system instructions"));
     let developer = html.find(r#"data-role="Developer""#).unwrap();
-    let tool = html.find(r#"data-role="Tool""#).unwrap();
     let user = html.find(r#"data-role="User""#).unwrap();
-    assert!(system < developer && developer < tool && tool < user);
-    let native_block = concat!(
-        r#"<details class="disclosure"><summary>Native (responses)</summary>"#,
-        r#"<pre class="payload" role="region" tabindex="0" aria-label="Native content">"#,
-    );
-    assert!(html[developer..tool].contains(native_block));
-    assert!(html[developer..tool].contains(r#""type": "future_item""#));
-    assert!(html[developer..tool].contains("future-native-payload"));
-    assert!(html[tool..user].contains(native_block));
-    assert!(html[tool..user].contains(r#""type": "future_tool_item""#));
-    assert!(html[tool..user].contains("native-only-payload"));
+    assert!(system < developer && developer < user);
+    assert!(html[developer..user].contains("Additional developer policy"));
+    assert!(!html.contains(r#"data-role="Tool""#));
+    assert!(!html.contains("future-native-payload"));
+    assert!(!html.contains("native-only-payload"));
     assert!(html.contains("Tool definitions (2)"));
     assert!(html.contains("Look up a value"));
     assert!(html.contains("Inspect nested content"));
@@ -799,9 +844,7 @@ fn assert_conversation_renders(html: &str) {
     assert!(content.contains(r#"aria-label="Arguments for lookup""#));
     assert!(content.contains(r#"aria-label="Arguments for inspect""#));
     assert!(content.contains("call_lookup"));
-    assert!(content.contains(native_block));
-    assert!(content.contains(r#""type": "mcp_call""#));
-    assert!(content.contains("native-reply-payload &lt;example&gt;"));
+    assert!(!content.contains("native-reply-payload"));
 }
 
 #[tokio::test]

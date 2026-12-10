@@ -560,41 +560,10 @@ pub enum ContentBlock {
         protocol: Protocol,
         /// Complete original wire block.
         json: serde_json::Value,
-        /// Explicit origin when the provider JSON cannot establish it.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        message_origin: Option<MessageOrigin>,
+        /// Ordered normalized content for consumers that cannot use the native payload.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fallback: Vec<Self>,
     },
-}
-
-/// Semantic origin of conversation content.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MessageOrigin {
-    /// Input delivered by another agent.
-    AgentInput,
-    /// System or developer instructions.
-    System,
-    /// User-provided input.
-    User,
-    /// Model-generated output.
-    Assistant,
-    /// Output from a requested tool.
-    Tool,
-}
-
-impl MessageOrigin {
-    /// Returns the compact origin represented by a conversation role.
-    #[must_use]
-    pub const fn from_role(role: &Role) -> Self {
-        match role {
-            Role::System | Role::Developer => Self::System,
-            Role::User => Self::User,
-            Role::Assistant => Self::Assistant,
-            Role::Tool => Self::Tool,
-            Role::Other(_) => Self::User,
-        }
-    }
 }
 
 impl ContentBlock {
@@ -699,6 +668,19 @@ impl ContentBlock {
         crate::request::visit_slice(std::slice::from_mut(self), visitor);
     }
 
+    /// Whether this block is model output rather than submitted input.
+    #[must_use]
+    pub fn is_assistant_output(&self, role: &Role) -> bool {
+        match self {
+            Self::Reasoning { .. }
+            | Self::ToolCall { .. }
+            | Self::WebSearchResult { .. }
+            | Self::Refusal { .. } => true,
+            Self::ToolResult { .. } => false,
+            _ => role == &Role::Assistant,
+        }
+    }
+
     /// Creates a text block with no extra fields.
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text {
@@ -707,54 +689,13 @@ impl ContentBlock {
         }
     }
 
-    /// Creates a protocol-native block with an optional message origin.
+    /// Creates a protocol-native block with ordered fallback content.
     #[must_use]
-    pub const fn native(
-        protocol: Protocol,
-        json: serde_json::Value,
-        message_origin: Option<MessageOrigin>,
-    ) -> Self {
+    pub const fn native(protocol: Protocol, json: serde_json::Value, fallback: Vec<Self>) -> Self {
         Self::Native {
             protocol,
             json,
-            message_origin,
-        }
-    }
-
-    /// Returns the origin established by this block without its message role.
-    ///
-    /// `None` means the block is generic content whose origin comes from the
-    /// surrounding [`Message`] role.
-    #[must_use]
-    pub const fn message_origin(&self) -> Option<MessageOrigin> {
-        match self {
-            Self::Native {
-                message_origin: Some(origin),
-                ..
-            } => Some(*origin),
-            Self::Reasoning { .. }
-            | Self::ToolCall { .. }
-            | Self::WebSearchResult { .. }
-            | Self::Refusal { .. } => Some(MessageOrigin::Assistant),
-            Self::ToolResult { .. } => Some(MessageOrigin::Tool),
-            Self::Native {
-                message_origin: None,
-                ..
-            }
-            | Self::Text { .. }
-            | Self::Json { .. }
-            | Self::Image { .. }
-            | Self::File { .. }
-            | Self::Audio { .. } => None,
-        }
-    }
-
-    /// Returns the block's origin, using the message role for generic content.
-    #[must_use]
-    pub const fn message_origin_for(&self, role: &Role) -> MessageOrigin {
-        match self.message_origin() {
-            Some(origin) => origin,
-            None => MessageOrigin::from_role(role),
+            fallback,
         }
     }
 
@@ -988,63 +929,23 @@ mod base64_tests {
 }
 
 #[cfg(test)]
-mod origin_tests {
+mod native_tests {
     use serde_json::json;
 
-    use super::{ContentBlock, MessageOrigin, Protocol, Role, ToolCallId};
+    use super::{ContentBlock, Protocol, Role};
 
     #[test]
-    fn message_origin_uses_block_type_then_message_role() {
-        let text = ContentBlock::text("content");
-        assert_eq!(text.message_origin(), None);
-        assert_eq!(
-            text.message_origin_for(&Role::Developer),
-            MessageOrigin::System
-        );
-        assert_eq!(text.message_origin_for(&Role::User), MessageOrigin::User);
-
-        assert_eq!(
-            ContentBlock::reasoning().message_origin(),
-            Some(MessageOrigin::Assistant)
-        );
-        assert_eq!(
-            ContentBlock::tool_call("call", "tool", "{}").message_origin(),
-            Some(MessageOrigin::Assistant)
-        );
-
-        let tool_result = ContentBlock::ToolResult {
-            call_id: ToolCallId::new("call"),
-            name: None,
-            content: Vec::new(),
-            discovered_tools: None,
-            is_error: false,
-            extra: None,
-        };
-        assert_eq!(
-            tool_result.message_origin_for(&Role::User),
-            MessageOrigin::Tool
-        );
-
-        let agent_input = ContentBlock::native(
-            Protocol::Responses,
-            json!({"type": "agent_message"}),
-            Some(MessageOrigin::AgentInput),
-        );
-        assert_eq!(
-            agent_input.message_origin(),
-            Some(MessageOrigin::AgentInput)
-        );
-    }
-
-    #[test]
-    fn native_message_origin_round_trips() {
+    fn native_block_fallback_round_trips() {
         let block = ContentBlock::native(
             Protocol::Responses,
-            json!({"type": "agent_message"}),
-            Some(MessageOrigin::AgentInput),
+            json!({"type": "provider_item"}),
+            vec![ContentBlock::text("instruction")],
         );
         let encoded = serde_json::to_value(&block).unwrap();
-        assert_eq!(encoded["message_origin"], "agent_input");
+        assert_eq!(
+            encoded["fallback"],
+            json!([{"type":"text","text":"instruction"}])
+        );
         assert_eq!(
             serde_json::from_value::<ContentBlock>(encoded).unwrap(),
             block
@@ -1052,10 +953,11 @@ mod origin_tests {
     }
 
     #[test]
-    fn ordinary_native_block_omits_message_origin() {
-        let block = ContentBlock::native(Protocol::Responses, json!({"type": "future_item"}), None);
+    fn ordinary_native_block_omits_fallback() {
+        let block =
+            ContentBlock::native(Protocol::Responses, json!({"type": "future_item"}), vec![]);
         let encoded = serde_json::to_value(&block).unwrap();
-        assert!(encoded.get("message_origin").is_none());
+        assert!(encoded.get("fallback").is_none());
         assert_eq!(
             serde_json::from_value::<ContentBlock>(encoded).unwrap(),
             block

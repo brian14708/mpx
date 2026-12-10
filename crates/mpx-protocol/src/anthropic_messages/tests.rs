@@ -469,7 +469,7 @@ mod conformance {
             },
             StreamEvent::BlockStart {
                 index: 3,
-                block: ContentBlock::native(Protocol::Responses, json!({"type":"foreign"}), None),
+                block: ContentBlock::native(Protocol::Responses, json!({"type":"foreign"}), vec![]),
             },
             StreamEvent::BlockDelta {
                 index: 3,

@@ -149,7 +149,9 @@ impl ToolAliases {
             }
         }
         request.tools = tools;
-        aliases.translate_history(&mut request.messages)?;
+        for message in &mut request.messages {
+            aliases.translate_history(&mut message.content)?;
+        }
         request.tool_choice = match request.tool_choice.take() {
             Some(ToolChoice::Native {
                 protocol: Protocol::Responses,
@@ -180,8 +182,8 @@ impl ToolAliases {
         Ok(aliases)
     }
 
-    fn translate_history(&self, messages: &mut [Message]) -> Result<()> {
-        for block in messages.iter_mut().flat_map(|message| &mut message.content) {
+    fn translate_history(&self, content: &mut [ContentBlock]) -> Result<()> {
+        for block in content {
             let client_call = block.tool_executor() == Some(crate::ToolExecutor::Client);
             match block {
                 ContentBlock::ToolCall {
@@ -235,6 +237,11 @@ impl ToolAliases {
                         extra.fields.remove(field);
                     }
                     extra.nested.remove(TOOL_NAMESPACES);
+                }
+                ContentBlock::Native {
+                    protocol, fallback, ..
+                } if *protocol != self.protocol => {
+                    self.translate_history(fallback)?;
                 }
                 _ => {}
             }

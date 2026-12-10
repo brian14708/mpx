@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use std::{
     fmt::Write as _,
@@ -13,8 +14,8 @@ use crate::json::{insert_option, take_array, take_object};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, CacheWrite, ClientContext, ContentBlock, Continuation,
     Diagnostic, DiagnosticKind, DiagnosticStage, Endpoint, Error, Extra, MediaSource, Message,
-    MessageOrigin, ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, PromptBoundary,
-    Protocol, ProtocolAdapter, ReasoningEffort, ReasoningParams, ReasoningSeal, ReasoningSummary,
+    ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, PromptBoundary, Protocol,
+    ProtocolAdapter, ReasoningEffort, ReasoningParams, ReasoningSeal, ReasoningSummary,
     RefusalCause, RequestContext, RequestExt, ResponseId, Result, Role, SamplingParams,
     SearchResult, StopReason, StreamDecoder, StreamEncoder, Tool, ToolArguments, ToolCallId,
     ToolChoice, UpstreamScope, Usage,
@@ -166,7 +167,7 @@ impl ProtocolAdapter for ResponsesAdapter {
             Value::Null => Vec::new(),
             value => vec![Message {
                 role: Role::User,
-                content: vec![ContentBlock::native(Protocol::Responses, value, None)],
+                content: vec![ContentBlock::native(Protocol::Responses, value, vec![])],
                 extra: None,
             }],
         };
@@ -472,17 +473,11 @@ fn encode_responses_request(
 fn decode_input_items(items: Vec<Value>) -> Vec<Message> {
     // Keep system items as messages so Responses can restore their position in input.
     let mut messages: Vec<Message> = Vec::new();
-    let mut last_is_agent_input = false;
     for item in items {
         let DecodedItem(role, blocks, extra) = decode_item(item);
-        let message_origin = blocks
-            .iter()
-            .any(|block| block.message_origin() == Some(MessageOrigin::AgentInput));
         if matches!(role, Role::Assistant | Role::Tool)
             && let Some(last) = messages.last_mut()
             && last.role == role
-            && !message_origin
-            && !last_is_agent_input
         {
             last.content.extend(blocks);
             continue;
@@ -492,7 +487,6 @@ fn decode_input_items(items: Vec<Value>) -> Vec<Message> {
             content: blocks,
             extra,
         });
-        last_is_agent_input = message_origin;
     }
     messages
 }
@@ -501,7 +495,7 @@ fn decode_instruction_content(value: Value) -> Vec<ContentBlock> {
     match value {
         Value::String(text) => vec![ContentBlock::text(text)],
         Value::Array(parts) => parts.into_iter().map(decode_content_part).collect(),
-        other => vec![ContentBlock::native(Protocol::Responses, other, None)],
+        other => vec![ContentBlock::native(Protocol::Responses, other, vec![])],
     }
 }
 
@@ -520,6 +514,7 @@ fn decode_instruction_content(value: Value) -> Vec<ContentBlock> {
 #[strum(serialize_all = "snake_case")]
 enum ResponseItemKind {
     Message,
+    AgentMessage,
     FunctionCall,
     CustomToolCall,
     ToolSearchCall,
@@ -534,7 +529,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
     let Value::Object(mut map) = value else {
         return DecodedItem(
             Role::Assistant,
-            vec![ContentBlock::native(Protocol::Responses, value, None)],
+            vec![ContentBlock::native(Protocol::Responses, value, vec![])],
             None,
         );
     };
@@ -548,6 +543,26 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                 _ => Vec::new(),
             };
             DecodedItem(role, content, wire::extra_fields(map))
+        }
+        Some(ResponseItemKind::AgentMessage) => {
+            map.insert("type".to_owned(), Value::String(kind));
+            let json = Value::Object(map);
+            let fallback = wire::PlainAgentMessage::deserialize(&json)
+                .map(|message| {
+                    message
+                        .content
+                        .into_iter()
+                        .map(|wire::AgentMessageText::InputText { text }| text)
+                        .filter(|text| !text.trim().is_empty())
+                        .map(ContentBlock::text)
+                        .collect()
+                })
+                .unwrap_or_default();
+            DecodedItem(
+                Role::User,
+                vec![ContentBlock::native(Protocol::Responses, json, fallback)],
+                None,
+            )
         }
         Some(ResponseItemKind::FunctionCall | ResponseItemKind::CustomToolCall) => {
             let call_id = wire::take_string(&mut map, "call_id")
@@ -638,7 +653,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
             let content = match output {
                 Value::String(text) => vec![ContentBlock::text(text)],
                 Value::Array(parts) => parts.into_iter().map(decode_content_part).collect(),
-                other => vec![ContentBlock::native(Protocol::Responses, other, None)],
+                other => vec![ContentBlock::native(Protocol::Responses, other, vec![])],
             };
             DecodedItem(
                 Role::Tool,
@@ -730,19 +745,12 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
             )
         }
         _ => {
-            let message_origin = (kind == "agent_message").then_some(MessageOrigin::AgentInput);
             map.insert("type".to_owned(), Value::String(kind));
-            let role = map
-                .get("role")
-                .and_then(Value::as_str)
-                .map_or(Role::Assistant, Role::from);
+            let json = Value::Object(map);
+            let role = json["role"].as_str().map_or(Role::Assistant, Role::from);
             DecodedItem(
                 role,
-                vec![ContentBlock::native(
-                    Protocol::Responses,
-                    Value::Object(map),
-                    message_origin,
-                )],
+                vec![ContentBlock::native(Protocol::Responses, json, vec![])],
                 None,
             )
         }
@@ -777,7 +785,7 @@ enum ContentPartKind {
 
 pub(crate) fn decode_content_part(value: Value) -> ContentBlock {
     let Value::Object(mut map) = value else {
-        return ContentBlock::native(Protocol::Responses, value, None);
+        return ContentBlock::native(Protocol::Responses, value, vec![]);
     };
     let kind = wire::take_string(&mut map, "type").unwrap_or_default();
     match kind.parse::<ContentPartKind>().ok() {
@@ -877,7 +885,7 @@ pub(crate) fn decode_content_part(value: Value) -> ContentBlock {
         }
         _ => {
             map.insert("type".to_owned(), Value::String(kind));
-            ContentBlock::native(Protocol::Responses, Value::Object(map), None)
+            ContentBlock::native(Protocol::Responses, Value::Object(map), vec![])
         }
     }
 }

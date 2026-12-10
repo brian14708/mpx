@@ -95,6 +95,7 @@ pub mod json;
 mod logprobs;
 mod media;
 mod message;
+mod native_content;
 mod openai_chat;
 mod openai_responses;
 mod operation;
@@ -157,8 +158,8 @@ pub use generation::GenerationBody;
 pub use http_headers::{filtered_request_headers, strip_connection_headers};
 pub use logprobs::{Logprobs, TokenAlternative, TokenLogprob};
 pub use message::{
-    ContentBlock, ImageDetail, MediaSource, Message, MessageOrigin, NativeCompaction, Role,
-    SearchResult, ToolArguments, ToolCallId, ToolExecutor,
+    ContentBlock, ImageDetail, MediaSource, Message, NativeCompaction, Role, SearchResult,
+    ToolArguments, ToolCallId, ToolExecutor,
 };
 pub use openai_responses::SocketTurn;
 pub use operation::{ModelCatalog, Operation};

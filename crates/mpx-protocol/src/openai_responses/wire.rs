@@ -54,6 +54,22 @@ pub(super) enum MessagePhase {
     FinalAnswer,
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct PlainAgentMessage<'a> {
+    #[serde(rename = "author")]
+    _author: &'a str,
+    #[serde(rename = "recipient")]
+    _recipient: &'a str,
+    #[serde(borrow)]
+    pub(super) content: Vec<AgentMessageText<'a>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum AgentMessageText<'a> {
+    InputText { text: &'a str },
+}
+
 #[derive(
     Debug,
     Clone,

@@ -102,7 +102,7 @@ pub(super) fn message_view(
     (index, offset): (usize, usize),
     role: &Role,
     elapsed: Option<String>,
-    content: BoxView<'static>,
+    content: Option<BoxView<'static>>,
 ) -> BoxView<'static> {
     let is_context = matches!(role, Role::System | Role::Developer);
     let role = role_name(role);
@@ -124,7 +124,7 @@ pub(super) fn message_view(
                     <span class="message-role">(role)</span>
                     (timing)
                 </summary>
-                (content)
+                if let Some(content) = content { (content) }
             </details>
         } else {
             <article id=(format!("input-{offset}")) class="message scroll-mt-17 lg:scroll-mt-5" data-role=(role.clone())
@@ -133,7 +133,7 @@ pub(super) fn message_view(
                     <h3 class="message-role">(role)</h3>
                     (timing)
                 </header>
-                (content)
+                if let Some(content) = content { (content) }
             </article>
         }
     }
@@ -145,7 +145,7 @@ pub(super) fn message_blocks(
     blocks: &[ContentBlock],
     offset: usize,
     pairs: &tools::Pairs<'_>,
-) -> Result<BoxView<'static>> {
+) -> Result<Option<BoxView<'static>>> {
     let mut rendered = Vec::with_capacity(blocks.len());
     let mut index = 0;
     while let Some(block) = blocks.get(index) {
@@ -177,12 +177,13 @@ pub(super) fn message_blocks(
             ContentBlock::ToolCall { .. } => {
                 rendered.push(tools::call_view(cx, block, Some(position), pairs)?);
             }
-            _ => rendered.push(block_view(cx, block)?),
+            _ => {
+                rendered.extend(block_view(cx, block)?);
+            }
         }
         index += 1;
     }
-    let cx = cx.clone();
-    Ok(view! { for block in rendered { (block) } }.boxed())
+    Ok(render_blocks(cx, rendered))
 }
 
 fn message_text(cx: &Cx, text: String, offset: usize) -> BoxView<'static> {
@@ -231,21 +232,28 @@ fn inline_code_spans(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
     spans
 }
 
-pub(super) fn blocks(cx: &Cx, content: &[ContentBlock]) -> Result<BoxView<'static>> {
+pub(super) fn blocks(cx: &Cx, content: &[ContentBlock]) -> Result<Option<BoxView<'static>>> {
     let rendered = content
         .iter()
-        .map(|block| block_view(cx, block))
+        .filter_map(|block| block_view(cx, block).transpose())
         .collect::<Result<Vec<_>>>()?;
-    let cx = cx.clone();
-    Ok(view! { for block in rendered { (block) } }.boxed())
+    Ok(render_blocks(cx, rendered))
 }
 
-pub(super) fn block_view(cx: &Cx, block: &ContentBlock) -> Result<BoxView<'static>> {
+fn render_blocks(cx: &Cx, blocks: Vec<BoxView<'static>>) -> Option<BoxView<'static>> {
+    if blocks.is_empty() {
+        return None;
+    }
     let cx = cx.clone();
-    match block {
-        ContentBlock::Text { text, .. } => Ok(text_view(&cx, text)),
+    Some(view! { for block in blocks { (block) } }.boxed())
+}
+
+pub(super) fn block_view(cx: &Cx, block: &ContentBlock) -> Result<Option<BoxView<'static>>> {
+    let cx = cx.clone();
+    Ok(Some(match block {
+        ContentBlock::Text { text, .. } => text_view(&cx, text),
         ContentBlock::ToolCall { .. } => {
-            tools::call_view(&cx, block, None, &tools::Pairs::default())
+            tools::call_view(&cx, block, None, &tools::Pairs::default())?
         }
         ContentBlock::ToolResult {
             name,
@@ -258,28 +266,18 @@ pub(super) fn block_view(cx: &Cx, block: &ContentBlock) -> Result<BoxView<'stati
             Some((name.as_deref(), call_id.as_str())),
             content,
             *is_error,
-        ),
+        )?,
         ContentBlock::Json { value, .. } => {
             let json = serde_json::to_string_pretty(value)?;
-            Ok(view! {
+            view! {
                 <details class="disclosure">
                     <summary>"JSON"</summary>
                     <pre class="payload" role="region" tabindex="0" aria-label="JSON content">(json)</pre>
                 </details>
             }
-            .boxed())
+            .boxed()
         }
-        ContentBlock::Native { protocol, json, .. } => {
-            let json = serde_json::to_string_pretty(json)?;
-            let protocol = protocol.as_str();
-            Ok(view! {
-                <details class="disclosure">
-                    <summary>"Native (" (protocol) ")"</summary>
-                    <pre class="payload" role="region" tabindex="0" aria-label="Native content">(json)</pre>
-                </details>
-            }
-            .boxed())
-        }
+        ContentBlock::Native { fallback, .. } => return blocks(&cx, fallback),
         ContentBlock::Reasoning {
             text,
             summary,
@@ -298,9 +296,9 @@ pub(super) fn block_view(cx: &Cx, block: &ContentBlock) -> Result<BoxView<'stati
                 } else {
                     "Reasoning content unavailable"
                 };
-                return Ok(view! { <p class="notice">(notice)</p> }.boxed());
+                return Ok(Some(view! { <p class="notice">(notice)</p> }.boxed()));
             }
-            Ok(view! {
+            view! {
                 <details class="disclosure">
                     <summary>"Reasoning"</summary>
                     <div class="disclosure-body">
@@ -309,31 +307,24 @@ pub(super) fn block_view(cx: &Cx, block: &ContentBlock) -> Result<BoxView<'stati
                     </div>
                 </details>
             }
-            .boxed())
+            .boxed()
         }
         ContentBlock::Refusal { text, .. } => {
             let body = text_view(&cx, text);
-            Ok(view! { <div class="notice">(body)</div> }.boxed())
+            view! { <div class="notice">(body)</div> }.boxed()
         }
-        ContentBlock::Image { source, detail, .. } => Ok(media_view(
-            &cx,
-            "Image",
-            source,
-            None,
-            detail.map(ImageDetail::as_str),
-        )),
+        ContentBlock::Image { source, detail, .. } => {
+            media_view(&cx, "Image", source, None, detail.map(ImageDetail::as_str))
+        }
         ContentBlock::File {
             source, filename, ..
-        } => Ok(media_view(&cx, "File", source, filename.as_deref(), None)),
-        ContentBlock::Audio { source, .. } => Ok(media_view(&cx, "Audio", source, None, None)),
+        } => media_view(&cx, "File", source, filename.as_deref(), None),
+        ContentBlock::Audio { source, .. } => media_view(&cx, "Audio", source, None, None),
         ContentBlock::WebSearchResult { query, results, .. } => {
-            Ok(search_view(&cx, query.as_deref(), results))
+            search_view(&cx, query.as_deref(), results)
         }
-        _ => {
-            let kind = block.kind();
-            Ok(view! { <p class="notice">"Unsupported content (" (kind) ")"</p> }.boxed())
-        }
-    }
+        _ => return Ok(None),
+    }))
 }
 
 fn search_view(cx: &Cx, query: Option<&str>, results: &[SearchResult]) -> BoxView<'static> {

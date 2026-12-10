@@ -2,7 +2,8 @@ use std::{fmt, time::Duration};
 
 use crate::{
     AdapterContext, ApiError, Error, EventStream, Protocol, Result, StreamEvent,
-    openai_responses::ToolCallRestorer, translator::classify_context_overflow,
+    native_content::StreamProjection, openai_responses::ToolCallRestorer,
+    translator::classify_context_overflow,
 };
 use async_stream::{stream as async_stream, try_stream};
 use futures_util::{Stream, StreamExt, TryStreamExt, stream::BoxStream};
@@ -237,12 +238,16 @@ fn emit_events(events: Vec<StreamEvent>, mut observe: impl FnMut(StreamEvent)) -
 pub(crate) fn encode_event_stream(
     mut events: EventStream,
     mut encoder: Box<dyn StreamEncoder>,
+    target: Protocol,
     cx: AdapterContext,
 ) -> SseEvents {
     Box::pin(try_stream! {
+        let mut projection = StreamProjection::new(target);
         while let Some(event) = events.try_next().await? {
-            for frame in encoder.encode(event, &cx)? {
-                yield frame;
+            for event in projection.push(event, &cx)? {
+                for frame in encoder.encode(event, &cx)? {
+                    yield frame;
+                }
             }
         }
         for frame in encoder.finish(&cx)? {

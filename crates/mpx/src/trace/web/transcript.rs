@@ -359,14 +359,15 @@ fn rendered_messages(
         let offset = messages.len() - index;
         let elapsed = timing.replies.get(&index).copied().map(elapsed_time);
         let blocks = content::message_blocks(cx, &node.message.content, offset, pairs)?;
-        let role = content::message_role(&node.message);
-        Ok(content::message_view(
-            cx,
-            (index, offset),
-            &role,
-            elapsed,
-            blocks,
-        ))
+        Ok(blocks.map(|blocks| {
+            content::message_view(
+                cx,
+                (index, offset),
+                &content::message_role(&node.message),
+                elapsed,
+                Some(blocks),
+            )
+        }))
     };
     let mut rendered = Vec::with_capacity(messages.len() + 1);
     let mut next = 0;
@@ -394,7 +395,7 @@ fn rendered_messages(
                         && !pairs.message_moved(messages.len() - index)
                         && !messages[index].message.content.is_empty()
                 })
-                .map(|index| render(index, &messages[index]))
+                .filter_map(|index| render(index, &messages[index]).transpose())
                 .collect::<Result<Vec<_>>>()?;
             rendered.push(compaction_view(
                 cx,
@@ -405,7 +406,7 @@ fn rendered_messages(
             ));
             next = end + 1;
         } else if !pairs.message_moved(messages.len() - index) && !node.message.content.is_empty() {
-            rendered.push(render(index, node)?);
+            rendered.extend(render(index, node)?);
         }
     }
     Ok(rendered)
@@ -415,7 +416,7 @@ fn compaction_view(
     cx: &Cx,
     (index, offset): (usize, usize),
     compaction: &Compaction,
-    summary: BoxView<'static>,
+    summary: Option<BoxView<'static>>,
     retained: Vec<BoxView<'static>>,
 ) -> BoxView<'static> {
     let resume = url("/request", [("id", compaction.summary.call_id())]);
@@ -437,7 +438,7 @@ fn compaction_view(
                 }
                 <a class="trace-link" href=(resume)>"First resumed request"</a>
             </div>
-            (summary)
+            if let Some(summary) = summary { (summary) }
             if !retained.is_empty() {
                 <details class="disclosure">
                     <summary>"Retained context"</summary>

@@ -482,7 +482,7 @@ fn required_string(fields: &mut Map<String, Value>, key: &str) -> Result<String>
 
 fn native(kind: String, mut fields: Map<String, Value>) -> ContentBlock {
     insert_option(&mut fields, "type", Some(Value::String(kind)));
-    ContentBlock::native(PROTOCOL, Value::Object(fields), None)
+    ContentBlock::native(PROTOCOL, Value::Object(fields), vec![])
 }
 
 const fn default_mime(kind: &str) -> &'static str {

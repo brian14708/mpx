@@ -316,7 +316,7 @@ fn block_for_delta(delta: &BlockDelta) -> ContentBlock {
             }
         }
         BlockDelta::Native { protocol, json } => {
-            ContentBlock::native(*protocol, json.clone(), None)
+            ContentBlock::native(*protocol, json.clone(), vec![])
         }
     }
 }

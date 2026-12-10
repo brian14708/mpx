@@ -6,9 +6,7 @@ use crate::{
     CallKind, Locator, ObservedCall, ObservedMessageNode, Result, ThreadCall, ThreadMetadata,
     lineage::Resolved,
 };
-use mpx_protocol::{
-    ContentBlock, Extra, Message, MessageOrigin, Protocol, ReasoningSeal, Role, ToolArguments,
-};
+use mpx_protocol::{ContentBlock, Extra, Message, Protocol, ReasoningSeal, Role, ToolArguments};
 use proptest::prelude::*;
 
 fn resolve<'a>(
@@ -144,21 +142,24 @@ fn compaction_item() -> ContentBlock {
     ContentBlock::native(
         Protocol::Responses,
         serde_json::json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque"}),
-        None,
+        vec![],
     )
 }
 
-fn agent_message() -> ContentBlock {
-    ContentBlock::native(
-        Protocol::Responses,
-        serde_json::json!({
-            "type": "agent_message",
-            "author": "/root",
-            "recipient": "/root/worker",
-            "content": [{"type":"input_text","text":"continue"}]
-        }),
-        Some(MessageOrigin::AgentInput),
-    )
+fn agent_message() -> Message {
+    Message::builder()
+        .role(Role::User)
+        .content(vec![ContentBlock::native(
+            Protocol::Responses,
+            serde_json::json!({
+                "type": "agent_message",
+                "author": "/root",
+                "recipient": "/root/worker",
+                "content": [{"type":"input_text","text":"continue"}]
+            }),
+            vec![ContentBlock::text("continue")],
+        )])
+        .build()
 }
 
 fn responses_extra<const N: usize>(fields: [(&str, serde_json::Value); N]) -> Extra {
@@ -706,21 +707,14 @@ fn replay_matching_keeps_extension_fields_significant() {
 }
 
 #[test]
-fn replay_matching_ignores_an_inserted_native_agent_message() {
+fn replay_matching_keeps_agent_input_in_the_request_prefix() {
     let question = Message::text(Role::User, "question");
     let reply = Message::text(Role::Assistant, "working");
-    let echoed = Message::builder()
-        .role(Role::Assistant)
-        .content(vec![agent_message(), ContentBlock::text("working")])
-        .build();
-    let task = Message::builder()
-        .role(Role::Assistant)
-        .content(vec![ContentBlock::reasoning(), agent_message()])
-        .build();
+    let task = agent_message();
     let nodes = BTreeMap::from([
         ("question", node(None, question)),
         ("task", node(Some("question"), task.clone())),
-        ("echo", node(Some("task"), echoed)),
+        ("echo", node(Some("task"), reply.clone())),
         ("new-task", node(Some("echo"), task)),
     ]);
     for previous_response_id in [None, Some("first-response")] {
@@ -753,16 +747,13 @@ fn replay_matching_ignores_an_inserted_native_agent_message() {
 }
 
 #[test]
-fn replay_matching_ignores_agent_messages_for_all_clients() {
+fn agent_message_after_a_replay_remains_submitted_input() {
     let question = Message::text(Role::User, "question");
     let reply = Message::text(Role::Assistant, "working");
-    let echoed = Message::builder()
-        .role(Role::Assistant)
-        .content(vec![agent_message(), ContentBlock::text("working")])
-        .build();
     let nodes = BTreeMap::from([
         ("question", node(None, question)),
-        ("echo", node(Some("question"), echoed)),
+        ("echo", node(Some("question"), reply.clone())),
+        ("task", node(Some("echo"), agent_message())),
     ]);
     let calls = [
         ObservedCall {
@@ -773,8 +764,8 @@ fn replay_matching_ignores_agent_messages_for_all_clients() {
             ..call("first", 1)
         },
         ObservedCall {
-            tip: Some("echo"),
-            length: 2,
+            tip: Some("task"),
+            length: 3,
             reply: Some(Cow::Owned(Message::text(Role::Assistant, "done"))),
             agent: Some("claude"),
             ..call("next", 2)

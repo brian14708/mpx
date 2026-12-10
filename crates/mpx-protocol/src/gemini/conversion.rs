@@ -1189,7 +1189,7 @@ pub(super) fn decode_part(
         if json.as_object().is_some_and(Map::is_empty) {
             return Ok(None);
         }
-        ContentBlock::native(PROTOCOL, json, None)
+        ContentBlock::native(PROTOCOL, json, vec![])
     };
     Ok(Some(block))
 }
