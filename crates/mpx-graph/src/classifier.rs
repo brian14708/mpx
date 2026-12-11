@@ -1,7 +1,7 @@
 use mpx_protocol::Message;
 
 use crate::{
-    CallKind, CallRecord, ThreadMetadata,
+    CallKind, CallRecord, ThreadMetadata, ThreadRole,
     agents::{Builtin, unique},
 };
 
@@ -39,13 +39,19 @@ pub fn classify_call(
     headers: &[(&str, &str)],
     call: Option<&mut CallRecord>,
 ) -> Option<CallKind> {
-    let classified = classify(
-        session,
-        headers,
-        call.as_deref()
-            .and_then(|call| call.request.messages.last()),
-        None,
-    );
+    let first_message = call
+        .as_deref()
+        .and_then(|call| call.request.messages.first());
+    let last_message = call
+        .as_deref()
+        .and_then(|call| call.request.messages.last());
+    let candidates = Builtin::ALL.map(|client| {
+        (
+            client.namespace(),
+            client.classify(session, headers, first_message, last_message),
+        )
+    });
+    let classified = select(&candidates);
     if let Some(call) = call {
         call.kind = classified.kind.unwrap_or_default();
         call.thread = classified.thread;
@@ -54,9 +60,10 @@ pub fn classify_call(
     classified.kind
 }
 
+/// Fallback classification for a stored call record without HTTP headers.
 pub(crate) fn classify_record(
-    session: &str,
     call: &CallRecord,
+    first_message: Option<&Message>,
     last_message: Option<&Message>,
 ) -> ClassifiedCall {
     let known = call
@@ -72,32 +79,15 @@ pub(crate) fn classify_record(
         .or_else(|| {
             Builtin::observed_client(None, call.user_agent.as_deref()).map(Builtin::namespace)
         });
-    let headers = call
-        .user_agent
-        .as_deref()
-        .map(|user_agent| [("user-agent", user_agent)]);
-    classify(
-        session,
-        headers.as_ref().map_or(&[], |headers| headers.as_slice()),
-        last_message,
-        known,
-    )
-}
-
-fn classify(
-    session: &str,
-    headers: &[(&str, &str)],
-    last_message: Option<&Message>,
-    known: Option<&str>,
-) -> ClassifiedCall {
-    let candidates: Vec<_> = Builtin::eligible(known)
-        .map(|client| {
-            (
-                client.namespace(),
-                client.classify(session, headers, last_message),
-            )
-        })
-        .collect();
+    let user_agent = call.user_agent.as_deref();
+    let candidates = Builtin::ALL.map(|client| {
+        let facts = if known.is_none_or(|id| id == client.namespace()) {
+            client.classify_stored(user_agent, first_message, last_message)
+        } else {
+            Classification::default()
+        };
+        (client.namespace(), facts)
+    });
     select(&candidates)
 }
 
@@ -108,27 +98,12 @@ fn select(candidates: &[(&'static str, Classification)]) -> ClassifiedCall {
             .filter(|(_, facts)| facts.recognized)
             .map(|(namespace, _)| *namespace),
     );
-    let mut explicit = candidates
+    let explicit = candidates
         .iter()
         .filter(|(_, facts)| facts.kind.is_some() || facts.thread.is_some());
-    let selected = match explicit.next() {
-        None => None,
-        Some(first) => match explicit.next() {
-            None => Some(first),
-            Some(second) => {
-                let Some(found) = [first, second]
-                    .into_iter()
-                    .chain(explicit)
-                    .find(|(namespace, _)| Some(*namespace) == known)
-                else {
-                    return ClassifiedCall::default();
-                };
-                Some(found)
-            }
-        },
-    };
-    let selected = selected.or_else(|| {
-        known.map_or_else(
+    let explicit_count = explicit.clone().count();
+    let selected = match explicit_count {
+        0 => known.map_or_else(
             || {
                 unique(
                     candidates
@@ -137,8 +112,10 @@ fn select(candidates: &[(&'static str, Classification)]) -> ClassifiedCall {
                 )
             },
             |namespace| candidates.iter().find(|(id, _)| *id == namespace),
-        )
-    });
+        ),
+        1 => explicit.clone().next(),
+        _ => known.and_then(|namespace| explicit.clone().find(|(id, _)| *id == namespace)),
+    };
     selected.map_or_else(ClassifiedCall::default, |(namespace, facts)| {
         qualified_classification(namespace, facts)
     })
@@ -152,9 +129,9 @@ fn qualified_classification(
         thread: classification.thread.clone().and_then(|mut thread| {
             thread.validate().ok()?;
             thread.id = format!("{namespace}:{}", thread.id);
-            thread.parent_thread_id = thread
-                .parent_thread_id
-                .map(|id| format!("{namespace}:{id}"));
+            if let ThreadRole::Delegated { parent } = &mut thread.role {
+                *parent = format!("{namespace}:{parent}");
+            }
             Some(thread)
         }),
         kind: classification.kind.or(classification.inferred_kind),

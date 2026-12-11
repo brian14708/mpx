@@ -2,30 +2,46 @@
 #![allow(missing_docs)]
 
 mod adapter_hooks;
-mod diagnostics;
+mod content_shapes;
 mod history_repair;
 mod http;
-mod model;
-mod model_translation;
-mod native_content;
+mod model_and_errors;
 mod properties;
+mod reasoning_and_content;
 mod requests;
-mod responses_output;
 mod round_trip;
 mod streams;
 mod tools;
-mod translator;
 
 #[path = "../../src/test_support.rs"]
 mod test_support;
 
-use ::http::{Response, header};
+use ::http::{Request, Response, header};
 use bytes::Bytes;
-use mpx_protocol::{ClientContext, Endpoint, Protocol, Translator};
+use mpx_protocol::{ClientContext, Endpoint, ModelRequest, Protocol, Translator};
 use mpx_tower::transport::{Body, HttpTranslator as _};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use test_support::{body, collect_body, collect_json, request, sse_data, sse_frames, sse_json};
+
+const ALL_PROTOCOLS: [Protocol; 5] = [
+    Protocol::ChatCompletions,
+    Protocol::Responses,
+    Protocol::Messages,
+    Protocol::GenerateContent,
+    Protocol::Interactions,
+];
+
+fn encode_request_json(
+    translator: &Translator,
+    request: &Request<ModelRequest>,
+    target: Protocol,
+) -> Value {
+    let prepared = translator
+        .encode_http_request(request, target)
+        .expect("request encodes");
+    serde_json::from_slice(prepared.wire.body()).expect("encoded request is JSON")
+}
 
 /// Projects a normalized model value to the fields that define its behavior.
 ///
@@ -43,7 +59,6 @@ fn strip_wire_details(value: &mut Value) {
     match value {
         Value::Array(values) => values.iter_mut().for_each(strip_wire_details),
         Value::Object(object) => {
-            normalize_extra(object);
             normalize_extensions(object);
             normalize_gemini_compatibility_seal(object);
             object.values_mut().for_each(strip_wire_details);
@@ -53,33 +68,9 @@ fn strip_wire_details(value: &mut Value) {
 }
 
 fn normalize_extensions(object: &mut Map<String, Value>) {
-    if object.get("model").and_then(Value::as_str).is_some()
-        && object.get("extensions").is_some_and(Value::is_object)
-    {
+    if object.get("extensions").is_some_and(Value::is_object) {
         object.remove("extensions");
     }
-}
-
-fn normalize_extra(object: &mut Map<String, Value>) {
-    let Some(extra) = object.get_mut("extra").and_then(Value::as_object_mut) else {
-        return;
-    };
-    let is_extra = extra
-        .get("protocol")
-        .and_then(Value::as_str)
-        .is_some_and(|protocol| {
-            matches!(
-                protocol,
-                "chat_completions" | "responses" | "messages" | "generate_content" | "interactions"
-            )
-        })
-        && extra
-            .keys()
-            .all(|key| matches!(key.as_str(), "protocol" | "fields" | "nested"));
-    if !is_extra {
-        return;
-    }
-    object.remove("extra");
 }
 
 fn normalize_gemini_compatibility_seal(object: &mut Map<String, Value>) {
@@ -89,6 +80,29 @@ fn normalize_gemini_compatibility_seal(object: &mut Map<String, Value>) {
     if compatibility_seal {
         object.remove("seal");
     }
+}
+
+async fn transcode_json(
+    translator: &Translator,
+    upstream: Protocol,
+    target: Protocol,
+    payload: &Value,
+    stream: bool,
+) -> Bytes {
+    let response = Response::builder()
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body(payload.to_string()))
+        .expect("test response is valid");
+    let response = translator
+        .decode_response(response, upstream)
+        .await
+        .expect("upstream response decodes");
+    let client = ClientContext::new(Endpoint::from(target).with_stream(stream));
+    let response = translator
+        .encode_response(response, &client)
+        .await
+        .expect("client response encodes");
+    collect_body(response.into_body()).await
 }
 
 async fn transcode_sse(

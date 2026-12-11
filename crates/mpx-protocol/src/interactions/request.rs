@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    AdapterContext, ContentBlock, Continuation, DiagnosticKind, Endpoint, Error, Extra, Message,
+    AdapterContext, ContentBlock, Continuation, DiagnosticKind, Endpoint, Error, Extensions, Message,
     ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, Protocol, ReasoningParams, Result,
     Role, SamplingParams, StopReason, Tool, ToolChoice, gemini::ThinkingLevel, json::insert_option,
     reasoning::parse_provider_summary, request::take_session_id,
@@ -40,24 +40,36 @@ pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelR
     ) {
         return false;
     }
-    let Some(token) = Extra::field_for(response.extra.as_ref(), PROTOCOL, CONTINUATION_TOKEN_FIELD)
+    let Some(token) = response
+        .extensions
+        .wire_field(PROTOCOL, CONTINUATION_TOKEN_FIELD)
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
     else {
         return false;
     };
 
-    let Some(extra) = Extra::get_or_insert_for(&mut request.extra, PROTOCOL) else {
+    if let Some(protocol) = request.protocol {
+        if protocol != PROTOCOL {
+            return false;
+        }
+    } else if request.extensions.has_wire_payload_fields() {
         return false;
-    };
-    extra.insert(CONTINUATION_TOKEN_FIELD.to_owned(), json!(token));
+    } else {
+        request.protocol = Some(PROTOCOL);
+    }
+    request
+        .extensions
+        .insert_wire_field(PROTOCOL, CONTINUATION_TOKEN_FIELD, json!(token));
     request.messages.clear();
     if let Some(store) = request
         .continuation
         .take()
         .and_then(|continuation| continuation.store)
     {
-        extra.insert("store".to_owned(), Value::Bool(store));
+        request
+            .extensions
+            .insert_wire_field(PROTOCOL, "store", Value::Bool(store));
     }
     true
 }
@@ -79,7 +91,9 @@ pub(super) fn decode(
         .ok_or_else(|| invalid("expected a model or agent"))?;
     let mut messages = decode_input(fields.remove("input").unwrap_or_default())?;
     if let Some(text) = string(&mut fields, "system_instruction") {
-        messages.insert(0, Message::text(Role::System, text));
+        let mut msg = Message::text(Role::System, text);
+        msg.protocol = Some(PROTOCOL);
+        messages.insert(0, msg);
     }
     let tools = items(fields.remove("tools").unwrap_or_default())
         .into_iter()
@@ -138,7 +152,7 @@ pub(super) fn decode(
             top_p: config.top_p,
             stop_sequences: config.stop_sequences,
             seed: config.seed,
-            extra: extra(config.extra),
+            extensions: extra(config.extra),
             ..SamplingParams::default()
         },
         reasoning,
@@ -146,7 +160,8 @@ pub(super) fn decode(
         stream,
         continuation,
         metadata,
-        extra: extra(fields),
+        protocol: Some(PROTOCOL),
+        extensions: extra(fields),
         ..ModelRequest::default()
     })
 }
@@ -167,18 +182,19 @@ fn decode_input(input: Value) -> Result<Vec<Message>> {
             }
         };
         flush_loose_content(&mut messages, &mut loose_content);
-        let extension = matches!(kind, "user_input" | "model_output")
-            .then(|| {
-                let mut fields = item.as_object().cloned().unwrap_or_default();
-                fields.remove("type");
-                fields.remove("content");
-                extra(fields)
-            })
-            .flatten();
+        let extensions = if matches!(kind, "user_input" | "model_output") {
+            let mut fields = item.as_object().cloned().unwrap_or_default();
+            fields.remove("type");
+            fields.remove("content");
+            extra(fields)
+        } else {
+            Extensions::new()
+        };
         messages.push(Message {
             role: role.into(),
             content: decode_step(item)?,
-            extra: extension,
+            protocol: Some(PROTOCOL),
+            extensions,
         });
     }
     flush_loose_content(&mut messages, &mut loose_content);
@@ -190,7 +206,8 @@ fn flush_loose_content(messages: &mut Vec<Message>, content: &mut Vec<ContentBlo
         messages.push(Message {
             role: Role::User.into(),
             content: core::mem::take(content),
-            extra: None,
+            protocol: Some(PROTOCOL),
+            extensions: Extensions::new(),
         });
     }
 }
@@ -206,13 +223,14 @@ fn decode_tool(value: Value) -> Tool {
             parameters: fields.remove("parameters").unwrap_or(Value::Null),
             strict: None,
             defer_loading: None,
-            extra: extra(fields),
+            metadata: None,
+            extensions: extra(fields),
         };
     }
     Tool::Hosted {
         protocol: PROTOCOL,
         json: value,
-        extra: None,
+        extensions: Extensions::new(),
     }
 }
 
@@ -291,7 +309,7 @@ fn decode_format(mut value: Value) -> Option<OutputFormat> {
         schema,
         name: None,
         strict: None,
-        extra: extra(fields),
+        extensions: extra(fields),
     })
 }
 
@@ -303,7 +321,7 @@ pub(super) fn encode(
     if req.model.is_empty() {
         return Err(invalid("expected a model or agent"));
     }
-    let mut wire = fields(req.extra.as_ref(), cx, "request")?;
+    let mut wire = fields(&req.extensions, cx, "request")?;
     let model_key = if wire.contains_key("agent") {
         "agent"
     } else {
@@ -338,11 +356,7 @@ pub(super) fn encode(
     let mut instructions = Vec::new();
     let (leading, history) = Message::split_instruction_prefix(&req.messages);
     for message in leading {
-        if message
-            .extra
-            .as_ref()
-            .is_some_and(|extra| !extra.is_empty())
-        {
+        if message.extensions.has_wire_payload_fields() {
             cx.diagnose(
                 DiagnosticKind::Dropped,
                 PROTOCOL,
@@ -392,8 +406,8 @@ fn append_instructions(
     cx: &AdapterContext,
 ) -> Result<()> {
     for block in blocks {
-        if let ContentBlock::Text { text, extra } = block {
-            if extra.as_ref().is_some_and(|extra| !extra.is_empty()) {
+        if let ContentBlock::Text { text, extensions } = block {
+            if extensions.has_wire_payload_fields() {
                 cx.diagnose(
                     DiagnosticKind::Dropped,
                     PROTOCOL,
@@ -476,7 +490,7 @@ fn flush_step(
     if !content.is_empty() {
         steps.push(merge(
             json!({"type": kind, "content": core::mem::take(content)}),
-            message.extra.as_ref(),
+            &message.extensions,
             cx,
             "input",
         )?);
@@ -492,7 +506,8 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
             parameters,
             strict,
             defer_loading,
-            extra,
+            metadata: _,
+            extensions,
         } => {
             if strict.is_some() || defer_loading.is_some() {
                 cx.diagnose(
@@ -509,7 +524,7 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
             if !parameters.is_null() {
                 value["parameters"] = parameters.clone();
             }
-            merge(value, extra.as_ref(), cx, "tools").map(Some)
+            merge(value, extensions, cx, "tools").map(Some)
         }
         Tool::Hosted {
             protocol: PROTOCOL,
@@ -555,7 +570,7 @@ fn encode_choice(
         ToolChoice::Named(name) => json!({"allowed_tools": {"mode": "any", "tools": [name]}}),
         ToolChoice::NamedCustom(_) => {
             return Err(Error::InvalidRequest {
-                protocol: PROTOCOL,
+                protocol: Some(PROTOCOL),
                 message: "this protocol cannot require a free-form custom tool".to_owned(),
             });
         }
@@ -617,7 +632,7 @@ fn encode_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Value> {
     if let Some(schema) = &format.schema {
         value["schema"] = schema.clone();
     }
-    merge(value, format.extra.as_ref(), cx, "response_format")
+    merge(value, &format.extensions, cx, "response_format")
 }
 
 fn encode_config(
@@ -643,11 +658,11 @@ fn encode_config(
             )?;
         }
     }
-    let mut extension = fields(sampling.extra.as_ref(), cx, "generation_config")?;
+    let mut extension = fields(&sampling.extensions, cx, "generation_config")?;
     if let Some(reasoning) = &req.reasoning {
         crate::json::merge_missing(
             &mut extension,
-            fields(reasoning.extra.as_ref(), cx, "generation_config.reasoning")?,
+            fields(&reasoning.extensions, cx, "generation_config.reasoning")?,
         );
     }
     let effort = req

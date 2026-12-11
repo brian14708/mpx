@@ -10,12 +10,12 @@ use futures_util::{StreamExt, stream};
 use libfuzzer_sys::fuzz_target;
 use mpx_fuzz::{block_on, split_str};
 use mpx_protocol::{
-    BlockDelta, BoxError, ContentBlock, EventStream, Extra, Message, ModelRequest, ModelResponse,
+    BlockDelta, ContentBlock, EventStream, Extensions, Message, ModelRequest, ModelResponse,
     ModelResponseBody, OutputFormat, OutputFormatKind, Protocol, ReasoningParams,
     ResponseAccumulator, Role, SearchResult, StreamEvent, Tool, ToolArguments,
 };
-use mpx_redact::{Matcher, RedactionSession, Replacement, ReplacementMap, Rules};
-use mpx_tower::RedactionLayer;
+use mpx_redact::{Matcher, Redactor, Replacement, ReplacementMap, Rules};
+use mpx_tower::{BoxError, RedactionLayer};
 use serde_json::{Value, json};
 use tower::{Layer, ServiceExt, service_fn};
 
@@ -117,8 +117,8 @@ fn structured(secret: &str) -> Value {
     })
 }
 
-fn extra(secret: &str) -> Option<Extra> {
-    Some(Extra::new(Protocol::Responses).with_field("hint", structured(secret)))
+fn wire_extensions(secret: &str) -> Extensions {
+    Extensions::new().with_wire_field(Protocol::Responses, "hint", structured(secret))
 }
 
 fn build_request(input: &Input, secret: &str) -> ModelRequest {
@@ -157,7 +157,7 @@ fn build_request(input: &Input, secret: &str) -> ModelRequest {
             }
             Place::Refusal => blocks.push(ContentBlock::Refusal {
                 text: format!("refusal {secret}"),
-                extra: None,
+                extensions: Extensions::new(),
             }),
             Place::ToolResult => blocks.push(ContentBlock::ToolResult {
                 call_id: "call-1".into(),
@@ -165,7 +165,7 @@ fn build_request(input: &Input, secret: &str) -> ModelRequest {
                 content: vec![ContentBlock::text(value.to_string())],
                 discovered_tools: None,
                 is_error: false,
-                extra: None,
+                extensions: Extensions::new(),
             }),
             Place::WebSearch => blocks.push(ContentBlock::WebSearchResult {
                 query: Some(format!("query {secret}")),
@@ -176,7 +176,7 @@ fn build_request(input: &Input, secret: &str) -> ModelRequest {
                         .text(secret.to_owned())
                         .build(),
                 ],
-                extra: None,
+                extensions: Extensions::new(),
             }),
             Place::Native => blocks.push(ContentBlock::native(
                 Protocol::Responses,
@@ -192,18 +192,19 @@ fn build_request(input: &Input, secret: &str) -> ModelRequest {
                 parameters: value.clone(),
                 strict: None,
                 defer_loading: None,
-                extra: extra(secret),
+                metadata: None,
+                extensions: wire_extensions(secret),
             }),
             Place::CustomTool => request.tools.push(Tool::Custom {
                 name: "custom".to_owned(),
                 description: Some(secret.to_owned()),
                 format: Some(value.clone()),
-                extra: extra(secret),
+                extensions: wire_extensions(secret),
             }),
             Place::HostedTool => request.tools.push(Tool::Hosted {
                 protocol: Protocol::Responses,
                 json: value.clone(),
-                extra: None,
+                extensions: Extensions::new(),
             }),
             Place::OutputSchema => {
                 request.output_format = Some(
@@ -217,19 +218,19 @@ fn build_request(input: &Input, secret: &str) -> ModelRequest {
                 request.output_format = Some(
                     OutputFormat::builder()
                         .kind(OutputFormatKind::JsonObject)
-                        .maybe_extra(extra(secret))
+                        .extensions(wire_extensions(secret))
                         .build(),
                 );
             }
-            Place::SamplingExtra => request.sampling.extra = extra(secret),
+            Place::SamplingExtra => request.sampling.extensions = wire_extensions(secret),
             Place::ReasoningExtra => {
                 request.reasoning = Some(
                     ReasoningParams::builder()
-                        .maybe_extra(extra(secret))
+                        .extensions(wire_extensions(secret))
                         .build(),
                 );
             }
-            Place::RequestExtra => request.extra = extra(secret),
+            Place::RequestExtra => request.extensions = wire_extensions(secret),
         }
     }
     let mut message = Message::text(Role::User, "");
@@ -268,7 +269,7 @@ fn delta_text(block: &mut ContentBlock) -> Option<(String, Delta)> {
         ContentBlock::Text { text, .. } => (std::mem::take(text), BlockDelta::Text),
         ContentBlock::ToolCall { arguments, .. } => {
             let text = arguments.as_str().to_owned();
-            *arguments = ToolArguments::new("");
+            *arguments = ToolArguments::json("");
             (text, BlockDelta::ToolArguments)
         }
         ContentBlock::Reasoning { text, summary, .. } if text.is_empty() && !summary.is_empty() => {
@@ -288,7 +289,8 @@ fn interleaved(response: ModelResponse, cuts: &[u16], close_blocks: bool) -> Vec
     let mut events = vec![StreamEvent::MessageStart {
         id: response.id,
         model: response.model,
-        extra: None,
+        protocol: response.protocol,
+        extensions: Extensions::new(),
     }];
     let mut fields = Vec::new();
     for (index, mut block) in response.content.into_iter().enumerate() {
@@ -383,15 +385,15 @@ fuzz_target!(|input: Input| {
     }
     let rules = Rules::new([(
         Matcher::literal(secret.clone()),
-        Replacement::kind("SECRET").unwrap(),
+        Replacement::marker("SECRET").unwrap(),
     )]);
 
     // The middleware scopes replacements to a nonblank session ID.
-    let mut scoped = RedactionSession::new().with_hmac_key(&input.key);
+    let mut scoped = Redactor::new(&rules).with_hmac_key(&input.key);
     if let SessionId::Id(id) = input.session_id {
         scoped = scoped.with_scope(format!("scope-{id}"));
     }
-    let marker = scoped.mask(&secret, &rules).expect("lone secret masks");
+    let marker = scoped.mask(&secret).expect("lone secret masks").into_owned();
 
     let upstream_secret = secret.clone();
     let cuts = input.cuts.clone();
@@ -433,14 +435,14 @@ fuzz_target!(|input: Input| {
                 }
                 Upstream::Fails => return Err::<_, BoxError>("upstream failed".into()),
             };
-            Ok(http::Response::new(body))
+            Ok(http::Response::new(mpx_tower::ResponseBody::Model(body)))
         }
     });
     let mut layer = RedactionLayer::new(rules)
         .with_hmac_key(&input.key)
         .with_replacement_map();
     if input.fallback {
-        layer = layer.with_fallback(Replacement::kind("FALLBACK").unwrap());
+        layer = layer.with_fallback(Replacement::marker("FALLBACK").unwrap());
     }
     let service = layer.layer(service);
     let result = block_on(service.oneshot(http::Request::new(request)));
@@ -454,7 +456,7 @@ fuzz_target!(|input: Input| {
         .get::<ReplacementMap>()
         .unwrap()
         .clone();
-    let masked_any = map.replacements_for(&secret).next().is_some();
+    let masked_any = map.forward_entries().any(|(orig, _)| orig == secret);
     assert_eq!(
         masked_any,
         !input.places.is_empty(),
@@ -462,13 +464,14 @@ fuzz_target!(|input: Input| {
     );
     if masked_any {
         assert!(
-            map.replacements_for(&secret).any(|issued| issued == marker),
+            map.forward_entries()
+                .any(|(orig, issued)| orig == secret && issued == marker),
             "replacement {marker:?} was not scoped by the session ID"
         );
     }
     let actual = match response.into_body() {
-        ModelResponseBody::Complete(response) => response,
-        ModelResponseBody::Stream(mut events) => {
+        mpx_tower::ResponseBody::Model(ModelResponseBody::Complete(response)) => response,
+        mpx_tower::ResponseBody::Model(ModelResponseBody::Stream(mut events)) => {
             let mut collected = Vec::new();
             let mut failed = false;
             while let Some(event) = block_on(events.next()) {

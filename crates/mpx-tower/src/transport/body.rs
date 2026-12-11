@@ -1,14 +1,14 @@
 use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
-use mpx_protocol::{BoxError, Error, Result};
+use mpx_protocol::{Error, Result};
 use std::{
     pin::Pin,
     task::{Context, Poll},
 };
 use sync_wrapper::SyncWrapper;
 
-use super::{Body, box_body_error};
+use super::{Body, BoxError, box_body_error};
 
 /// Boxes a wire body while preserving its frames, trailers, and size hints.
 pub fn forward_body<B>(body: B) -> Body

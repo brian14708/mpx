@@ -3,8 +3,8 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::{AsRefStr, Display, EnumString};
 
 use crate::{
-    AdapterContext, ContentBlock, DiagnosticKind, Error, Extra, MediaSource, ReasoningSeal, Result,
-    ToolArguments, json::insert_option,
+    AdapterContext, ContentBlock, DiagnosticKind, Error, Extensions, MediaSource, Protocol,
+    ReasoningSeal, Result, ToolArguments, json::insert_option,
 };
 
 use super::{PROTOCOL, invalid};
@@ -48,7 +48,7 @@ pub(super) fn decode_content(value: Value) -> Result<ContentBlock> {
     let block = match kind.parse::<ContentKind>().ok() {
         Some(ContentKind::Text) => ContentBlock::Text {
             text: required_string(&mut fields, "text")?,
-            extra: extra(fields),
+            extensions: extra(fields),
         },
         Some(
             ContentKind::Image | ContentKind::Audio | ContentKind::Document | ContentKind::Video,
@@ -70,17 +70,17 @@ pub(super) fn decode_content(value: Value) -> Result<ContentBlock> {
                 "image" => ContentBlock::Image {
                     detail: None,
                     source,
-                    extra: extra(fields),
+                    extensions: extra(fields),
                 },
                 "audio" => ContentBlock::Audio {
                     source,
                     format: None,
-                    extra: extra(fields),
+                    extensions: extra(fields),
                 },
                 _ => ContentBlock::File {
                     source,
                     filename: None,
-                    extra: extra(fields),
+                    extensions: extra(fields),
                 },
             }
         }
@@ -126,17 +126,17 @@ pub(super) fn decode_step(value: Value) -> Result<Vec<ContentBlock>> {
             let arguments = fields
                 .remove("arguments")
                 .map_or_else(ToolArguments::default, |args| {
-                    ToolArguments::new(args.to_string())
+                    ToolArguments::json(args.to_string())
                 });
-            let seal =
-                string(&mut fields, "signature").map(|value| ReasoningSeal::new(PROTOCOL, value));
+            let seal = string(&mut fields, "signature")
+                .map(|value| Box::new(ReasoningSeal::new(PROTOCOL, value)));
             ContentBlock::ToolCall {
                 executor: crate::ToolExecutor::Client,
                 id,
                 name,
                 arguments,
                 seal,
-                extra: extra(fields),
+                extensions: extra(fields),
             }
         }
         Some(StepKind::FunctionResult) => {
@@ -162,12 +162,12 @@ pub(super) fn decode_step(value: Value) -> Result<Vec<ContentBlock>> {
                 content,
                 is_error,
                 discovered_tools: None,
-                extra: extra(fields),
+                extensions: extra(fields),
             }
         }
         Some(StepKind::Thought) => {
-            let seal =
-                string(&mut fields, "signature").map(|value| ReasoningSeal::new(PROTOCOL, value));
+            let seal = string(&mut fields, "signature")
+                .map(|value| Box::new(ReasoningSeal::new(PROTOCOL, value)));
             let mut summary = Vec::new();
             let mut other = Vec::new();
             for mut item in items(fields.remove("summary").unwrap_or_default()) {
@@ -190,7 +190,7 @@ pub(super) fn decode_step(value: Value) -> Result<Vec<ContentBlock>> {
                 summary,
                 seal,
                 redacted: false,
-                extra: extra(fields),
+                extensions: extra(fields),
             }
         }
         _ => native(kind, fields),
@@ -198,9 +198,12 @@ pub(super) fn decode_step(value: Value) -> Result<Vec<ContentBlock>> {
     Ok(vec![block])
 }
 
-pub(super) fn encode_content(block: &ContentBlock, cx: &AdapterContext) -> Result<Option<Value>> {
+pub(super) fn encode_content(
+    block: &ContentBlock,
+    cx: &AdapterContext,
+) -> Result<Option<Value>> {
     let (kind, source, extension) = match block {
-        ContentBlock::Json { value, extra } => {
+        ContentBlock::Json { value, extensions } => {
             cx.diagnose(
                 DiagnosticKind::Approximated,
                 PROTOCOL,
@@ -209,22 +212,22 @@ pub(super) fn encode_content(block: &ContentBlock, cx: &AdapterContext) -> Resul
             )?;
             return merge(
                 json!({"type": "text", "text": value.to_string()}),
-                extra.as_ref(),
+                extensions,
                 cx,
                 "content",
             )
             .map(Some);
         }
-        ContentBlock::Text { text, extra } => {
+        ContentBlock::Text { text, extensions } => {
             return merge(
                 json!({"type": "text", "text": text}),
-                extra.as_ref(),
+                extensions,
                 cx,
                 "content",
             )
             .map(Some);
         }
-        ContentBlock::Refusal { text, extra } => {
+        ContentBlock::Refusal { text, extensions } => {
             cx.diagnose(
                 DiagnosticKind::Approximated,
                 PROTOCOL,
@@ -233,7 +236,7 @@ pub(super) fn encode_content(block: &ContentBlock, cx: &AdapterContext) -> Resul
             )?;
             return merge(
                 json!({"type": "text", "text": text}),
-                extra.as_ref(),
+                extensions,
                 cx,
                 "content",
             )
@@ -242,7 +245,7 @@ pub(super) fn encode_content(block: &ContentBlock, cx: &AdapterContext) -> Resul
         ContentBlock::Image {
             source,
             detail,
-            extra,
+            extensions,
         } => {
             if detail.is_some() {
                 cx.diagnose(
@@ -252,13 +255,15 @@ pub(super) fn encode_content(block: &ContentBlock, cx: &AdapterContext) -> Resul
                     "Interactions image content has no detail control",
                 )?;
             }
-            ("image", source, extra)
+            ("image", source, extensions)
         }
-        ContentBlock::Audio { source, extra, .. } => ("audio", source, extra),
+        ContentBlock::Audio {
+            source, extensions, ..
+        } => ("audio", source, extensions),
         ContentBlock::File {
             source,
             filename,
-            extra,
+            extensions,
         } => {
             if filename.is_some() {
                 cx.diagnose(
@@ -273,20 +278,21 @@ pub(super) fn encode_content(block: &ContentBlock, cx: &AdapterContext) -> Resul
                     media_type.as_deref()
                 }
                 MediaSource::Base64 { media_type, .. } => Some(media_type.as_str()),
+                MediaSource::Blob(blob) => Some(blob.media_type.as_str()),
             };
             (
                 if mime.is_some_and(|mime| mime.starts_with("video/"))
-                    || extra.as_ref().is_some_and(|extra| {
-                        extra.protocol == PROTOCOL
-                            && extra.fields().get("type").and_then(Value::as_str) == Some("video")
-                    })
+                    || extensions
+                        .wire_field(PROTOCOL, "type")
+                        .and_then(Value::as_str)
+                        == Some("video")
                 {
                     "video"
                 } else {
                     "document"
                 },
                 source,
-                extra,
+                extensions,
             )
         }
         ContentBlock::Native {
@@ -321,8 +327,17 @@ pub(super) fn encode_content(block: &ContentBlock, cx: &AdapterContext) -> Resul
                 value["mime_type"] = json!(mime);
             }
         }
+        MediaSource::Blob(blob) => {
+            let uri = blob
+                .uri
+                .as_deref()
+                .or(blob.digest.as_deref())
+                .unwrap_or_default();
+            value["uri"] = json!(uri);
+            value["mime_type"] = json!(blob.media_type);
+        }
     }
-    merge(value, extension.as_ref(), cx, "content").map(Some)
+    merge(value, extension, cx, "content").map(Some)
 }
 
 pub(super) fn encode_step(block: &ContentBlock, cx: &AdapterContext) -> Result<Option<Value>> {
@@ -337,7 +352,7 @@ pub(super) fn encode_step(block: &ContentBlock, cx: &AdapterContext) -> Result<O
             name,
             arguments,
             seal,
-            extra,
+            extensions,
             ..
         } => {
             let arguments = arguments
@@ -346,10 +361,10 @@ pub(super) fn encode_step(block: &ContentBlock, cx: &AdapterContext) -> Result<O
             if !arguments.is_object() {
                 return Err(invalid("function call arguments must be a JSON object"));
             }
-            let name = crate::openai_responses::flat_call_name(name, extra.as_ref());
+            let name = crate::openai_responses::flat_call_name(name, extensions);
             (
                 json!({"type": "function_call", "id": id, "name": name, "arguments": arguments}),
-                extra,
+                extensions,
                 seal.as_ref(),
             )
         }
@@ -358,7 +373,7 @@ pub(super) fn encode_step(block: &ContentBlock, cx: &AdapterContext) -> Result<O
             name,
             content,
             is_error,
-            extra,
+            extensions,
             ..
         } => {
             let result = encode_contents(content, cx)?;
@@ -370,14 +385,14 @@ pub(super) fn encode_step(block: &ContentBlock, cx: &AdapterContext) -> Result<O
             if *is_error {
                 value["is_error"] = Value::Bool(true);
             }
-            (value, extra, None)
+            (value, extensions, None)
         }
         ContentBlock::Reasoning {
             text,
             summary,
             seal,
             redacted,
-            extra,
+            extensions,
         } => {
             if *redacted {
                 cx.diagnose(
@@ -394,8 +409,9 @@ pub(super) fn encode_step(block: &ContentBlock, cx: &AdapterContext) -> Result<O
             if !text.is_empty() {
                 content.push(json!({"type": "text", "text": text}));
             }
-            if let Some(extra) = extra.as_ref().filter(|extra| extra.protocol == PROTOCOL)
-                && let Some(other) = extra.fields().get("summary").and_then(Value::as_array)
+            if let Some(other) = extensions
+                .wire_field(PROTOCOL, "summary")
+                .and_then(Value::as_array)
             {
                 content.extend(other.iter().cloned());
             }
@@ -403,7 +419,7 @@ pub(super) fn encode_step(block: &ContentBlock, cx: &AdapterContext) -> Result<O
             if !content.is_empty() {
                 value["summary"] = json!(content);
             }
-            (value, extra, seal.as_ref())
+            (value, extensions, seal.as_ref())
         }
         ContentBlock::Native {
             protocol: PROTOCOL,
@@ -414,7 +430,7 @@ pub(super) fn encode_step(block: &ContentBlock, cx: &AdapterContext) -> Result<O
     };
     if let Some(seal) = seal {
         // A generateContent thoughtSignature is the same Gemini signature.
-        if matches!(seal.protocol, PROTOCOL | crate::Protocol::GenerateContent) {
+        if matches!(seal.protocol, PROTOCOL | Protocol::GenerateContent) {
             value["signature"] = json!(seal.value);
         } else {
             cx.diagnose(
@@ -425,7 +441,7 @@ pub(super) fn encode_step(block: &ContentBlock, cx: &AdapterContext) -> Result<O
             )?;
         }
     }
-    merge(value, extension.as_ref(), cx, "step").map(Some)
+    merge(value, extension, cx, "step").map(Some)
 }
 
 pub(super) fn is_step(block: &ContentBlock) -> bool {
@@ -454,25 +470,25 @@ pub(super) fn encode_contents(blocks: &[ContentBlock], cx: &AdapterContext) -> R
         .collect()
 }
 
-pub(super) fn extra(fields: Map<String, Value>) -> Option<Extra> {
-    Extra::from_unknown(PROTOCOL, fields)
+pub(super) fn extra(fields: Map<String, Value>) -> Extensions {
+    Extensions::from_wire(PROTOCOL, fields)
 }
 
 pub(super) fn fields(
-    extra: Option<&Extra>,
+    extensions: &Extensions,
     cx: &AdapterContext,
     path: &str,
 ) -> Result<Map<String, Value>> {
-    Extra::fields_for(extra, PROTOCOL, cx, path)
+    extensions.wire_fields_for(PROTOCOL, cx, path)
 }
 
 pub(super) fn merge(
     value: Value,
-    extra: Option<&Extra>,
+    extensions: &Extensions,
     cx: &AdapterContext,
     path: &str,
 ) -> Result<Value> {
-    Extra::merge_into(value, extra, PROTOCOL, cx, path)
+    extensions.merge_wire_into(value, PROTOCOL, cx, path)
 }
 
 pub(super) use crate::json::take_str as string;

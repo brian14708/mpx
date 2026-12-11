@@ -5,9 +5,9 @@ use strum::{AsRefStr, Display, EnumString};
 use serde_json::{Value, json};
 
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, ModelResponse,
-    Protocol, ReasoningSeal, Result, SseEvent, StopReason, StreamDecoder, StreamEncoder,
-    StreamEvent, Usage,
+    AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Extensions,
+    ModelResponse, Protocol, ReasoningSeal, Result, SseEvent, StopReason, StreamDecoder,
+    StreamEncoder, StreamEvent, Usage,
     openai_responses::{
         ResponseEcho,
         adapter::{self, DecodedItem},
@@ -92,27 +92,20 @@ pub(super) const MESSAGE_DONE: &str = "_mpx_message_done";
 /// Removes wire bookkeeping used only to replay a Responses stream.
 pub(crate) fn strip_block_bookkeeping(block: &mut ContentBlock) {
     let tool_call = matches!(block, ContentBlock::ToolCall { .. });
-    let Some(extra) = block.extra_mut() else {
+    let Some(extensions) = block.extensions_mut() else {
         return;
     };
-    if extra.protocol != Protocol::Responses {
-        return;
-    }
-    extra.fields_mut().retain(|key, value| match key.as_str() {
+    extensions.retain_wire_fields(Protocol::Responses, |key, value| match key.as_str() {
         "internal_chat_message_metadata_passthrough" | MESSAGE_PART => false,
         "metadata" => !value
             .as_object()
             .is_some_and(|metadata| metadata.len() == 1 && metadata.contains_key("turn_id")),
         "annotations" | "logprobs" => !value.as_array().is_some_and(Vec::is_empty),
         "status" => !tool_call || !matches!(value.as_str(), Some("in_progress" | "completed")),
+        // The actual call ID is modeled separately. Block events may carry it too.
+        "id" if tool_call => !value.is_string(),
         _ => true,
     });
-    // The actual call ID is modeled separately. Block events may carry it too.
-    if tool_call {
-        extra
-            .fields_mut()
-            .retain(|key, value| key != "id" || !value.is_string());
-    }
 }
 
 /// Stateful Responses named-event decoder.
@@ -218,9 +211,10 @@ impl ResponsesStreamDecoder {
             response.remove(field);
         }
         events.push(StreamEvent::MessageStart {
+            protocol: Some(Protocol::Responses),
             id,
             model,
-            extra: wire::extra_fields(response),
+            extensions: wire::extra_fields(response),
         });
         events.extend(self.update_service_tier(service_tier.as_deref()));
     }
@@ -237,11 +231,16 @@ impl ResponsesStreamDecoder {
 
     fn decode_part(&self, output: u32, content: u32, part: Value) -> ContentBlock {
         let mut block = adapter::decode_content_part(part);
-        if let (Some(id), ContentBlock::Text { extra, .. } | ContentBlock::Refusal { extra, .. }) =
-            (self.message_ids.get(&output), &mut block)
+        if let (
+            Some(id),
+            ContentBlock::Text { extensions, .. } | ContentBlock::Refusal { extensions, .. },
+        ) = (self.message_ids.get(&output), &mut block)
         {
-            let extra = extra.get_or_insert_with(|| crate::Extra::new(Protocol::Responses));
-            extra.insert(MESSAGE_PART.to_owned(), json!({"id":id,"index":content}));
+            extensions.insert_wire_field(
+                Protocol::Responses,
+                MESSAGE_PART,
+                json!({"id":id,"index":content}),
+            );
         }
         block
     }
@@ -268,8 +267,8 @@ impl ResponsesStreamDecoder {
                     block: start,
                 });
             } else if let Some(annotations) = block
-                .extra()
-                .and_then(|extra| extra.fields().get("annotations"))
+                .extensions()
+                .and_then(|ext| ext.wire_field(Protocol::Responses, "annotations"))
                 .and_then(Value::as_array)
             {
                 for (annotation_index, annotation) in annotations.iter().enumerate() {
@@ -362,9 +361,9 @@ impl ResponsesStreamDecoder {
             }
             if first_done && let Some(id) = self.message_ids.get(&output) {
                 events.push(StreamEvent::ResponseMetadata {
-                    extra: crate::Extra::from_fields(
+                    extensions: Extensions::from_wire_fields(
                         Protocol::Responses,
-                        std::iter::once((MESSAGE_DONE.to_owned(), json!(id))),
+                        [(MESSAGE_DONE, json!(id))],
                     ),
                 });
             }
@@ -421,8 +420,8 @@ impl ResponsesStreamDecoder {
     }
 }
 
-impl StreamDecoder for ResponsesStreamDecoder {
-    fn decode(&mut self, frame: SseEvent, cx: &AdapterContext) -> Result<Vec<StreamEvent>> {
+impl ResponsesStreamDecoder {
+    fn decode_frame(&mut self, frame: SseEvent, cx: &AdapterContext) -> Result<Vec<StreamEvent>> {
         if self.stopped || crate::sse::is_done(&frame) {
             return Ok(Vec::new());
         }
@@ -638,14 +637,38 @@ impl StreamDecoder for ResponsesStreamDecoder {
                         events.extend(self.finish_output_item(index, item, cx)?);
                     }
                 }
+                let mut remaining_held: Vec<u32> = self.held.keys().copied().collect();
+                remaining_held.sort_unstable();
+                for index in remaining_held {
+                    if let Some((held, _)) = self.held.remove(&index)
+                        && !held.is_empty()
+                    {
+                        self.arguments.entry(index).or_default().push_str(&held);
+                        events.push(StreamEvent::BlockDelta {
+                            index,
+                            delta: BlockDelta::ToolArguments(held),
+                        });
+                    }
+                }
+                let mut unclosed: Vec<u32> = self
+                    .started
+                    .iter()
+                    .copied()
+                    .filter(|index| !self.closed.contains(index))
+                    .collect();
+                unclosed.sort_unstable();
+                for index in unclosed {
+                    self.closed.insert(index);
+                    events.push(StreamEvent::BlockStop { index });
+                }
                 if let Some(details) = response
                     .get("incomplete_details")
                     .filter(|value| value.is_object())
                 {
                     events.push(StreamEvent::ResponseMetadata {
-                        extra: crate::Extra::from_fields(
+                        extensions: Extensions::from_wire_fields(
                             Protocol::Responses,
-                            std::iter::once(("incomplete_details".to_owned(), details.clone())),
+                            [("incomplete_details", details.clone())],
                         ),
                     });
                 }
@@ -687,22 +710,36 @@ impl StreamDecoder for ResponsesStreamDecoder {
                     .into_iter()
                     .collect();
                 events.push(StreamEvent::Error {
-                    error: ApiError::new(
-                        ApiErrorKind::classify(error, ApiErrorKind::Upstream),
-                        message,
-                    )
-                    .with_code(code)
-                    .with_details(error),
+                    error: Box::new(
+                        ApiError::new(
+                            ApiErrorKind::classify(error, ApiErrorKind::Upstream),
+                            message,
+                        )
+                        .with_code(code)
+                        .with_details(error),
+                    ),
                 });
                 Ok(events)
             }
             _ => Ok(Vec::new()),
         }
     }
+}
 
-    fn finish(&mut self, _cx: &AdapterContext) -> Result<Vec<StreamEvent>> {
+impl StreamDecoder for ResponsesStreamDecoder {
+    fn decode(
+        &mut self,
+        frame: SseEvent,
+        cx: &AdapterContext,
+        out: &mut Vec<StreamEvent>,
+    ) -> Result<()> {
+        out.extend(self.decode_frame(frame, cx)?);
+        Ok(())
+    }
+
+    fn finish(&mut self, _cx: &AdapterContext, _out: &mut Vec<StreamEvent>) -> Result<()> {
         if self.stopped {
-            Ok(Vec::new())
+            Ok(())
         } else {
             Err(crate::Error::Interrupted {
                 message: "Responses stream ended before its terminal event".to_owned(),
@@ -822,7 +859,7 @@ struct OpenItem {
     redacted: bool,
     call_id: Option<crate::ToolCallId>,
     name: Option<String>,
-    extra: Option<crate::Extra>,
+    extensions: Extensions,
     part_extra: serde_json::Map<String, Value>,
     logprobs: Vec<crate::TokenLogprob>,
     other: Option<Value>,
@@ -848,10 +885,11 @@ const HELD_MOST: usize = 512;
 #[derive(Debug)]
 pub(crate) struct ResponsesStreamEncoder {
     echo: Option<ResponseEcho>,
+    source_protocol: Option<Protocol>,
     response_id: String,
     model: String,
     service_tier: Option<crate::EnumToken<crate::ServiceTier>>,
-    extra: Option<crate::Extra>,
+    extensions: Extensions,
     usage: Usage,
     sequence: u64,
     started: bool,
@@ -869,10 +907,11 @@ impl ResponsesStreamEncoder {
     pub(crate) fn new(client: &ClientContext) -> Self {
         Self {
             echo: client.responses_echo().cloned(),
+            source_protocol: None,
             response_id: String::new(),
             model: String::new(),
             service_tier: None,
-            extra: None,
+            extensions: Extensions::new(),
             usage: Usage::default(),
             sequence: 0,
             started: false,
@@ -966,10 +1005,11 @@ impl ResponsesStreamEncoder {
 
     fn in_progress(&self, cx: &AdapterContext) -> Result<serde_json::Map<String, Value>> {
         let response = ModelResponse {
+            protocol: self.source_protocol,
             id: self.response_id.clone(),
             model: self.model.clone(),
             service_tier: self.service_tier.clone(),
-            extra: self.extra.clone(),
+            extensions: self.extensions.clone(),
             ..ModelResponse::default()
         };
         let mut created = adapter::response_header(&response, self.echo.as_ref(), cx)?;
@@ -981,15 +1021,20 @@ impl ResponsesStreamEncoder {
 
     fn created_frames(
         &mut self,
+        protocol: Option<Protocol>,
         id: String,
         model: String,
-        extra: Option<crate::Extra>,
+        extensions: Extensions,
         cx: &AdapterContext,
     ) -> Result<Vec<Frame>> {
+        if self.started {
+            return Ok(Vec::new());
+        }
         self.started = true;
+        self.source_protocol = protocol;
         self.response_id = id;
         self.model = model;
-        self.extra = extra;
+        self.extensions = extensions;
         let created = self.in_progress(cx)?;
         Ok(vec![
             Self::event(
@@ -1003,6 +1048,31 @@ impl ResponsesStreamEncoder {
         ])
     }
 
+    fn ensure_started(&mut self, cx: &AdapterContext) -> Result<Vec<Frame>> {
+        if self.started {
+            return Ok(Vec::new());
+        }
+        let protocol = self.source_protocol;
+        let id = self.response_id.clone();
+        let model = self.model.clone();
+        let extensions = self.extensions.clone();
+        self.created_frames(protocol, id, model, extensions, cx)
+    }
+
+    fn stop_open_items(&mut self, cx: &AdapterContext) -> Result<Vec<Frame>> {
+        let mut indices: Vec<(u32, u32)> = self
+            .open
+            .iter()
+            .map(|(index, item)| (item.output_index, *index))
+            .collect();
+        indices.sort_unstable();
+        let mut frames = Vec::new();
+        for (_, index) in indices {
+            frames.extend(self.stop_item(index, cx)?);
+        }
+        Ok(frames)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn start_item(
         &mut self,
@@ -1014,7 +1084,9 @@ impl ResponsesStreamEncoder {
             // A provider-run search shows as its web_search_call result.
             return Ok(Vec::new());
         }
-        let parent = crate::Extra::field_for(block.extra(), Protocol::Responses, MESSAGE_PART);
+        let parent = block
+            .extensions()
+            .and_then(|ext| ext.wire_field(Protocol::Responses, MESSAGE_PART));
         let parent_id = parent
             .and_then(|part| part.get("id"))
             .and_then(Value::as_str);
@@ -1027,14 +1099,18 @@ impl ResponsesStreamEncoder {
         if new_item {
             self.next_output = self.next_output.saturating_add(1);
         }
-        let original_id = crate::Extra::field_for(block.extra(), Protocol::Responses, "id")
+        let original_id = block
+            .extensions()
+            .and_then(|ext| ext.wire_field(Protocol::Responses, "id"))
             .and_then(Value::as_str)
             .map(str::to_owned);
         let (kind, prefix) = match block {
             ContentBlock::Reasoning { .. } => (ItemKind::Reasoning, "rs"),
             ContentBlock::ToolCall {
-                arguments, extra, ..
-            } => match adapter::call_kind(arguments, extra.as_ref()) {
+                arguments,
+                extensions,
+                ..
+            } => match adapter::call_kind(arguments, extensions) {
                 wire::ToolCallKind::Custom => (ItemKind::Custom, "ctc"),
                 wire::ToolCallKind::Search => (ItemKind::Search, "tsc"),
                 wire::ToolCallKind::Function => (ItemKind::Function, "fc"),
@@ -1057,8 +1133,12 @@ impl ResponsesStreamEncoder {
                 });
         }
         let other = if kind == ItemKind::Other {
-            let Some(mut item) =
-                adapter::encode_standalone_item(block, cx, adapter::ItemTarget::Response)?
+            let Some(mut item) = adapter::encode_standalone_item(
+                block,
+                self.source_protocol,
+                cx,
+                adapter::ItemTarget::Response,
+            )?
             else {
                 cx.diagnose(
                     crate::DiagnosticKind::Dropped,
@@ -1075,30 +1155,29 @@ impl ResponsesStreamEncoder {
         } else {
             None
         };
-        let (call_id, name, tool_extra) = match block {
+        let (call_id, name, tool_extensions) = match block {
             ContentBlock::ToolCall {
-                id, name, extra, ..
+                id,
+                name,
+                extensions,
+                ..
             } => (
                 Some(id.clone()),
                 Some(name.clone()),
-                extra
-                    .as_ref()
-                    .filter(|extra| extra.protocol == Protocol::Responses),
+                extensions
+                    .wire(Protocol::Responses)
+                    .cloned()
+                    .map_or_else(Extensions::new, |map| {
+                        Extensions::from_wire(Protocol::Responses, map)
+                    }),
             ),
-            _ => (None, None, None),
+            _ => (None, None, Extensions::new()),
         };
         let (seal, redacted, foreign) = match block {
-            ContentBlock::Reasoning {
-                seal,
-                redacted,
-                extra,
-                ..
-            } => (
-                seal.clone(),
+            ContentBlock::Reasoning { seal, redacted, .. } => (
+                seal.as_deref().cloned(),
                 *redacted,
-                !(extra
-                    .as_ref()
-                    .is_some_and(|extra| extra.protocol == Protocol::Responses)
+                !(self.source_protocol == Some(Protocol::Responses)
                     || seal
                         .as_ref()
                         .is_some_and(|seal| seal.protocol == Protocol::Responses)),
@@ -1118,10 +1197,13 @@ impl ResponsesStreamEncoder {
             redacted,
             call_id,
             name,
-            extra: tool_extra.cloned(),
+            extensions: tool_extensions.clone(),
             logprobs: Vec::new(),
             part_extra: if matches!(kind, ItemKind::Text | ItemKind::Refusal) {
-                adapter::extra_map(block.extra(), cx, "stream.content")?
+                block.extensions().map_or_else(
+                    || Ok(serde_json::Map::new()),
+                    |ext| adapter::extra_map(ext, cx, "stream.content"),
+                )?
             } else {
                 serde_json::Map::new()
             },
@@ -1141,7 +1223,8 @@ impl ResponsesStreamEncoder {
                     adapter::tool_call_item(kind.tool_call_type(), id.as_str(), name, None);
                 item["id"] = json!(item_id);
                 item["status"] = json!("in_progress");
-                let item = adapter::with_extra(item, tool_extra, cx, "stream.function_call")?;
+                let item =
+                    adapter::with_extra(item, &tool_extensions, cx, "stream.function_call")?;
                 frames.push(Self::event(
                     EventKind::OutputItemAdded,
                     json!({"output_index":output_index,"item":item}),
@@ -1240,7 +1323,7 @@ impl ResponsesStreamEncoder {
             | BlockDelta::ToolArguments(text)
             | BlockDelta::Refusal(text) => text,
             BlockDelta::Seal(seal) => {
-                item.seal = Some(seal.clone());
+                item.seal = Some((**seal).clone());
                 return Vec::new();
             }
             BlockDelta::Annotation(_) | BlockDelta::Native { .. } => {
@@ -1418,7 +1501,7 @@ impl ResponsesStreamEncoder {
                     )),
                     _ => {}
                 }
-                adapter::with_extra(value, item.extra.as_ref(), cx, "stream.function_call")?
+                adapter::with_extra(value, &item.extensions, cx, "stream.function_call")?
             }
         };
         frames.push(Self::event(
@@ -1466,12 +1549,13 @@ impl ResponsesStreamEncoder {
     ) -> Result<Frame> {
         self.stopped = true;
         let response = ModelResponse {
+            protocol: self.source_protocol,
             id: self.response_id.clone(),
             model: self.model.clone(),
             service_tier: self.service_tier.clone(),
             stop_reason: reason.clone(),
             usage: self.usage.clone(),
-            extra: self.extra.clone(),
+            extensions: self.extensions.clone(),
             ..ModelResponse::default()
         };
         let mut object = adapter::response_header(&response, self.echo.as_ref(), cx)?;
@@ -1497,12 +1581,27 @@ impl ResponsesStreamEncoder {
 
     fn encode_frames(&mut self, event: StreamEvent, cx: &AdapterContext) -> Result<Vec<Frame>> {
         match event {
-            StreamEvent::MessageStart { id, model, extra } => {
-                self.created_frames(id, model, extra, cx)
+            StreamEvent::MessageStart {
+                protocol,
+                id,
+                model,
+                extensions,
+            } => self.created_frames(protocol, id, model, extensions, cx),
+            StreamEvent::BlockStart { index, block } => {
+                let mut frames = self.ensure_started(cx)?;
+                frames.extend(self.start_item(index, &block, cx)?);
+                Ok(frames)
             }
-            StreamEvent::BlockStart { index, block } => self.start_item(index, &block, cx),
-            StreamEvent::BlockDelta { index, delta } => Ok(self.delta_item(index, &delta)),
-            StreamEvent::BlockStop { index } => self.stop_item(index, cx),
+            StreamEvent::BlockDelta { index, delta } => {
+                let mut frames = self.ensure_started(cx)?;
+                frames.extend(self.delta_item(index, &delta));
+                Ok(frames)
+            }
+            StreamEvent::BlockStop { index } => {
+                let mut frames = self.ensure_started(cx)?;
+                frames.extend(self.stop_item(index, cx)?);
+                Ok(frames)
+            }
             StreamEvent::ServiceTier { service_tier } => {
                 self.service_tier = service_tier;
                 Ok(Vec::new())
@@ -1515,13 +1614,16 @@ impl ResponsesStreamEncoder {
                 self.usage = usage;
                 Ok(Vec::new())
             }
-            StreamEvent::ResponseMetadata { extra } if extra.protocol == Protocol::Responses => {
-                if let Some(id) = extra.fields().get(MESSAGE_DONE).and_then(Value::as_str) {
+            StreamEvent::ResponseMetadata { extensions }
+                if self.source_protocol == Some(Protocol::Responses) =>
+            {
+                if let Some(id) = extensions
+                    .wire_field(Protocol::Responses, MESSAGE_DONE)
+                    .and_then(Value::as_str)
+                {
                     return Ok(self.stop_message(id).into_iter().collect());
                 }
-                self.extra
-                    .get_or_insert_with(|| crate::Extra::new(Protocol::Responses))
-                    .extend(extra.into_fields());
+                self.extensions.extend_from(extensions);
                 Ok(Vec::new())
             }
             StreamEvent::Ping => {
@@ -1532,16 +1634,17 @@ impl ResponsesStreamEncoder {
                     json_object([("response", Value::Object(response))]),
                 )])
             }
-            StreamEvent::Safety { .. }
-            | StreamEvent::ResponseMetadata { .. }
-            | StreamEvent::ResponseId { .. } => Ok(Vec::new()),
+            StreamEvent::ResponseMetadata { .. } | StreamEvent::ResponseId { .. } => Ok(Vec::new()),
             StreamEvent::MessageStop { stop_reason } => {
-                let mut frames = self.stop_messages();
+                let mut frames = self.ensure_started(cx)?;
+                frames.extend(self.stop_open_items(cx)?);
+                frames.extend(self.stop_messages());
                 frames.push(self.final_frame(stop_reason, cx)?);
                 Ok(frames)
             }
             StreamEvent::Error { error } => {
                 let response = ModelResponse {
+                    protocol: self.source_protocol,
                     id: self.response_id.clone(),
                     model: self.model.clone(),
                     service_tier: self.service_tier.clone(),
@@ -1573,21 +1676,32 @@ impl ResponsesStreamEncoder {
 }
 
 impl StreamEncoder for ResponsesStreamEncoder {
-    fn encode(&mut self, event: StreamEvent, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn encode(
+        &mut self,
+        event: StreamEvent,
+        cx: &AdapterContext,
+        out: &mut Vec<SseEvent>,
+    ) -> Result<()> {
+        if self.stopped {
+            return Ok(());
+        }
         if matches!(event, StreamEvent::Ping) && !self.started {
-            return Ok(vec![crate::sse::comment("keepalive")]);
+            out.push(crate::sse::comment("keepalive"));
+            return Ok(());
         }
         let frames = self.encode_frames(event, cx)?;
-        Ok(self.send(frames))
+        out.extend(self.send(frames));
+        Ok(())
     }
 
-    fn finish(&mut self, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
-        if self.stopped {
-            Ok(Vec::new())
-        } else {
-            let mut frames = self.stop_messages();
+    fn finish(&mut self, cx: &AdapterContext, out: &mut Vec<SseEvent>) -> Result<()> {
+        if !self.stopped {
+            let mut frames = self.ensure_started(cx)?;
+            frames.extend(self.stop_open_items(cx)?);
+            frames.extend(self.stop_messages());
             frames.push(self.final_frame(StopReason::EndTurn.into(), cx)?);
-            Ok(self.send(frames))
+            out.extend(self.send(frames));
         }
+        Ok(())
     }
 }

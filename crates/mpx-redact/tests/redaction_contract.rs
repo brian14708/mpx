@@ -1,88 +1,79 @@
 //! Public API redaction contracts.
 
-use std::{fmt::Write as _, ops::Range};
+use std::fmt::Write as _;
 
-use mpx_redact::{Error, Matcher, RedactionSession, Replacement, Rules, Slot, SlotGenerator, mask};
+use mpx_redact::{Error, Matcher, Redactor, Replacement, Rules, Slot};
 
 mod common;
 use common::email_matcher;
 
 fn tagged(matcher: Matcher) -> Rules {
-    Rules::new([(matcher, Replacement::kind("SECRET").unwrap())])
+    Rules::new([(matcher, Replacement::marker("SECRET").unwrap())])
 }
 
 #[test]
 fn marker_kinds_require_nonempty_uppercase_ascii_names() {
     for kind in ["", "bad", "A-B", "A B", "É", "A{B}"] {
         assert!(matches!(
-            Replacement::kind(kind),
-            Err(Error::InvalidTemplate)
+            Replacement::marker(kind),
+            Err(Error::InvalidTemplate { .. })
         ));
     }
     let rules = Rules::new([(
         Matcher::literal("sample"),
-        Replacement::kind("API_KEY").unwrap(),
+        Replacement::marker("API_KEY").unwrap(),
     )]);
-    let mut session = RedactionSession::new();
-    let masked = session.mask("sample", &rules).unwrap();
+    let mut redactor = Redactor::new(&rules);
+    let masked = redactor.mask("sample").unwrap().into_owned();
+    let map = redactor.finish();
     assert!(masked.starts_with("{{API_KEY_"));
     assert!(masked.ends_with("}}"));
-    assert_eq!(session.restore(&masked), "sample");
+    assert_eq!(map.restore(&masked), "sample");
 }
 
 #[test]
 fn custom_generators_cannot_rewrite_template_text_or_earlier_slots() {
-    struct Reset;
+    let reset = Slot::custom(|_, _, output| {
+        assert_eq!(output, "");
+        output.clear();
+        output.push_str("second");
+    });
 
-    impl SlotGenerator for Reset {
-        fn generate(&self, _: [u8; 32], _: usize, output: &mut String) {
-            assert_eq!(output, "");
-            output.clear();
-            output.push_str("second");
-        }
-    }
-
-    let mask =
-        Replacement::template("<{}:{}>", &[Slot::literal("first"), Slot::custom(Reset)]).unwrap();
+    let mask = Replacement::template("<{}:{}>", [Slot::literal("first"), reset]).unwrap();
     let rules = Rules::new([(Matcher::literal("secret"), mask)]);
-    let mut session = RedactionSession::new();
-    let masked = session.mask("secret", &rules).unwrap();
+    let mut redactor = Redactor::new(&rules);
+    let masked = redactor.mask("secret").unwrap().into_owned();
     assert_eq!(masked, "<first:second>");
-    assert_eq!(session.restore(&masked), "secret");
+    assert_eq!(redactor.finish().restore(&masked), "secret");
 }
 
 #[test]
 fn templates_seed_each_slot_separately() {
-    let digits =
-        Replacement::permanent_template("{}_{}", &[Slot::digits(6), Slot::digits(6)]).unwrap();
+    let digits = Replacement::template("{}_{}", [Slot::digits(6), Slot::digits(6)])
+        .unwrap()
+        .permanent();
     let rules = Rules::new([(Matcher::literal("secret"), digits)]);
-    let mut session = RedactionSession::new();
-    let masked = session.mask("secret", &rules).unwrap();
+    let mut redactor = Redactor::new(&rules);
+    let masked = redactor.mask("secret").unwrap().into_owned();
     let (first, second) = masked.split_once('_').unwrap();
     for slot in [first, second] {
         assert_eq!(slot.len(), 6);
         assert!(slot.bytes().all(|byte| byte.is_ascii_digit()));
     }
     assert_ne!(first, second);
-    assert_eq!(session.mask("secret", &rules).unwrap(), masked);
-    assert_eq!(session.restore(&masked), masked);
+    assert_eq!(redactor.mask("secret").unwrap(), masked);
+    assert_eq!(redactor.finish().restore(&masked), masked);
 }
 
 #[test]
 fn custom_generators_receive_their_slot_index() {
-    struct Index;
-
-    impl SlotGenerator for Index {
-        fn generate(&self, seed: [u8; 32], slot_idx: usize, output: &mut String) {
-            write!(output, "{seed:?}:{slot_idx}").unwrap();
-        }
-    }
-
-    let slot = Slot::custom(Index);
+    let slot = Slot::custom(|seed, slot_idx, output| {
+        write!(output, "{seed:?}:{slot_idx}").unwrap();
+    });
     let replacement =
-        Replacement::template("<{}|{}|{}>", &[slot.clone(), slot.clone(), slot]).unwrap();
+        Replacement::template("<{}|{}|{}>", [slot.clone(), slot.clone(), slot]).unwrap();
     let rules = Rules::new([(Matcher::literal("secret"), replacement)]);
-    let masked = RedactionSession::new().mask("secret", &rules).unwrap();
+    let masked = Redactor::new(&rules).mask("secret").unwrap().into_owned();
     let parts: Vec<_> = masked
         .trim_start_matches('<')
         .trim_end_matches('>')
@@ -97,70 +88,51 @@ fn custom_generators_receive_their_slot_index() {
 
 #[test]
 fn replacement_map_records_permanent_masks_in_the_forward_direction() {
-    let permanent = Replacement::permanent_template("<{}>", &[Slot::literal("masked")]).unwrap();
+    let permanent = Replacement::template("<{}>", [Slot::literal("masked")])
+        .unwrap()
+        .permanent();
     let rules = Rules::new([
         (Matcher::literal("first"), permanent.clone()),
         (Matcher::literal("second"), permanent),
         (Matcher::literal("third"), Replacement::mask("")),
     ]);
-    let mut session = RedactionSession::new();
+    let mut redactor = Redactor::new(&rules);
     assert_eq!(
-        session.mask("first second third first", &rules).unwrap(),
+        redactor.mask("first second third first").unwrap(),
         "<masked> <masked>  <masked>"
     );
-    let snapshot = session.replacement_map();
-    assert!(snapshot.is_empty());
-    assert_eq!(snapshot.get("<masked>"), None);
+    let map = redactor.finish();
+    assert!(map.is_empty());
+    assert_eq!(map.get("<masked>"), None);
     assert_eq!(
-        snapshot.forward_entries().collect::<Vec<_>>(),
+        map.forward_entries().collect::<Vec<_>>(),
         [("first", "<masked>"), ("second", "<masked>"), ("third", "")]
-    );
-
-    let reversible = session
-        .mask("first", &tagged(Matcher::literal("first")))
-        .unwrap();
-    let map = session.replacement_map();
-    assert_eq!(map.get(&reversible), Some("first"));
-    assert_eq!(
-        map.replacements_for("first").collect::<Vec<_>>(),
-        [reversible.as_str(), "<masked>"]
-    );
-    assert_eq!(
-        snapshot.replacements_for("first").collect::<Vec<_>>(),
-        ["<masked>"]
     );
 }
 
 #[test]
 fn fixed_masks_can_be_reversible_or_permanent() {
-    let reversible = Replacement::template("<{}>", &[Slot::literal("fixed")]).unwrap();
+    let reversible = Replacement::template("<{}>", [Slot::literal("fixed")]).unwrap();
     let rules = Rules::new([
         (Matcher::literal("first"), reversible.clone()),
         (Matcher::literal("second"), reversible),
         (Matcher::literal("last"), Replacement::mask("[removed]")),
     ]);
-    let mut session = RedactionSession::new().with_fallback(Replacement::kind("SECRET").unwrap());
-    let masked = session.mask("first second last", &rules).unwrap();
+    let mut redactor = Redactor::new(&rules).with_fallback(Replacement::marker("SECRET").unwrap());
+    let masked = redactor.mask("first second last").unwrap().into_owned();
+    let map = redactor.finish();
     assert!(masked.starts_with("<fixed> {{SECRET_"));
-    assert_eq!(session.restore(&masked), "first second [removed]");
-    let map = session.replacement_map();
+    assert_eq!(map.restore(&masked), "first second [removed]");
     assert_eq!(map.get("<fixed>"), Some("first"));
     assert_eq!(map.get("[removed]"), None);
-    assert_eq!(
-        map.replacements_for("last").collect::<Vec<_>>(),
-        ["[removed]"]
-    );
-
-    let permanent = Rules::new([(Matcher::literal("last"), Replacement::mask("<fixed>"))]);
-    let fallback = session.mask("last", &permanent).unwrap();
-    assert!(fallback.starts_with("{{SECRET_"));
-    assert_eq!(session.restore(&fallback), fallback);
 }
 
 #[test]
 fn permanent_templates_and_reversible_replacements_cannot_share_an_alias() {
-    let reversible = Replacement::template("{}", &[Slot::literal("alias")]).unwrap();
-    let permanent = Replacement::permanent_template("<{}>", &[Slot::literal("alias")]).unwrap();
+    let reversible = Replacement::template("{}", [Slot::literal("alias")]).unwrap();
+    let permanent = Replacement::template("<{}>", [Slot::literal("alias")])
+        .unwrap()
+        .permanent();
     let rules = Rules::new([
         (Matcher::literal("reversible"), reversible),
         (Matcher::literal("permanent"), permanent),
@@ -169,13 +141,14 @@ fn permanent_templates_and_reversible_replacements_cannot_share_an_alias() {
         ("permanent reversible", "<alias>"),
         ("reversible permanent", "alias"),
     ] {
-        let mut session =
-            RedactionSession::new().with_fallback(Replacement::kind("SECRET").unwrap());
-        let masked = session.mask(input, &rules).unwrap();
+        let mut redactor =
+            Redactor::new(&rules).with_fallback(Replacement::marker("SECRET").unwrap());
+        let masked = redactor.mask(input).unwrap().into_owned();
+        let map = redactor.finish();
         let (first, fallback) = masked.split_once(' ').unwrap();
         assert_eq!(first, prefix);
         assert!(fallback.starts_with("{{SECRET_"));
-        let restored = session.restore(&masked);
+        let restored = map.restore(&masked);
         if first == "<alias>" {
             assert_eq!(restored, "<alias> reversible");
         } else {
@@ -183,84 +156,16 @@ fn permanent_templates_and_reversible_replacements_cannot_share_an_alias() {
         }
     }
 
-    let mut session = RedactionSession::new();
+    let mut redactor = Redactor::new(&rules);
     assert!(matches!(
-        session.mask("permanent reversible", &rules),
+        redactor.mask("permanent reversible"),
         Err(Error::ReplacementUnavailable { .. })
     ));
-    assert_eq!(session.replacement_map().forward_entries().count(), 0);
-    assert_eq!(session.mask("permanent", &rules).unwrap(), "<alias>");
-    session.clear_reserved_replacements();
+    assert_eq!(redactor.mask("permanent").unwrap(), "<alias>");
     assert!(matches!(
-        session.mask("reversible", &rules),
+        redactor.mask("reversible"),
         Err(Error::ReplacementUnavailable { .. })
     ));
-}
-
-#[test]
-fn mask_spans_falls_back_when_replacement_text_is_already_present() {
-    let replacement = Replacement::template("<{}>", &[Slot::number(0..=1)]).unwrap();
-    let private = "private";
-    let mut session = RedactionSession::new();
-    let first = session
-        .mask_spans(
-            private,
-            std::slice::from_ref(&(0..private.len())),
-            &replacement,
-        )
-        .unwrap();
-
-    let text = format!("{first} {private}");
-    let span = first.len() + 1..text.len();
-    let mut session = RedactionSession::new();
-    assert!(matches!(
-        session.mask_spans(&text, std::slice::from_ref(&span), &replacement),
-        Err(Error::ReplacementUnavailable { template }) if template == "<{}>"
-    ));
-    let mut session = session.with_fallback(Replacement::kind("SECRET").unwrap());
-    let masked = session
-        .mask_spans(&text, std::slice::from_ref(&span), &replacement)
-        .unwrap();
-    assert!(masked.starts_with(&format!("{first} {{{{SECRET_")));
-    assert_eq!(session.restore(&masked), text);
-}
-
-#[test]
-fn supplied_spans_merge_overlaps_and_reject_invalid_ranges_without_side_effects() {
-    let text = "aé末z09";
-    let permanent = Replacement::mask("[m]");
-    for (spans, expected) in [
-        (vec![], text),
-        (vec![3..6, 1..6], "a[m]z09"),
-        (vec![1..3, 3..6], "a[m][m]z09"),
-    ] {
-        assert_eq!(mask(text, &spans, "[m]").unwrap(), expected);
-        let mut session = RedactionSession::new();
-        let masked = session.mask_spans(text, &spans, &permanent).unwrap();
-        assert_eq!(masked, expected);
-        assert_eq!(session.restore(&masked), masked);
-    }
-
-    let reversible = Replacement::kind("SECRET").unwrap();
-    let mut session = RedactionSession::new();
-    let issued = session
-        .mask_spans(text, std::slice::from_ref(&(6..7)), &reversible)
-        .unwrap();
-    // Empty, inside a multibyte character, past the end, and reversed.
-    #[expect(clippy::reversed_empty_ranges, reason = "invalid span under test")]
-    for invalid in [0..0, 2..3, text.len()..text.len() + 1, 4..3] {
-        let spans = [0..1, invalid];
-        assert!(matches!(
-            mask(text, &spans, "[m]"),
-            Err(Error::InvalidSpan { index: 1 })
-        ));
-        assert!(matches!(
-            session.mask_spans(text, &spans, &reversible),
-            Err(Error::InvalidSpan { index: 1 })
-        ));
-        assert_eq!(session.replacement_map().len(), 1);
-        assert_eq!(session.restore(&issued), text);
-    }
 }
 
 #[test]
@@ -277,17 +182,13 @@ fn custom_detectors_return_ranges_and_leave_no_mappings_on_failure() {
     ];
     for detector in failing {
         let rules = tagged(detector);
+        assert!(matches!(rules.find(text), Err(Error::DetectorFailed { .. })));
+        let mut redactor = Redactor::new(&rules);
         assert!(matches!(
-            rules.try_find(text),
+            redactor.mask(text),
             Err(Error::DetectorFailed { .. })
         ));
-        assert_eq!(rules.find(text), Vec::<Range<usize>>::new());
-        let mut session = RedactionSession::new();
-        assert!(matches!(
-            session.mask(text, &rules),
-            Err(Error::DetectorFailed { .. })
-        ));
-        assert!(session.replacement_map().is_empty());
+        assert!(redactor.finish().is_empty());
     }
     let rules = tagged(Matcher::custom(|text| {
         Ok(text
@@ -295,11 +196,11 @@ fn custom_detectors_return_ranges_and_leave_no_mappings_on_failure() {
             .map(|(start, value)| start..start + value.len())
             .collect())
     }));
-    assert_eq!(rules.try_find(text).unwrap(), [1..3, 7..9]);
-    let mut session = RedactionSession::new();
-    let masked = session.mask(text, &rules).unwrap();
+    assert_eq!(rules.find(text).unwrap(), [1..3, 7..9]);
+    let mut redactor = Redactor::new(&rules);
+    let masked = redactor.mask(text).unwrap().into_owned();
     assert!(!masked.contains('é'));
-    assert_eq!(session.restore(&masked), text);
+    assert_eq!(redactor.finish().restore(&masked), text);
 }
 
 #[test]
@@ -307,32 +208,27 @@ fn block_takes_precedence_over_an_overlapping_literal() {
     let rules = Rules::new([
         (
             Matcher::literal("allowed"),
-            Replacement::kind("SECRET").unwrap(),
+            Replacement::marker("SECRET").unwrap(),
         ),
         (Matcher::literal("secret-ID"), Replacement::mask("removed")),
         (Matcher::literal("ID"), Replacement::block()),
     ]);
-    let mut session = RedactionSession::new();
+    let mut redactor = Redactor::new(&rules);
     assert!(matches!(
-        session.mask("allowed secret-ID", &rules),
+        redactor.mask("allowed secret-ID"),
         Err(Error::Blocked)
     ));
-    assert!(session.replacement_map().is_empty());
-    assert_eq!(session.mask("unmatched", &rules).unwrap(), "unmatched");
-
-    let spans = [0..2, 1..2];
-    assert!(matches!(
-        session.mask_spans("ID", &spans, &Replacement::block()),
-        Err(Error::Blocked)
-    ));
+    assert_eq!(redactor.mask("unmatched").unwrap(), "unmatched");
+    assert!(redactor.finish().is_empty());
 }
 
 #[test]
 fn builtin_rules_merge_overlapping_url_password_and_email() {
     let original = "https://alice:demo-pass@example.org/db";
     let rules = Rules::builtin();
-    let mut session = RedactionSession::new();
-    let masked = session.mask(original, &rules).unwrap();
+    let mut redactor = Redactor::new(&rules);
+    let masked = redactor.mask(original).unwrap().into_owned();
+    let map = redactor.finish();
     let suffix = masked
         .strip_prefix("https://alice:{{EMAIL_")
         .and_then(|tag| tag.strip_suffix("}}/db"))
@@ -343,8 +239,23 @@ fn builtin_rules_merge_overlapping_url_password_and_email() {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
     );
-    assert_eq!(session.replacement_map().len(), 1);
-    assert_eq!(session.restore(&masked), original);
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.restore(&masked), original);
+}
+
+#[test]
+fn builtin_rules_are_composable_with_custom_rules() {
+    let rules = Rules::builtin().with(
+        Matcher::literal("PROJECT-NIGHTJAR"),
+        Replacement::marker("CODENAME").unwrap(),
+    );
+    let original = "PROJECT-NIGHTJAR owned by alice@example.org";
+    let mut redactor = Redactor::new(&rules);
+    let masked = redactor.mask(original).unwrap().into_owned();
+    let map = redactor.finish();
+    assert!(masked.contains("{{CODENAME_"));
+    assert!(masked.contains("{{EMAIL_"));
+    assert_eq!(map.restore(&masked), original);
 }
 
 #[test]
@@ -352,45 +263,37 @@ fn generates_repeated_slots_and_wide_outputs() {
     let mut entries: Vec<_> = (0..2048).map(|index| format!("word{index}")).collect();
     entries.insert(1, String::from("word0"));
     let words = Slot::wordlist(entries).unwrap();
-    let mut value = String::new();
-    let mut seed = [0; 32];
-    seed[7] = 1;
-    words.generate(seed, 0, &mut value);
-    assert_eq!(value, "word1");
     let alias =
-        Replacement::template("{}-{}@example.com", &[words.clone(), words.clone()]).unwrap();
+        Replacement::template("{}-{}@example.com", [words.clone(), words.clone()]).unwrap();
     let marker =
-        Replacement::template("<{}-{}-{}>", &[words.clone(), words.clone(), words]).unwrap();
-    let wide = Replacement::template("<{}-{}>", &[Slot::base16(16), Slot::base16(16)]).unwrap();
+        Replacement::template("<{}-{}-{}>", [words.clone(), words.clone(), words]).unwrap();
+    let wide = Replacement::template("<{}-{}>", [Slot::base16(16), Slot::base16(16)]).unwrap();
     let rules = Rules::new([(Matcher::literal("secret"), alias)]);
-    let masked = RedactionSession::new().mask("secret", &rules).unwrap();
+    let masked = Redactor::new(&rules).mask("secret").unwrap().into_owned();
     assert_ne!(masked, "");
     let rules = Rules::new([(Matcher::literal("secret"), marker)]);
-    assert!(RedactionSession::new().mask("secret", &rules).is_ok());
+    assert!(Redactor::new(&rules).mask("secret").is_ok());
     let rules = Rules::new([(Matcher::literal("secret"), wide)]);
-    assert!(RedactionSession::new().mask("secret", &rules).is_ok());
+    assert!(Redactor::new(&rules).mask("secret").is_ok());
 }
 
-struct Region;
-
-impl SlotGenerator for Region {
-    fn generate(&self, seed: [u8; 32], _: usize, output: &mut String) {
+fn region_slot() -> Slot {
+    Slot::custom(|seed, _, output| {
         output.push_str(if seed[0].is_multiple_of(2) {
             "north"
         } else {
             "sud"
         });
-    }
+    })
 }
 
 #[test]
 fn aliases_and_replacements_use_explicit_generator_bindings() {
-    let bindings = [Slot::custom(Region), Slot::digits(4)];
-    let mask = Replacement::template("user-{}-{}", &bindings).unwrap();
+    let mask = Replacement::template("user-{}-{}", [region_slot(), Slot::digits(4)]).unwrap();
     let rules = Rules::new([(email_matcher(), mask)]);
     let original = "a@example.org";
-    let mut session = RedactionSession::new();
-    let alias = session.mask(original, &rules).unwrap();
+    let mut redactor = Redactor::new(&rules);
+    let alias = redactor.mask(original).unwrap().into_owned();
     let (region, serial) = alias
         .strip_prefix("user-")
         .unwrap()
@@ -399,36 +302,40 @@ fn aliases_and_replacements_use_explicit_generator_bindings() {
     assert!(["north", "sud"].contains(&region));
     assert_eq!(serial.len(), 4);
     assert!(serial.bytes().all(|byte| byte.is_ascii_digit()));
-    assert_eq!(session.restore(&alias), original);
+    assert_eq!(redactor.finish().restore(&alias), original);
     assert!(matches!(
-        Replacement::template("<{}>", &[]),
-        Err(Error::InvalidTemplate)
+        Replacement::template("<{}>", []),
+        Err(Error::InvalidTemplate { .. })
     ));
 }
 
 #[test]
 fn keyed_replacements_are_stable_within_a_scope() {
     let rules = tagged(Matcher::literal("secret"));
-    let first = RedactionSession::new()
+    let first = Redactor::new(&rules)
         .with_hmac_key(b"gateway-secret")
         .with_scope("session-a")
-        .mask("secret", &rules)
-        .unwrap();
-    let repeat = RedactionSession::new()
+        .mask("secret")
+        .unwrap()
+        .into_owned();
+    let repeat = Redactor::new(&rules)
         .with_hmac_key(b"gateway-secret")
         .with_scope("session-a")
-        .mask("secret", &rules)
-        .unwrap();
-    let other_scope = RedactionSession::new()
+        .mask("secret")
+        .unwrap()
+        .into_owned();
+    let other_scope = Redactor::new(&rules)
         .with_hmac_key(b"gateway-secret")
         .with_scope("session-b")
-        .mask("secret", &rules)
-        .unwrap();
-    let other_key = RedactionSession::new()
+        .mask("secret")
+        .unwrap()
+        .into_owned();
+    let other_key = Redactor::new(&rules)
         .with_hmac_key(b"other-secret")
         .with_scope("session-a")
-        .mask("secret", &rules)
-        .unwrap();
+        .mask("secret")
+        .unwrap()
+        .into_owned();
 
     assert_eq!(first, repeat);
     assert_ne!(first, other_scope);
@@ -437,145 +344,142 @@ fn keyed_replacements_are_stable_within_a_scope() {
 
 #[test]
 fn reserved_aliases_use_the_enabled_fallback_at_whole_value_boundaries() {
-    let alias = Replacement::template("region-{}", &[Slot::custom(Region)]).unwrap();
+    let alias = Replacement::template("region-{}", [region_slot()]).unwrap();
     let rules = Rules::new([(email_matcher(), alias)]);
     let private = "a@example.org";
-    let primary = RedactionSession::new().mask(private, &rules).unwrap();
-    let default = RedactionSession::new()
-        .mask(private, &tagged(Matcher::literal(private)))
-        .unwrap();
+    let primary = Redactor::new(&rules).mask(private).unwrap().into_owned();
+    let default = Redactor::new(&tagged(Matcher::literal(private)))
+        .mask(private)
+        .unwrap()
+        .into_owned();
 
-    let mut exchange = RedactionSession::new().with_fallback(Replacement::kind("SECRET").unwrap());
+    let mut redactor = Redactor::new(&rules).with_fallback(Replacement::marker("SECRET").unwrap());
     let original = format!("prefix-{primary} {primary}. {private} {private}");
-    let masked = exchange.mask(&original, &rules).unwrap();
+    let masked = redactor.mask(&original).unwrap().into_owned();
+    let map = redactor.finish();
     assert_eq!(
         masked,
         format!("prefix-{primary} {primary}. {default} {default}")
     );
-    assert_eq!(exchange.restore(&masked), original);
-    assert_eq!(exchange.replacement_map().len(), 1);
+    assert_eq!(map.restore(&masked), original);
+    assert_eq!(map.len(), 1);
 
-    let mut exchange = RedactionSession::new();
+    let mut redactor = Redactor::new(&rules);
     let original = format!("prefix-{primary} {primary}.suffix {private}");
-    let masked = exchange.mask(&original, &rules).unwrap();
+    let masked = redactor.mask(&original).unwrap().into_owned();
     assert_eq!(
         masked,
         format!("prefix-{primary} {primary}.suffix {primary}")
     );
-    assert_eq!(exchange.restore(&masked), original);
+    assert_eq!(redactor.finish().restore(&masked), original);
 }
 
 #[test]
 fn a_configured_alias_fallback_checks_reserved_text_and_issued_replacements() {
-    let primary = Replacement::template("<{}>", &[Slot::literal("taken")]).unwrap();
-    let fallback = Replacement::template("{}", &[Slot::literal("cedar")]).unwrap();
+    let primary = Replacement::template("<{}>", [Slot::literal("taken")]).unwrap();
+    let fallback = Replacement::template("{}", [Slot::literal("cedar")]).unwrap();
     let rules = Rules::new([
         (Matcher::literal("first"), primary.clone()),
         (Matcher::literal("second"), primary),
     ]);
 
-    let mut session = RedactionSession::new().with_fallback(fallback.clone());
-    session.reserve_replacements_in("<taken> cedar", &rules);
+    let mut redactor = Redactor::new(&rules).with_fallback(fallback.clone());
+    redactor.reserve("<taken> cedar");
     assert!(matches!(
-        session.mask("first", &rules),
+        redactor.mask("first"),
         Err(Error::ReplacementUnavailable { template }) if template == "{}"
     ));
-    assert_eq!(session.restore("cedar"), "cedar");
+    assert_eq!(redactor.finish().restore("cedar"), "cedar");
 
-    let mut session = RedactionSession::new().with_fallback(fallback);
-    session.reserve_replacements_in("<taken>", &rules);
-    assert_eq!(session.mask("first", &rules).unwrap(), "cedar");
+    let mut redactor = Redactor::new(&rules).with_fallback(fallback);
+    redactor.reserve("<taken>");
+    assert_eq!(redactor.mask("first").unwrap(), "cedar");
     assert!(matches!(
-        session.mask("second", &rules),
+        redactor.mask("second"),
         Err(Error::ReplacementUnavailable { template }) if template == "{}"
     ));
-    assert_eq!(session.restore("cedar"), "first");
+    assert_eq!(redactor.finish().restore("cedar"), "first");
 }
 
 #[test]
 fn literal_replacements_are_reserved_for_collision_checks() {
-    let mask = Replacement::template("<{}>", &[Slot::number(0..=0)]).unwrap();
+    let mask = Replacement::template("<{}>", [Slot::number(0..=0)]).unwrap();
     let rules = Rules::new([
         (Matcher::literal("secret"), mask),
         (Matcher::literal("public"), Replacement::mask("<0>")),
     ]);
-    let mut exchange = RedactionSession::new();
+    let mut redactor = Redactor::new(&rules);
     assert!(matches!(
-        exchange.mask("public secret", &rules),
+        redactor.mask("public secret"),
         Err(Error::ReplacementUnavailable { template }) if template == "<{}>"
     ));
-    let mut exchange = exchange.with_fallback(Replacement::kind("SECRET").unwrap());
-    let masked = exchange.mask("public secret", &rules).unwrap();
+    let mut redactor = redactor.with_fallback(Replacement::marker("SECRET").unwrap());
+    let masked = redactor.mask("public secret").unwrap().into_owned();
     assert!(masked.starts_with("<0> {{SECRET_"));
-    assert_eq!(exchange.restore(&masked), "<0> secret");
+    assert_eq!(redactor.finish().restore(&masked), "<0> secret");
 }
 
 #[test]
 fn empty_custom_slots_fail_even_in_framed_templates() {
-    struct Empty;
-    impl SlotGenerator for Empty {
-        fn generate(&self, _: [u8; 32], _: usize, _: &mut String) {}
-    }
-
-    let mask = Replacement::template("<{}>", &[Slot::custom(Empty)]).unwrap();
+    let mask = Replacement::template("<{}>", [Slot::custom(|_, _, _| {})]).unwrap();
     let rules = Rules::new([(Matcher::literal("secret"), mask)]);
-    let mut exchange = RedactionSession::new();
+    let mut redactor = Redactor::new(&rules);
     assert!(matches!(
-        exchange.mask("secret", &rules),
+        redactor.mask("secret"),
         Err(Error::ReplacementUnavailable { .. })
     ));
-    assert!(exchange.replacement_map().is_empty());
+    assert!(redactor.finish().is_empty());
 }
 
 #[test]
 fn overlapping_marker_text_reserves_all_values() {
-    let mask = Replacement::template(".{}.", &[Slot::digits(1)]).unwrap();
-    let mut exchange = RedactionSession::new();
+    let mask = Replacement::template(".{}.", [Slot::digits(1)]).unwrap();
     let rules = Rules::new([(Matcher::literal("secret"), mask)]);
+    let mut redactor = Redactor::new(&rules);
     let original = ".0.1.2.3.4.5.6.7.8.9.";
-    exchange.reserve_replacements_in(original, &rules);
+    redactor.reserve(original);
     assert!(matches!(
-        exchange.mask("secret", &rules),
+        redactor.mask("secret"),
         Err(Error::ReplacementUnavailable { .. })
     ));
-    assert_eq!(exchange.restore(original), original);
+    assert_eq!(redactor.finish().restore(original), original);
 }
 
 #[test]
 fn collisions_with_existing_map_entries_are_rejected_by_default() {
-    let mask = Replacement::template("<{}>", &[Slot::number(0..=0)]).unwrap();
-    let rules = Rules::new([(Matcher::literal("secret"), mask.clone())]);
-    let mut session = RedactionSession::new();
-    let first = session.mask("secret", &rules).unwrap();
-    assert_eq!(first, "<0>");
-    let error = session
-        .mask(
-            "secret-2",
-            &Rules::new([(Matcher::literal("secret-2"), mask)]),
-        )
-        .unwrap_err();
+    let mask = Replacement::template("<{}>", [Slot::number(0..=0)]).unwrap();
+    let rules = Rules::new([
+        (Matcher::literal("secret-1"), mask.clone()),
+        (Matcher::literal("secret-2"), mask),
+    ]);
+    let mut redactor = Redactor::new(&rules);
+    assert_eq!(redactor.mask("secret-1").unwrap(), "<0>");
+    let error = redactor.mask("secret-2").unwrap_err();
     assert!(matches!(error, Error::ReplacementUnavailable { .. }));
     assert!(error.to_string().contains("template \"<{}>\""));
 }
 
 #[test]
-fn template_changes_keep_previously_issued_markers_restorable() {
-    let rules = Rules::new([(
-        Matcher::regex(r"\bsecret-[0-9]+\b").unwrap(),
-        Replacement::kind("SECRET").unwrap(),
-    )]);
-    let mut exchange = RedactionSession::new();
-    let first = exchange.mask("secret-1", &rules).unwrap();
-    let second_rules = Rules::new([(
-        Matcher::regex(r"\bsecret-[0-9]+\b").unwrap(),
-        Replacement::template("[[hidden-{}]]", &[Slot::base16(8)]).unwrap(),
-    )]);
-    let second = exchange.mask("secret-2", &second_rules).unwrap();
+fn multiple_marker_templates_remain_restorable_together() {
+    let rules = Rules::new([
+        (
+            Matcher::literal("secret-1"),
+            Replacement::marker("SECRET").unwrap(),
+        ),
+        (
+            Matcher::literal("secret-2"),
+            Replacement::template("[[hidden-{}]]", [Slot::base16(8)]).unwrap(),
+        ),
+    ]);
+    let mut redactor = Redactor::new(&rules);
+    let first = redactor.mask("secret-1").unwrap().into_owned();
+    let second = redactor.mask("secret-2").unwrap().into_owned();
+    let map = redactor.finish();
     let combined = format!("α{first}{second}末");
 
-    assert_eq!(exchange.restore(&combined), "αsecret-1secret-2末");
+    assert_eq!(map.restore(&combined), "αsecret-1secret-2末");
     for (split, _) in combined.char_indices() {
-        let mut restorer = exchange.restorer();
+        let mut restorer = map.restorer();
         let output = restorer.push(&combined[..split])
             + &restorer.push(&combined[split..])
             + &restorer.finish();
@@ -630,29 +534,29 @@ fn builtin_rules_mask_and_restore_representative_values() {
     ];
     for &(text, prefix, expected) in cases {
         let matches: Vec<_> = rules
-            .try_find(text)
+            .find(text)
             .unwrap()
             .into_iter()
             .map(|span| &text[span])
             .collect();
         assert_eq!(matches, expected, "{text:?}");
 
-        let mut session = RedactionSession::new();
-        let masked = session.mask(text, &rules).unwrap();
+        let mut redactor = Redactor::new(&rules);
+        let masked = redactor.mask(text).unwrap().into_owned();
         assert_eq!(masked.matches(prefix).count(), expected.len(), "{masked:?}");
-        assert_eq!(session.restore(&masked), text);
+        assert_eq!(redactor.finish().restore(&masked), text);
     }
 
     let text = "ssh -p 2222 alice@server";
-    let mut session = RedactionSession::new();
-    let masked = session.mask(text, &rules).unwrap();
+    let mut redactor = Redactor::new(&rules);
+    let masked = redactor.mask(text).unwrap().into_owned();
     let (user, host) = masked
         .strip_prefix("ssh -p 2222 ")
         .and_then(|target| target.split_once('@'))
         .unwrap();
     assert!(user.starts_with("{{USERNAME_"), "{masked:?}");
     assert!(host.starts_with("{{HOSTNAME_"), "{masked:?}");
-    assert_eq!(session.restore(&masked), text);
+    assert_eq!(redactor.finish().restore(&masked), text);
 }
 
 #[test]
@@ -670,7 +574,7 @@ fn builtin_rules_leave_boundary_cases_visible() {
         "v1.0-release-notes-for-november",
         "eyJxxxxxxxx.e30.abcdefgh eyJhbGciOiJIUzI1NiJ9.eA.abcdefgh",
     ] {
-        assert_eq!(RedactionSession::new().mask(text, &rules).unwrap(), text);
+        assert_eq!(Redactor::new(&rules).mask(text).unwrap(), text);
     }
 }
 
@@ -686,26 +590,27 @@ fn streaming_restores_shared_prefixes_and_flushes_partial_markers() {
     let rules = Rules::new(cases.into_iter().map(|(original, template, value)| {
         (
             Matcher::literal(original),
-            Replacement::template(template, &[Slot::literal(value)]).unwrap(),
+            Replacement::template(template, [Slot::literal(value)]).unwrap(),
         )
     }));
-    let mut session = RedactionSession::new();
+    let mut redactor = Redactor::new(&rules);
     for (original, template, value) in cases {
         assert_eq!(
-            session.mask(original, &rules).unwrap(),
+            redactor.mask(original).unwrap(),
             template.replace("{}", value)
         );
     }
+    let map = redactor.finish();
 
     let text = "α cèdre.maple. cèdre.maple!longer? .maple! 末 [[tes";
     let expected = "α long-alias. short-aliaslong-marker short-marker 末 [[tes";
-    assert_eq!(session.restore(text), expected);
+    assert_eq!(map.restore(text), expected);
     for split in text
         .char_indices()
         .map(|(split, _)| split)
         .chain([text.len()])
     {
-        let mut restorer = session.restorer();
+        let mut restorer = map.restorer();
         let mut output = restorer.push(&text[..split]);
         output.push_str(&restorer.push(""));
         output.push_str(&restorer.push(&text[split..]));
@@ -719,11 +624,11 @@ fn mixed_unicode_text_round_trips_under_many_chunk_partitions() {
     let rules = Rules::new([
         (
             Matcher::regex(r"\bsecret-[0-9]+\b").unwrap(),
-            Replacement::kind("SECRET").unwrap(),
+            Replacement::marker("SECRET").unwrap(),
         ),
         (
             email_matcher(),
-            Replacement::template("person-{}@example.invalid", &[Slot::base16(12)]).unwrap(),
+            Replacement::template("person-{}@example.invalid", [Slot::base16(12)]).unwrap(),
         ),
     ]);
     let mut text = String::new();
@@ -734,16 +639,17 @@ fn mixed_unicode_text_round_trips_under_many_chunk_partitions() {
         )
         .unwrap();
     }
-    let mut exchange = RedactionSession::new();
-    let masked = exchange.mask(&text, &rules).unwrap();
-    assert_eq!(exchange.replacement_map().len(), 256);
+    let mut redactor = Redactor::new(&rules);
+    let masked = redactor.mask(&text).unwrap().into_owned();
+    let map = redactor.finish();
+    assert_eq!(map.len(), 256);
     let boundaries: Vec<_> = masked
         .char_indices()
         .map(|(offset, _)| offset)
         .chain([masked.len()])
         .collect();
     for width in [1, 2, 3, 7, 11, 32, 113, 1024] {
-        let mut restorer = exchange.restorer();
+        let mut restorer = map.restorer();
         let mut output = String::new();
         let mut start = 0;
         for end in boundaries.iter().copied().skip(width).step_by(width) {
@@ -759,49 +665,135 @@ fn mixed_unicode_text_round_trips_under_many_chunk_partitions() {
 #[test]
 fn markers_cannot_combine_with_preceding_text_into_another_marker() {
     // "|b" followed by the marker "|b|" reads as "|b|" then "b|".
-    let marker = Replacement::template("|{}|", &[Slot::literal("b")]).unwrap();
-    let rules = Rules::new([(Matcher::literal("secret"), marker.clone())]);
+    let marker = Replacement::template("|{}|", [Slot::literal("b")]).unwrap();
+    let rules = Rules::new([(Matcher::literal("secret"), marker)]);
     let text = "|bsecret";
-    let mut session = RedactionSession::new();
+    let mut redactor = Redactor::new(&rules);
     assert!(matches!(
-        session.mask(text, &rules),
+        redactor.mask(text),
         Err(Error::ReplacementUnavailable { .. })
     ));
-    assert!(matches!(
-        session.mask_spans(text, std::slice::from_ref(&(2..text.len())), &marker),
-        Err(Error::ReplacementUnavailable { .. })
-    ));
-    assert!(session.replacement_map().is_empty());
+    assert!(redactor.finish().is_empty());
 
-    let mut session = RedactionSession::new().with_fallback(Replacement::kind("SECRET").unwrap());
-    let masked = session.mask(text, &rules).unwrap();
+    let mut redactor = Redactor::new(&rules).with_fallback(Replacement::marker("SECRET").unwrap());
+    let masked = redactor.mask(text).unwrap().into_owned();
+    let map = redactor.finish();
     assert!(masked.starts_with("|b{{SECRET_"), "{masked}");
-    assert_eq!(session.restore(&masked), text);
-    assert_eq!(session.replacement_map().len(), 1);
+    assert_eq!(map.restore(&masked), text);
+    assert_eq!(map.len(), 1);
 }
 
 #[test]
 fn masking_a_neighbor_cannot_expose_an_alias() {
     let rules = Rules::new([(
         Matcher::regex(r"\d").unwrap(),
-        Replacement::template("{}", &[Slot::literal("P")]).unwrap(),
+        Replacement::template("{}", [Slot::literal("P")]).unwrap(),
     )]);
-    let fallback = || Replacement::kind("SECRET").unwrap();
+    let fallback = || Replacement::marker("SECRET").unwrap();
 
     // "6" joins "P" and falls back, which leaves the original "P" standing alone.
     let text = "P6 0";
-    let mut session = RedactionSession::new().with_fallback(fallback());
-    let masked = session.mask(text, &rules).unwrap();
-    assert_eq!(session.restore(&masked), text, "{masked}");
+    let mut redactor = Redactor::new(&rules).with_fallback(fallback());
+    let masked = redactor.mask(text).unwrap().into_owned();
+    assert_eq!(redactor.finish().restore(&masked), text, "{masked}");
     assert!(matches!(
-        RedactionSession::new().mask(text, &rules),
+        Redactor::new(&rules).mask(text),
         Err(Error::ReplacementUnavailable { .. })
     ));
 
     // The same exposure across fields: a later alias cannot appear in earlier masked text.
-    let mut session = RedactionSession::new().with_fallback(fallback());
-    let first = session.mask("P6", &rules).unwrap();
-    let second = session.mask("0", &rules).unwrap();
-    assert_eq!(session.restore(&first), "P6", "{first}");
-    assert_eq!(session.restore(&second), "0", "{second}");
+    let mut redactor = Redactor::new(&rules).with_fallback(fallback());
+    let first = redactor.mask("P6").unwrap().into_owned();
+    let second = redactor.mask("0").unwrap().into_owned();
+    let map = redactor.finish();
+    assert_eq!(map.restore(&first), "P6", "{first}");
+    assert_eq!(map.restore(&second), "0", "{second}");
+}
+
+#[test]
+fn builtin_only_selects_requested_detector_kinds() {
+    let text = "Email alice@example.org from 192.0.2.8 with sk-proj-abcdefghijklmnopqrstuvwxyz";
+    let rules = Rules::builtin_only([mpx_redact::BuiltinKind::Email, mpx_redact::BuiltinKind::ApiKey]);
+    let mut redactor = Redactor::new(&rules);
+    let masked = redactor.mask(text).unwrap().into_owned();
+    assert!(masked.contains("{{EMAIL_"), "{masked}");
+    assert!(masked.contains("{{API_KEY_"), "{masked}");
+    assert!(masked.contains("192.0.2.8"), "IP should stay visible: {masked}");
+    assert_eq!(redactor.finish().restore(&masked), text);
+}
+
+#[test]
+fn allowlist_suppresses_matching_spans() {
+    let rules = Rules::builtin()
+        .allow(Matcher::literal("127.0.0.1"))
+        .allow(Matcher::regex(r"[A-Za-z0-9._%+-]+@example\.com").unwrap());
+    let text = "Loopback 127.0.0.1 vs 192.0.2.8, demo@example.com vs alice@corp.org";
+    let mut redactor = Redactor::new(&rules);
+    let masked = redactor.mask(text).unwrap().into_owned();
+    assert!(masked.contains("127.0.0.1"), "{masked}");
+    assert!(masked.contains("demo@example.com"), "{masked}");
+    assert!(!masked.contains("192.0.2.8"), "{masked}");
+    assert!(!masked.contains("alice@corp.org"), "{masked}");
+    assert_eq!(redactor.finish().restore(&masked), text);
+}
+
+#[test]
+fn json_restorer_streams_escaped_values_and_surrogates_without_touching_keys() {
+    let secret = "a\"\\\n\t\0😀末";
+    let rules = Rules::new([(
+        Matcher::literal(secret),
+        Replacement::marker("SECRET").unwrap(),
+    )]);
+    let mut redactor = Redactor::new(&rules);
+    let marker = redactor.mask(secret).unwrap().into_owned();
+    let map = redactor.finish();
+
+    // Include an escaped marker (\u007b = '{') and a surrogate pair (\uD83D\uDE00 = 😀).
+    let escaped_marker = marker.replacen('{', r"\u007b", 1);
+    let input = format!(
+        r#"{{"{marker}":"keep","val":"{escaped_marker}","nested":["{marker}",42],"emoji":"\uD83D\uDE00"}}"#
+    );
+    let expected = format!(
+        r#"{{"{marker}":"keep","val":"a\"\\\n\t\u0000😀末","nested":["a\"\\\n\t\u0000😀末",42],"emoji":"😀"}}"#
+    );
+
+    // 1-char-at-a-time streaming across every escape & surrogate boundary.
+    let mut restorer = map.json_restorer();
+    let mut output = String::new();
+    for ch in input.chars() {
+        restorer.push_into(ch.encode_utf8(&mut [0; 4]), &mut output);
+    }
+    restorer.finish_into(&mut output);
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn restorer_push_into_and_finish_into_reuse_buffer() {
+    let rules = Rules::new([
+        (Matcher::literal("alpha"), Replacement::marker("A").unwrap()),
+        (
+            Matcher::literal("beta"),
+            Replacement::template("[[{}]]", [Slot::base16(8)]).unwrap(),
+        ),
+        (
+            Matcher::literal("gamma"),
+            Replacement::template("<{}>", [Slot::digits(6)]).unwrap(),
+        ),
+        (
+            Matcher::literal("delta"),
+            Replacement::template("|{}|", [Slot::base32(6)]).unwrap(),
+        ),
+    ]);
+    let text = "alpha beta gamma delta";
+    let mut redactor = Redactor::new(&rules);
+    let masked = redactor.mask(text).unwrap().into_owned();
+    let map = redactor.finish();
+
+    let mut restorer = map.restorer();
+    let mut buf = String::from("prefix: ");
+    for ch in masked.chars() {
+        restorer.push_into(ch.encode_utf8(&mut [0; 4]), &mut buf);
+    }
+    restorer.finish_into(&mut buf);
+    assert_eq!(buf, "prefix: alpha beta gamma delta");
 }

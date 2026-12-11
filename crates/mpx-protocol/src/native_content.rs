@@ -226,7 +226,9 @@ impl StreamProjection {
                 if let BlockDelta::Native { protocol, .. } = &delta
                     && *protocol != self.target
                 {
-                    self.indices.insert(index, BlockIndex::Dropped);
+                    if mapped.is_none() {
+                        self.indices.insert(index, BlockIndex::Dropped);
+                    }
                     cx.diagnose(
                         DiagnosticKind::Dropped,
                         self.target,
@@ -309,5 +311,62 @@ impl StreamProjection {
         let index = self.next_index;
         self.next_index = index.saturating_add(1);
         index
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AdapterContext;
+
+    #[test]
+    fn foreign_native_delta_does_not_poison_open_block() {
+        let cx = AdapterContext::default();
+        let mut projection = StreamProjection::new(Protocol::ChatCompletions);
+
+        let started = projection
+            .push(
+                StreamEvent::BlockStart {
+                    index: 0,
+                    block: ContentBlock::text("hello"),
+                },
+                &cx,
+            )
+            .expect("start")
+            .count();
+        assert_eq!(started, 1);
+
+        let native = projection
+            .push(
+                StreamEvent::BlockDelta {
+                    index: 0,
+                    delta: BlockDelta::Native {
+                        protocol: Protocol::Messages,
+                        json: serde_json::json!({"type": "citations_delta"}),
+                    },
+                },
+                &cx,
+            )
+            .expect("native delta")
+            .count();
+        assert_eq!(native, 0);
+
+        let text = projection
+            .push(
+                StreamEvent::BlockDelta {
+                    index: 0,
+                    delta: BlockDelta::Text(" world".to_owned()),
+                },
+                &cx,
+            )
+            .expect("subsequent text delta")
+            .count();
+        assert_eq!(text, 1);
+
+        let stop: Vec<_> = projection
+            .push(StreamEvent::BlockStop { index: 0 }, &cx)
+            .expect("block stop")
+            .collect();
+        assert_eq!(stop, vec![StreamEvent::BlockStop { index: 0 }]);
     }
 }

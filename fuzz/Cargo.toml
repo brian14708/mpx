@@ -31,6 +31,13 @@ tower = "0.5"
 path = "src/lib.rs"
 
 [[bin]]
+name = "protocol_request"
+path = "fuzz_targets/protocol_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "protocol_response"
 path = "fuzz_targets/protocol_response.rs"
 test = false

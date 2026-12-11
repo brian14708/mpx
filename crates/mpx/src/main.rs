@@ -15,8 +15,8 @@ use std::{
     process::ExitCode,
 };
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use mpx_protocol::BoxError;
+use clap::{Args, Parser, Subcommand};
+use mpx_tower::BoxError;
 use tracing_subscriber::EnvFilter;
 
 use crate::{agent::Agent, provider::ModelSelector};
@@ -89,16 +89,13 @@ enum TraceAction {
         /// SQLite file to inspect. Defaults to the shared trace database.
         path: Option<PathBuf>,
     },
-    /// Export sessions or the full trace as ATIF or Parquet.
+    /// Export sessions or the full trace as ATIF.
     Export {
         /// all or a comma-separated list of session IDs.
         scope: String,
         /// SQLite file to export. Defaults to the shared trace database.
         path: Option<PathBuf>,
-        /// Output format.
-        #[arg(long, value_enum, default_value = "atif")]
-        format: ExportFormat,
-        /// New directory for individual ATIF files or a Parquet archive.
+        /// New directory for individual ATIF files.
         #[arg(short, long, value_name = "DIR")]
         output: Option<PathBuf>,
     },
@@ -114,12 +111,6 @@ enum TraceAction {
         #[arg(long, default_value_t = 0)]
         port: u16,
     },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum ExportFormat {
-    Atif,
-    Parquet,
 }
 
 #[tokio::main]

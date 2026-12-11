@@ -18,7 +18,7 @@
 //! use mpx_tower::{Body, ClientLayer, IngressLayer, Upstream};
 //! use tower::{Layer, ServiceExt, service_fn};
 //!
-//! # async fn example() -> Result<(), mpx_protocol::BoxError> {
+//! # async fn example() -> Result<(), mpx_tower::BoxError> {
 //! let translator = Translator::default();
 //! let transport = service_fn(|request: http::Request<Body>| async move {
 //!     assert_eq!(request.uri(), "https://upstream.example/v1/messages");
@@ -59,5 +59,5 @@ pub use ingress::{Ingress, IngressLayer};
 pub use redaction::{Redaction, RedactionLayer};
 pub use service::ModelService;
 pub use service_error::ServiceError;
-pub use transport::{Body, NativeRoute, Passthrough, UpstreamBody};
+pub use transport::{Body, BoxError, NativeRoute, Passthrough, ResponseBody, UpstreamBody};
 pub use upstream::{ContinuationOrigin, Upstream, UpstreamIdentity, UpstreamService};

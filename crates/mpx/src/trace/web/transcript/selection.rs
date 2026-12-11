@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
-use mpx_graph::{CallKind, CallOutcome, Error, MessageGraph, Result, Thread, snapshot::Snapshot};
+use mpx_graph::{CallKind, CallOutcome, MessageGraph, Thread, ThreadRole, snapshot::Snapshot};
 
 use crate::trace::projection_offset;
 
@@ -17,7 +17,7 @@ struct History<'a> {
     thread: Thread<'a>,
 }
 
-pub(super) fn primary(graph: &MessageGraph) -> Result<Option<Thread<'_>>> {
+pub(super) fn primary(graph: &MessageGraph) -> Option<Thread<'_>> {
     let snapshot = graph.snapshot();
     let mut reported = HashMap::<_, bool>::new();
     for row in snapshot
@@ -26,28 +26,28 @@ pub(super) fn primary(graph: &MessageGraph) -> Result<Option<Thread<'_>>> {
     {
         if let Some(thread) = &row.envelope.thread {
             *reported.entry(thread.id.as_str()).or_insert(true) &=
-                thread.user_thread_matches_session.is_none() && thread.parent_thread_id.is_none();
+                matches!(thread.role, ThreadRole::Unspecified);
         }
     }
 
     let unlinked = |id: &str| reported.get(id) == Some(&true);
-    let main = graph.main()?;
+    let main = graph.main();
     let identified_main = main.and_then(Thread::id);
     if let Some(main) = main
         && identified_main.is_some_and(|id| !unlinked(id))
         && let Some(tip) = main.tips().find(|tip| tip.root().compaction.is_none())
     {
-        return Ok(Some(tip));
+        return Some(tip);
     }
 
-    let histories = histories(graph, snapshot)?;
+    let histories = histories(graph);
     let parents: HashMap<_, _> = histories
         .values()
         .filter_map(|history| {
             let thread = history.thread;
             Some((
                 thread.id()?,
-                thread.delegation().and_then(|link| link.parent().id()),
+                thread.delegation().and_then(|link| link.parent.id()),
             ))
         })
         .collect();
@@ -64,7 +64,7 @@ pub(super) fn primary(graph: &MessageGraph) -> Result<Option<Thread<'_>>> {
             .max_by_key(|history| history.order)
         && !history.detached
     {
-        return Ok(Some(history.thread));
+        return Some(history.thread);
     }
 
     let mut unlinked_roots = HashSet::new();
@@ -77,7 +77,7 @@ pub(super) fn primary(graph: &MessageGraph) -> Result<Option<Thread<'_>>> {
             unlinked_roots.insert(id);
         }
     }
-    Ok(histories
+    histories
         .values()
         .max_by_key(|history| {
             let thread = history.thread.id();
@@ -91,7 +91,7 @@ pub(super) fn primary(graph: &MessageGraph) -> Result<Option<Thread<'_>>> {
                 Reverse(history.order),
             )
         })
-        .map(|history| history.thread))
+        .map(|history| history.thread)
 }
 
 fn fallback_thread<'a>(
@@ -106,10 +106,12 @@ fn fallback_thread<'a>(
             return None;
         }
         let thread = call.thread.as_ref()?;
-        let session_match = thread.user_thread_matches_session?;
+        let ThreadRole::User { matches_session } = thread.role else {
+            return None;
+        };
         (parents.get(thread.id.as_str()) == Some(&None)).then_some((
             thread.id.as_str(),
-            (session_match, call.sequence, call.id.as_str()),
+            (matches_session, call.sequence, call.id.as_str()),
         ))
     });
     reported
@@ -128,25 +130,17 @@ fn fallback_thread<'a>(
         })
 }
 
-fn histories<'a>(
-    graph: &'a MessageGraph,
-    snapshot: &Snapshot,
-) -> Result<HashMap<&'a str, History<'a>>> {
+fn histories(graph: &MessageGraph) -> HashMap<&str, History<'_>> {
     let mut histories = HashMap::new();
-    for tip in graph.tips()? {
+    for tip in graph.tips() {
         let detached = tip.root().compaction.is_some();
         let mut output_length = 0_usize;
         for entry in tip.calls() {
             let history = match histories.entry(entry.id) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(slot) => {
-                    let row = snapshot
-                        .call_path(entry.id)
-                        .ok_or(Error::Invalid("missing branch call"))?;
-                    let submitted = row
-                        .length
-                        .checked_sub(projection_offset(&entry))
-                        .ok_or(Error::Invalid("submitted path offset"))?;
+                    let row = entry.path();
+                    let submitted = row.length.saturating_sub(projection_offset(&entry));
                     let input_length = output_length.saturating_add(submitted);
                     slot.insert(History {
                         order: (row.envelope.sequence, entry.id),
@@ -156,21 +150,19 @@ fn histories<'a>(
                             CallOutcome::Complete { .. }
                         ))),
                         detached,
-                        thread: graph
-                            .thread(entry.id)?
-                            .ok_or(Error::Invalid("missing transcript call"))?,
+                        thread: graph.thread(entry.id).expect("call from thread history"),
                     })
                 }
             };
             output_length = history.output_length;
         }
     }
-    Ok(histories)
+    histories
 }
 
 #[cfg(test)]
 mod tests {
-    use mpx_graph::CallRecord;
+    use mpx_graph::{CallRecord, Result};
     use mpx_protocol::{
         ApiError, ApiErrorKind, Continuation, Message, ModelRequest, ModelResponse, Role,
     };
@@ -226,7 +218,7 @@ mod tests {
                 },
             ))?;
             let graph = MessageGraph::from_snapshot(snapshot.clone());
-            assert_eq!(primary(&graph)?.map(Thread::tip), Some(expected));
+            assert_eq!(primary(&graph).map(Thread::tip), Some(expected));
         }
         Ok(())
     }

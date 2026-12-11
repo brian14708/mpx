@@ -1,29 +1,31 @@
-// Integration tests expose no library API.
-#![allow(missing_docs)]
-
-use mpx_tower::transport::{Body, HttpTranslator as _};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    convert::Infallible,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use http::{Request as HttpRequest, Response as HttpResponse, Uri, header};
-use http_body_util::{BodyExt, Full};
+use http::{Request, Response, StatusCode, Uri, header};
+use http_body_util::Full;
+use mpx_protocol::{
+    BlockDelta, CacheWrite, ContentBlock, ModelRequest, ModelResponseBody, Protocol, ServiceTier,
+    StopReason, StreamEvent, Translator,
+};
+use mpx_tower::{
+    BoxError, ClientConfig, ClientLayer, IngressLayer, Upstream,
+    transport::{Body, HttpTranslator as _},
+};
+use serde_json::{Value, json};
 use tower::{Layer, ServiceExt, limit::ConcurrencyLimit, service_fn};
 
-use mpx_protocol::{
-    BoxError, CacheWrite, ContentBlock, ModelRequest, ModelResponseBody, Protocol, StopReason,
-    StreamEvent, Translator,
-};
-use mpx_tower::{ClientConfig, ClientLayer, Upstream};
-
-const MESSAGES_SUCCESS: &[u8] = br#"{"id":"msg-done","type":"message","role":"assistant","model":"claude-sonnet-4-8","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":7,"service_tier":"standard","cache_creation_input_tokens":2,"cache_creation":{"ephemeral_5m_input_tokens":2}}}"#;
+use super::{MESSAGES_SUCCESS, collect_body, collect_json};
 
 #[tokio::test]
 async fn client_replays_hosted_tool_blocks_when_resuming_a_buffered_pause() {
-    let paused = serde_json::json!({
+    let paused = json!({
         "id": "msg-paused", "type": "message", "role": "assistant", "model": "claude-sonnet-4-8",
         "content": [
             {"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"weather"}},
@@ -41,13 +43,12 @@ async fn client_replays_hosted_tool_blocks_when_resuming_a_buffered_pause() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let transport = service_fn({
         let attempts = Arc::clone(&attempts);
-        move |request: HttpRequest<Body>| {
+        move |request: Request<Body>| {
             let attempt = attempts.fetch_add(1, Ordering::Relaxed);
             let paused = paused.clone();
             async move {
                 assert_eq!(request.uri(), "https://selected.example/v1/messages");
-                let bytes = request.into_body().collect().await.unwrap().to_bytes();
-                let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let request = collect_json(request.into_body()).await;
                 assert_eq!(request["max_tokens"], 192);
                 let messages = request["messages"].as_array().unwrap();
                 let body = match attempt {
@@ -59,7 +60,7 @@ async fn client_replays_hosted_tool_blocks_when_resuming_a_buffered_pause() {
                         assert_eq!(messages.len(), 2);
                         assert_eq!(
                             messages[1],
-                            serde_json::json!({
+                            json!({
                                 "role": "assistant", "content": paused["content"]
                             })
                         );
@@ -67,7 +68,7 @@ async fn client_replays_hosted_tool_blocks_when_resuming_a_buffered_pause() {
                     }
                     _ => panic!("unexpected continuation"),
                 };
-                Ok::<_, BoxError>(HttpResponse::new(Full::new(body)))
+                Ok::<_, BoxError>(Response::new(Full::new(body)))
             }
         }
     });
@@ -77,7 +78,7 @@ async fn client_replays_hosted_tool_blocks_when_resuming_a_buffered_pause() {
         .layer(transport);
     let mut request = translator
         .decode_http_request(
-            HttpRequest::post("/v1/chat/completions")
+            Request::post("/v1/chat/completions")
                 .body(Bytes::from_static(
                     br#"{"model":"claude-sonnet-4-8","messages":[{"role":"user","content":"go"}]}"#,
                 ))
@@ -89,7 +90,8 @@ async fn client_replays_hosted_tool_blocks_when_resuming_a_buffered_pause() {
         Uri::from_static("https://selected.example"),
     ));
     let response = client.oneshot(request).await.unwrap();
-    let ModelResponseBody::Complete(body) = response.into_body() else {
+    let mpx_tower::ResponseBody::Model(ModelResponseBody::Complete(body)) = response.into_body()
+    else {
         panic!("expected complete response");
     };
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
@@ -101,10 +103,7 @@ async fn client_replays_hosted_tool_blocks_when_resuming_a_buffered_pause() {
         (body.usage.input_tokens, body.usage.output_tokens),
         (Some(7), Some(10))
     );
-    assert_eq!(
-        body.service_tier,
-        Some(mpx_protocol::ServiceTier::Standard.into())
-    );
+    assert_eq!(body.service_tier, Some(ServiceTier::Standard.into()));
     assert_eq!(body.usage.cache_writes, [CacheWrite::new(7, Some(300))]);
 }
 
@@ -128,11 +127,10 @@ data: {"type":"message_stop"}
     let attempts = Arc::new(AtomicUsize::new(0));
     let transport = service_fn({
         let attempts = Arc::clone(&attempts);
-        move |request: HttpRequest<Body>| {
+        move |request: Request<Body>| {
             let attempt = attempts.fetch_add(1, Ordering::Relaxed);
             async move {
-                let bytes = request.into_body().collect().await.unwrap().to_bytes();
-                let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let request = collect_json(request.into_body()).await;
                 assert_eq!(request["stream"], true);
                 let (content_type, body) = match attempt {
                     0 => ("text/event-stream", SSE_ERROR),
@@ -140,7 +138,7 @@ data: {"type":"message_stop"}
                     2 => {
                         assert_eq!(
                             request["messages"][1]["content"][0],
-                            serde_json::json!({
+                            json!({
                                 "type":"server_tool_use","id":"srvtoolu_1","name":"web_search",
                                 "input":{"query":"weather"}
                             })
@@ -150,7 +148,7 @@ data: {"type":"message_stop"}
                     _ => panic!("unexpected attempt"),
                 };
                 Ok::<_, BoxError>(
-                    HttpResponse::builder()
+                    Response::builder()
                         .header(header::CONTENT_TYPE, content_type)
                         .header(header::RETRY_AFTER, "0")
                         .body(Full::new(Bytes::from_static(body)))
@@ -171,11 +169,17 @@ data: {"type":"message_stop"}
             ..ClientConfig::default()
         })
         .layer(ConcurrencyLimit::new(transport, 1));
-    let request = translator.decode_http_request(HttpRequest::post("/v1/messages")
-        .body(Bytes::from_static(br#"{"model":"claude-sonnet-4-8","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"go"}]}"#))
-        .unwrap()).unwrap();
+    let request = translator
+        .decode_http_request(
+            Request::post("/v1/messages")
+                .body(Bytes::from_static(br#"{"model":"claude-sonnet-4-8","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"go"}]}"#))
+                .unwrap(),
+        )
+        .unwrap();
     let response = client.oneshot(request).await.unwrap();
-    let ModelResponseBody::Stream(mut events) = response.into_body() else {
+    let mpx_tower::ResponseBody::Model(ModelResponseBody::Stream(mut events)) =
+        response.into_body()
+    else {
         panic!("expected streaming response");
     };
     let first = events.try_next().await.unwrap().unwrap();
@@ -191,7 +195,7 @@ data: {"type":"message_stop"}
         event,
         StreamEvent::ServiceTier {
             service_tier: Some(tier)
-        } if tier.is(mpx_protocol::ServiceTier::Standard)
+        } if tier.is(ServiceTier::Standard)
     )));
     let indices: Vec<_> = rest
         .iter()
@@ -213,7 +217,7 @@ async fn client_returns_a_transient_stream_error_after_output_begins() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let transport = service_fn({
         let attempts = Arc::clone(&attempts);
-        move |_: HttpRequest<Body>| {
+        move |_: Request<Body>| {
             attempts.fetch_add(1, Ordering::Relaxed);
             async {
                 let body = Bytes::from_static(br#"data: {"type":"message_start","message":{"id":"msg-start","model":"claude-sonnet-4-8"}}
@@ -226,7 +230,7 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"busy"}}
 
 "#);
                 Ok::<_, BoxError>(
-                    HttpResponse::builder()
+                    Response::builder()
                         .header(header::CONTENT_TYPE, "text/event-stream")
                         .header(header::RETRY_AFTER, "0")
                         .body(Full::new(body))
@@ -241,14 +245,15 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"busy"}}
             Uri::from_static("https://upstream.example"),
         ))
         .layer(transport);
-    let request = HttpRequest::new(
+    let request = Request::new(
         ModelRequest::builder()
             .model("claude-sonnet-4-8")
             .stream(true)
             .build(),
     );
     let response = client.oneshot(request).await.unwrap();
-    let ModelResponseBody::Stream(events) = response.into_body() else {
+    let mpx_tower::ResponseBody::Model(ModelResponseBody::Stream(events)) = response.into_body()
+    else {
         panic!("expected streaming response");
     };
     assert!(matches!(
@@ -283,7 +288,7 @@ async fn stream_attempts(first: String, config: ClientConfig) -> (Vec<StreamEven
     let attempts = Arc::new(AtomicUsize::new(0));
     let transport = service_fn({
         let attempts = Arc::clone(&attempts);
-        move |_: HttpRequest<Body>| {
+        move |_: Request<Body>| {
             let attempt = attempts.fetch_add(1, Ordering::Relaxed);
             let body = if attempt == 0 {
                 first.clone()
@@ -292,7 +297,7 @@ async fn stream_attempts(first: String, config: ClientConfig) -> (Vec<StreamEven
             };
             async move {
                 Ok::<_, BoxError>(
-                    HttpResponse::builder()
+                    Response::builder()
                         .header(header::CONTENT_TYPE, "text/event-stream")
                         .header(header::RETRY_AFTER, "0")
                         .body(Full::new(Bytes::from(body)))
@@ -308,14 +313,15 @@ async fn stream_attempts(first: String, config: ClientConfig) -> (Vec<StreamEven
         ))
         .with_config(config)
         .layer(transport);
-    let request = HttpRequest::new(
+    let request = Request::new(
         ModelRequest::builder()
             .model("claude-sonnet-4-8")
             .stream(true)
             .build(),
     );
     let response = client.oneshot(request).await.unwrap();
-    let ModelResponseBody::Stream(events) = response.into_body() else {
+    let mpx_tower::ResponseBody::Model(ModelResponseBody::Stream(events)) = response.into_body()
+    else {
         panic!("expected streaming response");
     };
     let events = events.into_events().await.unwrap();
@@ -324,7 +330,7 @@ async fn stream_attempts(first: String, config: ClientConfig) -> (Vec<StreamEven
 
 fn said_done(events: &[StreamEvent]) -> bool {
     events.iter().any(|event| {
-        matches!(event, StreamEvent::BlockDelta { delta: mpx_protocol::BlockDelta::Text(text), .. } if text == "done")
+        matches!(event, StreamEvent::BlockDelta { delta: BlockDelta::Text(text), .. } if text == "done")
     })
 }
 
@@ -361,4 +367,211 @@ async fn client_retries_empty_uncounted_replies_only_when_configured() {
     let (events, attempts) = stream_attempts(empty, config).await;
     assert_eq!(attempts, 2);
     assert!(said_done(&events));
+}
+
+#[tokio::test]
+async fn generate_content_continuation_reuses_the_prompt_and_latest_token() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let transport = service_fn({
+        let attempts = Arc::clone(&attempts);
+        move |request: Request<Body>| {
+            let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+            async move {
+                assert_eq!(
+                    request.uri().path(),
+                    "/v1beta/models/gemini:generateContent"
+                );
+                let request = collect_json(request.into_body()).await;
+                assert_eq!(
+                    request["contents"],
+                    json!([{"role":"user","parts":[{"text":"go"}]}])
+                );
+                assert_eq!(request["generationConfig"]["temperature"], 0.5);
+                let (text, finish, token) = match attempt {
+                    0 => {
+                        assert!(request.get("continuationToken").is_none());
+                        assert_eq!(request["generationConfig"]["maxOutputTokens"], 100);
+                        ("one", "CONTINUATION", Some("first+/="))
+                    }
+                    1 => {
+                        assert_eq!(request["continuationToken"], "first+/=");
+                        assert!(request["generationConfig"].get("maxOutputTokens").is_none());
+                        (" two", "CONTINUATION", Some("second+/="))
+                    }
+                    2 => {
+                        assert_eq!(request["continuationToken"], "second+/=");
+                        (" three", "STOP", None)
+                    }
+                    _ => panic!("unexpected continuation attempt"),
+                };
+                let mut candidate = json!({
+                    "content":{"role":"model","parts":[{"text":text}]},
+                    "finishReason":finish
+                });
+                if let Some(token) = token {
+                    candidate["continuationToken"] = json!(token);
+                }
+                let response = json!({
+                    "candidates":[candidate],
+                    "usageMetadata":{"promptTokenCount":2, "candidatesTokenCount":1}
+                });
+                Ok::<_, BoxError>(Response::new(Full::new(Bytes::from(response.to_string()))))
+            }
+        }
+    });
+    let translator = Translator::default();
+    let client = ClientLayer::new()
+        .default_upstream(Upstream::new(
+            Protocol::GenerateContent,
+            Uri::from_static("https://upstream.example"),
+        ))
+        .layer(transport);
+    let request = translator
+        .decode_http_request(
+            Request::post("/v1beta/models/gemini:generateContent")
+                .body(Bytes::from_static(br#"{"contents":[{"role":"user","parts":[{"text":"go"}]}],"generationConfig":{"maxOutputTokens":100,"temperature":0.5}}"#))
+                .unwrap(),
+        )
+        .unwrap();
+    let response = client.oneshot(request).await.unwrap();
+    let mpx_tower::ResponseBody::Model(ModelResponseBody::Complete(body)) = response.into_body()
+    else {
+        panic!("expected complete response");
+    };
+    assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        body.content,
+        ["one", " two", " three"].map(ContentBlock::text)
+    );
+    assert_eq!(body.stop_reason.value(), Some(&StopReason::EndTurn));
+    assert_eq!(body.usage.output_tokens, Some(3));
+}
+
+#[tokio::test]
+async fn native_gemini_streams_continue_and_return_the_final_status() {
+    for (protocol, path, body, paused, resumed) in [
+        (
+            Protocol::GenerateContent,
+            "/v1beta/models/gemini:streamGenerateContent?alt=sse",
+            br#"{"contents":[{"parts":[{"text":"go"}]}]}"#.as_slice(),
+            r#"{"candidates":[{"content":{"parts":[{"text":"one"}]}}]}
+{"candidates":[{"finishReason":"CONTINUATION","continuationToken":"resume+/="}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":" two"}]},"finishReason":"STOP"}]}"#,
+        ),
+        (
+            Protocol::Interactions,
+            "/v1/interactions",
+            br#"{"model":"gemini","input":"go","stream":true,"previous_interaction_id":"int_parent","store":true}"#.as_slice(),
+            r#"{"event_type":"interaction.created","interaction":{"id":"int_first","model":"gemini","status":"in_progress"}}
+{"event_type":"step.start","index":0,"step":{"type":"model_output","content":[{"type":"text","text":"one"}]}}
+{"event_type":"interaction.status_update","interaction_id":"int_first","status":"requires_continuation","continuation_token":"resume+/="}"#,
+            r#"{"event_type":"interaction.created","interaction":{"id":"int_resumed","model":"gemini","status":"in_progress"}}
+{"event_type":"interaction.completed","interaction":{"id":"int_last","status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":" two"}]}]}}"#,
+        ),
+    ] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let transport = service_fn({
+            let attempts = Arc::clone(&attempts);
+            move |request: Request<Body>| {
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    assert_eq!(request.uri().path_and_query().unwrap().as_str(), path);
+                    let request = collect_json(request.into_body()).await;
+                    Ok::<_, Infallible>(gemini_continuation_reply(
+                        protocol, attempt, &request, paused, resumed,
+                    ))
+                }
+            }
+        });
+        let translator = Translator::default();
+        let client = ClientLayer::new()
+            .default_upstream(Upstream::new(
+                protocol,
+                Uri::from_static("https://upstream.example"),
+            ))
+            .layer(transport);
+        let ingress = IngressLayer::new(translator);
+        #[cfg(feature = "store")]
+        let captures = Arc::new(std::sync::Mutex::new(Vec::new()));
+        #[cfg(feature = "store")]
+        let ingress = ingress.with_store_capture(mpx_tower::StoreCapture::from_sink({
+            let captures = Arc::clone(&captures);
+            move |bundle| {
+                let ordinals = bundle
+                    .attempts
+                    .iter()
+                    .map(|attempt| attempt.ordinal)
+                    .collect::<Vec<_>>();
+                captures.lock().unwrap().push(ordinals);
+            }
+        }));
+        let service = ingress.layer(client);
+        let request = Request::post(path)
+            .body(Full::new(Bytes::from_static(body)))
+            .unwrap();
+        #[cfg(feature = "store")]
+        let request = {
+            let mut request = request;
+            request.extensions_mut().insert(mpx_tower::CaptureScope {
+                owner: "owner".into(),
+                conversation: None,
+            });
+            request
+        };
+        let response = service.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = collect_body(response.into_body()).await;
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        #[cfg(feature = "store")]
+        assert_eq!(*captures.lock().unwrap(), [vec![0, 1]]);
+        assert!(wire.contains("\"text\":\"one\""));
+        assert!(wire.contains("\"text\":\" two\""));
+        assert!(!wire.contains("resume+/="));
+        assert!(!wire.contains("upstream-cursor"));
+        if protocol == Protocol::Interactions {
+            assert_eq!(wire.matches("event: interaction.created").count(), 1);
+            assert_eq!(wire.matches("event: interaction.completed").count(), 1);
+            assert!(wire.contains("\"id\":\"int_last\""));
+            assert!(wire.contains("\"status\":\"completed\""));
+        } else {
+            assert!(wire.contains("\"finishReason\":\"STOP\""));
+        }
+    }
+}
+
+fn gemini_continuation_reply(
+    protocol: Protocol,
+    attempt: usize,
+    request: &Value,
+    paused: &str,
+    resumed: &str,
+) -> Response<Full<Bytes>> {
+    let response = match attempt {
+        0 => paused,
+        1 if protocol == Protocol::Interactions => {
+            assert_eq!(request["continuation_token"], "resume+/=");
+            assert_eq!(request["store"], true);
+            assert_eq!(request["stream"], true);
+            assert!(request.get("input").is_none());
+            assert!(request.get("previous_interaction_id").is_none());
+            resumed
+        }
+        1 => {
+            assert_eq!(request["continuationToken"], "resume+/=");
+            assert_eq!(request["contents"][0]["parts"][0]["text"], "go");
+            resumed
+        }
+        _ => panic!("unexpected continuation attempt"),
+    };
+    let mut sse = String::new();
+    for line in response.lines() {
+        sse.push_str("id: upstream-cursor\ndata: ");
+        sse.push_str(line);
+        sse.push_str("\n\n");
+    }
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Full::new(Bytes::from(sse)))
+        .unwrap()
 }

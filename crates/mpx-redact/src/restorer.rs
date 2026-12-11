@@ -1,8 +1,11 @@
-use std::{fmt, mem, sync::Arc};
+use std::{borrow::Cow, fmt, mem, sync::Arc};
+
+use memchr::{memchr, memchr2, memchr3};
 
 use crate::{
     ReplacementMap,
     alias_trie::{AliasTrie, Cursor},
+    replacement_map::{RestorationIndex, Table},
     replacement_template::is_value_char,
 };
 
@@ -23,10 +26,32 @@ impl fmt::Debug for Restorer {
     }
 }
 
+pub(crate) fn restore_complete<'a>(table: &Table, text: &'a str) -> Cow<'a, str> {
+    if table.is_empty() || text.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut aliases = table
+        .index
+        .alias_lengths
+        .map(|(min, max)| AliasReader::new(min, max));
+    let mut output = String::with_capacity(text.len());
+    let mut changed = false;
+    scan_table::<false>(table, &mut aliases, text, &mut output, true, &mut changed);
+    if let Some(aliases) = &mut aliases {
+        aliases.flush::<false>(table, &mut output, &mut changed);
+    }
+    if changed {
+        Cow::Owned(output)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 impl Restorer {
     pub(crate) fn new(replacements: ReplacementMap) -> Self {
         let aliases = replacements
-            .index()
+            .table()
+            .index
             .alias_lengths
             .map(|(min, max)| AliasReader::new(min, max));
         Self {
@@ -36,37 +61,53 @@ impl Restorer {
         }
     }
 
-    pub(crate) fn restore(mut self, text: &str) -> String {
-        let mut output = String::with_capacity(text.len());
-        self.scan_complete::<false>(text, &mut output);
-        output
-    }
-
     /// Consumes one chunk and returns text ready for delivery.
     ///
     /// A trailing candidate is buffered while it can still match an issued replacement.
     #[must_use]
     pub fn push(&mut self, chunk: &str) -> String {
         let mut output = String::with_capacity(chunk.len());
+        self.push_into(chunk, &mut output);
+        output
+    }
+
+    /// Consumes one chunk and appends text ready for delivery to `output`.
+    pub fn push_into(&mut self, chunk: &str, output: &mut String) {
         if chunk.is_empty() {
-            return output;
+            return;
         }
+        let table = self.replacements.table();
         if let Some(aliases) = &mut self.aliases {
             aliases
                 .trie
                 .get_or_insert_with(|| self.replacements.alias_trie());
         }
-        if self.replacements.index().marker_lengths.is_empty() {
-            write_plain::<true>(&mut self.aliases, &self.replacements, chunk, &mut output);
-            return output;
+        let mut changed = false;
+        if table.index.marker_lengths.is_empty() {
+            write_plain::<true>(&mut self.aliases, table, chunk, output, &mut changed);
+            return;
         }
         if self.pending.is_empty() {
-            let consumed = self.scan::<true>(chunk, &mut output, false);
+            let consumed = scan_table::<true>(
+                table,
+                &mut self.aliases,
+                chunk,
+                output,
+                false,
+                &mut changed,
+            );
             self.pending.push_str(&chunk[consumed..]);
         } else {
             let mut input = mem::take(&mut self.pending);
             input.push_str(chunk);
-            let consumed = self.scan::<true>(&input, &mut output, false);
+            let consumed = scan_table::<true>(
+                table,
+                &mut self.aliases,
+                &input,
+                output,
+                false,
+                &mut changed,
+            );
             if consumed != 0 {
                 input.drain(..consumed);
             }
@@ -75,103 +116,115 @@ impl Restorer {
         if !self.pending.is_empty()
             && let Some(aliases) = &mut self.aliases
         {
-            aliases.before_pending_marker(&self.pending, &self.replacements, &mut output);
+            aliases.before_pending_marker(&self.pending, table, output, &mut changed);
         }
-        output
     }
 
     /// Ends the text field and returns its remaining text.
     #[must_use]
-    pub fn finish(mut self) -> String {
+    pub fn finish(self) -> String {
         let mut output = String::new();
-        let pending = mem::take(&mut self.pending);
-        self.scan_complete::<true>(&pending, &mut output);
+        self.finish_into(&mut output);
         output
     }
 
-    fn scan_complete<const STREAMING: bool>(&mut self, input: &str, output: &mut String) {
-        self.scan::<STREAMING>(input, output, true);
+    /// Ends the text field and appends any remaining buffered text to `output`.
+    pub fn finish_into(mut self, output: &mut String) {
+        let pending = mem::take(&mut self.pending);
+        let table = self.replacements.table();
+        let mut changed = false;
+        scan_table::<true>(
+            table,
+            &mut self.aliases,
+            &pending,
+            output,
+            true,
+            &mut changed,
+        );
         if let Some(aliases) = &mut self.aliases {
-            aliases.flush::<STREAMING>(&self.replacements, output);
+            aliases.flush::<true>(table, output, &mut changed);
         }
     }
+}
 
-    fn scan<const STREAMING: bool>(
-        &mut self,
-        input: &str,
-        output: &mut String,
-        final_chunk: bool,
-    ) -> usize {
-        let Self {
-            aliases,
-            replacements,
-            ..
-        } = self;
-        let index = replacements.index();
-        let Some(&max_marker_bytes) = index.marker_lengths.last() else {
-            write_plain::<STREAMING>(aliases, replacements, input, output);
-            return input.len();
-        };
+fn scan_table<const STREAMING: bool>(
+    table: &Table,
+    aliases: &mut Option<AliasReader>,
+    input: &str,
+    output: &mut String,
+    final_chunk: bool,
+    changed: &mut bool,
+) -> usize {
+    let index = &table.index;
+    let Some(&max_marker_bytes) = index.marker_lengths.last() else {
+        write_plain::<STREAMING>(aliases, table, input, output, changed);
+        return input.len();
+    };
 
-        let prefix = index.marker_prefix.as_deref();
-        let single_start = if index.marker_starts.len() == 1 {
-            index.marker_starts.first().copied()
-        } else {
-            None
-        };
-        let mut remaining = input;
-        while let Some(start) = single_start.map_or_else(
-            || remaining.find(|ch| index.marker_starts.contains(&ch)),
-            |start| remaining.find(start),
-        ) {
-            write_plain::<STREAMING>(aliases, replacements, &remaining[..start], output);
-            let candidate = &remaining[start..];
-            if !final_chunk
-                && candidate.len() < max_marker_bytes
-                && replacements.has_longer_with_prefix(candidate)
-            {
-                return input.len() - candidate.len();
-            }
-            let lookup = |length| {
-                let marker = candidate.get(..length)?;
-                replacements.get(marker).map(|original| (length, original))
-            };
-            let matched = if prefix.is_some_and(|prefix| !candidate.starts_with(prefix)) {
-                None
-            } else {
-                index
-                    .marker_lengths
-                    .range(..=candidate.len())
-                    .rev()
-                    .copied()
-                    .find_map(lookup)
-            };
-            if let Some((end, original)) = matched {
-                if let Some(aliases) = aliases {
-                    aliases.flush::<STREAMING>(replacements, output);
-                }
-                output.push_str(original);
-                remaining = &candidate[end..];
-                continue;
-            }
-            let next = candidate.ceil_char_boundary(1);
-            write_plain::<STREAMING>(aliases, replacements, &candidate[..next], output);
-            remaining = &candidate[next..];
+    let prefix = index.marker_prefix.as_deref();
+    let mut remaining = input;
+    while let Some(start) = find_marker_start(index, remaining.as_bytes()) {
+        write_plain::<STREAMING>(aliases, table, &remaining[..start], output, changed);
+        let candidate = &remaining[start..];
+        if !final_chunk
+            && candidate.len() < max_marker_bytes
+            && table.has_longer_with_prefix(candidate)
+        {
+            return input.len() - candidate.len();
         }
+        let lookup = |length| {
+            let marker = candidate.get(..length)?;
+            table.get(marker).map(|original| (length, original))
+        };
+        let matched = if prefix.is_some_and(|prefix| !candidate.starts_with(prefix)) {
+            None
+        } else {
+            index
+                .marker_lengths
+                .range(..=candidate.len())
+                .rev()
+                .copied()
+                .find_map(lookup)
+        };
+        if let Some((end, original)) = matched {
+            if let Some(aliases) = aliases {
+                aliases.flush::<STREAMING>(table, output, changed);
+            }
+            output.push_str(original);
+            *changed = true;
+            remaining = &candidate[end..];
+            continue;
+        }
+        let next = candidate.ceil_char_boundary(1);
+        write_plain::<STREAMING>(aliases, table, &candidate[..next], output, changed);
+        remaining = &candidate[next..];
+    }
 
-        write_plain::<STREAMING>(aliases, replacements, remaining, output);
-        input.len()
+    write_plain::<STREAMING>(aliases, table, remaining, output, changed);
+    input.len()
+}
+
+fn find_marker_start(index: &RestorationIndex, bytes: &[u8]) -> Option<usize> {
+    match index.marker_start_bytes.as_slice() {
+        [] => None,
+        &[b0] => memchr(b0, bytes),
+        &[b0, b1] => memchr2(b0, b1, bytes),
+        &[b0, b1, b2] => memchr3(b0, b1, b2, bytes),
+        _ => bytes
+            .iter()
+            .position(|&byte| index.marker_start_table[usize::from(byte)]),
     }
 }
 
 fn write_plain<const STREAMING: bool>(
     aliases: &mut Option<AliasReader>,
-    replacements: &ReplacementMap,
+    table: &Table,
     text: &str,
     output: &mut String,
+    changed: &mut bool,
 ) {
     if let Some(aliases) = aliases {
-        aliases.push::<STREAMING>(text, replacements, output);
+        aliases.push::<STREAMING>(text, table, output, changed);
     } else {
         output.push_str(text);
     }
@@ -211,8 +264,9 @@ impl AliasReader {
     fn push<const STREAMING: bool>(
         &mut self,
         text: &str,
-        replacements: &ReplacementMap,
+        table: &Table,
         output: &mut String,
+        changed: &mut bool,
     ) {
         if text.is_empty() {
             return;
@@ -223,7 +277,7 @@ impl AliasReader {
                 if text.starts_with(is_value_char) {
                     self.buffer_value::<STREAMING>(".", output);
                 } else {
-                    self.write_value::<STREAMING>("", replacements, output);
+                    self.write_value::<STREAMING>("", table, output, changed);
                     output.push('.');
                 }
             }
@@ -241,7 +295,7 @@ impl AliasReader {
                 dot = true;
             } else {
                 let end = offset - usize::from(dot);
-                self.write_value::<STREAMING>(&text[start..end], replacements, output);
+                self.write_value::<STREAMING>(&text[start..end], table, output, changed);
                 start = offset + ch.len_utf8();
                 output.push_str(&text[end..start]);
                 in_value = false;
@@ -298,12 +352,16 @@ impl AliasReader {
     fn write_value<const STREAMING: bool>(
         &mut self,
         text: &str,
-        replacements: &ReplacementMap,
+        table: &Table,
         output: &mut String,
+        changed: &mut bool,
     ) {
         if self.value.is_empty() {
             let value = if !self.literal && (self.min_bytes..=self.limit).contains(&text.len()) {
-                replacements.get(text).unwrap_or(text)
+                table.get(text).map_or(text, |original| {
+                    *changed = true;
+                    original
+                })
             } else {
                 text
             };
@@ -317,7 +375,12 @@ impl AliasReader {
                         .as_deref()
                         .is_none_or(|trie| trie.is_terminal(self.cursor)))
             {
-                replacements.get(&self.value).unwrap_or(&self.value)
+                table
+                    .get(&self.value)
+                    .map_or(self.value.as_str(), |original| {
+                        *changed = true;
+                        original
+                    })
             } else {
                 &self.value
             };
@@ -331,8 +394,9 @@ impl AliasReader {
     fn before_pending_marker(
         &mut self,
         marker: &str,
-        replacements: &ReplacementMap,
+        table: &Table,
         output: &mut String,
+        changed: &mut bool,
     ) {
         if let Some(after_dot) = marker.strip_prefix('.')
             && self.dot == TrailingDot::None
@@ -354,12 +418,17 @@ impl AliasReader {
                 }
             }
         } else {
-            self.flush::<true>(replacements, output);
+            self.flush::<true>(table, output, changed);
         }
     }
 
-    fn flush<const STREAMING: bool>(&mut self, replacements: &ReplacementMap, output: &mut String) {
-        self.write_value::<STREAMING>("", replacements, output);
+    fn flush<const STREAMING: bool>(
+        &mut self,
+        table: &Table,
+        output: &mut String,
+        changed: &mut bool,
+    ) {
+        self.write_value::<STREAMING>("", table, output, changed);
         if mem::take(&mut self.dot) == TrailingDot::Buffered {
             output.push('.');
         }

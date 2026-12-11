@@ -1,12 +1,5 @@
+use mpx_protocol::{Protocol, Translator, prelude::*};
 use mpx_tower::transport::HttpTranslator as _;
-use serde_json::value::RawValue;
-use std::sync::Arc;
-
-use mpx_protocol::adapter::{AdapterContext, ProtocolAdapter, StreamDecoder, StreamEncoder};
-use mpx_protocol::{
-    ApiError, ClientContext, ContentBlock, Diagnostic, DiagnosticKind, DiagnosticStage, Endpoint,
-    ModelRequest, ModelResponse, Protocol, Result, Translator, prelude::*,
-};
 use serde_json::{Value, json};
 
 use super::request;
@@ -41,8 +34,8 @@ fn has(diagnostics: &[String], needle: &str) -> bool {
     diagnostics.iter().any(|message| message.contains(needle))
 }
 
-#[tokio::test]
-async fn results_after_other_messages_move_into_place_in_call_order() {
+#[test]
+fn results_after_other_messages_move_into_place_in_call_order() {
     let (body, diagnostics) = repaired(
         "/v1/chat/completions",
         &json!({"model":"m","messages":[
@@ -70,8 +63,8 @@ async fn results_after_other_messages_move_into_place_in_call_order() {
     ));
 }
 
-#[tokio::test]
-async fn a_second_result_for_one_call_is_dropped() {
+#[test]
+fn a_second_result_for_one_call_is_dropped() {
     let (body, diagnostics) = repaired(
         "/v1/chat/completions",
         &json!({"model":"m","messages":[
@@ -88,8 +81,8 @@ async fn a_second_result_for_one_call_is_dropped() {
     assert!(has(&diagnostics, "second result"));
 }
 
-#[tokio::test]
-async fn orphan_results_become_user_text() {
+#[test]
+fn orphan_results_become_user_text() {
     let (body, diagnostics) = repaired(
         "/v1/chat/completions",
         &json!({"model":"m","messages":[
@@ -119,8 +112,8 @@ async fn orphan_results_become_user_text() {
     assert_eq!(messages.last().unwrap()["content"][0]["text"], "late");
 }
 
-#[tokio::test]
-async fn unanswered_calls_receive_a_missing_result_error() {
+#[test]
+fn unanswered_calls_receive_a_missing_result_error() {
     let (body, diagnostics) = repaired(
         "/v1/chat/completions",
         &json!({"model":"m","messages":[
@@ -145,8 +138,8 @@ async fn unanswered_calls_receive_a_missing_result_error() {
     assert!(has(&diagnostics, "unanswered call `a`"));
 }
 
-#[tokio::test]
-async fn empty_assistant_messages_inside_an_exchange_are_dropped() {
+#[test]
+fn empty_assistant_messages_inside_an_exchange_are_dropped() {
     let (body, diagnostics) = repaired(
         "/v1/chat/completions",
         &json!({"model":"m","messages":[
@@ -170,8 +163,8 @@ async fn empty_assistant_messages_inside_an_exchange_are_dropped() {
     assert!(has(&diagnostics, "empty assistant message"));
 }
 
-#[tokio::test]
-async fn same_protocol_messages_histories_are_repaired() {
+#[test]
+fn same_protocol_messages_histories_are_repaired() {
     let (body, diagnostics) = repaired(
         "/v1/messages",
         &json!({"model":"m","max_tokens":64,"messages":[
@@ -190,8 +183,8 @@ async fn same_protocol_messages_histories_are_repaired() {
     assert!(has(&diagnostics, "moved after the results"));
 }
 
-#[tokio::test]
-async fn same_protocol_histories_with_reordered_results_still_keep_their_pairs() {
+#[test]
+fn same_protocol_histories_with_reordered_results_still_keep_their_pairs() {
     let input = json!({"model":"m","max_tokens":64,
         "tools":[{"name":"lookup","input_schema":{"type":"object","properties":{}}}],
         "messages":[
@@ -214,8 +207,8 @@ async fn same_protocol_histories_with_reordered_results_still_keep_their_pairs()
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
-#[tokio::test]
-async fn same_protocol_gemini_histories_are_repaired() {
+#[test]
+fn same_protocol_gemini_histories_are_repaired() {
     let (body, diagnostics) = repaired(
         "/v1beta/models/gemini:generateContent",
         &json!({"contents":[
@@ -230,8 +223,8 @@ async fn same_protocol_gemini_histories_are_repaired() {
     assert!(has(&diagnostics, "unanswered call `c1`"));
 }
 
-#[tokio::test]
-async fn reused_call_identifiers_are_renamed_per_exchange() {
+#[test]
+fn reused_call_identifiers_are_renamed_per_exchange() {
     let (body, diagnostics) = repaired(
         "/v1/chat/completions",
         &json!({"model":"m","messages":[
@@ -253,8 +246,8 @@ async fn reused_call_identifiers_are_renamed_per_exchange() {
     assert!(has(&diagnostics, "renamed"));
 }
 
-#[tokio::test]
-async fn same_protocol_chat_repairs_reach_the_wire() {
+#[test]
+fn same_protocol_chat_repairs_reach_the_wire() {
     let input = json!({"model":"m","messages":[
         {"role":"user","content":"hi"},
         {"role":"tool","tool_call_id":"ghost","content":"orphan output"}
@@ -269,120 +262,8 @@ async fn same_protocol_chat_repairs_reach_the_wire() {
     assert!(has(&diagnostics, "orphan tool result"));
 }
 
-/// Wraps the Chat adapter and repairs every request while decoding it.
-#[derive(Debug)]
-struct RepairingChat(Arc<dyn ProtocolAdapter>);
-
-impl RepairingChat {
-    fn warning() -> Diagnostic {
-        Diagnostic::builder()
-            .stage(DiagnosticStage::ClientRequestDecode)
-            .kind(DiagnosticKind::Synthesized)
-            .protocol(Protocol::ChatCompletions)
-            .path("model")
-            .message("decoding repaired the request")
-            .build()
-    }
-}
-
-impl ProtocolAdapter for RepairingChat {
-    fn protocol(&self) -> Protocol {
-        Protocol::ChatCompletions
-    }
-
-    fn decode_request(
-        &self,
-        endpoint: &Endpoint,
-        parts: &http::request::Parts,
-        body: &RawValue,
-        cx: &AdapterContext,
-    ) -> Result<ModelRequest> {
-        let mut request = self.0.decode_request(endpoint, parts, body, cx)?;
-        "repaired-model".clone_into(&mut request.model);
-        cx.diagnostics.push(Self::warning());
-        Ok(request)
-    }
-
-    fn encode_request(
-        &self,
-        request: &ModelRequest,
-        _client: Option<&ClientContext>,
-        cx: &AdapterContext,
-    ) -> Result<http::Request<Box<RawValue>>> {
-        self.0.encode_request(request, None, cx)
-    }
-
-    fn decode_response(
-        &self,
-        parts: &http::response::Parts,
-        body: &RawValue,
-        cx: &AdapterContext,
-    ) -> Result<ModelResponse> {
-        self.0.decode_response(parts, body, cx)
-    }
-
-    fn decode_error(&self, parts: &http::response::Parts, body: &RawValue) -> ApiError {
-        self.0.decode_error(parts, body)
-    }
-
-    fn encode_response(
-        &self,
-        response: &ModelResponse,
-        client: &ClientContext,
-        cx: &AdapterContext,
-    ) -> Result<http::Response<Box<RawValue>>> {
-        self.0.encode_response(response, client, cx)
-    }
-
-    fn encode_error(&self, error: &ApiError) -> http::Response<Box<RawValue>> {
-        self.0.encode_error(error)
-    }
-
-    fn stream_decoder(&self) -> Box<dyn StreamDecoder> {
-        self.0.stream_decoder()
-    }
-
-    fn stream_encoder(&self, client: &ClientContext) -> Box<dyn StreamEncoder> {
-        self.0.stream_encoder(client)
-    }
-}
-
-#[tokio::test]
-async fn repeat_decode_warnings_are_reported_after_reencoding() {
-    let chat = Translator::default()
-        .adapter(Protocol::ChatCompletions)
-        .expect("Chat is built in");
-    let translator = Translator::builder()
-        .adapters(vec![Arc::new(RepairingChat(chat))])
-        .build();
-    let mut input = request(
-        "/v1/chat/completions",
-        &json!({"model":"original","messages":[{"role":"user","content":"hi"}]}),
-    );
-    input
-        .context_mut()
-        .diagnostics()
-        .push(RepairingChat::warning());
-    let decoded = translator.decode_http_request(input).unwrap();
-    let encoded = translator
-        .encode_http_request(&decoded, Protocol::ChatCompletions)
-        .unwrap();
-    let body: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
-    assert_eq!(body["model"], "repaired-model");
-    assert_eq!(body["messages"][0]["content"], "hi");
-    assert_eq!(
-        encoded.reply.diagnostics().entries(),
-        [RepairingChat::warning()]
-    );
-    // Untouched content blocks still decode as they came.
-    assert!(matches!(
-        decoded.body().messages[0].content[0],
-        ContentBlock::Text { .. }
-    ));
-}
-
-#[tokio::test]
-async fn same_protocol_chat_decode_repairs_reach_the_wire() {
+#[test]
+fn same_protocol_chat_decode_repairs_reach_the_wire() {
     // Decode-time repairs must reach the re-encoded upstream request.
     let (body, diagnostics) = repaired(
         "/v1/chat/completions",

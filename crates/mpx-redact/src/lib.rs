@@ -1,51 +1,56 @@
-//! Literal, regex, and custom masking for UTF-8 text.
+//! Literal, regex, and custom redaction for UTF-8 text.
 //!
-//! Use [`Rules`] to detect spans, [`mask`] for permanent masking,
-//! [`Rules::builtin`] for the inventory-backed detector set, and
-//! [`RedactionSession`] for explicitly configured templates.
+//! Build a [`Rules`] set (or start from [`Rules::builtin`]), mask one or more
+//! fields with [`Redactor`], and call [`Redactor::finish`] to obtain an
+//! immutable [`ReplacementMap`] for complete or streaming restoration.
 //!
 //! ```
-//! use mpx_redact::{Replacement, Matcher, RedactionSession, Rules};
+//! use mpx_redact::{Matcher, Redactor, Replacement, Rules};
 //!
-//! let rule = (Matcher::regex(r"\bID-[0-9]+\b")?, Replacement::mask("[REDACTED]"));
-//! let rules = Rules::new([rule]);
+//! let rules = Rules::new([(
+//!     Matcher::regex(r"\bID-[0-9]+\b")?,
+//!     Replacement::marker("SECRET")?,
+//! )]);
 //! let message = "Project Nightjar has ID-1234";
 //!
-//! let mut session = RedactionSession::new();
-//! let masked = session.mask(message, &rules)?;
-//! let mut restorer = session.restorer();
+//! let mut redactor = Redactor::new(&rules);
+//! let masked = redactor.mask(message)?.into_owned();
+//! let map = redactor.finish();
+//!
+//! let mut restorer = map.restorer();
 //! let mut output = restorer.push(&masked[..10]);
 //! output.push_str(&restorer.push(&masked[10..]));
 //! output.push_str(&restorer.finish());
-//! assert_eq!(output, "Project Nightjar has [REDACTED]");
+//! assert_eq!(output, message);
 //! # Ok::<(), mpx_redact::Error>(())
 //! ```
 
 mod alias_trie;
 mod builtin_rules;
 mod exposed_outputs;
+mod json_restorer;
 mod matcher;
 mod prepared_aliases;
+mod redactor;
 mod replacement;
 mod replacement_map;
 mod replacement_template;
 mod reserved_filter;
 mod restorer;
 mod rules;
-mod session;
 mod slot;
-mod slot_generator;
 
-pub use matcher::{Detector, Matcher};
+pub use builtin_rules::BuiltinKind;
+pub use json_restorer::JsonRestorer;
+pub use matcher::Matcher;
+pub use redactor::Redactor;
 pub use replacement::Replacement;
 pub use replacement_map::ReplacementMap;
 pub use restorer::Restorer;
-pub use rules::{Rules, mask};
-pub use session::RedactionSession;
+pub use rules::Rules;
 pub use slot::Slot;
-pub use slot_generator::{Base16, Base32, Digits, Number, SlotGenerator, WordList};
 
-/// An error compiling rules or masking text.
+/// An error compiling rules or redacting text.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -56,27 +61,15 @@ pub enum Error {
         #[source]
         source: regex::Error,
     },
-    /// A span was empty, out of range, reversed, or split a UTF-8 code point.
-    #[error("span {index} is not a nonempty UTF-8 byte range in the input")]
-    InvalidSpan {
-        /// Zero-based index of the span.
-        index: usize,
+    /// A positional template or slot configuration is invalid.
+    #[error("invalid redaction template: {message}")]
+    InvalidTemplate {
+        /// Validation failure detail.
+        message: String,
     },
-    /// A positional template could not be compiled.
-    #[error("template must contain valid slots and render one value")]
-    InvalidTemplate,
     /// A rule configured to block masking matched the input.
     #[error("request blocked by a redaction rule")]
     Blocked,
-    /// A word-list entry could not be parsed as one value.
-    #[error("word list entry {index} must be a single value")]
-    InvalidWordListValue {
-        /// Zero-based position in the table.
-        index: usize,
-    },
-    /// Overlapping rules used incompatible replacements.
-    #[error("overlapping redaction rules require the same replacement")]
-    OverlappingReplacements,
     /// A custom detector could not complete safely.
     #[error("custom redaction detector failed: {message}")]
     DetectorFailed {
@@ -93,45 +86,17 @@ pub enum Error {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use super::*;
 
     fn replacement() -> Replacement {
-        Replacement::kind("SECRET").unwrap()
-    }
-
-    #[test]
-    fn overlapping_rules_merge_equal_templates_from_separate_calls() {
-        let rules = Rules::new([
-            (Matcher::literal("secret-1"), replacement()),
-            (Matcher::regex(r"secret-\d").unwrap(), replacement()),
-        ]);
-        let mut session = RedactionSession::new();
-        let masked = session.mask("x secret-1 y", &rules).unwrap();
-        assert!(masked.starts_with("x {{SECRET_"), "{masked:?}");
-        assert_eq!(session.restore(&masked), "x secret-1 y");
-
-        let digits = |width| Replacement::template("<{}>", &[Slot::digits(width)]).unwrap();
-        for (left, right, merges) in [
-            (digits(4), digits(4), true),
-            (digits(4), digits(5), false),
-            (
-                Replacement::template("{}", &[Slot::wordlist(["a", "b"]).unwrap()]).unwrap(),
-                Replacement::template("{}", &[Slot::wordlist(["a", "b"]).unwrap()]).unwrap(),
-                true,
-            ),
-            (
-                replacement(),
-                Replacement::permanent_template("{{{{SECRET_{}}}}}", &[Slot::base32(8)]).unwrap(),
-                false,
-            ),
-        ] {
-            assert_eq!(left.merge(&right).is_ok(), merges, "{left:?} {right:?}");
-        }
+        Replacement::marker("SECRET").unwrap()
     }
 
     #[test]
     fn wide_number_slots_cover_the_whole_range() {
-        let mask = Replacement::template("{}", &[Slot::number(0..=u64::MAX)]).unwrap();
+        let mask = Replacement::template("{}", [Slot::number(0..=u64::MAX)]).unwrap();
         let (template, _) = mask.as_template().unwrap();
         let wide = (0..64_u8).any(|byte| {
             let mut output = String::new();
@@ -151,12 +116,9 @@ mod tests {
             (Matcher::regex(r"^$").unwrap(), mask),
         ]);
         let text = "ééé ababa 123 ABA";
-        assert_eq!(rules.find(text), [0..4, 2..6, 7..10, 9..12, 13..16]);
-        assert_eq!(
-            RedactionSession::new().mask(text, &rules).unwrap(),
-            "$1 $1 $1 ABA"
-        );
-        assert_eq!(rules.find(""), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(rules.find(text).unwrap(), [0..6, 7..12, 13..16]);
+        assert_eq!(Redactor::new(&rules).mask(text).unwrap(), "$1 $1 $1 ABA");
+        assert_eq!(rules.find("").unwrap(), Vec::<std::ops::Range<usize>>::new());
         let error = Matcher::regex("[").unwrap_err();
         assert!(matches!(error, Error::InvalidRegex { .. }));
         let source = std::error::Error::source(&error).unwrap();
@@ -169,11 +131,9 @@ mod tests {
             Matcher::regex(r"nstok:([0-9a-f]{12})").unwrap(),
             Replacement::mask("{{NS_TOKEN_...}}"),
         )]);
-        assert_eq!(rules.find("nstok:0123456789ab"), vec![6..18]);
+        assert_eq!(rules.find("nstok:0123456789ab").unwrap(), vec![6..18]);
         assert_eq!(
-            RedactionSession::new()
-                .mask("nstok:0123456789ab", &rules)
-                .unwrap(),
+            Redactor::new(&rules).mask("nstok:0123456789ab").unwrap(),
             "nstok:{{NS_TOKEN_...}}"
         );
 
@@ -181,17 +141,18 @@ mod tests {
             Matcher::regex(r"nstok:[0-9a-f]{12}").unwrap(),
             Replacement::mask("X"),
         )]);
-        assert_eq!(whole.find("nstok:0123456789ab"), vec![0..18]);
+        assert_eq!(whole.find("nstok:0123456789ab").unwrap(), vec![0..18]);
     }
 
     #[test]
     fn handles_every_chunk_boundary() {
-        let mut session = RedactionSession::new();
         let rules = Rules::new([
             (Matcher::literal("secret"), replacement()),
             (Matcher::literal("privé"), replacement()),
         ]);
-        let masked = session.mask("secretprivé", &rules).unwrap();
+        let mut redactor = Redactor::new(&rules);
+        let masked = redactor.mask("secretprivé").unwrap().into_owned();
+        let map = redactor.finish();
         let truncated = "{{SECRET_001122|";
         let input = format!("α<<<{masked}末 {truncated}");
         let expected = format!("α<<<secretprivé末 {truncated}");
@@ -200,41 +161,40 @@ mod tests {
             .map(|(index, _)| index)
             .chain([input.len()])
         {
-            let output = session.restore_split(&input, boundary);
+            let output = map.restore_split(&input, boundary);
             assert_eq!(output, expected, "split at {boundary}");
         }
-        let mut restorer = session.restorer();
+        let mut restorer = map.restorer();
         assert_eq!(restorer.push("prefix {{SECRET_"), "prefix ");
         assert_eq!(restorer.finish(), "{{SECRET_");
+        assert!(matches!(map.restore("plain text"), Cow::Borrowed("plain text")));
     }
 
     #[test]
     fn validates_template_slots_and_delimiters() {
-        let bindings = [Slot::base32(8)];
         for pattern in [
             "<masked>", "<{{}}>", "<{}", "{>", "<}", "dead{>", "<}END", "{}{}",
         ] {
             assert!(
                 matches!(
-                    Replacement::template(pattern, &bindings),
-                    Err(Error::InvalidTemplate)
+                    Replacement::template(pattern, [Slot::base32(8)]),
+                    Err(Error::InvalidTemplate { .. })
                 ),
                 "{pattern}"
             );
         }
         assert!(matches!(
-            Replacement::template("{}", &[Slot::base16(8), Slot::digits(4)]),
-            Err(Error::InvalidTemplate)
+            Replacement::template("{}", [Slot::base16(8), Slot::digits(4)]),
+            Err(Error::InvalidTemplate { .. })
         ));
 
-        // Doubled braces are literal braces, as in Python format strings.
         for (pattern, open, close) in [
             ("{{SECRET_{}}}", "{SECRET_", "}"),
             ("{{{{SECRET_{}}}}}", "{{SECRET_", "}}"),
         ] {
-            let replacement = Replacement::template(pattern, &bindings).unwrap();
+            let replacement = Replacement::template(pattern, [Slot::base32(8)]).unwrap();
             let rules = Rules::new([(Matcher::literal("private"), replacement)]);
-            let masked = RedactionSession::new().mask("private", &rules).unwrap();
+            let masked = Redactor::new(&rules).mask("private").unwrap().into_owned();
             let slot = masked
                 .strip_prefix(open)
                 .and_then(|rest| rest.strip_suffix(close))
@@ -253,10 +213,11 @@ mod tests {
             let pattern = format!("{prefix}{{}}{suffix}");
             let rules = Rules::new([(
                 Matcher::literal("privé"),
-                Replacement::template(&pattern, &[Slot::base16(12)]).unwrap(),
+                Replacement::template(&pattern, [Slot::base16(12)]).unwrap(),
             )]);
-            let mut session = RedactionSession::new();
-            let masked = session.mask("privé", &rules).unwrap();
+            let mut redactor = Redactor::new(&rules);
+            let masked = redactor.mask("privé").unwrap().into_owned();
+            let map = redactor.finish();
             let hex = masked
                 .strip_prefix(prefix)
                 .unwrap()
@@ -264,7 +225,7 @@ mod tests {
                 .unwrap();
             assert_eq!(hex.len(), 12);
             assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
-            assert_eq!(RedactionSession::new().restore(&masked), masked);
+            assert_eq!(ReplacementMap::default().restore(&masked), masked);
 
             let broken = format!("{prefix}bad");
             let input = format!("α{broken}{masked}{masked}末");
@@ -274,10 +235,10 @@ mod tests {
                 .map(|(offset, _)| offset)
                 .chain([input.len()])
             {
-                let output = session.restore_split(&input, boundary);
+                let output = map.restore_split(&input, boundary);
                 assert_eq!(output, expected, "{pattern} split at {boundary}");
             }
-            let mut restorer = session.restorer();
+            let mut restorer = map.restorer();
             let mut output = String::new();
             for character in input.chars() {
                 output.push_str(&restorer.push(character.encode_utf8(&mut [0; 4])));

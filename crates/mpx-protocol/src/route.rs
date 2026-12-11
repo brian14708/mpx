@@ -12,7 +12,8 @@ pub struct Endpoint {
     protocol: Protocol,
     model_from_path: Option<String>,
     stream: bool,
-    operation: Operation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation: Option<Operation>,
 }
 
 #[derive(Deserialize)]
@@ -20,6 +21,7 @@ struct EndpointFields {
     protocol: Protocol,
     model_from_path: Option<String>,
     stream: bool,
+    #[serde(default)]
     operation: Option<Operation>,
 }
 
@@ -27,10 +29,10 @@ impl TryFrom<EndpointFields> for Endpoint {
     type Error = Error;
 
     fn try_from(fields: EndpointFields) -> Result<Self> {
-        let mut endpoint = Self::from(fields.protocol);
-        if let Some(operation) = fields.operation {
-            endpoint = endpoint.with_operation(operation)?;
-        }
+        let mut endpoint = match fields.operation {
+            Some(operation) => Self::from(fields.protocol).with_operation(operation)?,
+            None => Self::passthrough(fields.protocol),
+        };
         endpoint.model_from_path = fields.model_from_path;
         Ok(endpoint.with_stream(fields.stream))
     }
@@ -42,7 +44,7 @@ impl From<Protocol> for Endpoint {
             protocol,
             model_from_path: None,
             stream: false,
-            operation: Operation::Generate,
+            operation: Some(Operation::Generate),
         }
     }
 }
@@ -54,10 +56,10 @@ impl Endpoint {
         self.protocol
     }
 
-    /// Returns the selected operation.
+    /// Returns the selected operation, or `None` for native passthrough.
     #[must_use]
-    pub const fn operation(&self) -> &Operation {
-        &self.operation
+    pub const fn operation(&self) -> Option<&Operation> {
+        self.operation.as_ref()
     }
 
     /// Returns the model selected by the request path, when present.
@@ -88,17 +90,7 @@ impl Endpoint {
 
     /// Selects an operation supported by this endpoint's protocol.
     pub fn with_operation(mut self, operation: Operation) -> Result<Self> {
-        if matches!(
-            operation,
-            Operation::GetResponse { .. } | Operation::DeleteResponse { .. }
-        ) && self.protocol != Protocol::Responses
-        {
-            return Err(Error::InvalidRequest {
-                protocol: self.protocol,
-                message: "this operation requires the Responses protocol".to_owned(),
-            });
-        }
-        self.operation = operation;
+        self.operation = Some(operation);
         Ok(self)
     }
 
@@ -108,21 +100,30 @@ impl Endpoint {
     #[must_use]
     pub fn passthrough(protocol: Protocol) -> Self {
         Self {
-            operation: Operation::Passthrough,
+            operation: None,
             ..Self::from(protocol)
         }
+    }
+
+    /// Returns whether the route is a local gateway operation.
+    #[must_use]
+    pub const fn is_local(&self) -> bool {
+        matches!(
+            self.operation,
+            Some(Operation::ListModels | Operation::GetModel { .. })
+        )
     }
 
     /// Returns whether the route is a token-count operation.
     #[must_use]
     pub const fn is_count_tokens(&self) -> bool {
-        self.operation.is_count_tokens()
+        matches!(self.operation, Some(Operation::CountTokens))
     }
 
-    /// Returns whether the route forwards native HTTP.
+    /// Returns whether the route forwards opaque passthrough HTTP.
     #[must_use]
-    pub const fn is_native(&self) -> bool {
-        self.operation.is_native()
+    pub const fn is_passthrough(&self) -> bool {
+        self.operation.is_none()
     }
 }
 
@@ -145,20 +146,23 @@ impl Route {
     ///
     /// A segment in braces matches one segment and a segment prefixed with
     /// an asterisk inside braces matches zero or more segments. The query is ignored.
-    pub fn alias(pattern: impl Into<String>, protocol: Protocol) -> Self {
-        Self::path_alias(None, pattern.into(), protocol)
+    #[must_use]
+    pub fn alias(pattern: &str, protocol: Protocol) -> Self {
+        Self::path_alias(None, pattern, protocol)
     }
 
     /// Creates an alias restricted to one HTTP method, using [`Self::alias`]'s path syntax.
-    pub fn method_alias(method: Method, pattern: impl Into<String>, protocol: Protocol) -> Self {
-        Self::path_alias(Some(method), pattern.into(), protocol)
+    #[must_use]
+    pub fn method_alias(method: Method, pattern: &str, protocol: Protocol) -> Self {
+        Self::path_alias(Some(method), pattern, protocol)
     }
 
-    fn path_alias(method: Option<Method>, pattern: String, protocol: Protocol) -> Self {
-        let pattern: Vec<_> = split_segments(&pattern).map(str::to_owned).collect();
+    fn path_alias(method: Option<Method>, pattern: &str, protocol: Protocol) -> Self {
+        let pattern: Vec<_> = split_segments(pattern).map(Segment::parse).collect();
+        let has_wildcard = pattern.iter().any(|segment| matches!(segment, Segment::Wildcard));
         Self::new(move |parts| {
             (method.as_ref().is_none_or(|method| *method == parts.method)
-                && route_matches(&pattern, parts.uri.path()))
+                && route_matches(&pattern, has_wildcard, parts.uri.path()))
             .then(|| Endpoint::from(protocol))
         })
     }
@@ -174,25 +178,103 @@ impl fmt::Debug for Route {
     }
 }
 
-fn route_matches(pattern: &[String], path: &str) -> bool {
-    let path = split_segments(path).collect::<Vec<_>>();
+enum Segment {
+    Literal(String),
+    Param,
+    Wildcard,
+}
+
+impl Segment {
+    fn parse(segment: &str) -> Self {
+        if segment.starts_with("{*") && segment.ends_with('}') {
+            Self::Wildcard
+        } else if segment.starts_with('{') && segment.ends_with('}') {
+            Self::Param
+        } else {
+            Self::Literal(segment.to_owned())
+        }
+    }
+}
+
+fn route_matches(pattern: &[Segment], has_wildcard: bool, path: &str) -> bool {
+    if !has_wildcard {
+        let mut segments = split_segments(path);
+        for expected in pattern {
+            let Some(actual) = segments.next() else {
+                return false;
+            };
+            if let Segment::Literal(literal) = expected
+                && literal.as_str() != actual
+            {
+                return false;
+            }
+        }
+        return segments.next().is_none();
+    }
+    let path: Vec<_> = split_segments(path).collect();
     route_segments_match(pattern, &path)
 }
 
-fn route_segments_match(pattern: &[String], path: &[&str]) -> bool {
-    let Some((head, tail)) = pattern.split_first() else {
-        return path.is_empty();
-    };
-    if head.starts_with("{*") {
-        return (0..=path.len()).any(|count| route_segments_match(tail, &path[count..]));
+fn route_segments_match(pattern: &[Segment], path: &[&str]) -> bool {
+    let mut dp = vec![false; path.len() + 1];
+    let mut next = vec![false; path.len() + 1];
+    dp[0] = true;
+    for segment in pattern {
+        next.fill(false);
+        match segment {
+            Segment::Wildcard => {
+                let mut matched = false;
+                for j in 0..=path.len() {
+                    matched |= dp[j];
+                    next[j] = matched;
+                }
+            }
+            Segment::Param => {
+                for j in 0..path.len() {
+                    if dp[j] {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            Segment::Literal(literal) => {
+                for (j, value) in path.iter().enumerate() {
+                    if dp[j] && literal.as_str() == *value {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut dp, &mut next);
     }
-    let Some((value, rest)) = path.split_first() else {
-        return false;
-    };
-    let captures_segment = head.starts_with('{') && head.ends_with('}');
-    (captures_segment || head.as_str() == *value) && route_segments_match(tail, rest)
+    dp[path.len()]
 }
 
 fn split_segments(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|segment| !segment.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unclosed_star_segment_is_literal_not_wildcard() {
+        let pattern = [Segment::parse("v1"), Segment::parse("{*rest")];
+        assert!(route_matches(&pattern, false, "/v1/{*rest"));
+        assert!(!route_matches(&pattern, false, "/v1/a/b"));
+    }
+
+    #[test]
+    fn multiple_wildcards_match_without_exponential_blowup() {
+        let pattern = [
+            Segment::parse("{*a}"),
+            Segment::parse("{*b}"),
+            Segment::parse("{*c}"),
+            Segment::parse("{*d}"),
+            Segment::parse("end"),
+        ];
+        let long_path = format!("/{}", vec!["seg"; 40].join("/"));
+        assert!(!route_matches(&pattern, true, &long_path));
+        assert!(route_matches(&pattern, true, &format!("{long_path}/end")));
+    }
 }

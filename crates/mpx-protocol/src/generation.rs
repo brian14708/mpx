@@ -51,12 +51,13 @@ pub(crate) fn decode_complete(
     cx: &AdapterContext,
 ) -> Result<ModelResponse> {
     let mut response = adapter.decode_response(head, raw, cx)?;
+    response.protocol.get_or_insert_with(|| adapter.protocol());
     let has_tool_calls = crate::response::has_tool_calls(&response.content);
     let stop =
         crate::response::normalize_tool_stop_reason(response.stop_reason.clone(), has_tool_calls);
     response.stop_reason = stop;
     if let Some(aliases) = &cx.tool_aliases {
-        response.visit_blocks_mut(&mut |block| aliases.restore(block));
+        response.visit_blocks_mut(|block| aliases.restore(block));
     }
     Ok(response)
 }
@@ -110,7 +111,7 @@ mod tests {
             .reply
             .decode_generation(Response::new(GenerationBody::sse(frames)))
             .unwrap();
-        let output = prepared.reply.encode_generation(decoded).await.unwrap();
+        let output = prepared.reply.encode_generation(decoded).unwrap();
         let GenerationBody::Sse(frames) = output.into_body() else {
             panic!("expected SSE frames")
         };
@@ -126,7 +127,7 @@ mod tests {
             block: ContentBlock::text("partial reply"),
         }]);
         let response = Translator::default()
-            .encode_generation(
+            .buffer_stream(
                 Response::new(ModelResponseBody::Stream(events)),
                 &ClientContext::new(Protocol::ChatCompletions),
             )
@@ -151,10 +152,7 @@ mod tests {
             panic!("expected a complete response")
         };
         let expected = expected.clone();
-        let encoded = translator
-            .encode_generation(decoded, &client)
-            .await
-            .unwrap();
+        let encoded = translator.encode_generation(decoded, &client).unwrap();
         let decoded = translator
             .decode_generation(encoded, protocol)
             .expect("encoded reply decodes");
@@ -198,7 +196,7 @@ mod tests {
         assert_eq!(value["sampling"], json!({"temperature":0.0}));
 
         let json_arguments = r#"{ "city": "Zürich" }"#;
-        let args = ToolArguments::new(json_arguments);
+        let args = ToolArguments::json(json_arguments);
         assert_eq!(serde_json::to_value(&args).unwrap(), json!(json_arguments));
         assert_eq!(
             serde_json::from_value::<ToolArguments>(json!(json_arguments)).unwrap(),

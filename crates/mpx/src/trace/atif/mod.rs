@@ -16,7 +16,7 @@ const ATIF_SCHEMA: &str = "ATIF-v1.8";
 
 #[cfg(test)]
 pub(super) fn at_tip(graph: &MessageGraph, id: &str) -> mpx_graph::Result<Value> {
-    let thread = graph.thread(id)?.ok_or(Error::Invalid("unknown call ID"))?;
+    let thread = graph.thread(id).ok_or(Error::Invalid("unknown call ID"))?;
     AtifExporter {
         graph,
         timestamps: None,

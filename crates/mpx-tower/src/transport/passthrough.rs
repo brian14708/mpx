@@ -1,6 +1,6 @@
 use http::{HeaderMap, Method, Uri, header, request::Parts, uri::PathAndQuery};
 
-use mpx_protocol::{Endpoint, Error, Protocol, Result, filtered_request_headers};
+use mpx_protocol::{Endpoint, Error, Protocol, Result, headers::filtered_request_headers};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
 const PROTOCOL: Protocol = Protocol::Interactions;
@@ -34,9 +34,10 @@ pub(super) fn origin_route(method: &Method, uri: &Uri) -> Result<NativeRoute> {
 }
 
 fn invalid_target() -> Error {
-    Error::Request {
-        message: "a passthrough target must use an origin-relative path".to_owned(),
-    }
+    Error::invalid_request(
+        None,
+        "a passthrough target must use an origin-relative path",
+    )
 }
 
 pub(super) fn encode_request<B>(
@@ -207,8 +208,15 @@ pub(super) fn validate_resource_body(
 }
 
 fn invalid_resource(message: &str) -> Error {
-    Error::InvalidRequest {
-        protocol: PROTOCOL,
-        message: message.to_owned(),
+    Error::invalid_request(PROTOCOL, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_route_requires_an_origin_relative_path() {
+        assert!(NativeRoute::new(Method::OPTIONS, PathAndQuery::from_static("*")).is_err());
     }
 }

@@ -1,19 +1,20 @@
 //! Cross-protocol request content shapes: media, files, and citations.
 
-use crate::test_transport::HttpTranslator as _;
+use ::http::Response;
+use mpx_protocol::{
+    ClientContext, ContentBlock, Diagnostic, DiagnosticKind, EnumToken, Error, Extensions, LossPolicy,
+    ModelRequest, ModelResponse, ModelResponseBody, Protocol, Result, ServiceTier, Translator,
+    UpstreamScope, prompt_cache::PromptCacheRetention,
+};
+use mpx_tower::transport::HttpTranslator as _;
 use serde_json::{Value, json};
 
-use crate::test_support::request;
-use crate::{Diagnostic, DiagnosticKind, Error, LossPolicy, Protocol, Translator, UpstreamScope};
+use crate::{collect_json, request};
 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
 const PDF: &str = "JVBERi0xLjQK";
 
-fn try_translate(
-    path: &str,
-    body: &Value,
-    target: Protocol,
-) -> crate::Result<(Value, Vec<Diagnostic>)> {
+fn try_translate(path: &str, body: &Value, target: Protocol) -> Result<(Value, Vec<Diagnostic>)> {
     let translator = Translator::default();
     let decoded = translator.decode_http_request(request(path, body))?;
     let encoded = translator.encode_http_request(&decoded, target)?;
@@ -28,11 +29,11 @@ fn translate(path: &str, body: &Value, target: Protocol) -> Value {
         .0
 }
 
-fn responses_user(content: Value) -> Value {
+fn responses_user(content: &Value) -> Value {
     json!({"model":"m","input":[{"role":"user","content":content}]})
 }
 
-fn chat_user(content: Value) -> Value {
+fn chat_user(content: &Value) -> Value {
     json!({"model":"m","messages":[{"role":"user","content":content}]})
 }
 
@@ -40,7 +41,7 @@ fn chat_user(content: Value) -> Value {
 fn responses_input_file_reads_data_urls_and_file_urls() {
     let wire = translate(
         "/v1/responses",
-        &responses_user(json!([
+        &responses_user(&json!([
             {"type":"input_file","filename":"a.pdf","file_data":format!("data:application/pdf;base64,{PDF}")},
             {"type":"input_file","file_url":"https://x.test/b.pdf"}
         ])),
@@ -78,7 +79,7 @@ fn image_detail_is_portable_between_openai_apis() {
     let wire = translate(
         "/v1/chat/completions",
         &chat_user(
-            json!([{"type":"image_url","image_url":{"url":"https://x.test/a.png","detail":"low"}}]),
+            &json!([{"type":"image_url","image_url":{"url":"https://x.test/a.png","detail":"low"}}]),
         ),
         Protocol::Responses,
     );
@@ -87,7 +88,7 @@ fn image_detail_is_portable_between_openai_apis() {
     let (wire, diagnostics) = try_translate(
         "/v1/responses",
         &responses_user(
-            json!([{"type":"input_image","image_url":"https://x.test/a.png","detail":"original"}]),
+            &json!([{"type":"input_image","image_url":"https://x.test/a.png","detail":"original"}]),
         ),
         Protocol::ChatCompletions,
     )
@@ -110,7 +111,7 @@ fn image_detail_is_portable_between_openai_apis() {
 
 #[test]
 fn foreign_provider_files_fail_the_current_turn_and_become_notes_in_history() {
-    let current = responses_user(json!([
+    let current = responses_user(&json!([
         {"type":"input_text","text":"read"},
         {"type":"input_image","file_id":"file-abc"}
     ]));
@@ -153,7 +154,7 @@ fn gemini_file_uris_are_owned_by_gemini() {
     )
     .unwrap_err();
     assert!(matches!(error, Error::InvalidRequest { .. }), "{error}");
-    let chat = chat_user(json!([{"type":"image_url","image_url":{"url":"gs://bucket/a.png"}}]));
+    let chat = chat_user(&json!([{"type":"image_url","image_url":{"url":"gs://bucket/a.png"}}]));
     let wire = translate("/v1/chat/completions", &chat, Protocol::GenerateContent);
     assert_eq!(
         wire["contents"][0]["parts"][0]["fileData"]["fileUri"],
@@ -186,7 +187,7 @@ fn anthropic_url_and_file_sources_carry_no_media_type() {
 #[test]
 fn unreadable_file_types_become_notes() {
     let docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-    let body = chat_user(json!([
+    let body = chat_user(&json!([
         {"type":"file","file":{"filename":"a.docx","file_data":format!("data:{docx};base64,UEsDBA==")}},
         {"type":"file","file":{"filename":"b.txt","file_data":"data:text/plain;base64,aGVsbG8="}}
     ]));
@@ -203,7 +204,7 @@ fn unreadable_file_types_become_notes() {
 
     let (wire, diagnostics) = try_translate(
         "/v1/responses",
-        &responses_user(json!([{"type":"input_file","filename":"a.docx","file_data":format!("data:{docx};base64,UEsDBA==")}])),
+        &responses_user(&json!([{"type":"input_file","filename":"a.docx","file_data":format!("data:{docx};base64,UEsDBA==")}])),
         Protocol::ChatCompletions,
     )
     .expect("translates");
@@ -219,7 +220,7 @@ fn unreadable_file_types_become_notes() {
 fn chat_rejects_legacy_relay_video_parts() {
     let translator = Translator::default();
     for url in ["https://x.test/clip.mp4", "data:video/webm;base64,GkXfow=="] {
-        let body = chat_user(json!([
+        let body = chat_user(&json!([
             {"type":"text","text":"what happens?"},
             {"type":"video_url","video_url":{"url":url}}
         ]));
@@ -278,7 +279,7 @@ fn gemini_video_stays_native_and_falls_back_to_text_in_chat() {
 fn missing_media_types_are_detected_from_bytes_and_urls() {
     let wire = translate(
         "/v1/chat/completions",
-        &chat_user(json!([
+        &chat_user(&json!([
             {"type":"image_url","image_url":{"url":format!("data:;base64,{PNG}")}},
             {"type":"image_url","image_url":{"url":"https://x.test/a.jpg?x=1"}}
         ])),
@@ -422,7 +423,7 @@ fn shared_openai_fields_cross_between_chat_and_responses() {
         "safety_identifier":"user-hash",
         "service_tier":"flex"
     });
-    let mut chat = chat_user(json!("hi"));
+    let mut chat = chat_user(&json!("hi"));
     let mut responses = json!({"model":"m","input":"hi"});
     for (key, value) in fields.as_object().expect("object") {
         chat[key] = value.clone();
@@ -438,29 +439,29 @@ fn shared_openai_fields_cross_between_chat_and_responses() {
     let decoded = translator
         .decode_http_request(request("/v1/responses", &responses))
         .expect("decodes");
-    assert_eq!(decoded.body().prompt_cache_key.as_deref(), Some("thread-7"));
+    let cache = decoded.body().prompt_cache.as_ref().expect("prompt cache");
+    assert_eq!(cache.key.as_deref(), Some("thread-7"));
     assert_eq!(
-        decoded.body().prompt_cache_retention,
-        Some(crate::EnumToken::with_text(
-            crate::PromptCacheRetention::Seconds(7_200),
+        cache.retention,
+        Some(EnumToken::with_text(
+            PromptCacheRetention::Seconds(7_200),
             "120m"
         ))
     );
     let stored = serde_json::to_value(decoded.body()).expect("stores normalized request");
     assert_eq!(
-        stored["prompt_cache_retention"],
+        stored["prompt_cache"]["retention"],
         json!({"value":{"seconds":7200},"text":"120m"})
     );
-    let restored: crate::ModelRequest =
-        serde_json::from_value(stored).expect("reads stored request");
+    let restored: ModelRequest = serde_json::from_value(stored).expect("reads stored request");
     assert_eq!(
-        restored.prompt_cache_retention,
-        decoded.body().prompt_cache_retention
+        restored
+            .prompt_cache
+            .as_ref()
+            .and_then(|c| c.retention.as_ref()),
+        cache.retention.as_ref()
     );
-    assert_eq!(
-        decoded.body().service_tier,
-        Some(crate::ServiceTier::Flex.into())
-    );
+    assert_eq!(decoded.body().service_tier, Some(ServiceTier::Flex.into()));
 }
 
 #[test]
@@ -492,8 +493,8 @@ fn anthropic_default_max_tokens_follow_the_model() {
     assert_eq!(wire["max_tokens"], 100);
 }
 
-#[test]
-fn responses_drops_url_citations_without_offsets() {
+#[tokio::test]
+async fn responses_drops_url_citations_without_offsets() {
     let kept = json!({"type":"url_citation","url":"https://a.test","title":"A","start_index":0,"end_index":4});
     let offsetless = json!({"type":"url_citation","url":"https://b.test","title":"B"});
     let body = json!({"model":"m","input":[
@@ -509,27 +510,54 @@ fn responses_drops_url_citations_without_offsets() {
     );
     assert!(diagnostics.iter().any(|d| d.path.ends_with("annotations")));
 
-    let response = crate::ModelResponse {
-        id: "resp_1".to_owned(),
-        model: "m".to_owned(),
-        content: vec![crate::ContentBlock::Text {
+    let response = ModelResponse::builder()
+        .id("resp_1")
+        .model("m")
+        .protocol(Protocol::Responses)
+        .content(vec![ContentBlock::Text {
             text: "Done".to_owned(),
-            extra: Some(crate::Extra::from_fields(
+            extensions: Extensions::from_wire(
                 Protocol::Responses,
                 json!({"annotations":[offsetless, kept]})
                     .as_object()
                     .cloned()
                     .expect("object"),
-            )),
-        }],
-        ..crate::ModelResponse::default()
-    };
-    let output = crate::adapter_test_support::encode_response(
-        &crate::openai_responses::ResponsesAdapter::default(),
-        &response,
-    );
+            ),
+        }])
+        .build();
+    let encoded = Translator::default()
+        .encode_response(
+            Response::new(ModelResponseBody::Complete(response)),
+            &ClientContext::new(Protocol::Responses),
+        )
+        .await
+        .expect("response encodes");
+    let output = collect_json(encoded.into_body()).await;
     assert_eq!(
         output["output"][0]["content"][0]["annotations"],
         json!([kept])
     );
+}
+
+#[test]
+fn url_safe_inline_base64_is_normalized() {
+    let translator = Translator::default();
+    let decoded = translator
+        .decode_http_request(request(
+            "/v1/chat/completions",
+            &json!({"model":"m","messages":[{"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,ab-_cd"}}
+            ]}]}),
+        ))
+        .unwrap();
+    let encoded = translator
+        .encode_http_request(&decoded, Protocol::Messages)
+        .unwrap();
+    let body: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
+    let source = &body["messages"][0]["content"][0]["source"];
+    assert_eq!(source["data"], "ab+/cd==", "{body}");
+    assert!(encoded.reply.diagnostics().entries().iter().any(|entry| {
+        entry.path == "messages.content.source"
+            && entry.severity == mpx_protocol::DiagnosticSeverity::Info
+    }));
 }

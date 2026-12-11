@@ -21,26 +21,71 @@ pub struct SseEvent {
     pub retry: Option<Duration>,
 }
 
+impl SseEvent {
+    /// Builds an SSE comment frame (`: text`), used for keepalives.
+    #[must_use]
+    pub fn comment(text: impl Into<String>) -> Self {
+        Self {
+            event: COMMENT_EVENT.to_owned(),
+            data: text.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Returns whether this frame is an SSE comment rather than a data event.
+    #[must_use]
+    pub fn is_comment(&self) -> bool {
+        self.event == COMMENT_EVENT
+    }
+}
+
+/// Whether a decoded SSE frame ended the generation stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamStatus {
+    /// The stream is still open for more frames.
+    Open,
+    /// A terminal event (`MessageStop` or `Error`) was reached.
+    Complete,
+}
+
+impl StreamStatus {
+    /// Returns whether the stream reached a terminal event.
+    #[must_use]
+    pub const fn is_complete(self) -> bool {
+        matches!(self, Self::Complete)
+    }
+}
+
 /// Incremental decoder for one protocol's SSE events.
 pub trait StreamDecoder: fmt::Debug + Send {
-    /// Decodes one wire event into zero or more normalized events.
-    fn decode(&mut self, event: SseEvent, cx: &AdapterContext) -> Result<Vec<StreamEvent>>;
+    /// Decodes one wire event, appending zero or more normalized events to `out`.
+    fn decode(
+        &mut self,
+        event: SseEvent,
+        cx: &AdapterContext,
+        out: &mut Vec<StreamEvent>,
+    ) -> Result<()>;
 
-    /// Finishes the stream at EOF. Emit a terminal event if one was not already
-    /// emitted and the protocol treats EOF as completion.
-    fn finish(&mut self, _cx: &AdapterContext) -> Result<Vec<StreamEvent>> {
-        Ok(Vec::new())
+    /// Finishes the stream at EOF, appending a terminal event to `out` if one
+    /// was not already emitted and the protocol treats EOF as completion.
+    fn finish(&mut self, _cx: &AdapterContext, _out: &mut Vec<StreamEvent>) -> Result<()> {
+        Ok(())
     }
 }
 
 /// Incremental encoder for one client protocol's SSE events.
 pub trait StreamEncoder: fmt::Debug + Send {
-    /// Encodes one normalized event into zero or more SSE events.
-    fn encode(&mut self, event: StreamEvent, cx: &AdapterContext) -> Result<Vec<SseEvent>>;
+    /// Encodes one normalized event, appending zero or more SSE events to `out`.
+    fn encode(
+        &mut self,
+        event: StreamEvent,
+        cx: &AdapterContext,
+        out: &mut Vec<SseEvent>,
+    ) -> Result<()>;
 
-    /// Finishes the client stream, including any protocol terminal marker.
-    fn finish(&mut self, _cx: &AdapterContext) -> Result<Vec<SseEvent>> {
-        Ok(Vec::new())
+    /// Finishes the client stream, appending any protocol terminal marker to `out`.
+    fn finish(&mut self, _cx: &AdapterContext, _out: &mut Vec<SseEvent>) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -54,18 +99,14 @@ pub(crate) fn named(event: &str, data: impl Into<String>) -> SseEvent {
 
 /// Event name that marks an encoded SSE comment rather than a data event.
 ///
-/// Encoders return [`comment`] frames for keepalives: SSE readers ignore
+/// Encoders return [`SseEvent::comment`] frames for keepalives: SSE readers ignore
 /// comment lines, whereas an empty `data:` field is dispatched to clients
 /// that JSON-parse every event.
 pub(crate) const COMMENT_EVENT: &str = ":";
 
 /// Builds an SSE comment frame (`: text`), used for keepalives.
 pub(crate) fn comment(text: impl Into<String>) -> SseEvent {
-    SseEvent {
-        event: COMMENT_EVENT.to_owned(),
-        data: text.into(),
-        ..SseEvent::default()
-    }
+    SseEvent::comment(text)
 }
 
 /// Data of the terminal sentinel some providers send after the last event.
@@ -107,22 +148,24 @@ pub(crate) fn decode_event_stream(
 ) -> EventStream {
     EventStream::from_stream(async_stream! {
         let mut frames = std::pin::pin!(frames);
+        let mut events = Vec::new();
         while let Some(frame) = frames.next().await {
-            let mut events = Vec::new();
+            events.clear();
             let result = frame.and_then(|frame| decoder.push(frame, |event| events.push(event)));
-            for event in events {
+            #[allow(clippy::iter_with_drain)]
+            for event in events.drain(..) {
                 yield Ok(event);
             }
             match result {
-                Ok(true) => return,
-                Ok(false) => {}
+                Ok(StreamStatus::Complete) => return,
+                Ok(StreamStatus::Open) => {}
                 Err(error) => {
                     yield Ok(stream_error(protocol, &error));
                     return;
                 }
             }
         }
-        let mut events = Vec::new();
+        events.clear();
         let result = decoder.finish(|event| events.push(event));
         for event in events {
             yield Ok(event);
@@ -140,7 +183,7 @@ pub(crate) fn stream_error(protocol: Protocol, error: &Error) -> StreamEvent {
         crate::ApiErrorKind::BadResponse
     };
     StreamEvent::Error {
-        error: ApiError::new(kind, format!("{protocol}: {error}")),
+        error: Box::new(ApiError::new(kind, format!("{protocol}: {error}"))),
     }
 }
 
@@ -150,6 +193,7 @@ pub struct ResponseStreamDecoder {
     cx: AdapterContext,
     decoder: Box<dyn StreamDecoder>,
     restore: Option<ToolCallRestorer>,
+    buffer: Vec<StreamEvent>,
     remaining: usize,
     terminal: bool,
 }
@@ -162,15 +206,16 @@ impl ResponseStreamDecoder {
             cx,
             decoder,
             restore,
+            buffer: Vec::new(),
             remaining,
             terminal: false,
         }
     }
 
     /// Translates one frame and reports whether it ended the generation.
-    pub fn push(&mut self, frame: SseEvent, observe: impl FnMut(StreamEvent)) -> Result<bool> {
+    pub fn push(&mut self, frame: SseEvent, observe: impl FnMut(StreamEvent)) -> Result<StreamStatus> {
         if self.terminal {
-            return Ok(true);
+            return Ok(StreamStatus::Complete);
         }
         let size = frame
             .data
@@ -182,28 +227,37 @@ impl ResponseStreamDecoder {
                 limit: self.cx.options.max_sse_event_bytes,
             });
         }
+        // Charge at least 1 byte per frame so empty keepalive frames cannot
+        // bypass `max_response_bytes`.
+        let budget_cost = size.max(1);
         self.remaining = self
             .remaining
-            .checked_sub(size)
+            .checked_sub(budget_cost)
             .ok_or_else(|| Error::Body {
                 message: format!(
                     "upstream SSE response exceeds the {}-byte limit",
                     self.cx.options.max_response_bytes
                 ),
             })?;
-        if frame.event == COMMENT_EVENT {
-            return Ok(false);
+        if frame.is_comment() {
+            return Ok(StreamStatus::Open);
         }
-        let events = self.decoder.decode(frame, &self.cx)?;
-        self.terminal = emit_events(events, self.observe(observe));
-        Ok(self.terminal)
+        self.buffer.clear();
+        self.decoder.decode(frame, &self.cx, &mut self.buffer)?;
+        self.terminal = emit_events(&mut self.buffer, self.restore.as_mut(), observe);
+        Ok(if self.terminal {
+            StreamStatus::Complete
+        } else {
+            StreamStatus::Open
+        })
     }
 
     /// Finishes after upstream EOF and translates any remaining terminal events.
     pub fn finish(mut self, observe: impl FnMut(StreamEvent)) -> Result<()> {
         if !self.terminal {
-            let events = self.decoder.finish(&self.cx)?;
-            if !emit_events(events, self.observe(observe)) {
+            self.buffer.clear();
+            self.decoder.finish(&self.cx, &mut self.buffer)?;
+            if !emit_events(&mut self.buffer, self.restore.as_mut(), observe) {
                 return Err(Error::Interrupted {
                     message: "generation stream ended without a terminal event".to_owned(),
                 });
@@ -211,26 +265,24 @@ impl ResponseStreamDecoder {
         }
         Ok(())
     }
-
-    fn observe(&mut self, mut observe: impl FnMut(StreamEvent)) -> impl FnMut(StreamEvent) {
-        move |event| {
-            if let Some(restore) = &mut self.restore {
-                restore.push(event, &mut observe);
-            } else {
-                observe(event);
-            }
-        }
-    }
 }
 
-fn emit_events(events: Vec<StreamEvent>, mut observe: impl FnMut(StreamEvent)) -> bool {
+fn emit_events(
+    events: &mut Vec<StreamEvent>,
+    mut restore: Option<&mut ToolCallRestorer>,
+    mut observe: impl FnMut(StreamEvent),
+) -> bool {
     let mut terminal = false;
-    for mut event in events {
+    for mut event in events.drain(..) {
         terminal |= event.is_terminal();
         if let StreamEvent::Error { error } = &mut event {
             classify_context_overflow(error, None);
         }
-        observe(event);
+        if let Some(restore) = restore.as_deref_mut() {
+            restore.push(event, &mut observe);
+        } else {
+            observe(event);
+        }
     }
     terminal
 }
@@ -243,14 +295,20 @@ pub(crate) fn encode_event_stream(
 ) -> SseEvents {
     Box::pin(try_stream! {
         let mut projection = StreamProjection::new(target);
+        let mut frames = Vec::new();
         while let Some(event) = events.try_next().await? {
             for event in projection.push(event, &cx)? {
-                for frame in encoder.encode(event, &cx)? {
+                frames.clear();
+                encoder.encode(event, &cx, &mut frames)?;
+                #[allow(clippy::iter_with_drain)]
+                for frame in frames.drain(..) {
                     yield frame;
                 }
             }
         }
-        for frame in encoder.finish(&cx)? {
+        frames.clear();
+        encoder.finish(&cx, &mut frames)?;
+        for frame in frames {
             yield frame;
         }
     })
@@ -264,8 +322,8 @@ pub(crate) fn encode_events(
 ) -> Result<Vec<SseEvent>> {
     let mut frames = Vec::new();
     for event in events {
-        frames.extend(encoder.encode(event, cx)?);
+        encoder.encode(event, cx, &mut frames)?;
     }
-    frames.extend(encoder.finish(cx)?);
+    encoder.finish(cx, &mut frames)?;
     Ok(frames)
 }

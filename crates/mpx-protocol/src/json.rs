@@ -1,4 +1,4 @@
-//! Small helpers for editing open-ended JSON wire objects.
+//! JSON sizing and SHA-256 digest helpers without intermediate allocations.
 
 use std::io::Write;
 
@@ -175,5 +175,29 @@ impl Write for Budget {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn encoded_size_within_enforces_exact_boundary() {
+        let value = json!({"a": 1});
+        let exact = encoded_size(&value).expect("size");
+        assert_eq!(encoded_size_within(&value, exact), Some(exact));
+        assert_eq!(encoded_size_within(&value, exact - 1), None);
+    }
+
+    #[test]
+    fn digest_counted_matches_encoded_size_and_is_deterministic() {
+        let value = json!({"k": "v", "n": 42});
+        let (d1, n1) = digest_counted(&value).expect("digest");
+        let (d2, n2) = digest_counted(&value).expect("digest");
+        assert_eq!(n1, n2);
+        assert_eq!(n1, encoded_size(&value).expect("size"));
+        assert_eq!(d1, d2);
     }
 }

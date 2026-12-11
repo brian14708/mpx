@@ -1,6 +1,8 @@
+//! Contracts for the message graph.
+
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use mpx_graph::{
-    CallOutcome, CallRecord, Error, MessageGraph, Result, Thread, ThreadMetadata,
+    CallOutcome, CallRecord, Error, MessageGraph, Result, Thread, ThreadMetadata, ThreadRole,
     snapshot::{CallPath, MessageNode, Snapshot},
 };
 use mpx_protocol::{
@@ -34,7 +36,7 @@ fn snapshots_recover_exact_calls_and_resolve_thread_tips() -> Result<()> {
             content: vec![ContentBlock::text("raining")],
             discovered_tools: None,
             is_error: false,
-            extra: None,
+            extensions: mpx_protocol::Extensions::new(),
         }])
         .build();
     let continued = request(vec![result.clone()], Some("resp_1"));
@@ -55,7 +57,7 @@ fn snapshots_recover_exact_calls_and_resolve_thread_tips() -> Result<()> {
     snapshot.push(final_call)?;
     assert_eq!(
         MessageGraph::from_snapshot(snapshot.clone())
-            .thread("final")?
+            .thread("final")
             .unwrap()
             .external_parent(),
         Some("resp_1")
@@ -63,20 +65,20 @@ fn snapshots_recover_exact_calls_and_resolve_thread_tips() -> Result<()> {
     for call in [first, inline] {
         snapshot.push(call)?;
     }
-    assert_eq!(snapshot.call("final")?.unwrap().request, continued);
+    assert_eq!(snapshot.call("final").unwrap().request, continued);
     let graph = MessageGraph::from_snapshot(snapshot);
-    let first = graph.thread("first")?.unwrap();
+    let first = graph.thread("first").unwrap();
     assert!(first.id().is_none());
     assert_eq!(
         first.tips().map(Thread::tip).collect::<Vec<_>>(),
         ["inline", "final"]
     );
     assert_eq!(
-        graph.tips()?.map(Thread::tip).collect::<Vec<_>>(),
+        graph.tips().map(Thread::tip).collect::<Vec<_>>(),
         ["inline", "final"]
     );
     for (id, from) in [("final", 0), ("inline", 2)] {
-        let thread = graph.thread(id)?.unwrap();
+        let thread = graph.thread(id).unwrap();
         assert_eq!(thread.external_parent(), None);
         assert_eq!(
             thread
@@ -95,7 +97,10 @@ fn batch_capture_preserves_signed_zero() -> Result<()> {
     let capture = |id, sequence, value| {
         let message = Message::builder()
             .role(Role::User)
-            .content(vec![ContentBlock::Json { value, extra: None }])
+            .content(vec![ContentBlock::Json {
+                value,
+                extensions: mpx_protocol::Extensions::new(),
+            }])
             .build();
         record(
             id,
@@ -112,7 +117,7 @@ fn batch_capture_preserves_signed_zero() -> Result<()> {
     let mut incremental = Snapshot::empty("conversation");
     for call in calls {
         let expected = serde_json::to_vec(&call)?;
-        let recovered = batch.call(&call.id)?.unwrap();
+        let recovered = batch.call(&call.id).unwrap();
         assert_eq!(serde_json::to_vec(&recovered)?, expected);
         incremental.push(call)?;
     }
@@ -153,7 +158,7 @@ fn restoring_compact_paths_preserves_shared_nodes() -> Result<()> {
     assert!(std::ptr::eq(left[0], right[0]));
     assert_eq!(capture.submitted("left", 1)?, [] as [&MessageNode; 0]);
     for call in calls {
-        let recovered = capture.call(&call.id)?;
+        let recovered = capture.call(&call.id);
         assert_eq!(recovered, Some(call));
     }
     let invalid = rebuild_paths(&snapshot, |call| call.length = 0);
@@ -284,7 +289,7 @@ fn call_serde_retains_decoded_request_flags_and_partial_outcomes() {
     assert_eq!(decoded, partial);
     let mut snapshot = Snapshot::empty("conversation");
     snapshot.push(decoded).unwrap();
-    let recovered = snapshot.call("same").unwrap().unwrap();
+    let recovered = snapshot.call("same").unwrap();
     assert_eq!(recovered.request, request);
     assert_eq!(recovered, partial);
     assert!(recovered.outcome.reply().is_none());
@@ -312,7 +317,7 @@ fn rejected_pushes_preserve_prior_calls_and_allow_a_retry() -> Result<()> {
         Err(Error::Invalid(_))
     ));
     let mut invalid = codex_observation("thread", None);
-    invalid.parent_thread_id = Some(" ".into());
+    invalid.role = ThreadRole::Delegated { parent: " ".into() };
     assert!(matches!(
         transcript.push(with_thread(capture("retry", "rejected"), invalid)),
         Err(Error::Invalid(_))
@@ -326,8 +331,8 @@ fn rejected_pushes_preserve_prior_calls_and_allow_a_retry() -> Result<()> {
 
     assert_eq!(transcript.calls().len(), 2);
     assert_eq!(transcript.nodes().count(), 2);
-    assert_eq!(transcript.call("first")?, Some(first));
-    assert_eq!(transcript.call("retry")?, Some(retry));
+    assert_eq!(transcript.call("first"), Some(first));
+    assert_eq!(transcript.call("retry"), Some(retry));
     Ok(())
 }
 
@@ -336,7 +341,10 @@ proptest! {
     fn node_ids_ignore_json_key_order_and_include_the_parent(a in any::<u64>(), b in ".{0,24}") {
         let message = |value| Message::builder()
             .role(Role::User)
-            .content(vec![ContentBlock::Json { value, extra: None }])
+            .content(vec![ContentBlock::Json {
+                value,
+                extensions: mpx_protocol::Extensions::new(),
+            }])
             .build();
         let build = |messages| Snapshot::from_calls("conversation", [record(
             "call", 0, request(messages, None), CallOutcome::complete(response("id", "reply")),
@@ -384,8 +392,14 @@ fn record(id: &str, sequence: u64, request: ModelRequest, outcome: CallOutcome) 
 
 fn codex_observation(thread: &str, parent: Option<&str>) -> ThreadMetadata {
     ThreadMetadata {
-        parent_thread_id: parent.map(|id| format!("codex:{id}")),
-        user_thread_matches_session: parent.is_none().then_some(thread == "conversation"),
+        role: parent.map_or(
+            ThreadRole::User {
+                matches_session: thread == "conversation",
+            },
+            |parent| ThreadRole::Delegated {
+                parent: format!("codex:{parent}"),
+            },
+        ),
         ..ThreadMetadata::new(format!("codex:{thread}"))
     }
 }

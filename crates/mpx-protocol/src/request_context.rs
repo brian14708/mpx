@@ -1,7 +1,8 @@
 use std::fmt;
 
 use crate::{
-    ClientContext, Diagnostics, Endpoint, Result, RouteCapabilities, UpstreamScope,
+    ClientContext, Diagnostics, Endpoint, Result, UpstreamScope,
+    capability::{ModelCapabilities, RouteCapabilities},
     prompt_cache::DecodedCache,
 };
 use http::Request;
@@ -19,6 +20,7 @@ pub struct RequestContext {
     pub(crate) decoded_cache: DecodedCache,
     pub(crate) retry_effort_as_is: bool,
     source_prompt_cache_scope: Option<UpstreamScope>,
+    model_capabilities: Option<ModelCapabilities>,
     route_capabilities: Option<RouteCapabilities>,
 }
 
@@ -27,6 +29,7 @@ impl fmt::Debug for RequestContext {
         formatter
             .debug_struct("RequestContext")
             .field("client", &self.client)
+            .field("model_capabilities", &self.model_capabilities)
             .field("route_capabilities", &self.route_capabilities)
             .finish_non_exhaustive()
     }
@@ -64,6 +67,17 @@ impl RequestContext {
     #[must_use]
     pub const fn diagnostics(&self) -> &Diagnostics {
         &self.diagnostics
+    }
+
+    /// Returns the selected destination model's wire capability overrides.
+    #[must_use]
+    pub const fn model_capabilities(&self) -> Option<ModelCapabilities> {
+        self.model_capabilities
+    }
+
+    /// Sets or clears the selected destination model's wire capability overrides.
+    pub const fn set_model_capabilities(&mut self, capabilities: Option<ModelCapabilities>) {
+        self.model_capabilities = capabilities;
     }
 
     /// Returns the selected route's capability overrides.
@@ -105,7 +119,6 @@ impl RequestContext {
 mod sealed {
     pub trait Sealed {}
     impl<B> Sealed for http::Request<B> {}
-    impl Sealed for http::Response<crate::ModelResponseBody> {}
 }
 
 /// Accessors for the [`RequestContext`] attached to an HTTP request.

@@ -1,6 +1,5 @@
 //! Capture flows through the public Tower integration.
 
-use mpx_tower::transport::Body;
 use std::{
     convert::Infallible,
     sync::{
@@ -19,13 +18,14 @@ use mpx_protocol::{
     Translator,
 };
 use mpx_store::{
-    AttemptLog, ConversationKey, Outcome, Recorder, RecorderConfig, RequestLog, RequestQuery,
-    Sqlite, StoreBackend, StreamEnd,
+    AttemptLog, Bundle, ConversationKey, Outcome, Recorder, RecorderConfig, RequestLog,
+    RequestQuery, Sqlite, StoreBackend, StreamEnd,
 };
 use mpx_tower::{
-    CaptureScope, ClientLayer, IngressLayer, NativeRoute, StoreCapture, Upstream, UpstreamService,
+    CaptureScope, ClientLayer, Ingress, IngressLayer, NativeRoute, StoreCapture, Upstream,
+    UpstreamService, transport::Body,
 };
-use tower::{Layer, ServiceExt as _, service_fn};
+use tower::{Layer, Service, ServiceExt as _, service_fn};
 
 mod native;
 
@@ -41,9 +41,144 @@ const STREAM: &[u8] = concat!(
     "data: [DONE]\n\n"
 ).as_bytes();
 
+struct TestGateway<S> {
+    db: Sqlite,
+    recorder: Recorder,
+    service: Ingress<S>,
+}
+
+impl<S> TestGateway<S> {
+    async fn service(service: S) -> mpx_store::Result<Self> {
+        Self::service_with(service, Translator::default(), |capture| capture).await
+    }
+
+    async fn service_with(
+        service: S,
+        translator: Translator,
+        configure: impl FnOnce(StoreCapture) -> StoreCapture,
+    ) -> mpx_store::Result<Self> {
+        let db = Sqlite::memory().await?;
+        let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
+        let service = IngressLayer::new(translator)
+            .with_store_capture(configure(StoreCapture::new(recorder.clone())))
+            .layer(service);
+        Ok(Self {
+            db,
+            recorder,
+            service,
+        })
+    }
+
+    fn send(
+        &self,
+        request: Request<Full<Bytes>>,
+    ) -> impl Future<Output = Result<Response<Body>, mpx_tower::BoxError>> + use<S>
+    where
+        Ingress<S>: Service<Request<Full<Bytes>>, Response = Response<Body>> + Clone,
+        <Ingress<S> as Service<Request<Full<Bytes>>>>::Error: Into<mpx_tower::BoxError>,
+    {
+        let service = self.service.clone();
+        async move { service.oneshot(request).await.map_err(Into::into) }
+    }
+
+    fn send_ok(
+        &self,
+        request: Request<Full<Bytes>>,
+    ) -> impl Future<Output = Result<Bytes, mpx_tower::BoxError>> + use<S>
+    where
+        Ingress<S>: Service<Request<Full<Bytes>>, Response = Response<Body>> + Clone,
+        <Ingress<S> as Service<Request<Full<Bytes>>>>::Error: Into<mpx_tower::BoxError>,
+    {
+        let call = self.send(request);
+        async move {
+            let response = call.await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            Ok(response.into_body().collect().await?.to_bytes())
+        }
+    }
+
+    async fn finish(self, expected: u64) -> Sqlite {
+        assert_eq!(self.recorder.shutdown().await.committed, expected);
+        self.db
+    }
+
+    async fn finish_bundles(self, expected: u64) -> mpx_store::Result<Vec<Bundle>> {
+        self.finish(expected)
+            .await
+            .bundles("owner", RequestQuery::default())
+            .await
+    }
+}
+
+fn upstream_client<T>(
+    protocol: Protocol,
+    url: &str,
+    transport: T,
+) -> <ClientLayer as Layer<T>>::Service
+where
+    ClientLayer: Layer<T>,
+{
+    ClientLayer::new()
+        .default_upstream(Upstream::new(
+            protocol,
+            url.parse().expect("valid upstream URL"),
+        ))
+        .layer(transport)
+}
+
+async fn translated_gateway<T>(
+    protocol: Protocol,
+    transport: T,
+) -> mpx_store::Result<TestGateway<<ClientLayer as Layer<T>>::Service>>
+where
+    ClientLayer: Layer<T>,
+{
+    translated_gateway_with(protocol, "https://example.test", transport, |c| c).await
+}
+
+async fn translated_gateway_with<T>(
+    protocol: Protocol,
+    url: &str,
+    transport: T,
+    configure: impl FnOnce(StoreCapture) -> StoreCapture,
+) -> mpx_store::Result<TestGateway<<ClientLayer as Layer<T>>::Service>>
+where
+    ClientLayer: Layer<T>,
+{
+    TestGateway::service_with(
+        upstream_client(protocol, url, transport),
+        Translator::default(),
+        configure,
+    )
+    .await
+}
+
+fn scope() -> ConversationKey {
+    ConversationKey {
+        owner: "owner".into(),
+        conversation: "conversation".into(),
+    }
+}
+
+fn request(raw: &[u8]) -> Request<Full<Bytes>> {
+    let mut request = Request::post("/v1/chat/completions")
+        .header(header::AUTHORIZATION, "outside-allowlist")
+        .header(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        )
+        .body(Full::new(Bytes::copy_from_slice(raw)))
+        .unwrap();
+    request.extensions_mut().insert(CaptureScope {
+        owner: "owner".into(),
+        conversation: Some(scope()),
+    });
+    request
+}
+
 #[tokio::test]
 async fn streamed_served_tier_and_cache_write_lifetimes_survive_export()
--> Result<(), mpx_protocol::BoxError> {
+-> Result<(), mpx_tower::BoxError> {
     const SSE: &[u8] = br#"data: {"type":"message_start","message":{"id":"msg_1","model":"served","usage":{"input_tokens":3,"speed":"fast","cache_creation_input_tokens":11,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":6}}}}
 
 data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hello"}}
@@ -55,28 +190,21 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
 data: {"type":"message_stop"}
 
 "#;
-    let db = Sqlite::memory().await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
-    let transport = service_fn(|_: Request<Body>| async {
-        Response::builder()
-            .header(header::CONTENT_TYPE, "text/event-stream")
-            .body(Full::new(Bytes::from_static(SSE)))
-    });
-    let client = ClientLayer::new()
-        .default_upstream(Upstream::new(
-            Protocol::Messages,
-            "https://example.test".parse()?,
+    let gw = translated_gateway(
+        Protocol::Messages,
+        service_fn(|_: Request<Body>| async {
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Full::new(Bytes::from_static(SSE)))
+        }),
+    )
+    .await?;
+    let bytes = gw
+        .send_ok(request(
+            br#"{"model":"claude-sonnet-4-8","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
         ))
-        .layer(transport);
-    let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()))
-        .layer(client);
-    let response = gateway.oneshot(request(
-        br#"{"model":"claude-sonnet-4-8","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
-    )).await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await?.to_bytes();
-    assert_eq!(recorder.shutdown().await.committed, 1);
+        .await?;
+    let db = gw.finish(1).await;
 
     let query = RequestQuery::default();
     let bundles = db.bundles("owner", query.clone()).await?;
@@ -120,51 +248,41 @@ data: {"type":"message_stop"}
         db.usage_summary("owner", query).await?.cache_write_tokens,
         Some(11)
     );
-
     Ok(())
 }
 
 #[tokio::test]
-async fn retry_cache_writes_are_captured_per_attempt() -> Result<(), mpx_protocol::BoxError> {
+async fn retry_cache_writes_are_captured_per_attempt() -> Result<(), mpx_tower::BoxError> {
     const FIRST: &[u8] = br#"data: {"type":"message_start","message":{"id":"first","model":"served","usage":{"input_tokens":3,"output_tokens":0,"cache_creation_input_tokens":6,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":6}}}}
 
 data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}
 
 "#;
     const SECOND: &[u8] = br#"{"id":"second","model":"served","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2,"cache_creation_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":0}}}"#;
-    let db = Sqlite::memory().await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let dispatches = Arc::new(AtomicUsize::new(0));
-    let transport = service_fn(move |_: Request<Body>| {
-        let first = dispatches.fetch_add(1, Relaxed) == 0;
-        async move {
-            let (kind, data) = if first {
-                ("text/event-stream", FIRST)
-            } else {
-                ("application/json", SECOND)
-            };
-            Response::builder()
-                .header(header::CONTENT_TYPE, kind)
-                .header("retry-after-ms", "0")
-                .body(Full::new(Bytes::from_static(data)))
-        }
-    });
-    let client = ClientLayer::new()
-        .default_upstream(Upstream::new(
-            Protocol::Messages,
-            "https://example.test".parse()?,
-        ))
-        .layer(transport);
-    let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()))
-        .layer(client);
-    let response = gateway.oneshot(request(
+    let gw = translated_gateway(
+        Protocol::Messages,
+        service_fn(move |_: Request<Body>| {
+            let first = dispatches.fetch_add(1, Relaxed) == 0;
+            async move {
+                let (kind, data) = if first {
+                    ("text/event-stream", FIRST)
+                } else {
+                    ("application/json", SECOND)
+                };
+                Response::builder()
+                    .header(header::CONTENT_TYPE, kind)
+                    .header("retry-after-ms", "0")
+                    .body(Full::new(Bytes::from_static(data)))
+            }
+        }),
+    )
+    .await?;
+    gw.send_ok(request(
         br#"{"model":"claude-sonnet-4-8","messages":[{"role":"user","content":"private-prompt"}]}"#,
-    )).await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    response.into_body().collect().await?;
-    assert_eq!(recorder.shutdown().await.committed, 1);
-    let bundles = db.bundles("owner", RequestQuery::default()).await?;
+    ))
+    .await?;
+    let bundles = gw.finish_bundles(1).await?;
     let [bundle] = bundles.as_slice() else {
         panic!("expected one request")
     };
@@ -191,25 +309,19 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}
 }
 
 #[tokio::test]
-async fn captures_outbound_cache_lifetimes_without_raw_bodies() -> Result<(), mpx_protocol::BoxError>
-{
+async fn captures_outbound_cache_lifetimes_without_raw_bodies() -> Result<(), mpx_tower::BoxError> {
     const REPLY: &[u8] = br#"{"id":"msg_1","type":"message","role":"assistant","model":"served","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":20,"cache_creation_input_tokens":24806}}"#;
-    let db = Sqlite::memory().await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
-    let transport = service_fn(|_: Request<Body>| async {
-        Response::builder()
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from_static(REPLY)))
-    });
-    let client = ClientLayer::new()
-        .default_upstream(Upstream::new(
-            Protocol::Messages,
-            "https://api.anthropic.com".parse()?,
-        ))
-        .layer(transport);
-    let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()).with_limits(1, 1))
-        .layer(client);
+    let gw = translated_gateway_with(
+        Protocol::Messages,
+        "https://api.anthropic.com",
+        service_fn(|_: Request<Body>| async {
+            Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(REPLY)))
+        }),
+        |capture| capture.with_limits(1, 1),
+    )
+    .await?;
     let hour = serde_json::json!({"type": "ephemeral", "ttl": "1h"});
     let five_minutes = serde_json::json!({"type": "ephemeral", "ttl": "5m"});
     let default = serde_json::json!({"type": "ephemeral"});
@@ -240,12 +352,9 @@ async fn captures_outbound_cache_lifetimes_without_raw_bodies() -> Result<(), mp
         });
         let mut request = request(b"").map(|_| Full::new(Bytes::from(body.to_string())));
         *request.uri_mut() = "/v1/messages".parse()?;
-        let response = gateway.clone().oneshot(request).await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        response.into_body().collect().await?;
+        gw.send_ok(request).await?;
     }
-    assert_eq!(recorder.shutdown().await.committed, 3);
-    let bundles = db.bundles("owner", RequestQuery::default()).await?;
+    let bundles = gw.finish_bundles(3).await?;
     for (model, _, _, hint) in cases {
         let bundle = bundles
             .iter()
@@ -262,44 +371,22 @@ async fn captures_outbound_cache_lifetimes_without_raw_bodies() -> Result<(), mp
     Ok(())
 }
 
-fn scope() -> ConversationKey {
-    ConversationKey {
-        owner: "owner".into(),
-        conversation: "conversation".into(),
-    }
-}
-
-fn request(raw: &[u8]) -> Request<Full<Bytes>> {
-    let mut request = Request::post("/v1/chat/completions")
-        .header(header::AUTHORIZATION, "outside-allowlist")
-        .header(
-            "traceparent",
-            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-        )
-        .body(Full::new(Bytes::copy_from_slice(raw)))
-        .unwrap();
-    request.extensions_mut().insert(CaptureScope {
-        owner: "owner".into(),
-        conversation: Some(scope()),
-    });
-    request
-}
-
 #[tokio::test]
-async fn session_ids_group_captured_requests() -> Result<(), mpx_protocol::BoxError> {
-    let db = Sqlite::memory().await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
-    let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()).with_fallback_session("launch"))
-        .layer(service_fn(|_: Request<ModelRequest>| async {
+async fn session_ids_group_captured_requests() -> Result<(), mpx_tower::BoxError> {
+    let gw = TestGateway::service_with(
+        service_fn(|_: Request<ModelRequest>| async {
             let response = ModelResponse::builder()
                 .id("c1")
                 .model("example")
                 .content(vec![ContentBlock::text("reply")])
                 .stop_reason(StopReason::EndTurn)
                 .build();
-            Ok::<_, Infallible>(Response::new(ModelResponseBody::Complete(response)))
-        }));
+            Ok::<_, Infallible>(Response::new(mpx_tower::ResponseBody::Model(ModelResponseBody::Complete(response))))
+        }),
+        Translator::default(),
+        |capture| capture.with_fallback_session("launch"),
+    )
+    .await?;
     let session_scope = CaptureScope {
         owner: "owner".into(),
         conversation: None,
@@ -343,11 +430,9 @@ async fn session_ids_group_captured_requests() -> Result<(), mpx_protocol::BoxEr
         local,
         fallback,
     ] {
-        let response = gateway.clone().oneshot(request).await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        let _ = response.into_body().collect().await?;
+        gw.send_ok(request).await?;
     }
-    assert_eq!(recorder.shutdown().await.committed, 6);
+    let db = gw.finish(6).await;
 
     let bundles = db.bundles("owner", RequestQuery::default()).await?;
     let mut session_calls = 0;
@@ -382,54 +467,46 @@ async fn session_ids_group_captured_requests() -> Result<(), mpx_protocol::BoxEr
 
 #[tokio::test]
 async fn retried_requests_preserve_capture_metadata_and_round_trip()
--> Result<(), mpx_protocol::BoxError> {
+-> Result<(), mpx_tower::BoxError> {
     const RETRY_REPLY: &[u8] = b"{ \"error\": { \"message\": \"provider-private\" } }\n";
-    let db = Sqlite::memory().await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let dispatches = Arc::new(Mutex::new(Vec::new()));
     let reported_dispatches = Arc::clone(&dispatches);
-    let transport = service_fn(move |upstream: Request<Body>| {
-        let dispatches = Arc::clone(&reported_dispatches);
-        async move {
-            let bytes = upstream.into_body().collect().await?.to_bytes();
-            let request: serde_json::Value = serde_json::from_slice(&bytes)?;
-            assert_eq!(request["messages"][0]["content"], "provider-prompt");
-            let ordinal = {
-                let mut dispatches = dispatches.lock().unwrap();
-                dispatches.push(bytes);
-                dispatches.len() - 1
-            };
-            let (status, body) = if ordinal == 0 {
-                (StatusCode::TOO_MANY_REQUESTS, RETRY_REPLY)
-            } else {
-                (StatusCode::OK, REPLY)
-            };
-            Ok::<_, mpx_protocol::BoxError>(
-                Response::builder()
-                    .status(status)
-                    .header("retry-after-ms", "0")
-                    .body(Full::new(Bytes::from_static(body)))?,
-            )
-        }
-    });
-    let client = ClientLayer::new()
-        .default_upstream(Upstream::new(
-            Protocol::ChatCompletions,
-            "https://example.test".parse()?,
-        ))
-        .layer(transport);
-    let upstream = service_fn(move |mut request: Request<ModelRequest>| {
+    let client = upstream_client(
+        Protocol::ChatCompletions,
+        "https://example.test",
+        service_fn(move |upstream: Request<Body>| {
+            let dispatches = Arc::clone(&reported_dispatches);
+            async move {
+                let bytes = upstream.into_body().collect().await?.to_bytes();
+                let request: serde_json::Value = serde_json::from_slice(&bytes)?;
+                assert_eq!(request["messages"][0]["content"], "provider-prompt");
+                let ordinal = {
+                    let mut dispatches = dispatches.lock().unwrap();
+                    dispatches.push(bytes);
+                    dispatches.len() - 1
+                };
+                let (status, body) = if ordinal == 0 {
+                    (StatusCode::TOO_MANY_REQUESTS, RETRY_REPLY)
+                } else {
+                    (StatusCode::OK, REPLY)
+                };
+                Ok::<_, mpx_tower::BoxError>(
+                    Response::builder()
+                        .status(status)
+                        .header("retry-after-ms", "0")
+                        .body(Full::new(Bytes::from_static(body)))?,
+                )
+            }
+        }),
+    );
+    let gw = TestGateway::service(service_fn(move |mut request: Request<ModelRequest>| {
         request.body_mut().messages[0] = Message::text(Role::User, "provider-prompt");
         client.clone().oneshot(request)
-    });
-    let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()))
-        .layer(upstream);
-    let response = gateway.oneshot(request(REQUEST)).await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let response_bytes = response.into_body().collect().await?.to_bytes();
+    }))
+    .await?;
+    let response_bytes = gw.send_ok(request(REQUEST)).await?;
     assert_chat_reply_semantics(&response_bytes, REPLY);
-    assert_eq!(recorder.shutdown().await.committed, 1);
+    let db = gw.finish(1).await;
 
     let query = RequestQuery::default();
     let bundles = db.bundles("owner", query.clone()).await?;
@@ -477,9 +554,7 @@ async fn retried_requests_preserve_capture_metadata_and_round_trip()
         bundle.call.as_ref().unwrap().request.messages,
         [Message::text(Role::User, "private-prompt")]
     );
-
     assert_eq!(db.call(&scope(), &request.request_id).await?, bundle.call);
-
     Ok(())
 }
 
@@ -505,22 +580,19 @@ fn assert_retry_metadata(request: &RequestLog, attempts: &[AttemptLog]) {
 }
 
 #[tokio::test]
-async fn rejected_requests_capture_http_bodies() -> Result<(), mpx_protocol::BoxError> {
-    let db = Sqlite::memory().await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
-    let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()))
-        .layer(service_fn(|_: Request<ModelRequest>| async {
-            Err::<Response<ModelResponseBody>, _>(std::io::Error::other(
-                "malformed JSON was dispatched",
-            ))
-        }));
+async fn rejected_requests_capture_http_bodies() -> Result<(), mpx_tower::BoxError> {
+    let gw = TestGateway::service(service_fn(|_: Request<ModelRequest>| async {
+        Err::<Response<mpx_tower::ResponseBody>, _>(std::io::Error::other(
+            "malformed JSON was dispatched",
+        ))
+    }))
+    .await?;
 
     let invalid = b"not JSON: \xff";
-    let malformed = gateway.oneshot(request(invalid)).await?;
+    let malformed = gw.send(request(invalid)).await?;
     assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
     let error_body = malformed.into_body().collect().await?.to_bytes();
-    assert_eq!(recorder.shutdown().await.committed, 1);
+    let db = gw.finish(1).await;
     let logs = db.requests("owner", RequestQuery::default()).await?;
     let [rejected] = logs.as_slice() else {
         panic!("expected one rejected request");
@@ -538,7 +610,7 @@ async fn rejected_requests_capture_http_bodies() -> Result<(), mpx_protocol::Box
 
 #[tokio::test]
 async fn buffered_upstream_preserves_client_streaming_and_explicit_zero_usage()
--> Result<(), mpx_protocol::BoxError> {
+-> Result<(), mpx_tower::BoxError> {
     const OUTPUT: &[u8] = br#"{
         "id": "c1",
         "model": "example",
@@ -553,26 +625,19 @@ async fn buffered_upstream_preserves_client_streaming_and_explicit_zero_usage()
         }
     }"#;
 
-    let db = Sqlite::memory().await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
-    let transport = service_fn(|_: Request<Body>| async {
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(OUTPUT))))
-    });
-    let client = ClientLayer::new()
-        .default_upstream(Upstream::new(
-            Protocol::ChatCompletions,
-            "https://example.test".parse()?,
-        ))
-        .layer(transport);
-    let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()))
-        .layer(client);
+    let gw = translated_gateway(
+        Protocol::ChatCompletions,
+        service_fn(|_: Request<Body>| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(OUTPUT))))
+        }),
+    )
+    .await?;
 
-    let reply = gateway.oneshot(request(STREAM_REQUEST)).await?;
+    let reply = gw.send(request(STREAM_REQUEST)).await?;
     assert_eq!(reply.status(), StatusCode::OK);
     assert_eq!(reply.headers()[header::CONTENT_TYPE], "text/event-stream");
     let _ = reply.into_body().collect().await?;
-    assert_eq!(recorder.shutdown().await.committed, 1);
+    let db = gw.finish(1).await;
     let log = &db.requests("owner", RequestQuery::default()).await?[0];
     assert!(log.event.streaming);
     let (_, attempts) = db.request("owner", &log.request_id).await?.unwrap();
@@ -586,30 +651,30 @@ async fn buffered_upstream_preserves_client_streaming_and_explicit_zero_usage()
 
 #[tokio::test]
 async fn buffered_encoding_failure_keeps_partial_response_and_error()
--> Result<(), mpx_protocol::BoxError> {
-    let db = Sqlite::memory().await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
-    let service = service_fn(|_: Request<ModelRequest>| async {
-        let reply = ModelResponse::builder()
-            .id("large")
-            .model("example")
-            .content(vec![
-                ContentBlock::text("first"),
-                ContentBlock::text("x".repeat(2048)),
-            ])
-            .build();
-        let stream = EventStream::from_events(reply.into_stream_events());
-        Ok::<_, Infallible>(Response::new(ModelResponseBody::Stream(stream)))
-    });
-    let gateway = IngressLayer::new(Translator::builder().max_response_bytes(1024).build())
-        .with_store_capture(StoreCapture::new(recorder.clone()))
-        .layer(service);
+-> Result<(), mpx_tower::BoxError> {
+    let gw = TestGateway::service_with(
+        service_fn(|_: Request<ModelRequest>| async {
+            let reply = ModelResponse::builder()
+                .id("large")
+                .model("example")
+                .content(vec![
+                    ContentBlock::text("first"),
+                    ContentBlock::text("x".repeat(2048)),
+                ])
+                .build();
+            let stream = EventStream::from_events(reply.into_stream_events());
+            Ok::<_, Infallible>(Response::new(mpx_tower::ResponseBody::Model(ModelResponseBody::Stream(stream))))
+        }),
+        Translator::builder().max_response_bytes(1024).build(),
+        |capture| capture,
+    )
+    .await?;
 
-    let reply = gateway.oneshot(request(REQUEST)).await?;
+    let reply = gw.send(request(REQUEST)).await?;
     assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
     let body = reply.into_body().collect().await?.to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(recorder.shutdown().await.committed, 1);
+    let db = gw.finish(1).await;
     let log = &db.requests("owner", RequestQuery::default()).await?[0];
     let call = db.call(&scope(), &log.request_id).await?.unwrap();
     let CallOutcome::Interrupted {
@@ -631,41 +696,42 @@ async fn buffered_encoding_failure_keeps_partial_response_and_error()
 
 #[tokio::test]
 async fn stream_completion_interruption_and_unpolled_drop_finalize_once()
--> Result<(), mpx_protocol::BoxError> {
-    let db = Sqlite::memory().await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
+-> Result<(), mpx_tower::BoxError> {
     let dispatches = Arc::new(AtomicUsize::new(0));
-    let transport = service_fn(move |_: Request<Body>| {
-        let index = dispatches.fetch_add(1, Relaxed);
-        async move {
-            let frames = if index == 1 {
-                &STREAM[..STREAM.iter().position(|&byte| byte == b'\n').unwrap() + 2]
-            } else {
-                STREAM
-            };
-            let mut response = Response::new(Full::new(Bytes::from_static(frames)));
-            response
-                .headers_mut()
-                .insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
-            Ok::<_, Infallible>(response)
-        }
-    });
-    let client = ClientLayer::new()
-        .default_upstream(Upstream::new(
-            Protocol::ChatCompletions,
-            "https://example.test".parse()?,
-        ))
-        .layer(transport);
-    let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()))
-        .layer(client);
-    let answer = gateway.clone().oneshot(request(STREAM_REQUEST)).await?;
-    let _ = answer.into_body().collect().await?;
-    let partial = gateway.clone().oneshot(request(STREAM_REQUEST)).await?;
-    let _ = partial.into_body().collect().await;
-    drop(gateway.oneshot(request(STREAM_REQUEST)).await?);
+    let gw = translated_gateway(
+        Protocol::ChatCompletions,
+        service_fn(move |_: Request<Body>| {
+            let index = dispatches.fetch_add(1, Relaxed);
+            async move {
+                let frames = if index == 1 {
+                    &STREAM[..STREAM.iter().position(|&byte| byte == b'\n').unwrap() + 2]
+                } else {
+                    STREAM
+                };
+                let mut response = Response::new(Full::new(Bytes::from_static(frames)));
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
+                Ok::<_, Infallible>(response)
+            }
+        }),
+    )
+    .await?;
+    let _ = gw
+        .send(request(STREAM_REQUEST))
+        .await?
+        .into_body()
+        .collect()
+        .await?;
+    let _ = gw
+        .send(request(STREAM_REQUEST))
+        .await?
+        .into_body()
+        .collect()
+        .await;
+    drop(gw.send(request(STREAM_REQUEST)).await?);
 
-    assert_eq!(recorder.shutdown().await.committed, 3);
+    let db = gw.finish(3).await;
     let committed = db.requests("owner", RequestQuery::default()).await?;
     let [cancelled, interrupted, complete] = committed.as_slice() else {
         panic!("expected three recorded streams");
@@ -694,7 +760,7 @@ async fn stream_completion_interruption_and_unpolled_drop_finalize_once()
     let conversation = db.conversation(&scope()).await?;
     let snapshot = conversation.transcript.snapshot();
     assert_eq!(snapshot.nodes().count(), 1);
-    let outcome = |log: &RequestLog| snapshot.call(&log.request_id).unwrap().unwrap().outcome;
+    let outcome = |log: &RequestLog| snapshot.call(&log.request_id).unwrap().outcome;
     assert!(matches!(
         outcome(cancelled),
         CallOutcome::Interrupted {
@@ -730,11 +796,9 @@ async fn stream_completion_interruption_and_unpolled_drop_finalize_once()
 }
 
 #[tokio::test]
-async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_protocol::BoxError> {
+async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_tower::BoxError> {
     const CONTENT_TYPE: &str = "multipart/mixed; boundary=\"mpx-test\"";
     const MULTIPART: &[u8] = b"--mpx-test\r\nContent-Type: text/plain\r\n\r\nhello\r\n--mpx-test\r\nContent-Type: application/octet-stream\r\n\r\n\0\xff\r\n--mpx-test--\r\n";
-    let db = Sqlite::memory().await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let translator = Translator::builder()
         .routes(vec![Route::new(|parts| {
             (parts.method == Method::POST && parts.uri.path() == "/files")
@@ -753,9 +817,7 @@ async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_pr
         Protocol::Messages,
         "https://example.test".parse()?,
     ));
-    let gateway = IngressLayer::new(translator)
-        .with_store_capture(StoreCapture::new(recorder.clone()))
-        .layer(upstream);
+    let gw = TestGateway::service_with(upstream, translator, |capture| capture).await?;
     let mut request = Request::post("/files")
         .extension(NativeRoute::new(
             Method::POST,
@@ -767,14 +829,13 @@ async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_pr
         conversation: None,
     });
 
-    let response = gateway.oneshot(request).await?;
+    let response = gw.send(request).await?;
     assert_eq!(response.headers()[header::CONTENT_TYPE], CONTENT_TYPE);
     assert_eq!(
         response.into_body().collect().await?.to_bytes().as_ref(),
         MULTIPART
     );
-    assert_eq!(recorder.shutdown().await.committed, 1);
-    let bundles = db.bundles("owner", RequestQuery::default()).await?;
+    let bundles = gw.finish_bundles(1).await?;
     let bundle = &bundles[0];
     let attempt = &bundle.attempts[0];
     for (event, raw) in [
@@ -790,33 +851,25 @@ async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_pr
 }
 
 #[tokio::test]
-async fn concurrent_exchanges_share_the_capture_budget() -> Result<(), mpx_protocol::BoxError> {
-    let db = Sqlite::memory().await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
-    let transport = service_fn(|_: Request<Body>| async {
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(REPLY))))
-    });
-    let client = ClientLayer::new()
-        .default_upstream(Upstream::new(
-            Protocol::ChatCompletions,
-            "https://example.test".parse()?,
-        ))
-        .layer(transport);
-    let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()).with_limits(8192, 8192))
-        .layer(client);
+async fn concurrent_exchanges_share_the_capture_budget() -> Result<(), mpx_tower::BoxError> {
+    let gw = translated_gateway_with(
+        Protocol::ChatCompletions,
+        "https://example.test",
+        service_fn(|_: Request<Body>| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(REPLY))))
+        }),
+        |capture| capture.with_limits(8192, 8192),
+    )
+    .await?;
 
     // Keep all four exchanges open while both requests have reached the upstream.
-    let responses = tokio::try_join!(
-        gateway.clone().oneshot(request(REQUEST)),
-        gateway.oneshot(request(REQUEST)),
-    )?;
+    let responses = tokio::try_join!(gw.send(request(REQUEST)), gw.send(request(REQUEST)))?;
     for response in <[_; 2]>::from(responses) {
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await?.to_bytes();
         assert_chat_reply_semantics(&body, REPLY);
     }
-    assert_eq!(recorder.shutdown().await.committed, 2);
+    let db = gw.finish(2).await;
     let bundles = db.bundles("owner", RequestQuery::default()).await?;
     assert_eq!(bundles.len(), 2);
     for bundle in bundles {
@@ -844,30 +897,22 @@ async fn concurrent_exchanges_share_the_capture_budget() -> Result<(), mpx_proto
 
 #[tokio::test]
 async fn raw_size_limit_keeps_attempt_metadata_and_normalized_call()
--> Result<(), mpx_protocol::BoxError> {
-    let db = Sqlite::memory().await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
-    let transport = service_fn(|_: Request<Body>| async {
-        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(REPLY))))
-    });
-    let client = ClientLayer::new()
-        .default_upstream(Upstream::new(
-            Protocol::ChatCompletions,
-            "https://example.test".parse()?,
-        ))
-        .layer(transport);
-    let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()).with_limits(2048, 4096))
-        .layer(client);
+-> Result<(), mpx_tower::BoxError> {
+    let gw = translated_gateway_with(
+        Protocol::ChatCompletions,
+        "https://example.test",
+        service_fn(|_: Request<Body>| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(REPLY))))
+        }),
+        |capture| capture.with_limits(2048, 4096),
+    )
+    .await?;
 
     let mut large_request = vec![b' '; 4096];
     large_request.extend_from_slice(REQUEST);
-    let reply = gateway.oneshot(request(&large_request)).await?;
-    assert_eq!(reply.status(), StatusCode::OK);
-    let body = reply.into_body().collect().await?.to_bytes();
+    let body = gw.send_ok(request(&large_request)).await?;
     assert_chat_reply_semantics(&body, REPLY);
-    assert_eq!(recorder.shutdown().await.committed, 1);
-    let bundles = db.bundles("owner", RequestQuery::default()).await?;
+    let bundles = gw.finish_bundles(1).await?;
     let bundle = &bundles[0];
     assert!(bundle.call.is_some());
     assert!(bundle.request.raw.is_none());
@@ -892,32 +937,35 @@ fn assert_chat_reply_semantics(actual: &[u8], expected: &[u8]) {
 }
 
 #[tokio::test]
-async fn stream_transcript_limit_keeps_response_and_metadata() -> Result<(), mpx_protocol::BoxError>
-{
-    let db = Sqlite::memory().await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
-    let service = service_fn(|_: Request<ModelRequest>| async {
-        let reply = ModelResponse::builder()
-            .id("large")
-            .model("example")
-            .content(vec![ContentBlock::text("x".repeat(4096))])
-            .build();
-        let stream = EventStream::from_events(reply.into_stream_events());
-        Ok::<_, Infallible>(Response::new(ModelResponseBody::Stream(stream)))
-    });
-    let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()).with_limits(2048, 8192))
-        .layer(service);
+async fn stream_transcript_limit_keeps_response_and_metadata() -> Result<(), mpx_tower::BoxError> {
+    let gw = TestGateway::service_with(
+        service_fn(|_: Request<ModelRequest>| async {
+            let reply = ModelResponse::builder()
+                .id("large")
+                .model("example")
+                .content(vec![ContentBlock::text("x".repeat(4096))])
+                .build();
+            let stream = EventStream::from_events(reply.into_stream_events());
+            Ok::<_, Infallible>(Response::new(mpx_tower::ResponseBody::Model(ModelResponseBody::Stream(stream))))
+        }),
+        Translator::default(),
+        |capture| capture.with_limits(2048, 8192),
+    )
+    .await?;
 
-    let reply = gateway.oneshot(request(STREAM_REQUEST)).await?;
-    let bytes = reply.into_body().collect().await?.to_bytes();
+    let bytes = gw
+        .send(request(STREAM_REQUEST))
+        .await?
+        .into_body()
+        .collect()
+        .await?
+        .to_bytes();
     assert!(
         bytes
             .windows(4096)
             .any(|chunk| chunk.iter().all(|&byte| byte == b'x'))
     );
-    assert_eq!(recorder.shutdown().await.committed, 1);
-    let bundles = db.bundles("owner", RequestQuery::default()).await?;
+    let bundles = gw.finish_bundles(1).await?;
     let bundle = &bundles[0];
     assert_eq!(bundle.request.event.outcome, Outcome::Complete);
     assert_eq!(
@@ -929,37 +977,36 @@ async fn stream_transcript_limit_keeps_response_and_metadata() -> Result<(), mpx
 }
 
 #[tokio::test]
-async fn translated_compaction_is_tagged_before_projection() -> Result<(), mpx_protocol::BoxError> {
+async fn translated_compaction_is_tagged_before_projection() -> Result<(), mpx_tower::BoxError> {
     const COMPACT: &[u8] = br#"{"model":"example","messages":[{"role":"user","content":"You are performing a CONTEXT CHECKPOINT COMPACTION. Create a summary."}]}"#;
-    let db = Sqlite::memory().await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
-    let service = service_fn(|_: Request<ModelRequest>| async {
-        let response = ModelResponse::builder()
-            .id("summary")
-            .model("example")
-            .content(vec![ContentBlock::text("Progress")])
-            .build();
-        Ok::<_, Infallible>(Response::new(ModelResponseBody::Complete(response)))
-    });
     let projected = Arc::new(AtomicUsize::new(0));
-    let capture = StoreCapture::new(recorder.clone()).with_projection({
-        let projected = Arc::clone(&projected);
-        move |call| {
-            assert_eq!(call.kind, CallKind::Compaction);
-            assert_eq!(call.agent.as_deref(), Some("codex"));
-            projected.fetch_add(1, Relaxed) == 0
-        }
-    });
-    let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(capture)
-        .layer(service);
+    let gw = TestGateway::service_with(
+        service_fn(|_: Request<ModelRequest>| async {
+            let response = ModelResponse::builder()
+                .id("summary")
+                .model("example")
+                .content(vec![ContentBlock::text("Progress")])
+                .build();
+            Ok::<_, Infallible>(Response::new(mpx_tower::ResponseBody::Model(ModelResponseBody::Complete(response))))
+        }),
+        Translator::default(),
+        |capture| {
+            capture.with_projection({
+                let projected = Arc::clone(&projected);
+                move |call| {
+                    assert_eq!(call.kind, CallKind::Compaction);
+                    assert_eq!(call.agent.as_deref(), Some("codex"));
+                    projected.fetch_add(1, Relaxed) == 0
+                }
+            })
+        },
+    )
+    .await?;
 
     for _ in 0..2 {
-        let response = gateway.clone().oneshot(request(COMPACT)).await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        response.into_body().collect().await?;
+        gw.send_ok(request(COMPACT)).await?;
     }
-    assert_eq!(recorder.shutdown().await.committed, 2);
+    let db = gw.finish(2).await;
     let bundles = db.bundles("owner", RequestQuery::default()).await?;
     let captured = bundles.iter().find(|bundle| bundle.call.is_some()).unwrap();
     assert_eq!(captured.call.as_ref().unwrap().kind, CallKind::Compaction);
@@ -977,15 +1024,14 @@ async fn translated_compaction_is_tagged_before_projection() -> Result<(), mpx_p
 }
 
 #[tokio::test]
-async fn empty_stream_blocks_do_not_record_first_token() -> Result<(), mpx_protocol::BoxError> {
-    let db = Sqlite::memory().await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
-    let service = service_fn(|_: Request<ModelRequest>| async {
+async fn empty_stream_blocks_do_not_record_first_token() -> Result<(), mpx_tower::BoxError> {
+    let gw = TestGateway::service(service_fn(|_: Request<ModelRequest>| async {
         let events = EventStream::from_events(vec![
             StreamEvent::MessageStart {
                 id: "empty".into(),
                 model: "example".into(),
-                extra: None,
+                protocol: None,
+                extensions: mpx_protocol::Extensions::new(),
             },
             StreamEvent::BlockStart {
                 index: 0,
@@ -997,14 +1043,16 @@ async fn empty_stream_blocks_do_not_record_first_token() -> Result<(), mpx_proto
                 stop_reason: StopReason::EndTurn.into(),
             },
         ]);
-        Ok::<_, Infallible>(Response::new(ModelResponseBody::Stream(events)))
-    });
-    let gateway = IngressLayer::new(Translator::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()))
-        .layer(service);
-    let reply = gateway.oneshot(request(STREAM_REQUEST)).await?;
-    let _ = reply.into_body().collect().await?;
-    assert_eq!(recorder.shutdown().await.committed, 1);
+        Ok::<_, Infallible>(Response::new(mpx_tower::ResponseBody::Model(ModelResponseBody::Stream(events))))
+    }))
+    .await?;
+    let _ = gw
+        .send(request(STREAM_REQUEST))
+        .await?
+        .into_body()
+        .collect()
+        .await?;
+    let db = gw.finish(1).await;
     let logs = db.requests("owner", RequestQuery::default()).await?;
     assert_eq!(logs[0].event.time_to_first_token_ns, None);
     assert_eq!(logs[0].event.time_per_output_token_ns, None);

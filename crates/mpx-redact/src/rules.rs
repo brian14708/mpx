@@ -1,15 +1,29 @@
-use std::{cmp::Reverse, fmt, ops::Range};
+use std::{
+    cmp::Reverse,
+    fmt,
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 
-use crate::{Error, Matcher, Replacement};
+use aho_corasick::AhoCorasick;
+use regex::RegexSet;
+
+use crate::{BuiltinKind, Error, Matcher, Replacement};
 
 /// Reusable redaction rules.
 ///
-/// A rule is supplied as a `(Matcher, Replacement)` tuple.
+/// A rule is supplied as a `(Matcher, Replacement)` tuple. Overlapping matches
+/// are resolved deterministically: any matching [`Replacement::block`] rule
+/// blocks masking; otherwise overlapping spans merge using the leftmost,
+/// longest match (with earlier rules breaking ties).
+///
+/// Literal matchers are compiled into an Aho-Corasick automaton and regular
+/// expressions into a `RegexSet` pre-filter on first use.
 ///
 /// ~~~
 /// use mpx_redact::{Matcher, Replacement, Rules, Slot};
 ///
-/// let mask = Replacement::template("{}-{}@{}", &[
+/// let mask = Replacement::template("{}-{}@{}", [
 ///     Slot::wordlist(["ada", "mira"])?,
 ///     Slot::wordlist(["chen", "patel"])?,
 ///     Slot::wordlist(["example.com", "example.net"])?,
@@ -18,13 +32,21 @@ use crate::{Error, Matcher, Replacement};
 ///     r"[A-Za-z0-9_%+-]+(?:\.[A-Za-z0-9_%+-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,63}",
 /// )?;
 /// let rules = Rules::new([(email, mask)]);
-/// assert_eq!(rules.try_find("Email person@example.net")?, [6..24]);
+/// assert_eq!(rules.find("Email person@example.net")?, [6..24]);
 /// # Ok::<(), mpx_redact::Error>(())
 /// ~~~
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Rules {
-    rules: Vec<(Matcher, Replacement)>,
-    merge_overlaps: bool,
+    entries: Vec<(Matcher, Replacement)>,
+    allow: Vec<Matcher>,
+    compiled: Arc<OnceLock<CompiledRules>>,
+}
+
+struct CompiledRules {
+    literals: Option<(AhoCorasick, Vec<usize>)>,
+    regexes: Option<(RegexSet, Vec<usize>)>,
+    fallback_regexes: Vec<usize>,
+    customs: Vec<usize>,
 }
 
 pub(crate) struct RuleMatch<'a> {
@@ -35,9 +57,22 @@ pub(crate) struct RuleMatch<'a> {
 impl fmt::Debug for Rules {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Rules")
-            .field("rule_count", &self.rules.len())
-            .field("merge_overlaps", &self.merge_overlaps)
-            .finish()
+            .field("rule_count", &self.entries.len())
+            .field("allow_count", &self.allow.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FromIterator<(Matcher, Replacement)> for Rules {
+    fn from_iter<T: IntoIterator<Item = (Matcher, Replacement)>>(iter: T) -> Self {
+        Self::new(iter)
+    }
+}
+
+impl Extend<(Matcher, Replacement)> for Rules {
+    fn extend<T: IntoIterator<Item = (Matcher, Replacement)>>(&mut self, iter: T) {
+        self.entries.extend(iter);
+        self.compiled = Arc::new(OnceLock::new());
     }
 }
 
@@ -46,130 +81,213 @@ impl Rules {
     #[must_use]
     pub fn new(rules: impl IntoIterator<Item = (Matcher, Replacement)>) -> Self {
         Self {
-            rules: rules.into_iter().collect(),
-            merge_overlaps: false,
+            entries: rules.into_iter().collect(),
+            allow: Vec::new(),
+            compiled: Arc::new(OnceLock::new()),
         }
     }
 
-    /// Creates the built-in detector set with kind-specific redaction markers.
-    ///
-    /// Overlapping built-in matches are combined. The leftmost match supplies
-    /// the marker kind, with longer matches taking precedence at the same start.
+    /// Creates the full built-in detector set with kind-specific redaction markers.
     ///
     /// # Panics
     /// The built-in marker template is a compile-time constant and cannot fail
     /// to compile unless the template implementation changes.
     #[must_use]
     pub fn builtin() -> Self {
-        Self {
-            rules: crate::builtin_rules::rules(),
-            merge_overlaps: true,
-        }
+        Self::new(crate::builtin_rules::rules())
+    }
+
+    /// Creates a built-in detector set containing only the specified `kinds`.
+    #[must_use]
+    pub fn builtin_only(kinds: impl IntoIterator<Item = BuiltinKind>) -> Self {
+        Self::new(crate::builtin_rules::rules_for(kinds))
+    }
+
+    /// Appends one rule and returns the updated rule set.
+    #[must_use]
+    pub fn with(mut self, matcher: Matcher, replacement: Replacement) -> Self {
+        self.entries.push((matcher, replacement));
+        self.compiled = Arc::new(OnceLock::new());
+        self
+    }
+
+    /// Adds an allowlist matcher. Any detected span fully contained within a
+    /// span matched by an allowlist matcher is ignored.
+    #[must_use]
+    pub fn allow(mut self, matcher: Matcher) -> Self {
+        self.allow.push(matcher);
+        self
+    }
+
+    /// Returns the number of configured rules.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns whether no rules are configured.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     pub(crate) fn literal_replacements(&self) -> impl Iterator<Item = &str> {
-        self.rules
+        self.entries
             .iter()
             .filter_map(|(_, replacement)| replacement.literal_replacement())
     }
 
-    /// Finds UTF-8 byte ranges, ordered by start and then end.
-    ///
-    /// Literal matches can overlap. Each regular expression uses nonoverlapping matches.
-    ///
-    /// This best-effort search skips failed detectors and discards invalid spans.
-    /// Its result may omit matches. Use [`Self::try_find`] when detection must
-    /// succeed for every rule, such as when selecting spans to redact.
-    #[must_use]
-    pub fn find(&self, text: &str) -> Vec<Range<usize>> {
-        self.try_find_matches(text, false)
-            .map(spans_of)
-            .unwrap_or_default()
-    }
-
-    /// Finds UTF-8 byte ranges, ordered by start and then end.
+    /// Finds merged UTF-8 byte ranges, ordered by start.
     ///
     /// # Errors
     /// Returns an error if a detector fails or returns an invalid span.
-    pub fn try_find(&self, text: &str) -> Result<Vec<Range<usize>>, Error> {
-        self.try_find_matches(text, true).map(spans_of)
+    pub fn find(&self, text: &str) -> Result<Vec<Range<usize>>, Error> {
+        self.find_matches(text)
+            .map(|matches| matches.into_iter().map(|matched| matched.span).collect())
     }
 
-    pub(crate) fn try_find_matches(
-        &self,
-        text: &str,
-        strict: bool,
-    ) -> Result<Vec<RuleMatch<'_>>, Error> {
-        let mut matches = Vec::new();
-        for rule in &self.rules {
-            let spans = match rule.0.find(text) {
-                Ok(spans) => spans,
-                Err(_) if !strict => continue,
-                Err(error) => return Err(error),
-            };
-            for span in spans {
+    fn compiled(&self) -> &CompiledRules {
+        self.compiled
+            .get_or_init(|| CompiledRules::build(&self.entries))
+    }
+
+    pub(crate) fn find_matches(&self, text: &str) -> Result<Vec<RuleMatch<'_>>, Error> {
+        let compiled = self.compiled();
+        let mut matches: Vec<(Range<usize>, usize)> = Vec::new();
+
+        if let Some((automaton, rule_indices)) = &compiled.literals {
+            for found in automaton.find_overlapping_iter(text) {
+                let rule_idx = rule_indices[found.pattern().as_usize()];
+                matches.push((found.start()..found.end(), rule_idx));
+            }
+        }
+
+        if let Some((set, rule_indices)) = &compiled.regexes {
+            for pattern_idx in set.matches(text) {
+                let rule_idx = rule_indices[pattern_idx];
+                for span in self.entries[rule_idx].0.find(text)? {
+                    matches.push((span, rule_idx));
+                }
+            }
+        }
+
+        for &rule_idx in &compiled.fallback_regexes {
+            for span in self.entries[rule_idx].0.find(text)? {
+                matches.push((span, rule_idx));
+            }
+        }
+
+        for &rule_idx in &compiled.customs {
+            for span in self.entries[rule_idx].0.find(text)? {
                 if !valid_span(text, &span) {
-                    if strict {
+                    return Err(Error::DetectorFailed {
+                        message: "detector returned an invalid UTF-8 span".to_owned(),
+                    });
+                }
+                matches.push((span, rule_idx));
+            }
+        }
+
+        if !self.allow.is_empty() && !matches.is_empty() {
+            let mut allowed = Vec::new();
+            for matcher in &self.allow {
+                for span in matcher.find(text)? {
+                    if !valid_span(text, &span) {
                         return Err(Error::DetectorFailed {
-                            message: "detector returned an invalid UTF-8 span".to_owned(),
+                            message: "allowlist detector returned an invalid UTF-8 span".to_owned(),
                         });
                     }
-                    continue;
+                    allowed.push(span);
                 }
-                matches.push(RuleMatch {
-                    span,
-                    replacement: &rule.1,
+            }
+            if !allowed.is_empty() {
+                matches.retain(|(span, _)| {
+                    !allowed
+                        .iter()
+                        .any(|keep| keep.start <= span.start && span.end <= keep.end)
                 });
             }
         }
-        if self.merge_overlaps {
-            matches.sort_by_key(|matched| (matched.span.start, Reverse(matched.span.end)));
-            // The leftmost, longest match supplies the replacement.
-            merge_overlapping(matches, |current, _| Ok(current))
-        } else {
-            matches.sort_by_key(|matched| (matched.span.start, matched.span.end));
-            Ok(matches)
+
+        // Check for blocking rules before merging so a block always wins.
+        if matches
+            .iter()
+            .any(|&(_, rule_idx)| self.entries[rule_idx].1.is_block())
+        {
+            return Ok(matches
+                .into_iter()
+                .map(|(span, rule_idx)| RuleMatch {
+                    span,
+                    replacement: &self.entries[rule_idx].1,
+                })
+                .collect());
         }
-    }
-}
 
-fn spans_of(matches: Vec<RuleMatch<'_>>) -> Vec<Range<usize>> {
-    matches.into_iter().map(|matched| matched.span).collect()
-}
-
-/// Masks supplied UTF-8 byte ranges with a literal replacement.
-///
-/// Overlaps merge into one replacement. Adjacent ranges get separate replacements.
-///
-/// # Errors
-///
-/// Returns an error if any span is empty or invalid for the input text.
-pub fn mask(text: &str, spans: &[Range<usize>], replacement: &str) -> Result<String, Error> {
-    let mask = Replacement::mask(replacement);
-    let spans = merge_matches(masked_spans(text, spans, &mask)?)?;
-    replace_matches(text, &spans, |output, _, _| {
-        output.push_str(replacement);
-        Ok(())
-    })
-}
-
-pub(crate) fn masked_spans<'a>(
-    text: &str,
-    spans: &[Range<usize>],
-    replacement: &'a Replacement,
-) -> Result<Vec<RuleMatch<'a>>, Error> {
-    let mut matches = Vec::with_capacity(spans.len());
-    for (index, span) in spans.iter().enumerate() {
-        if !valid_span(text, span) {
-            return Err(Error::InvalidSpan { index });
-        }
-        matches.push(RuleMatch {
-            span: span.clone(),
-            replacement,
+        // Leftmost, longest wins; rule index breaks identical-span ties.
+        matches.sort_unstable_by_key(|(span, rule_idx)| (span.start, Reverse(span.end), *rule_idx));
+        matches.dedup_by(|next, current| {
+            if next.0.start >= current.0.end {
+                return false;
+            }
+            current.0.end = current.0.end.max(next.0.end);
+            true
         });
+
+        Ok(matches
+            .into_iter()
+            .map(|(span, rule_idx)| RuleMatch {
+                span,
+                replacement: &self.entries[rule_idx].1,
+            })
+            .collect())
     }
-    matches.sort_unstable_by_key(|matched| (matched.span.start, matched.span.end));
-    Ok(matches)
+}
+
+impl CompiledRules {
+    fn build(rules: &[(Matcher, Replacement)]) -> Self {
+        let mut literal_patterns = Vec::new();
+        let mut literal_indices = Vec::new();
+        let mut regex_patterns = Vec::new();
+        let mut regex_indices = Vec::new();
+        let mut customs = Vec::new();
+
+        for (index, (matcher, _)) in rules.iter().enumerate() {
+            if let Some(literal) = matcher.as_literal() {
+                if !literal.is_empty() {
+                    literal_patterns.push(literal);
+                    literal_indices.push(index);
+                }
+            } else if let Some(regex) = matcher.as_regex() {
+                regex_patterns.push(regex.as_str());
+                regex_indices.push(index);
+            } else {
+                customs.push(index);
+            }
+        }
+
+        let literals = (!literal_patterns.is_empty())
+            .then(|| {
+                AhoCorasick::new(&literal_patterns)
+                    .ok()
+                    .map(|automaton| (automaton, literal_indices))
+            })
+            .flatten();
+
+        let (regexes, fallback_regexes) = if regex_patterns.is_empty() {
+            (None, Vec::new())
+        } else if let Ok(set) = RegexSet::new(&regex_patterns) {
+            (Some((set, regex_indices)), Vec::new())
+        } else {
+            (None, regex_indices)
+        };
+
+        Self {
+            literals,
+            regexes,
+            fallback_regexes,
+            customs,
+        }
+    }
 }
 
 fn valid_span(text: &str, span: &Range<usize>) -> bool {
@@ -195,33 +313,4 @@ pub(crate) fn replace_matches<'a>(
     }
     output.push_str(&text[cursor..]);
     Ok(output)
-}
-
-pub(crate) fn merge_matches(spans: Vec<RuleMatch<'_>>) -> Result<Vec<RuleMatch<'_>>, Error> {
-    merge_overlapping(spans, Replacement::merge)
-}
-
-/// Merges overlapping sorted spans, combining their replacements with `combine`.
-fn merge_overlapping<'a>(
-    mut spans: Vec<RuleMatch<'a>>,
-    mut combine: impl FnMut(&'a Replacement, &'a Replacement) -> Result<&'a Replacement, Error>,
-) -> Result<Vec<RuleMatch<'a>>, Error> {
-    let mut result = Ok(());
-    spans.dedup_by(|next, current| {
-        if result.is_err() || next.span.start >= current.span.end {
-            return false;
-        }
-        match combine(current.replacement, next.replacement) {
-            Ok(replacement) => {
-                current.span.end = current.span.end.max(next.span.end);
-                current.replacement = replacement;
-                true
-            }
-            Err(error) => {
-                result = Err(error);
-                false
-            }
-        }
-    });
-    result.map(|()| spans)
 }

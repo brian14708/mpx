@@ -8,8 +8,8 @@ use http_body::{Body as HttpBody, Frame};
 use http_body_util::{BodyDataStream, BodyExt, StreamBody};
 use sync_wrapper::SyncStream;
 
-use super::{Body, box_body_error};
-use mpx_protocol::{BoxError, Error, Result, SseEvent, SseEvents};
+use super::{Body, BoxError, box_body_error};
+use mpx_protocol::{Error, Result, SseEvent, SseEvents};
 
 const COMMENT_EVENT: &str = ":";
 /// Detects an SSE content type on an HTTP response.

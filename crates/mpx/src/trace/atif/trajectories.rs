@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use mpx_graph::{
-    Error, Locator, Result, Thread, ThreadLink,
+    Delegation, Error, Locator, Result, Thread,
     snapshot::{MessageNode, Snapshot},
 };
 use serde_json::{Value, json};
@@ -16,23 +16,25 @@ impl AtifExporter<'_> {
         &self,
         mut visit: impl FnMut(Value) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        let Some(main) = self.graph.main()? else {
+        let Some(main) = self.graph.main() else {
             return self.visit_tips(visit);
         };
-        let tips: Vec<_> = self.graph.tips()?.collect();
+        let tips: Vec<_> = self.graph.tips().collect();
         let workers = workers(&tips);
-        let mut embedded = HashSet::new();
-        let document = self
-            .project_tree(main, &workers, &mut embedded, false)?
-            .document;
-        visit(document)
+        for tip in main.tips() {
+            let document = self
+                .project_tree(tip, &workers, &mut HashSet::new(), false)?
+                .document;
+            visit(document)?;
+        }
+        Ok(())
     }
 
     pub(super) fn visit_tips<E: From<Error>>(
         &self,
         mut visit: impl FnMut(Value) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        let tips: Vec<_> = self.graph.tips()?.collect();
+        let tips: Vec<_> = self.graph.tips().collect();
         let workers = workers(&tips);
 
         // A worker can be captured before its parent thread's latest tip.
@@ -174,7 +176,7 @@ fn workers<'a>(tips: &[Thread<'a>]) -> HashMap<&'a str, Vec<Worker<'a>>> {
     let mut seen_threads = HashSet::new();
     let mut workers = HashMap::<&str, Vec<Worker<'_>>>::new();
     for &tip in tips {
-        let Some(ThreadLink::Delegation { parent, launches }) = tip.delegation() else {
+        let Some(Delegation { parent, launches }) = tip.delegation() else {
             continue;
         };
         let Some(thread_id) = tip.id() else {
@@ -236,9 +238,9 @@ fn contains_marker(
 
 fn delegation_depth(mut thread: Thread<'_>) -> usize {
     let mut depth = 0;
-    while let Some(link) = thread.delegation() {
+    while let Some(delegation) = thread.delegation() {
         depth += 1;
-        thread = link.parent();
+        thread = delegation.parent;
     }
     depth
 }

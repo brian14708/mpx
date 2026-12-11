@@ -1,12 +1,12 @@
-use std::{fmt, str::FromStr};
+use std::{borrow::Borrow, fmt};
 
 use bon::Builder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
-    ContentBlock, EnumToken, Extensions, Extra, Message, ModelResponse, OutputFormat,
-    ReasoningParams, Role, SamplingParams, ServiceTier, Tool, ToolChoice, json::nonempty,
+    ContentBlock, EnumToken, Extensions, Message, ModelResponse, OutputFormat, ReasoningParams,
+    SamplingParams, ServiceTier, Tool, ToolChoice, json::nonempty,
 };
 
 pub(crate) fn session_id_field(fields: &Map<String, Value>) -> Option<String> {
@@ -17,69 +17,6 @@ pub(crate) fn take_session_id(fields: &mut Map<String, Value>) -> Option<String>
     let session_id = session_id_field(fields)?;
     fields.remove("session_id");
     Some(session_id)
-}
-
-/// A client's prompt-cache retention preference.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PromptCacheRetention {
-    /// Use the provider's short-lived in-memory cache.
-    InMemory,
-    /// Request a specific lifetime in seconds.
-    Seconds(u64),
-}
-
-impl FromStr for PromptCacheRetention {
-    type Err = strum::ParseError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        if text == "in_memory" {
-            return Ok(Self::InMemory);
-        }
-        [("h", 3600), ("m", 60), ("s", 1)]
-            .into_iter()
-            .find_map(|(unit, seconds)| {
-                text.strip_suffix(unit)?
-                    .parse::<u64>()
-                    .ok()?
-                    .checked_mul(seconds)
-            })
-            .map(Self::Seconds)
-            .ok_or(strum::ParseError::VariantNotFound)
-    }
-}
-
-impl From<String> for EnumToken<PromptCacheRetention> {
-    fn from(text: String) -> Self {
-        Self::parse_text(text)
-    }
-}
-
-impl From<PromptCacheRetention> for EnumToken<PromptCacheRetention> {
-    fn from(value: PromptCacheRetention) -> Self {
-        match value {
-            PromptCacheRetention::InMemory => Self::with_text(value, "in_memory"),
-            PromptCacheRetention::Seconds(_) => Self::with_text(value, value.to_string()),
-        }
-    }
-}
-
-impl fmt::Display for PromptCacheRetention {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InMemory => f.write_str("in_memory"),
-            Self::Seconds(seconds) => {
-                if *seconds > 0 && seconds.is_multiple_of(3600) {
-                    write!(f, "{}h", seconds / 3600)
-                } else if *seconds > 0 && seconds.is_multiple_of(60) {
-                    write!(f, "{}m", seconds / 60)
-                } else {
-                    write!(f, "{seconds}s")
-                }
-            }
-        }
-    }
 }
 
 /// A provider response identifier used for server-side continuation.
@@ -124,6 +61,12 @@ impl AsRef<str> for ResponseId {
     }
 }
 
+impl Borrow<str> for ResponseId {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 impl fmt::Display for ResponseId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -139,45 +82,6 @@ pub struct Continuation {
     pub previous_response_id: ResponseId,
     /// Provider-side storage preference.
     pub store: Option<bool>,
-}
-
-/// Which portion of the final assistant message the model should extend.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AssistantPrefill {
-    /// Continue the visible answer.
-    Answer,
-    /// Continue reasoning before generating the answer.
-    Reasoning,
-}
-
-impl AssistantPrefill {
-    pub(crate) fn infer(messages: &[Message]) -> Option<Self> {
-        let message = messages
-            .last()
-            .filter(|message| message.role.is(Role::Assistant))?;
-        if message.content.iter().any(|block| {
-            matches!(
-                block,
-                ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. }
-            )
-        }) {
-            return None;
-        }
-        if message
-            .content
-            .iter()
-            .any(|block| matches!(block, ContentBlock::Text { text, .. } if !text.is_empty()))
-        {
-            return Some(Self::Answer);
-        }
-        message
-            .content
-            .iter()
-            .any(|block| matches!(block, ContentBlock::Reasoning { text, .. } if !text.is_empty()))
-            .then_some(Self::Reasoning)
-    }
 }
 
 /// An editable, protocol-independent model request.
@@ -196,8 +100,6 @@ pub struct ModelRequest {
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<Message>,
-    /// Extend the final assistant message as part of the next generation.
-    pub assistant_prefill: Option<AssistantPrefill>,
     /// Tools available to the model.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -221,23 +123,12 @@ pub struct ModelRequest {
     #[builder(default)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stream: bool,
-    /// Typed provider-specific semantics carried alongside the normalized model.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
-    pub extensions: Extensions,
     /// Client metadata retained for the origin protocol.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub metadata: Map<String, Value>,
-    /// Automatic placement and checked explicit prompt-cache breakpoints.
+    /// Automatic placement, explicit breakpoints, cache key, and cache retention.
     pub prompt_cache: Option<crate::PromptCache>,
-    /// Key grouping requests that share a prompt cache (`prompt_cache_key`).
-    #[builder(into)]
-    pub prompt_cache_key: Option<String>,
-    /// How long a provider keeps the prompt cache, such as `in_memory` or
-    /// `24h` (`prompt_cache_retention`).
-    #[builder(into)]
-    pub prompt_cache_retention: Option<EnumToken<PromptCacheRetention>>,
     /// Stable, hashed end-user identifier for abuse detection (`safety_identifier`).
     #[builder(into)]
     pub safety_identifier: Option<String>,
@@ -246,8 +137,12 @@ pub struct ModelRequest {
     pub service_tier: Option<EnumToken<ServiceTier>>,
     /// Optional server-side continuation.
     pub continuation: Option<Continuation>,
-    /// Unknown request fields retained for same-protocol replay.
-    pub extra: Option<Extra>,
+    /// Origin wire protocol, when decoded from wire.
+    pub protocol: Option<crate::Protocol>,
+    /// Reverse-DNS/URI-namespaced extensions (including `mpx.wire.<protocol>`).
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
 }
 
 impl ModelRequest {
@@ -275,7 +170,9 @@ impl ModelRequest {
     /// a decoded body's unknown fields.
     pub(crate) fn take_openai_shared(&mut self, fields: &mut Map<String, Value>) {
         if let Some(Value::String(value)) = fields.get("prompt_cache_retention") {
-            self.prompt_cache_retention = Some(EnumToken::parse_text(value.clone()));
+            self.prompt_cache
+                .get_or_insert_with(crate::PromptCache::default)
+                .retention = Some(EnumToken::parse_text(value.clone()));
             fields.remove("prompt_cache_retention");
         }
         if let Some(Value::String(value)) = fields.get("service_tier") {
@@ -283,7 +180,9 @@ impl ModelRequest {
             fields.remove("service_tier");
         }
         if let Some(Value::String(value)) = fields.get("prompt_cache_key") {
-            self.prompt_cache_key = Some(value.clone());
+            self.prompt_cache
+                .get_or_insert_with(crate::PromptCache::default)
+                .key = Some(value.clone());
             fields.remove("prompt_cache_key");
         }
         if let Some(Value::String(value)) = fields.get("safety_identifier") {
@@ -294,7 +193,11 @@ impl ModelRequest {
 
     /// Writes the fields Chat Completions and Responses share into a body.
     pub(crate) fn put_openai_shared(&self, fields: &mut Map<String, Value>) {
-        if let Some(value) = &self.prompt_cache_key {
+        if let Some(value) = self
+            .prompt_cache
+            .as_ref()
+            .and_then(|cache| cache.key.as_ref())
+        {
             fields.insert("prompt_cache_key".to_owned(), Value::String(value.clone()));
         }
         if let Some(value) = &self.safety_identifier {
@@ -306,7 +209,11 @@ impl ModelRequest {
                 serde_json::json!(tier.wire_text()),
             );
         }
-        if let Some(retention) = &self.prompt_cache_retention {
+        if let Some(retention) = self
+            .prompt_cache
+            .as_ref()
+            .and_then(|cache| cache.retention.as_ref())
+        {
             fields.insert(
                 "prompt_cache_retention".to_owned(),
                 Value::String(retention.text().to_owned()),
@@ -336,9 +243,9 @@ impl ModelRequest {
     }
 
     /// Visits every content block, including nested tool-result content.
-    pub fn visit_blocks_mut(&mut self, visitor: &mut impl FnMut(&mut ContentBlock)) {
+    pub fn visit_blocks_mut(&mut self, mut visitor: impl FnMut(&mut ContentBlock)) {
         for message in &mut self.messages {
-            visit_slice(&mut message.content, visitor);
+            visit_slice(&mut message.content, &mut visitor);
         }
     }
 }
@@ -351,8 +258,10 @@ pub(crate) fn visit_slice(
 ) {
     for block in blocks {
         visitor(block);
-        if let ContentBlock::ToolResult { content, .. } = block {
-            visit_slice(content, visitor);
+        match block {
+            ContentBlock::ToolResult { content, .. } => visit_slice(content, visitor),
+            ContentBlock::Native { fallback, .. } => visit_slice(fallback, visitor),
+            _ => {}
         }
     }
 }

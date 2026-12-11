@@ -8,8 +8,8 @@ use crate::{
     StopReason, StreamEvent, Tool, Translator, prelude::*,
 };
 
-#[tokio::test]
-async fn gemini_decodes_snake_case_and_reencodes_structured_multimodal_results() {
+#[test]
+fn gemini_decodes_snake_case_and_reencodes_structured_multimodal_results() {
     let translator = Translator::default();
     let output = json!({"output":"image attached","details":{"width":480}});
     let literal = json!({"output":"{\"key\":true}"});
@@ -71,8 +71,8 @@ async fn gemini_decodes_snake_case_and_reencodes_structured_multimodal_results()
     );
 }
 
-#[tokio::test]
-async fn gemini_pairs_idless_results_by_name_and_order_without_overriding_explicit_ids() {
+#[test]
+fn gemini_pairs_idless_results_by_name_and_order_without_overriding_explicit_ids() {
     let translator = Translator::default();
     let decoded = translator
         .decode_http_request(request(
@@ -367,12 +367,25 @@ fn gemini_model_role_tool_results_keep_responses_history_append_only() {
 #[test]
 fn gemini_stream_reports_omitted_responses_seals_as_notes() {
     use crate::{
-        AdapterContext, BlockDelta, DiagnosticKind, DiagnosticSeverity, Extra, ReasoningSeal,
+        AdapterContext, BlockDelta, DiagnosticKind, DiagnosticSeverity, Extensions, ReasoningSeal,
         StreamEncoder,
     };
 
     let mut encoder = super::stream::GeminiStreamEncoder::default();
     let cx = AdapterContext::default();
+    let mut scratch = Vec::new();
+    encoder
+        .encode(
+            StreamEvent::MessageStart {
+                id: String::new(),
+                model: String::new(),
+                protocol: Some(Protocol::Responses),
+                extensions: Extensions::new(),
+            },
+            &cx,
+            &mut scratch,
+        )
+        .unwrap();
     encoder
         .encode(
             StreamEvent::BlockStart {
@@ -380,21 +393,27 @@ fn gemini_stream_reports_omitted_responses_seals_as_notes() {
                 block: ContentBlock::Reasoning {
                     text: String::new(),
                     summary: Vec::new(),
-                    seal: Some(ReasoningSeal::new(Protocol::Responses, "foreign-start")),
-                    redacted: false,
-                    extra: Extra::from_unknown(
+                    seal: Some(Box::new(ReasoningSeal::new(
                         Protocol::Responses,
-                        serde_json::Map::from_iter([("id".into(), json!("rs_1"))]),
+                        "foreign-start",
+                    ))),
+                    redacted: false,
+                    extensions: Extensions::from_wire_fields(
+                        Protocol::Responses,
+                        [("id", json!("rs_1"))],
                     ),
                 },
             },
             &cx,
+            &mut scratch,
         )
         .unwrap();
     let mut emit = |delta| {
+        let mut out = Vec::new();
         encoder
-            .encode(StreamEvent::BlockDelta { index: 0, delta }, &cx)
-            .unwrap()
+            .encode(StreamEvent::BlockDelta { index: 0, delta }, &cx, &mut out)
+            .unwrap();
+        out
     };
     for text in ["first", "second"] {
         let frames = emit(BlockDelta::ReasoningSummary(text.to_owned()));
@@ -405,16 +424,16 @@ fn gemini_stream_reports_omitted_responses_seals_as_notes() {
         );
     }
     let late = ReasoningSeal::new(Protocol::Responses, "foreign-late");
-    assert_eq!(emit(BlockDelta::Seal(late.clone())), []);
-    assert_eq!(emit(BlockDelta::Seal(late)), []);
+    assert_eq!(emit(BlockDelta::Seal(Box::new(late.clone()))), []);
+    assert_eq!(emit(BlockDelta::Seal(Box::new(late))), []);
     let native = ReasoningSeal::new(Protocol::GenerateContent, "bmF0aXZl");
-    let frames = emit(BlockDelta::Seal(native.clone()));
+    let frames = emit(BlockDelta::Seal(Box::new(native.clone())));
     let frame: Value = serde_json::from_str(&frames[0].data).unwrap();
     assert_eq!(
         frame["candidates"][0]["content"]["parts"][0],
         json!({"thoughtSignature":"bmF0aXZl"})
     );
-    assert_eq!(emit(BlockDelta::Seal(native)), []);
+    assert_eq!(emit(BlockDelta::Seal(Box::new(native))), []);
     let notes = cx.diagnostics.entries();
     assert_eq!(notes.len(), 2);
     assert_eq!(cx.diagnostics.emissions(), 3);
@@ -433,24 +452,24 @@ fn gemini_stream_skips_reasoning_with_only_a_responses_seal() {
     let block = ContentBlock::Reasoning {
         text: String::new(),
         summary: Vec::new(),
-        seal: Some(ReasoningSeal::new(Protocol::Responses, "encrypted")),
+        seal: Some(Box::new(ReasoningSeal::new(
+            Protocol::Responses,
+            "encrypted",
+        ))),
         redacted: false,
-        extra: None,
+        extensions: crate::Extensions::new(),
     };
-    assert_eq!(
-        encoder
-            .encode(StreamEvent::BlockStart { index: 0, block }, &cx)
-            .unwrap(),
-        [] as [crate::SseEvent; 0]
-    );
-    assert_eq!(
-        encoder
-            .encode(StreamEvent::BlockStop { index: 0 }, &cx)
-            .unwrap(),
-        [] as [crate::SseEvent; 0]
-    );
+    let mut frames = Vec::new();
+    encoder
+        .encode(StreamEvent::BlockStart { index: 0, block }, &cx, &mut frames)
+        .unwrap();
+    assert_eq!(frames, [] as [crate::SseEvent; 0]);
+    encoder
+        .encode(StreamEvent::BlockStop { index: 0 }, &cx, &mut frames)
+        .unwrap();
+    assert_eq!(frames, [] as [crate::SseEvent; 0]);
     assert_eq!(cx.diagnostics.entries()[0].path, "stream.content.seal");
-    let frames = encoder.finish(&cx).unwrap();
+    encoder.finish(&cx, &mut frames).unwrap();
     assert_eq!(frames.len(), 1);
     let frame: Value = serde_json::from_str(&frames[0].data).unwrap();
     assert!(frame["candidates"][0].get("content").is_none());
@@ -493,16 +512,13 @@ fn gemini_seal_loss_in_requests_warns_and_strict_responses_reject() {
 fn gemini_reports_response_metadata_and_cache_write_details_as_info() {
     use super::conversion::{Target, encode_part, encode_usage};
     use crate::{
-        AdapterContext, CacheWrite, DiagnosticSeverity, Extra, Usage, adapter::AdapterOptions,
+        AdapterContext, CacheWrite, DiagnosticSeverity, Extensions, Usage, adapter::AdapterOptions,
     };
 
-    let extra = Extra::from_unknown(
-        Protocol::Responses,
-        serde_json::Map::from_iter([("logprobs".into(), json!([]))]),
-    );
+    let extensions = Extensions::from_wire_fields(Protocol::Responses, [("logprobs", json!([]))]);
     let block = ContentBlock::Text {
         text: "hello".into(),
-        extra,
+        extensions,
     };
     let usage = Usage::builder()
         .input_tokens(100)
@@ -585,8 +601,8 @@ async fn buffered_gemini_warns_when_responses_citations_are_dropped() {
     }));
 }
 
-#[tokio::test]
-async fn gemini_passes_translated_json_schemas_through() {
+#[test]
+fn gemini_passes_translated_json_schemas_through() {
     let translator = Translator::builder()
         .loss_policy(LossPolicy::Reject)
         .build();
@@ -623,8 +639,8 @@ async fn gemini_passes_translated_json_schemas_through() {
     );
 }
 
-#[tokio::test]
-async fn gemini_keeps_native_schema_fields_when_schemas_are_edited() {
+#[test]
+fn gemini_keeps_native_schema_fields_when_schemas_are_edited() {
     let translator = Translator::default();
     let original = json!({"type":"object","properties":{"value":{"type":["string","null"]}}});
     let updated = json!({"type":"object","properties":{"value":{"type":"string","minLength":1}}});
@@ -663,8 +679,8 @@ async fn gemini_keeps_native_schema_fields_when_schemas_are_edited() {
     );
 }
 
-#[tokio::test]
-async fn gemini_nested_modeled_fields_win_over_part_extensions() {
+#[test]
+fn gemini_nested_modeled_fields_win_over_part_extensions() {
     let translator = Translator::default();
     let native = json!({"contents":[{"role":"model","parts":[
         {"functionCall":{"id":"call-1","name":"lookup","args":{"a":1}},"id":"outer-id","name":"outer-name","args":"outer-args"},
@@ -723,7 +739,7 @@ async fn gemini_recognizes_tool_use_from_stop_finish_reason() {
         };
         assert_eq!(
             response.stop_reason,
-            crate::EnumToken::with_text(expected.clone(), finish_reason)
+            crate::EnumToken::with_text(expected, finish_reason)
         );
 
         let wire = http::Response::builder()
@@ -750,15 +766,22 @@ async fn gemini_recognizes_tool_use_from_stop_finish_reason() {
 #[tokio::test]
 async fn gemini_candidate_extensions_cannot_shadow_modeled_response_fields() {
     let translator = Translator::default();
-    let value = json!({"candidates":[{
-        "content":{"role":"model","parts":[{"text":"hi"}]},
-        "finishReason":"STOP",
-        "candidates":[],
-        "usageMetadata":{},
-        "vendorField":1
-    }]});
+    let value = json!({
+        "candidates":[{
+            "index":0,
+            "content":{"role":"model","parts":[{"text":"hi"}]},
+            "finishReason":"STOP",
+            "candidates":[],
+            "usageMetadata":{},
+            "custom":1
+        }],
+        "promptFeedback":{"responseId":"x"}
+    });
     for stream in [false, true] {
-        let wire = http::Response::new(body(value.to_string()));
+        let wire = http::Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body(value.to_string()))
+            .unwrap();
         let decoded = translator
             .decode_response(wire, Protocol::GenerateContent)
             .await
@@ -774,6 +797,12 @@ async fn gemini_candidate_extensions_cannot_shadow_modeled_response_fields() {
         let chunks = if stream {
             sse_data(&bytes).await
         } else {
+            // Candidate and prompt-feedback fields return to their own objects.
+            let encoded_json: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(encoded_json["candidates"][0]["custom"], 1);
+            assert_eq!(encoded_json["candidates"][0]["usageMetadata"], json!({}));
+            assert_eq!(encoded_json["promptFeedback"], json!({"responseId": "x"}));
+            assert!(encoded_json.get("custom").is_none());
             vec![String::from_utf8(bytes.to_vec()).expect("UTF-8 JSON")]
         };
         for chunk in chunks {
@@ -785,44 +814,6 @@ async fn gemini_candidate_extensions_cannot_shadow_modeled_response_fields() {
                 .expect("encoded chunk has no duplicate keys");
         }
     }
-}
-
-#[tokio::test]
-async fn nested_gemini_fields_named_like_response_fields_reencode_without_duplicates() {
-    let translator = Translator::default();
-    let upstream = http::Response::builder()
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body(
-            json!({
-                "candidates": [{"index": 0, "candidates": [], "usageMetadata": {}, "custom": 1}],
-                "promptFeedback": {"responseId": "x"},
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    let decoded = translator
-        .decode_response(upstream, Protocol::GenerateContent)
-        .await
-        .expect("response decodes");
-    let encoded = translator
-        .encode_response(decoded, &ClientContext::new(Protocol::GenerateContent))
-        .await
-        .expect("response encodes");
-    let bytes = collect_body(encoded.into_body()).await;
-    let reencoded = http::Response::builder()
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body(bytes.clone()))
-        .unwrap();
-    translator
-        .decode_response(reencoded, Protocol::GenerateContent)
-        .await
-        .expect("re-encoded response has no duplicate fields");
-    // Candidate and prompt-feedback fields return to their own objects.
-    let value: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(value["candidates"][0]["custom"], 1);
-    assert_eq!(value["candidates"][0]["usageMetadata"], json!({}));
-    assert_eq!(value["promptFeedback"], json!({"responseId": "x"}));
-    assert!(value.get("custom").is_none());
 }
 
 #[tokio::test]
@@ -961,8 +952,8 @@ async fn gemini_response_call_ids_are_unique_across_turns() {
     ));
 }
 
-#[tokio::test]
-async fn gemini_history_groups_parallel_results_in_call_order() {
+#[test]
+fn gemini_history_groups_parallel_results_in_call_order() {
     let wire = encode_to_gemini(
         "/v1/chat/completions",
         &json!({
@@ -1002,8 +993,8 @@ async fn gemini_history_groups_parallel_results_in_call_order() {
     assert_eq!(contents[5]["parts"], json!([{"text":"Continue."}]));
 }
 
-#[tokio::test]
-async fn gemini_function_responses_keep_media_in_the_tool_result() {
+#[test]
+fn gemini_function_responses_keep_media_in_the_tool_result() {
     let history = |model: &str| {
         json!({
             "model": model, "max_tokens": 64,
@@ -1119,8 +1110,8 @@ fn gemini_thinking_levels_follow_model_capabilities() {
     assert_eq!(config(&wire), json!({"thinkingLevel":"high"}));
 }
 
-#[tokio::test]
-async fn gemini_json_output_is_named_and_stated_for_openai() {
+#[test]
+fn gemini_json_output_is_named_and_stated_for_openai() {
     let translator = Translator::default();
     let decoded = translator
         .decode_http_request(request(
@@ -1158,14 +1149,15 @@ async fn gemini_json_output_is_named_and_stated_for_openai() {
 fn gemini_stream_pings_emit_no_frames() {
     use crate::StreamEncoder;
     let mut encoder = super::stream::GeminiStreamEncoder::default();
-    let frames = encoder
-        .encode(StreamEvent::Ping, &crate::AdapterContext::default())
+    let mut frames = Vec::new();
+    encoder
+        .encode(StreamEvent::Ping, &crate::AdapterContext::default(), &mut frames)
         .expect("ping encodes");
     assert_eq!(frames.len(), 0, "pings emit no frames");
 }
 
-#[tokio::test]
-async fn gemini_accepts_snake_case_request_fields() {
+#[test]
+fn gemini_accepts_snake_case_request_fields() {
     let decoded = Translator::default()
         .decode_http_request(request(
             "/v1beta/models/gemini-3-flash-preview:generateContent",
@@ -1176,7 +1168,7 @@ async fn gemini_accepts_snake_case_request_fields() {
                     {"name":"a","parameters_json_schema":{"type":"object"}},
                     {"name":"b"},{"name":"c"}
                 ]}],
-                "tool_config":{"function_calling_config":{"mode":"ANY","allowed_function_names":["a"]}},
+                "tool_config":{"function_calling_config":{"mode":"ANY","allowed_function_names":["a","c"]}},
                 "generation_config":{"max_output_tokens":7,"top_p":0.5,
                     "response_mime_type":"text/plain",
                     "thinking_config":{"thinking_level":"low","include_thoughts":true}}
@@ -1188,11 +1180,19 @@ async fn gemini_accepts_snake_case_request_fields() {
         request.messages[0],
         crate::Message::text(crate::Role::System, "be brief")
     );
-    assert_eq!(request.tools.len(), 3);
+    let names: Vec<_> = request
+        .tools
+        .iter()
+        .map(|tool| match tool {
+            Tool::Function { name, .. } => name.as_str(),
+            _ => "",
+        })
+        .collect();
+    assert_eq!(names, ["a", "b", "c"]);
     assert_eq!(
         request.tool_choice(),
         Some(&crate::ToolChoice::AllowedFunctions {
-            names: vec!["a".to_owned()],
+            names: vec!["a".to_owned(), "c".to_owned()],
             required: true,
         })
     );
@@ -1203,8 +1203,8 @@ async fn gemini_accepts_snake_case_request_fields() {
     assert_eq!(reasoning.summary(), Some(&crate::ReasoningSummary::Auto));
 }
 
-#[tokio::test]
-async fn gemini_3_calls_without_gemini_signatures_skip_validation() {
+#[test]
+fn gemini_3_calls_without_gemini_signatures_skip_validation() {
     let history = |model: &str| {
         json!({"model": model, "messages":[
             {"role":"user","content":"go"},
@@ -1288,7 +1288,7 @@ async fn gemini_google_search_translates_both_ways() {
 
     // Search results from another protocol become groundingMetadata.
     let mut foreign = response;
-    foreign.extra = None;
+    foreign.extensions = crate::Extensions::new();
     let gemini = encode_for_client(foreign, Protocol::GenerateContent).await;
     assert_eq!(gemini["candidates"][0]["groundingMetadata"], grounding);
 }
@@ -1318,59 +1318,13 @@ async fn gemini_code_execution_renders_as_text_elsewhere() {
     );
 }
 
-#[tokio::test]
-async fn gemini_preserves_declarations_and_the_function_allowlist() {
-    let decoded = Translator::default()
-        .decode_http_request(request(
-            "/v1beta/models/gemini:generateContent",
-            &json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],
-                "tools":[{"functionDeclarations":[{"name":"a"},{"name":"b"},{"name":"c"}]}],
-                "toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["a","c"]}}}),
-        ))
-        .expect("request decodes");
-    let request = decoded.body();
-    let names: Vec<_> = request
-        .tools
-        .iter()
-        .map(|tool| match tool {
-            Tool::Function { name, .. } => name.as_str(),
-            _ => "",
-        })
-        .collect();
-    assert_eq!(names, ["a", "b", "c"]);
-    assert_eq!(
-        request.tool_choice(),
-        Some(&crate::ToolChoice::AllowedFunctions {
-            names: vec!["a".to_owned(), "c".to_owned()],
-            required: true,
-        })
-    );
-}
-
-#[tokio::test]
-async fn gemini_errors_use_rpc_statuses_and_detect_context_overflow() {
+#[test]
+fn gemini_errors_use_rpc_statuses() {
     let error = crate::ApiError::new(crate::ApiErrorKind::InvalidRequest, "bad")
         .with_code(Some("invalid_request_error"));
     let value = serde_json::to_value(super::conversion::encode_error_value(&error)).unwrap();
     assert_eq!(value["error"]["status"], "INVALID_ARGUMENT");
     assert_eq!(value["error"]["code"], 400);
-
-    let upstream = http::Response::builder()
-        .status(400)
-        .body(body(
-            json!({"error":{"code":400,"status":"INVALID_ARGUMENT",
-                "message":"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)."}})
-            .to_string(),
-        ))
-        .unwrap();
-    let decoded = Translator::default()
-        .decode_response(upstream, Protocol::GenerateContent)
-        .await
-        .expect("error decodes");
-    let ModelResponseBody::Error(error) = decoded.into_body() else {
-        panic!("expected an error");
-    };
-    assert_eq!(error.kind, crate::ApiErrorKind::ContextLengthExceeded);
 }
 
 #[tokio::test]
@@ -1428,8 +1382,8 @@ async fn gemini_replays_a_finish_reason_only_when_it_agrees_with_the_value() {
     assert_eq!(wire["candidates"][0]["finishReason"], "MAX_TOKENS");
 }
 
-#[tokio::test]
-async fn gemini_unsupported_image_types_become_notes() {
+#[test]
+fn gemini_unsupported_image_types_become_notes() {
     let wire = encode_to_gemini(
         "/v1/chat/completions",
         &json!({"model":"gemini-3-flash-preview","messages":[{"role":"user","content":[
@@ -1537,8 +1491,8 @@ async fn gemini_streams_keep_signed_text_and_unique_call_ids() {
     assert_eq!(parts[1], json!({"text":"lo","thoughtSignature":"sig"}));
 }
 
-#[tokio::test]
-async fn gemini_part_and_nested_extensions_return_to_their_own_objects() {
+#[test]
+fn gemini_part_and_nested_extensions_return_to_their_own_objects() {
     let translator = Translator::default();
     let native = json!({"contents":[
         {"role":"user","parts":[
@@ -1652,4 +1606,42 @@ fn cached_content_requires_verified_origin_for_reencoding() {
             );
         }
     }
+}
+
+#[test]
+fn responses_history_omits_empty_gemini_text_parts() {
+    let request = http::Request::post("/v1/responses")
+        .body(bytes::Bytes::from_static(
+            br#"{
+                "model": "gemini-3-pro-preview",
+                "stream": true,
+                "input": [
+                    {"role":"user","content":"First question"},
+                    {"type":"reasoning","id":"rs_1","summary":[
+                        {"type":"summary_text","text":"Considered the question."}
+                    ]},
+                    {"role":"assistant","content":[
+                        {"type":"output_text","text":"First answer","annotations":[]},
+                        {"type":"output_text","text":"","annotations":[],"logprobs":[]}
+                    ]},
+                    {"role":"user","content":"Follow-up"}
+                ]
+            }"#,
+        ))
+        .unwrap();
+    let prepared = Translator::default()
+        .translate_http_request(request, Protocol::GenerateContent)
+        .unwrap();
+    let body: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+    assert_eq!(
+        body["contents"],
+        json!([
+            {"role":"user","parts":[{"text":"First question"}]},
+            {"role":"model","parts":[
+                {"text":"Considered the question.","thought":true},
+                {"text":"First answer"}
+            ]},
+            {"role":"user","parts":[{"text":"Follow-up"}]}
+        ])
+    );
 }

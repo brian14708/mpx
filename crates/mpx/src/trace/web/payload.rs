@@ -205,13 +205,13 @@ fn har_filename(attempt: Option<u32>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use http::{Request, StatusCode};
+    use http::StatusCode;
     use mpx_store::{RawExchange, Sqlite, StoreBackend as _};
     use serde_json::{Value, json};
-    use topcoat::router::{Body, Router, to_bytes};
+    use topcoat::router::to_bytes;
 
     use super::*;
-    use crate::trace::web::{browse::tests::captured_prompt, detail::request_page};
+    use crate::trace::web::test_support::{captured_prompt, get, page, viewer_router};
 
     #[tokio::test]
     async fn request_previews_load_captured_parts_on_demand() {
@@ -234,17 +234,8 @@ mod tests {
             }),
         });
         store.ingest(vec![bundle]).await.unwrap();
-        let router = Router::builder()
-            .with(Viewer::new(store).await)
-            .page(request_page)
-            .route(body_preview)
-            .route(download_exchange)
-            .build();
-        let get = |uri| Request::get(uri).body(Body::empty()).unwrap();
-        let page = router.handle(get("/request?id=preview")).await;
-        assert_eq!(page.status(), StatusCode::OK);
-        let html = to_bytes(page.into_body(), usize::MAX).await.unwrap();
-        let html = str::from_utf8(&html).unwrap();
+        let router = viewer_router(&store).await;
+        let html = page(&router, "/request?id=preview").await;
         assert_eq!(html.matches("data-body-preview=").count(), 2);
         assert!(html.contains(r#"href="/session?id=session">View session</a>"#));
         assert!(!html.contains("captured text"));

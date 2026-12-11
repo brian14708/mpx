@@ -326,7 +326,7 @@ impl ThinkingLevel {
     pub(crate) fn from_effort(
         effort: &crate::EnumToken<crate::ReasoningEffort>,
         translated: bool,
-        levels: crate::ReasoningLevels,
+        levels: crate::capability::ReasoningLevels,
     ) -> Option<String> {
         let level = if translated {
             levels.gemini_level(*effort.value()?)
@@ -380,9 +380,6 @@ pub(super) struct Candidate {
     pub(super) content: Option<Content>,
     #[serde(alias = "finish_reason")]
     pub(super) finish_reason: Option<FinishReason>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[serde(alias = "safety_ratings")]
-    pub(super) safety_ratings: Vec<SafetyRating>,
     pub(super) index: Option<u32>,
     #[serde(default, flatten)]
     pub(super) extra: Map<String, Value>,
@@ -412,9 +409,6 @@ pub(super) struct PromptFeedback {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(alias = "block_reason")]
     pub(super) block_reason: Option<BlockReason>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[serde(alias = "safety_ratings")]
-    pub(super) safety_ratings: Vec<SafetyRating>,
     #[serde(default, flatten)]
     pub(super) extra: Map<String, Value>,
 }
@@ -423,18 +417,6 @@ impl PromptFeedback {
     pub(super) const fn is_blocked(&self) -> bool {
         matches!(&self.block_reason, Some(reason) if !matches!(reason, BlockReason::Unspecified))
     }
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct SafetyRating {
-    pub(super) category: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) probability: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) blocked: Option<bool>,
-    #[serde(default, flatten)]
-    pub(super) extra: Map<String, Value>,
 }
 
 #[serde_with::skip_serializing_none]

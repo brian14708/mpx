@@ -1,27 +1,20 @@
 use std::collections::BTreeMap;
 
 use http::{Request, StatusCode, header};
-use mpx_graph::{CallKind, CallOutcome, CallRecord, ThreadMetadata};
+use mpx_graph::{CallKind, CallOutcome, CallRecord, ThreadMetadata, ThreadRole};
 use mpx_protocol::{
-    ContentBlock, MediaSource, Message, ModelRequest, ModelResponse, ModelResponseBody, Protocol,
-    Role, Translator,
+    ContentBlock, MediaSource, Message, ModelResponse, ModelResponseBody, Protocol, Role,
+    Translator,
 };
-use mpx_store::{Bundle, ConversationKey, Sqlite, StoreBackend as _};
+use mpx_store::{Bundle, Sqlite, StoreBackend as _};
 use mpx_tower::transport::HttpTranslator as _;
 use serde_json::{Value, json};
 use topcoat::router::{Body, Router, to_bytes};
 
 use crate::trace::{
     export_atif, export_atif_files,
-    web::{
-        Viewer,
-        browse::{session_page, tests::captured_prompt},
-        detail::request_page,
-        viewer_headers,
-    },
+    web::test_support::{call_bundle as bundle, captured_prompt, get, page, viewer_router},
 };
-
-use super::{conversation_page, download_atif, transcript};
 
 const ATIF_PATH: &str = "/conversation/atif?id=session";
 const CODEX_SUMMARY_PREFIX: &str = concat!(
@@ -351,7 +344,7 @@ async fn transcript_preserves_renderable_block_order_and_skips_unknown_native_bl
                 media_type: Some("image/png".to_owned()),
             },
             detail: None,
-            extra: None,
+            extensions: mpx_protocol::Extensions::new(),
         },
         ContentBlock::text("between media and reasoning"),
         ContentBlock::Reasoning {
@@ -359,7 +352,7 @@ async fn transcript_preserves_renderable_block_order_and_skips_unknown_native_bl
             summary: Vec::new(),
             seal: None,
             redacted: true,
-            extra: None,
+            extensions: mpx_protocol::Extensions::new(),
         },
     ];
     content.extend(protocols.into_iter().map(|protocol| {
@@ -541,10 +534,36 @@ async fn antigravity_main_stays_selected_as_subagents_advance() {
     assert!(html.contains(">Main conversation</h1>"));
     assert!(html.contains("Summarize the findings"));
     assert!(html.contains("amp;branch=child\""));
+    assert!(html.contains("amp;branch=launch-parent\""));
+    let (_, branch) = html
+        .split_once(">Conversation branch (launch-p)</span></a>")
+        .unwrap();
+    assert!(branch.starts_with(r#"<ul class="transcript-switcher-children">"#));
+    assert!(
+        branch
+            .split_once("</ul>")
+            .unwrap()
+            .0
+            .contains("amp;branch=child\"")
+    );
+
+    let body = atif_download(&router, "jsonl").await;
+    let mut cli = Vec::new();
+    export_atif(&store, &mut cli, &["session"]).await.unwrap();
+    assert_eq!(body.as_ref(), cli);
+    let documents = atif_documents(&body);
+    assert_eq!(documents.len(), 2);
+    assert_eq!(documents[0]["trajectory_id"], "latest-main");
+    assert!(documents[0].get("subagent_trajectories").is_none());
+    assert_eq!(documents[1]["trajectory_id"], "launch-parent");
+    assert_eq!(
+        documents[1]["subagent_trajectories"][0]["trajectory_id"],
+        "child"
+    );
 
     let pinned_main = page(&router, "/conversation?id=session&branch=launch-parent").await;
-    assert!(pinned_main.contains(">Main conversation</h1>"));
-    assert!(!pinned_main.contains("Conversation branch"));
+    assert!(pinned_main.contains(">Conversation branch (launch-p)</h1>"));
+    assert!(pinned_main.contains("amp;branch=latest-main\""));
     assert!(pinned_main.contains("amp;branch=launch-parent\""));
     assert!(!pinned_main.contains("Summarize the findings"));
     assert!(pinned_main.contains("amp;branch=child\""));
@@ -596,7 +615,7 @@ fn antigravity_calls(instructions: &Message) -> ([Bundle; 4], Message) {
         content: vec![ContentBlock::text("Subagent started")],
         discovered_tools: None,
         is_error: false,
-        extra: None,
+        extensions: mpx_protocol::Extensions::new(),
     };
     let child = Message::text(
         Role::User,
@@ -744,6 +763,19 @@ async fn codex_navigation_distinguishes_workers_from_side_requests() {
     for id in ["replay", "child", "nested", "orphan"] {
         assert!(html.contains(&format!("amp;branch={id}\"")));
     }
+    let (_, parent) = html.split_once(">Main conversation</span></a>").unwrap();
+    let tree = r#"<ul class="transcript-switcher-children">"#;
+    let nested = parent.strip_prefix(tree).unwrap();
+    let (_, worker) = nested.split_once(">/root/check</span></a>").unwrap();
+    let worker = worker.strip_prefix(tree).unwrap();
+    assert!(
+        worker
+            .split_once("</ul>")
+            .unwrap()
+            .0
+            .contains("amp;branch=nested\"")
+    );
+    assert!(html.contains("</ul></li></ul></li><li"));
     assert!(!html.contains("amp;branch=title\""));
     assert_eq!(html.matches("First main reply").count(), 1);
     assert!(html.contains("Final main question"));
@@ -819,56 +851,25 @@ fn codex_call(
         call.kind = CallKind::Auxiliary;
     } else {
         call.thread = Some(ThreadMetadata {
+            role: parent.map_or_else(
+                || {
+                    if source == "user" {
+                        ThreadRole::User {
+                            matches_session: thread == "session",
+                        }
+                    } else {
+                        ThreadRole::Unspecified
+                    }
+                },
+                |parent| ThreadRole::Delegated {
+                    parent: format!("codex:{parent}"),
+                },
+            ),
             labels: BTreeMap::from([("name".into(), name.into())]),
-            parent_thread_id: parent.map(|id| format!("codex:{id}")),
-            user_thread_matches_session: (source == "user").then_some(thread == "session"),
             ..ThreadMetadata::new(format!("codex:{thread}"))
         });
     }
     bundle
-}
-
-fn bundle(id: &str, sequence: u64, messages: Vec<Message>) -> Bundle {
-    let mut bundle = captured_prompt(id, sequence, "prompt", 10, None);
-    bundle.call = Some(
-        CallRecord::builder()
-            .id(id)
-            .sequence(sequence)
-            .request(
-                ModelRequest::builder()
-                    .model("test")
-                    .messages(messages)
-                    .build(),
-            )
-            .outcome(CallOutcome::complete(
-                ModelResponse::builder().id(id).model("test").build(),
-            ))
-            .build(),
-    );
-    bundle
-}
-
-async fn viewer_router(store: &Sqlite) -> Router {
-    Router::builder()
-        .with(Viewer::new(store.clone()).await)
-        .layer(topcoat::router::LayerFn::new(None::<&str>, viewer_headers))
-        .page(conversation_page)
-        .page(transcript)
-        .page(request_page)
-        .page(session_page)
-        .route(download_atif)
-        .build()
-}
-
-fn get(path: &str) -> Request<Body> {
-    Request::get(path).body(Body::empty()).unwrap()
-}
-
-async fn page(router: &Router, path: &str) -> String {
-    let response = router.handle(get(path)).await;
-    assert_eq!(response.status(), StatusCode::OK, "GET {path}");
-    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    String::from_utf8(bytes.to_vec()).unwrap()
 }
 
 fn assert_conversation_renders(html: &str) {
@@ -998,26 +999,4 @@ async fn conversation_reply_is_an_open_disclosure_without_a_header_link() {
         r#"<dt class="field-label">Tool choice</dt>"#,
         r#"<dd class="data-value wrap-anywhere">inspect</dd>"#,
     )));
-}
-
-#[tokio::test]
-async fn conversation_snapshot_cache_reloads_after_a_commit() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("trace.db");
-    let with_call = |id, sequence| bundle(id, sequence, vec![Message::text(Role::User, "hello")]);
-    {
-        let store = Sqlite::open(&path).await.unwrap();
-        store.ingest(vec![with_call("first", 1)]).await.unwrap();
-    }
-    let viewer = Viewer::new(Sqlite::open_read_only(&path).await.unwrap()).await;
-    let key = ConversationKey::from_session(crate::OWNER, "session").unwrap();
-    let first = viewer.conversation(&key).await.unwrap();
-    assert_eq!(first.transcript.snapshot().calls().len(), 1);
-    let cached = viewer.conversation(&key).await.unwrap();
-    assert!(std::sync::Arc::ptr_eq(&first, &cached));
-
-    let store = Sqlite::open(&path).await.unwrap();
-    store.ingest(vec![with_call("second", 2)]).await.unwrap();
-    let refreshed = viewer.conversation(&key).await.unwrap();
-    assert_eq!(refreshed.transcript.snapshot().calls().len(), 2);
 }

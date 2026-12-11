@@ -141,6 +141,17 @@
     }
     .transcript-switcher[open] .transcript-switcher-heading::after { @apply translate-y-0.5 rotate-225; }
     .transcript-switcher-list { @apply grid max-h-[45dvh] content-start gap-1 overflow-y-auto overscroll-contain border-t border-edge p-2 lg:max-h-[calc(100dvh-5.5rem)]; }
+    .transcript-switcher-children { @apply ml-3 grid gap-1 pb-1 pl-3; }
+    .transcript-switcher-children > li { @apply relative; }
+    .transcript-switcher-children > li::before {
+        content: "";
+        @apply pointer-events-none absolute -bottom-1 -left-3 top-0 w-3 border-l border-edge;
+    }
+    .transcript-switcher-children > li::after {
+        content: "";
+        @apply pointer-events-none absolute -left-3 top-[1.375rem] w-3 border-t border-edge;
+    }
+    .transcript-switcher-children > li:last-child::before { @apply bottom-auto h-[1.375rem]; }
     .transcript-switcher-link { @apply flex min-h-11 items-center gap-2 rounded-md border border-transparent px-2 py-1.5 text-sm leading-snug text-muted hover:bg-raised hover:text-ink focus-visible:-outline-offset-2; }
     .transcript-switcher-link span { @apply min-w-0 wrap-anywhere; }
     .transcript-switcher-link::before {

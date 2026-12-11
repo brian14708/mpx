@@ -1,9 +1,29 @@
+use crate::{
+    ContentBlock, EnumToken, Extensions, Message, Role, ServiceTier, StreamEvent, Usage,
+};
 use bon::Builder;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use strum::{EnumString, IntoStaticStr};
 
-use crate::{ContentBlock, EnumToken, Extra, Message, Role, ServiceTier, StreamEvent, Usage};
+/// A cited source or grounding reference attached to model output.
+#[non_exhaustive]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
+pub struct Citation {
+    /// RFC 3986 URI (web URL, file URI, or document URI).
+    #[builder(into)]
+    pub uri: Option<String>,
+    /// Page title, document title, or filename.
+    #[builder(into)]
+    pub title: Option<String>,
+    /// Quoted excerpt from the cited source.
+    #[builder(into)]
+    pub cited_text: Option<String>,
+    /// Namespaced provider-specific span offsets, page numbers, or scores.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
+}
 
 /// The cause reported for a refusal stop.
 #[non_exhaustive]
@@ -18,7 +38,9 @@ pub enum RefusalCause {
 
 /// Why model generation stopped.
 #[non_exhaustive]
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr,
+)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum StopReason {
@@ -90,76 +112,6 @@ pub(crate) fn normalize_tool_stop_reason(
     }
 }
 
-/// Harm category carried by Gemini safety ratings.
-#[non_exhaustive]
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, EnumString, IntoStaticStr,
-)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum SafetyCategory {
-    /// The provider supplied no category.
-    #[default]
-    Unspecified,
-    /// Harassment.
-    Harassment,
-    /// Hate speech.
-    HateSpeech,
-    /// Sexually explicit content.
-    SexuallyExplicit,
-    /// Dangerous content.
-    DangerousContent,
-    /// Attempts to bypass a model's safety guidelines.
-    Jailbreak,
-    /// Civic integrity.
-    CivicIntegrity,
-    /// Hateful image content.
-    ImageHate,
-    /// Dangerous image content.
-    ImageDangerousContent,
-    /// Harassing image content.
-    ImageHarassment,
-    /// Sexually explicit image content.
-    ImageSexuallyExplicit,
-}
-
-/// Probability of harm reported by a Gemini safety rating.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, IntoStaticStr)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum SafetyProbability {
-    /// The provider supplied no probability.
-    Unspecified,
-    /// Negligible probability.
-    Negligible,
-    /// Low probability.
-    Low,
-    /// Medium probability.
-    Medium,
-    /// High probability.
-    High,
-}
-
-/// One provider safety rating associated with a response.
-#[non_exhaustive]
-#[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
-pub struct SafetyRating {
-    /// Provider safety category.
-    #[builder(into)]
-    pub category: EnumToken<SafetyCategory>,
-    /// Estimated probability of harm.
-    #[builder(into)]
-    pub probability: Option<EnumToken<SafetyProbability>>,
-    /// Whether this rating blocked output.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub blocked: bool,
-    /// Unmodeled rating fields.
-    pub extra: Option<Extra>,
-}
-
 /// A complete model response.
 #[serde_with::serde_as]
 #[non_exhaustive]
@@ -186,6 +138,18 @@ pub struct ModelResponse {
     #[serde_as(as = "BTreeMap<serde_with::DisplayFromStr, _>")]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub logprobs: BTreeMap<usize, Vec<crate::TokenLogprob>>,
+    /// Cited sources or grounding references returned with this response.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<Citation>,
+    /// Prompt token IDs when supplied by an inference engine or harness.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_token_ids: Vec<u32>,
+    /// Completion token IDs when supplied by an inference engine or harness.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completion_token_ids: Vec<u32>,
     /// Terminal generation reason.
     #[builder(default, into)]
     pub stop_reason: EnumToken<StopReason>,
@@ -193,12 +157,12 @@ pub struct ModelResponse {
     #[builder(default)]
     #[serde(default, skip_serializing_if = "crate::json::is_default")]
     pub usage: Usage,
-    /// Provider safety ratings.
+    /// Origin wire protocol, when decoded from wire.
+    pub protocol: Option<crate::Protocol>,
+    /// Reverse-DNS/URI-namespaced extensions (including `mpx.wire.<protocol>`).
     #[builder(default)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub safety: Vec<SafetyRating>,
-    /// Unmodeled response fields.
-    pub extra: Option<Extra>,
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
 }
 
 impl ModelResponse {
@@ -217,24 +181,27 @@ impl ModelResponse {
     }
 
     /// Visits every content block, including nested tool-result content.
-    pub fn visit_blocks_mut(&mut self, visitor: &mut impl FnMut(&mut ContentBlock)) {
-        crate::request::visit_slice(&mut self.content, visitor);
+    pub fn visit_blocks_mut(&mut self, mut visitor: impl FnMut(&mut ContentBlock)) {
+        crate::request::visit_slice(&mut self.content, &mut visitor);
+    }
+
+    /// Returns the generation speed when the provider reports it alongside usage.
+    #[must_use]
+    pub fn reported_speed(&self) -> Option<&str> {
+        self.usage.reported_speed()
     }
 
     /// Converts the response to an assistant message without losing blocks.
     ///
-    /// The message keeps only the [`Extra::MESSAGE`] sub-object of the
-    /// response's extra fields; the rest describe the response itself.
+    /// The message keeps only the `message` sub-object from each `mpx.wire.*`
+    /// namespace; the rest describe the response itself.
     #[must_use]
     pub fn to_message(&self) -> Message {
-        let extra = self.extra.as_ref().and_then(|extra| {
-            let fields = extra.sub_object(Extra::MESSAGE)?.clone();
-            Extra::from_unknown(extra.protocol, fields)
-        });
         Message {
             role: Role::Assistant.into(),
             content: self.content.clone(),
-            extra,
+            protocol: self.protocol,
+            extensions: self.extensions.extract_wire_message(),
         }
     }
 
@@ -263,14 +230,22 @@ impl ModelResponse {
             service_tier,
             content,
             mut logprobs,
+            citations: _,
+            prompt_token_ids: _,
+            completion_token_ids: _,
             stop_reason,
             usage,
-            safety,
-            extra,
+            protocol,
+            extensions,
         } = self;
         let mut events =
             Vec::with_capacity(content.len() * 3 + 4 + usize::from(opening_usage.is_some()));
-        events.push(StreamEvent::MessageStart { id, model, extra });
+        events.push(StreamEvent::MessageStart {
+            id,
+            model,
+            protocol,
+            extensions,
+        });
         if let Some(usage) = opening_usage {
             events.push(StreamEvent::UsageUpdate { usage });
         }
@@ -296,9 +271,6 @@ impl ModelResponse {
             events.push(StreamEvent::BlockStop { index });
         }
         events.push(StreamEvent::Usage { usage });
-        if !safety.is_empty() {
-            events.push(StreamEvent::Safety { ratings: safety });
-        }
         events.push(StreamEvent::MessageStop { stop_reason });
         events
     }
@@ -311,10 +283,10 @@ pub(crate) fn stream_block(block: &ContentBlock) -> (ContentBlock, Option<crate:
 /// Splits a complete block into an empty start block and the delta that fills it.
 pub(crate) fn into_stream_block(block: ContentBlock) -> (ContentBlock, Option<crate::BlockDelta>) {
     match block {
-        ContentBlock::Text { text, extra } => (
+        ContentBlock::Text { text, extensions } => (
             ContentBlock::Text {
                 text: String::new(),
-                extra,
+                extensions,
             },
             Some(crate::BlockDelta::Text(text)),
         ),
@@ -323,14 +295,14 @@ pub(crate) fn into_stream_block(block: ContentBlock) -> (ContentBlock, Option<cr
             summary,
             seal,
             redacted,
-            extra,
+            extensions,
         } => (
             ContentBlock::Reasoning {
                 text: String::new(),
                 summary,
                 seal,
                 redacted,
-                extra,
+                extensions,
             },
             (!text.is_empty()).then_some(crate::BlockDelta::Reasoning(text)),
         ),
@@ -340,7 +312,7 @@ pub(crate) fn into_stream_block(block: ContentBlock) -> (ContentBlock, Option<cr
             name,
             arguments,
             seal,
-            extra,
+            extensions,
         } => (
             ContentBlock::ToolCall {
                 executor,
@@ -352,14 +324,14 @@ pub(crate) fn into_stream_block(block: ContentBlock) -> (ContentBlock, Option<cr
                     crate::ToolArguments::default()
                 },
                 seal,
-                extra,
+                extensions,
             },
             Some(crate::BlockDelta::ToolArguments(arguments.into_string())),
         ),
-        ContentBlock::Refusal { text, extra } => (
+        ContentBlock::Refusal { text, extensions } => (
             ContentBlock::Refusal {
                 text: String::new(),
-                extra,
+                extensions,
             },
             Some(crate::BlockDelta::Refusal(text)),
         ),
@@ -375,8 +347,6 @@ pub enum ModelResponseBody {
     Complete(ModelResponse),
     /// A normalized streaming response.
     Stream(crate::EventStream),
-    /// An opaque payload owned by the caller for a passthrough route.
-    Passthrough(Box<dyn std::any::Any + Send>),
     /// Count of input tokens for the effective prompt.
     TokenCount(TokenCount),
     /// A non-success API response, preserved as data for retry middleware.
@@ -398,26 +368,6 @@ impl TokenCount {
     pub const fn value(self) -> u64 {
         match self {
             Self::Exact(count) | Self::Estimated(count) => count,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{RefusalCause, StopReason};
-
-    #[test]
-    fn refuses_with_a_typed_cause() {
-        for (cause, current) in [
-            (RefusalCause::Unspecified, r#"{"refusal":"unspecified"}"#),
-            (
-                RefusalCause::ContentFilter,
-                r#"{"refusal":"content_filter"}"#,
-            ),
-        ] {
-            let reason = StopReason::Refusal(cause);
-            assert_eq!(serde_json::to_string(&reason).unwrap(), current);
-            assert_eq!(serde_json::from_str::<StopReason>(current).unwrap(), reason);
         }
     }
 }

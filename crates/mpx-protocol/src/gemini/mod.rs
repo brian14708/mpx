@@ -22,7 +22,9 @@ use crate::{
 
 pub(crate) fn has_cached_content(request: &ModelRequest) -> bool {
     ["cachedContent", "cached_content"].iter().any(|key| {
-        crate::Extra::field_for(request.extra.as_ref(), Protocol::GenerateContent, key)
+        request
+            .extensions
+            .wire_field(Protocol::GenerateContent, key)
             .is_some_and(|value| !value.is_null())
     })
 }
@@ -128,7 +130,7 @@ impl ProtocolAdapter for GenerateContentAdapter {
                 )
                 .expect("static JSON")
             });
-        crate::translator::json_response(error.status(), body)
+        crate::translator::json_response(error.http_status(), body)
     }
 
     fn stream_decoder(&self) -> Box<dyn StreamDecoder> {
@@ -215,7 +217,7 @@ mod tests;
 fn require_model(req: &ModelRequest) -> Result<()> {
     if req.model.is_empty() {
         return Err(Error::InvalidRequest {
-            protocol: Protocol::GenerateContent,
+            protocol: Some(Protocol::GenerateContent),
             message: "a model is required to construct the Gemini request path".to_owned(),
         });
     }
@@ -233,51 +235,4 @@ fn generate_content_request<B>(req: &ModelRequest, body: B) -> Result<http::Requ
     };
     let uri = format!("/v1beta/models/{model}:{operation}");
     crate::translator::json_request(&uri, req.stream, body)
-}
-
-#[cfg(test)]
-mod regression_tests {
-    use crate::test_transport::HttpTranslator as _;
-    use bytes::Bytes;
-    use serde_json::{Value, json};
-
-    use crate::{Protocol, Translator};
-
-    #[test]
-    fn responses_history_omits_empty_gemini_text_parts() {
-        let request = http::Request::post("/v1/responses")
-            .body(Bytes::from_static(
-                br#"{
-                    "model": "gemini-3-pro-preview",
-                    "stream": true,
-                    "input": [
-                        {"role":"user","content":"First question"},
-                        {"type":"reasoning","id":"rs_1","summary":[
-                            {"type":"summary_text","text":"Considered the question."}
-                        ]},
-                        {"role":"assistant","content":[
-                            {"type":"output_text","text":"First answer","annotations":[]},
-                            {"type":"output_text","text":"","annotations":[],"logprobs":[]}
-                        ]},
-                        {"role":"user","content":"Follow-up"}
-                    ]
-                }"#,
-            ))
-            .unwrap();
-        let prepared = Translator::default()
-            .translate_http_request(request, Protocol::GenerateContent)
-            .unwrap();
-        let body: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
-        assert_eq!(
-            body["contents"],
-            json!([
-                {"role":"user","parts":[{"text":"First question"}]},
-                {"role":"model","parts":[
-                    {"text":"Considered the question.","thought":true},
-                    {"text":"First answer"}
-                ]},
-                {"role":"user","parts":[{"text":"Follow-up"}]}
-            ])
-        );
-    }
 }

@@ -4,13 +4,16 @@ use crate::Body;
 use bytes::Bytes;
 use eventsource_stream::Eventsource;
 use futures_util::{TryStreamExt, stream};
+use http::{Request, header};
 use http_body_util::{BodyExt, Full};
 use serde_json::Value;
 
-#[path = "test_request.rs"]
-mod test_request;
-
-pub(crate) use test_request::request;
+pub(crate) fn request(path: &str, value: &Value) -> Request<Bytes> {
+    Request::post(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Bytes::from(value.to_string()))
+        .expect("test request is valid")
+}
 
 pub(crate) fn body(bytes: impl Into<Bytes>) -> Body {
     Full::new(bytes.into())

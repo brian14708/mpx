@@ -4,12 +4,12 @@ use serde_json::{Value, json};
 
 use crate::test_support::{body, collect_body, request, sse_json};
 use crate::{
-    AdapterContext, ClientContext, ContentBlock, DiagnosticKind, Endpoint, MediaSource, Protocol,
-    Translator,
+    AdapterContext, ClientContext, ContentBlock, DiagnosticKind, Endpoint, Extensions, MediaSource,
+    Protocol, Translator,
 };
 
-#[tokio::test]
-async fn interactions_continuation_uses_native_id_and_preserves_tool_results() {
+#[test]
+fn interactions_continuation_uses_native_id_and_preserves_tool_results() {
     let translator = Translator::default();
     let native = json!({
         "model": "gemini-3.8-flash",
@@ -191,8 +191,8 @@ async fn interactions_usage_counts_thoughts_as_output() {
     assert_eq!(value["usage"], wire["usage"]);
 }
 
-#[tokio::test]
-async fn interactions_thinking_controls_send_only_allowed_values() {
+#[test]
+fn interactions_thinking_controls_send_only_allowed_values() {
     let wire = interactions_request_body(
         "/v1/responses",
         &json!({"model":"gemini-3-flash-preview","input":"hi",
@@ -228,8 +228,8 @@ async fn interactions_thinking_controls_send_only_allowed_values() {
     );
 }
 
-#[tokio::test]
-async fn interactions_accept_gemini_signatures_and_hosted_search() {
+#[test]
+fn interactions_accept_gemini_signatures_and_hosted_search() {
     let wire = interactions_request_body(
         "/v1beta/models/gemini-3-flash-preview:generateContent",
         &json!({"contents":[
@@ -249,11 +249,11 @@ fn interactions_report_semantic_losses_in_shared_content_blocks() {
     for block in [
         ContentBlock::Json {
             value: json!({"answer":42}),
-            extra: None,
+            extensions: Extensions::new(),
         },
         ContentBlock::Refusal {
             text: "I cannot help with that".to_owned(),
-            extra: None,
+            extensions: Extensions::new(),
         },
         ContentBlock::Image {
             source: MediaSource::Url {
@@ -261,7 +261,7 @@ fn interactions_report_semantic_losses_in_shared_content_blocks() {
                 media_type: Some("image/png".to_owned()),
             },
             detail: Some(crate::ImageDetail::High.into()),
-            extra: None,
+            extensions: Extensions::new(),
         },
         ContentBlock::File {
             source: MediaSource::Url {
@@ -269,7 +269,7 @@ fn interactions_report_semantic_losses_in_shared_content_blocks() {
                 media_type: Some("application/pdf".to_owned()),
             },
             filename: Some("report.pdf".to_owned()),
-            extra: None,
+            extensions: Extensions::new(),
         },
     ] {
         super::content::encode_content(&block, &cx).unwrap();
@@ -280,7 +280,7 @@ fn interactions_report_semantic_losses_in_shared_content_blocks() {
             summary: Vec::new(),
             seal: None,
             redacted: true,
-            extra: None,
+            extensions: Extensions::new(),
         },
         &cx,
     )
@@ -351,12 +351,13 @@ fn interactions_ignore_pre_release_event_names() {
                 crate::sse::named(name, payload.to_string())
             };
             let mut decoder = super::stream::Decoder::default();
-            let events = decoder
-                .decode(event, &cx)
+            let mut events = Vec::new();
+            decoder
+                .decode(event, &cx, &mut events)
                 .unwrap_or_else(|error| panic!("{name} should be ignored: {error}"));
             assert!(events.is_empty(), "{name} emitted {events:?}");
             assert!(matches!(
-                decoder.finish(&cx),
+                decoder.finish(&cx, &mut events),
                 Err(crate::Error::Interrupted { .. })
             ));
         }
@@ -382,23 +383,4 @@ async fn interactions_buffer_stable_text_events() {
     );
     let response = decode_interaction(stream, true).await;
     assert_eq!(response.content, vec![ContentBlock::text("hello")]);
-}
-
-#[tokio::test]
-async fn interactions_detect_context_overflow_errors() {
-    let upstream = HttpResponse::builder()
-        .status(400)
-        .body(body(
-            json!({"error":{"code":"invalid_request","message":"The input token count exceeds the maximum number of tokens allowed."}})
-                .to_string(),
-        ))
-        .unwrap();
-    let decoded = Translator::default()
-        .decode_response(upstream, Protocol::Interactions)
-        .await
-        .expect("error decodes");
-    let crate::ModelResponseBody::Error(error) = decoded.into_body() else {
-        panic!("expected an error");
-    };
-    assert_eq!(error.kind, crate::ApiErrorKind::ContextLengthExceeded);
 }

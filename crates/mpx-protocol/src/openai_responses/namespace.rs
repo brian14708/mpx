@@ -10,8 +10,8 @@ use serde_json::{Map, Value, json};
 use crate::EventStream;
 
 use crate::{
-    BlockDelta, ContentBlock, EnumToken, Error, Extra, Message, ModelRequest, Protocol, Result,
-    StreamEvent, Tool, ToolArguments, ToolChoice, json::array,
+    BlockDelta, ContentBlock, EnumToken, Error, Extensions, Message, ModelRequest, Protocol,
+    Result, StreamEvent, Tool, ToolArguments, ToolChoice, json::array,
 };
 
 use super::additional_tools::{self, ADDITIONAL_TOOLS, TOOL_NAMESPACES};
@@ -31,12 +31,14 @@ pub(super) fn qualify_name<'a>(namespace: Option<&str>, name: &'a str) -> Cow<'a
     }
 }
 
-pub(crate) fn call_namespace(extra: Option<&Extra>) -> Option<&str> {
-    Extra::field_for(extra, Protocol::Responses, "namespace")?.as_str()
+pub(crate) fn call_namespace(extensions: &Extensions) -> Option<&str> {
+    extensions
+        .wire_field(Protocol::Responses, "namespace")?
+        .as_str()
 }
 
-pub(crate) fn flat_call_name<'a>(name: &'a str, extra: Option<&Extra>) -> Cow<'a, str> {
-    qualify_name(call_namespace(extra), name)
+pub(crate) fn flat_call_name<'a>(name: &'a str, extensions: &Extensions) -> Cow<'a, str> {
+    qualify_name(call_namespace(extensions), name)
 }
 
 /// Tools translated to function names on a particular upstream request.
@@ -68,29 +70,34 @@ impl ToolAliases {
                 protocol: Protocol::Responses,
                 ..
             })
-        ) || request.extra.as_ref().is_some_and(|extra| {
-            extra.protocol == Protocol::Responses && extra.sub_object(ADDITIONAL_TOOLS).is_some()
-        }) || request.tools.iter().any(|tool| {
-            tool.namespace().is_some()
-                || matches!(tool, Tool::Hosted { protocol: Protocol::Responses, json, .. }
-                        if json["type"] == "namespace" || json["type"] == TOOL_SEARCH)
-        }) || request
-            .messages
-            .iter()
-            .flat_map(|message| &message.content)
-            .any(|block| match block {
-                ContentBlock::ToolCall { extra, .. } => call_namespace(extra.as_ref()).is_some(),
-                ContentBlock::ToolResult {
-                    discovered_tools: Some(_),
-                    ..
-                } => true,
-                ContentBlock::Native {
-                    protocol: Protocol::Responses,
-                    json,
-                    ..
-                } => json["type"] == ADDITIONAL_TOOLS,
-                _ => false,
+        ) || request
+            .extensions
+            .wire_object(Protocol::Responses, ADDITIONAL_TOOLS)
+            .is_some()
+            || request.tools.iter().any(|tool| {
+                tool.namespace().is_some()
+                    || matches!(tool, Tool::Hosted { protocol: Protocol::Responses, json, .. }
+                            if json["type"] == "namespace" || json["type"] == TOOL_SEARCH)
             })
+            || request
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(|block| match block {
+                    ContentBlock::ToolCall { extensions, .. } => {
+                        call_namespace(extensions).is_some()
+                    }
+                    ContentBlock::ToolResult {
+                        discovered_tools: Some(_),
+                        ..
+                    } => true,
+                    ContentBlock::Native {
+                        protocol: Protocol::Responses,
+                        json,
+                        ..
+                    } => json["type"] == ADDITIONAL_TOOLS,
+                    _ => false,
+                })
     }
 
     pub(crate) fn translate(request: &mut ModelRequest, protocol: Protocol) -> Result<Self> {
@@ -98,8 +105,8 @@ impl ToolAliases {
             protocol,
             by_wire_name: HashMap::new(),
         };
-        let _ = additional_tools::take_label(&mut request.extra, ADDITIONAL_TOOLS);
-        let _ = additional_tools::take_label(&mut request.extra, TOOL_NAMESPACES);
+        let _ = additional_tools::take_label(&mut request.extensions, ADDITIONAL_TOOLS);
+        let _ = additional_tools::take_label(&mut request.extensions, TOOL_NAMESPACES);
         let history_tools = lift_item_tools(&mut request.messages);
         let declared_count = request.tools.len();
         let mut tools = Vec::with_capacity(declared_count + history_tools.len());
@@ -194,20 +201,19 @@ impl ToolAliases {
                 ContentBlock::ToolCall {
                     name,
                     arguments,
-                    extra,
+                    extensions,
                     ..
                 } => {
                     if client_call
-                        && let Cow::Owned(flat) =
-                            self.reference(call_namespace(extra.as_ref()), name)?
+                        && let Cow::Owned(flat) = self.reference(call_namespace(extensions), name)?
                     {
                         *name = flat;
                     }
-                    if let Some(extra) = extra
-                        .as_mut()
-                        .filter(|extra| extra.protocol == Protocol::Responses)
-                    {
-                        if extra.remove("type").as_ref().and_then(Value::as_str)
+                    if extensions.wire(Protocol::Responses).is_some() {
+                        if extensions
+                            .remove_wire_field(Protocol::Responses, "type")
+                            .as_ref()
+                            .and_then(Value::as_str)
                             == Some("tool_search_call")
                         {
                             TOOL_SEARCH.clone_into(name);
@@ -219,29 +225,26 @@ impl ToolAliases {
                             "execution",
                             "encrypted_function_args",
                         ] {
-                            extra.remove(field);
+                            extensions.remove_wire_field(Protocol::Responses, field);
                         }
                     }
                     if arguments.is_text() {
                         *arguments =
-                            ToolArguments::new(json!({"input": arguments.as_str()}).to_string());
+                            ToolArguments::json(json!({"input": arguments.as_str()}).to_string());
                     }
                 }
-                ContentBlock::ToolResult {
-                    extra: Some(extra), ..
-                } if extra.protocol == Protocol::Responses
-                    && extra
-                        .fields()
-                        .get("type")
+                ContentBlock::ToolResult { extensions, .. }
+                    if extensions
+                        .wire_field(Protocol::Responses, "type")
                         .and_then(Value::as_str)
                         .is_some_and(|kind| {
                             matches!(kind, "custom_tool_call_output" | "tool_search_output")
                         }) =>
                 {
                     for field in ["type", "tools", "status", "execution", "id"] {
-                        extra.remove(field);
+                        extensions.remove_wire_field(Protocol::Responses, field);
                     }
-                    extra.remove_sub_object(TOOL_NAMESPACES);
+                    extensions.remove_wire_object(Protocol::Responses, TOOL_NAMESPACES);
                 }
                 ContentBlock::Native {
                     protocol, fallback, ..
@@ -306,7 +309,8 @@ impl ToolAliases {
                 .unwrap_or_else(|| json!({"type":"object","properties":{}})),
             strict: None,
             defer_loading: None,
-            extra: None,
+            metadata: None,
+            extensions: Extensions::new(),
         }))
     }
 
@@ -460,7 +464,7 @@ impl ToolAliases {
         let ContentBlock::ToolCall {
             name,
             arguments,
-            extra,
+            extensions,
             ..
         } = block
         else {
@@ -506,7 +510,7 @@ impl ToolAliases {
             fields.insert("execution".to_owned(), json!("client"));
         }
         if !fields.is_empty() {
-            *extra = Some(Extra::from_fields(Protocol::Responses, fields));
+            extensions.extend_from(Extensions::from_wire(Protocol::Responses, fields));
         }
         custom
     }
@@ -557,6 +561,21 @@ impl ToolCallRestorer {
                             index: *index,
                             delta: BlockDelta::ToolArguments(text),
                         });
+                    }
+                }
+            }
+            StreamEvent::MessageStop { .. } => {
+                let mut indices: Vec<u32> = self.inputs.keys().copied().collect();
+                indices.sort_unstable();
+                for index in indices {
+                    if let Some(input) = self.inputs.remove(&index) {
+                        let text = input.finish();
+                        if !text.is_empty() {
+                            observe(StreamEvent::BlockDelta {
+                                index,
+                                delta: BlockDelta::ToolArguments(text),
+                            });
+                        }
                     }
                 }
             }
@@ -616,7 +635,7 @@ fn whole_input(arguments: &str) -> Option<String> {
 
 fn invalid(protocol: Protocol, message: &str) -> Error {
     Error::InvalidRequest {
-        protocol,
+        protocol: Some(protocol),
         message: message.to_owned(),
     }
 }

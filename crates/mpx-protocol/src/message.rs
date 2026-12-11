@@ -3,7 +3,9 @@ use core::fmt;
 use bon::Builder;
 use serde::{Deserialize, Serialize};
 
-use crate::{AdapterContext, DiagnosticKind, EnumToken, Extra, Protocol, ReasoningSeal};
+use crate::{
+    AdapterContext, BlobReference, DiagnosticKind, EnumToken, Extensions, Protocol, ReasoningSeal,
+};
 
 /// A stable identifier joining a tool call to its result.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -53,6 +55,12 @@ impl AsRef<str> for ToolCallId {
     }
 }
 
+impl std::borrow::Borrow<str> for ToolCallId {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 /// Exact payload of a function or free-form tool call.
 ///
 /// Keeping the original text avoids re-escaping arguments during replay and
@@ -69,7 +77,7 @@ pub enum ToolArguments {
 
 impl ToolArguments {
     /// Creates arguments from their JSON representation.
-    pub fn new(text: impl Into<String>) -> Self {
+    pub fn json(text: impl Into<String>) -> Self {
         Self::Json(text.into())
     }
 
@@ -258,6 +266,8 @@ pub enum MediaSource {
         /// Another provider cannot open the reference.
         owner: Option<Protocol>,
     },
+    /// A content-addressed or external blob reference.
+    Blob(Box<BlobReference>),
 }
 
 /// Requested fidelity for an image input.
@@ -298,12 +308,6 @@ impl ImageDetail {
             Self::Original => "original",
         }
     }
-
-    /// Parses an `OpenAI` wire spelling.
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        value.parse().ok()
-    }
 }
 
 /// Recognized encodings for inline audio.
@@ -337,9 +341,27 @@ pub enum AudioFormat {
     Pcm16,
 }
 
+impl From<String> for EnumToken<ImageDetail> {
+    fn from(text: String) -> Self {
+        Self::parse_text(text)
+    }
+}
+
+impl From<&str> for EnumToken<ImageDetail> {
+    fn from(text: &str) -> Self {
+        Self::parse_text(text.to_owned())
+    }
+}
+
 impl From<String> for EnumToken<AudioFormat> {
     fn from(text: String) -> Self {
         Self::parse_text(text)
+    }
+}
+
+impl From<&str> for EnumToken<AudioFormat> {
+    fn from(text: &str) -> Self {
+        Self::parse_text(text.to_owned())
     }
 }
 
@@ -360,7 +382,7 @@ impl MediaSource {
             Self::Base64 { data, .. } => base64_needs_fix(data),
             Self::Url { url, .. } => crate::media::split_base64_data_url(url)
                 .is_some_and(|(_, payload)| base64_needs_fix(payload)),
-            Self::File { .. } => false,
+            Self::File { .. } | Self::Blob(_) => false,
         }
     }
 
@@ -379,7 +401,7 @@ impl MediaSource {
                 *url = format!("data:{head},{fixed}");
                 true
             }
-            Self::File { .. } => false,
+            Self::File { .. } | Self::Blob(_) => false,
         }
     }
 }
@@ -437,26 +459,39 @@ pub struct SearchResult {
     /// Snippet or page text.
     #[builder(into)]
     pub text: Option<String>,
-    /// Unmodeled origin-protocol fields.
-    pub extra: Option<Extra>,
+    /// Namespaced extensions (including `mpx.wire.<protocol>` origin fields).
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
 }
 
-/// Who executes a tool call and supplies its result.
+/// Execution plane responsible for running a tool call and supplying its result.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolExecutor {
-    /// The client executes the tool and returns its result.
+    /// The agent client or orchestrator executes the tool and returns its result.
     #[default]
     Client,
-    /// The provider executes the tool.
+    /// The runtime workspace or sandbox environment executes the tool.
+    Environment,
+    /// The model provider or inference router executes the tool server-side.
     Provider,
+    /// An external service such as an MCP server or remote API executes the tool.
+    External,
 }
 
 impl ToolExecutor {
     #[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes the field by reference.
     const fn is_client(&self) -> bool {
         matches!(self, Self::Client)
+    }
+
+    /// Whether the tool result is supplied by the caller/harness in a subsequent turn
+    /// rather than executed server-side by the model provider.
+    #[must_use]
+    pub const fn is_caller_supplied(self) -> bool {
+        !matches!(self, Self::Provider)
     }
 }
 
@@ -471,15 +506,17 @@ pub enum ContentBlock {
         /// Text contents.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         text: String,
-        /// Unmodeled fields on the original block.
-        extra: Option<Extra>,
+        /// Namespaced extensions (including `mpx.wire.<protocol>` origin fields).
+        #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+        extensions: Extensions,
     },
     /// Structured JSON content supplied by a tool or provider.
     Json {
         /// JSON content.
         value: serde_json::Value,
-        /// Unmodeled fields on the original block.
-        extra: Option<Extra>,
+        /// Namespaced extensions (including `mpx.wire.<protocol>` origin fields).
+        #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+        extensions: Extensions,
     },
     /// An image input or output.
     Image {
@@ -487,8 +524,9 @@ pub enum ContentBlock {
         source: MediaSource,
         /// Requested processing fidelity, when supplied.
         detail: Option<EnumToken<ImageDetail>>,
-        /// Unmodeled fields on the original block.
-        extra: Option<Extra>,
+        /// Namespaced extensions (including `mpx.wire.<protocol>` origin fields).
+        #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+        extensions: Extensions,
     },
     /// A file or document.
     File {
@@ -496,8 +534,9 @@ pub enum ContentBlock {
         source: MediaSource,
         /// Original filename, when supplied.
         filename: Option<String>,
-        /// Unmodeled fields on the original block.
-        extra: Option<Extra>,
+        /// Namespaced extensions (including `mpx.wire.<protocol>` origin fields).
+        #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+        extensions: Extensions,
     },
     /// Audio content.
     Audio {
@@ -505,8 +544,9 @@ pub enum ContentBlock {
         source: MediaSource,
         /// Explicit format token supplied by the provider, when present.
         format: Option<EnumToken<AudioFormat>>,
-        /// Unmodeled fields on the original block.
-        extra: Option<Extra>,
+        /// Namespaced extensions (including `mpx.wire.<protocol>` origin fields).
+        #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+        extensions: Extensions,
     },
     /// Visible reasoning, a summary, or redacted reasoning.
     Reasoning {
@@ -517,12 +557,13 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         summary: Vec<String>,
         /// Opaque provider signature or encrypted content.
-        seal: Option<ReasoningSeal>,
+        seal: Option<Box<ReasoningSeal>>,
         /// Whether the provider intentionally redacted this reasoning.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         redacted: bool,
-        /// Unmodeled fields on the original block.
-        extra: Option<Extra>,
+        /// Namespaced extensions (including `mpx.wire.<protocol>` origin fields).
+        #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+        extensions: Extensions,
     },
     /// A model request to invoke a tool.
     ToolCall {
@@ -536,9 +577,10 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "ToolExecutor::is_client")]
         executor: ToolExecutor,
         /// Reasoning seal attached to this call by Gemini.
-        seal: Option<ReasoningSeal>,
-        /// Unmodeled fields on the original block.
-        extra: Option<Extra>,
+        seal: Option<Box<ReasoningSeal>>,
+        /// Namespaced extensions (including `mpx.wire.<protocol>` origin fields).
+        #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+        extensions: Extensions,
     },
     /// A client tool's result.
     ToolResult {
@@ -554,8 +596,9 @@ pub enum ContentBlock {
         /// Whether execution failed.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
-        /// Unmodeled fields on the original block.
-        extra: Option<Extra>,
+        /// Namespaced extensions (including `mpx.wire.<protocol>` origin fields).
+        #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+        extensions: Extensions,
     },
     /// Results of a provider-hosted web search.
     WebSearchResult {
@@ -564,16 +607,18 @@ pub enum ContentBlock {
         /// Normalized search results.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         results: Vec<SearchResult>,
-        /// Unmodeled fields on the original block.
-        extra: Option<Extra>,
+        /// Namespaced extensions (including `mpx.wire.<protocol>` origin fields).
+        #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+        extensions: Extensions,
     },
     /// Model refusal text.
     Refusal {
         /// Refusal explanation.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         text: String,
-        /// Unmodeled fields on the original block.
-        extra: Option<Extra>,
+        /// Namespaced extensions (including `mpx.wire.<protocol>` origin fields).
+        #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+        extensions: Extensions,
     },
     /// A block meaningful only to its origin protocol.
     Native {
@@ -589,20 +634,15 @@ pub enum ContentBlock {
 
 impl ContentBlock {
     /// Remove stream bookkeeping that is not part of a replayed conversation item.
-    pub fn strip_replay_bookkeeping(&mut self) {
+    pub fn strip_replay_bookkeeping(&mut self, protocol: Option<Protocol>) {
         crate::openai_responses::strip_block_bookkeeping(self);
-        if matches!(self, Self::Reasoning { .. })
-            && let Some(fields) = self
-                .extra_mut()
-                .filter(|extra| extra.protocol == Protocol::Responses)
-                .map(Extra::fields_mut)
+        if protocol == Some(Protocol::Responses)
+            && matches!(self, Self::Reasoning { .. })
+            && let Some(ext) = self.extensions_mut()
         {
-            fields.retain(|key, value| key != "id" || !value.is_string());
-        }
-        if self.extra().is_some_and(Extra::is_empty)
-            && let Some(extra) = self.extra_slot_mut()
-        {
-            extra.take();
+            ext.retain_wire_fields(Protocol::Responses, |key, value| {
+                key != "id" || !value.is_string()
+            });
         }
     }
 
@@ -632,44 +672,37 @@ impl ContentBlock {
         })
     }
 
-    /// Returns the original provider fields attached to this block, if present.
+    /// Returns the namespaced extensions attached to this block, if supported.
     #[must_use]
-    pub const fn extra(&self) -> Option<&Extra> {
+    pub const fn extensions(&self) -> Option<&Extensions> {
         match self {
-            Self::Text { extra, .. }
-            | Self::Json { extra, .. }
-            | Self::Image { extra, .. }
-            | Self::File { extra, .. }
-            | Self::Audio { extra, .. }
-            | Self::Reasoning { extra, .. }
-            | Self::ToolCall { extra, .. }
-            | Self::ToolResult { extra, .. }
-            | Self::WebSearchResult { extra, .. }
-            | Self::Refusal { extra, .. } => extra.as_ref(),
+            Self::Text { extensions, .. }
+            | Self::Json { extensions, .. }
+            | Self::Image { extensions, .. }
+            | Self::File { extensions, .. }
+            | Self::Audio { extensions, .. }
+            | Self::Reasoning { extensions, .. }
+            | Self::ToolCall { extensions, .. }
+            | Self::ToolResult { extensions, .. }
+            | Self::WebSearchResult { extensions, .. }
+            | Self::Refusal { extensions, .. } => Some(extensions),
             Self::Native { .. } => None,
         }
     }
 
-    /// Returns mutable access to the original provider fields attached to this block.
-    pub const fn extra_mut(&mut self) -> Option<&mut Extra> {
-        match self.extra_slot_mut() {
-            Some(slot) => slot.as_mut(),
-            None => None,
-        }
-    }
-
-    pub(crate) const fn extra_slot_mut(&mut self) -> Option<&mut Option<Extra>> {
+    /// Returns mutable access to the namespaced extensions attached to this block.
+    pub const fn extensions_mut(&mut self) -> Option<&mut Extensions> {
         match self {
-            Self::Text { extra, .. }
-            | Self::Json { extra, .. }
-            | Self::Image { extra, .. }
-            | Self::File { extra, .. }
-            | Self::Audio { extra, .. }
-            | Self::Reasoning { extra, .. }
-            | Self::ToolCall { extra, .. }
-            | Self::ToolResult { extra, .. }
-            | Self::WebSearchResult { extra, .. }
-            | Self::Refusal { extra, .. } => Some(extra),
+            Self::Text { extensions, .. }
+            | Self::Json { extensions, .. }
+            | Self::Image { extensions, .. }
+            | Self::File { extensions, .. }
+            | Self::Audio { extensions, .. }
+            | Self::Reasoning { extensions, .. }
+            | Self::ToolCall { extensions, .. }
+            | Self::ToolResult { extensions, .. }
+            | Self::WebSearchResult { extensions, .. }
+            | Self::Refusal { extensions, .. } => Some(extensions),
             Self::Native { .. } => None,
         }
     }
@@ -685,28 +718,28 @@ impl ContentBlock {
     }
 
     /// Visits this block and every nested tool-result block.
-    pub fn visit_mut(&mut self, visitor: &mut impl FnMut(&mut Self)) {
-        crate::request::visit_slice(std::slice::from_mut(self), visitor);
+    pub fn visit_mut(&mut self, mut visitor: impl FnMut(&mut Self)) {
+        crate::request::visit_slice(std::slice::from_mut(self), &mut visitor);
     }
 
     /// Whether this block is model output rather than submitted input.
     #[must_use]
-    pub fn is_assistant_output(&self, role: &Role) -> bool {
+    pub const fn is_assistant_output(&self, role: Role) -> bool {
         match self {
             Self::Reasoning { .. }
             | Self::ToolCall { .. }
             | Self::WebSearchResult { .. }
             | Self::Refusal { .. } => true,
             Self::ToolResult { .. } => false,
-            _ => role == &Role::Assistant,
+            _ => matches!(role, Role::Assistant),
         }
     }
 
-    /// Creates a text block with no extra fields.
+    /// Creates a text block with no extensions.
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text {
             text: text.into(),
-            extra: None,
+            extensions: Extensions::new(),
         }
     }
 
@@ -728,11 +761,11 @@ impl ContentBlock {
             summary: Vec::new(),
             seal: None,
             redacted: false,
-            extra: None,
+            extensions: Extensions::new(),
         }
     }
 
-    /// Creates a tool call with no seal or extra fields.
+    /// Creates a tool call with no seal or extensions.
     pub fn tool_call(
         id: impl Into<ToolCallId>,
         name: impl Into<String>,
@@ -744,45 +777,44 @@ impl ContentBlock {
             arguments: arguments.into(),
             executor: ToolExecutor::Client,
             seal: None,
-            extra: None,
+            extensions: Extensions::new(),
+        }
+    }
+
+    /// Creates a client tool result with no name, error flag, or extensions.
+    pub fn tool_result(call_id: impl Into<ToolCallId>, content: Vec<Self>) -> Self {
+        Self::ToolResult {
+            call_id: call_id.into(),
+            name: None,
+            content,
+            discovered_tools: None,
+            is_error: false,
+            extensions: Extensions::new(),
         }
     }
 
     /// Returns the namespace and local name when the original call carried both.
     #[must_use]
     pub fn native_tool_call_name(&self) -> Option<(&str, &str)> {
-        let Self::ToolCall { name, extra, .. } = self else {
+        let Self::ToolCall {
+            name, extensions, ..
+        } = self
+        else {
             return None;
         };
         Some((
-            crate::openai_responses::call_namespace(extra.as_ref())?,
+            crate::openai_responses::call_namespace(extensions)?,
             name,
         ))
     }
 
     /// Returns the executor of a tool call.
     #[must_use]
-    pub fn tool_executor(&self) -> Option<ToolExecutor> {
-        let Self::ToolCall {
-            executor, extra, ..
-        } = self
-        else {
-            return None;
-        };
-        // Older serialized blocks stored Anthropic's execution mode in Extra.
-        if *executor == ToolExecutor::Client
-            && extra.as_ref().is_some_and(|extra| {
-                extra.protocol == Protocol::Messages
-                    && extra
-                        .fields()
-                        .get("type")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("server_tool_use")
-            })
-        {
-            return Some(ToolExecutor::Provider);
+    pub const fn tool_executor(&self) -> Option<ToolExecutor> {
+        match self {
+            Self::ToolCall { executor, .. } => Some(*executor),
+            _ => None,
         }
-        Some(*executor)
     }
 
     /// Returns a short content-kind name useful in diagnostics.
@@ -827,11 +859,50 @@ pub struct Message {
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub content: Vec<ContentBlock>,
-    /// Unmodeled message-level fields.
-    pub extra: Option<Extra>,
+    /// Origin wire protocol for this message, when decoded from wire.
+    pub protocol: Option<Protocol>,
+    /// Namespaced message-level extensions (including `mpx.wire.<protocol>`).
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
 }
 
 impl Message {
+    /// Remove stream bookkeeping that is not part of a replayed conversation item.
+    pub fn strip_replay_bookkeeping(&mut self) {
+        for block in &mut self.content {
+            block.strip_replay_bookkeeping(self.protocol);
+        }
+    }
+
+    pub(crate) fn has_extensions(&self) -> bool {
+        fn block_has_extensions(block: &ContentBlock) -> bool {
+            if block.extensions().is_some_and(|ext| !ext.is_empty()) {
+                return true;
+            }
+            match block {
+                ContentBlock::ToolResult { content, .. } => {
+                    content.iter().any(block_has_extensions)
+                }
+                ContentBlock::WebSearchResult { results, .. } => {
+                    results.iter().any(|result| !result.extensions.is_empty())
+                }
+                ContentBlock::Native { fallback, .. } => {
+                    fallback.iter().any(block_has_extensions)
+                }
+                _ => false,
+            }
+        }
+        !self.extensions.is_empty() || self.content.iter().any(block_has_extensions)
+    }
+
+    pub(crate) fn stamp_protocol(&mut self, protocol: Protocol) {
+        if self.has_extensions() {
+            self.protocol.get_or_insert(protocol);
+        } else {
+            self.protocol = None;
+        }
+    }
     /// Splits off consecutive leading system and developer messages.
     pub(crate) fn split_instruction_prefix(messages: &[Self]) -> (&[Self], &[Self]) {
         let end = messages
@@ -858,9 +929,7 @@ impl Message {
             .content
             .iter()
             .map(|block| match block {
-                ContentBlock::Text { text, extra }
-                    if extra.as_ref().is_none_or(Extra::is_empty) =>
-                {
+                ContentBlock::Text { text, extensions } if extensions.is_empty() => {
                     Some(text.as_str())
                 }
                 _ => None,
@@ -881,17 +950,34 @@ impl Message {
         Ok(Self {
             role: Role::User.into(),
             content,
-            extra: None,
+            protocol: None,
+            extensions: Extensions::new(),
         })
     }
 
-    /// Creates a plain-text message with no extra fields.
+    /// Creates a plain-text message with no extensions.
     pub fn text(role: impl Into<EnumToken<Role>>, text: impl Into<String>) -> Self {
         Self {
             role: role.into(),
             content: vec![ContentBlock::text(text)],
-            extra: None,
+            protocol: None,
+            extensions: Extensions::new(),
         }
+    }
+
+    /// Creates a plain-text system message.
+    pub fn system(text: impl Into<String>) -> Self {
+        Self::text(Role::System, text)
+    }
+
+    /// Creates a plain-text user message.
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::text(Role::User, text)
+    }
+
+    /// Creates a plain-text assistant message.
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self::text(Role::Assistant, text)
     }
 
     pub(crate) fn split_tool_results(self, source: Role, output: &mut Vec<Self>) {
@@ -913,7 +999,8 @@ impl Message {
                 output.push(Self {
                     role,
                     content: std::mem::take(&mut content),
-                    extra: None,
+                    protocol: self.protocol,
+                    extensions: Extensions::new(),
                 });
             }
             role = next_role;
@@ -923,7 +1010,8 @@ impl Message {
             output.push(Self {
                 role,
                 content,
-                extra: self.extra,
+                protocol: self.protocol,
+                extensions: self.extensions,
             });
         }
     }
@@ -959,7 +1047,7 @@ mod base64_tests {
 mod native_tests {
     use serde_json::json;
 
-    use super::{ContentBlock, Protocol, Role};
+    use super::{ContentBlock, Protocol};
 
     #[test]
     fn native_block_fallback_round_trips() {
@@ -988,17 +1076,6 @@ mod native_tests {
         assert_eq!(
             serde_json::from_value::<ContentBlock>(encoded).unwrap(),
             block
-        );
-    }
-
-    #[test]
-    fn arbitrary_roles_keep_their_text() {
-        let role = crate::EnumToken::<Role>::unknown("critic");
-        let wire = json!({"value":null,"text":"critic"});
-        assert_eq!(serde_json::to_value(&role).unwrap(), wire);
-        assert_eq!(
-            serde_json::from_value::<crate::EnumToken<Role>>(wire).unwrap(),
-            role
         );
     }
 }

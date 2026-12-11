@@ -7,7 +7,7 @@ mod replay;
 mod tests;
 
 use crate::{
-    CallKind, Error, ObservedCall, ObservedMessageNode, Result,
+    CallKind, Error, ObservedCall, ObservedMessageNode, Result, ThreadRole,
     agents::{Builtin, resolve_agents},
     lineage::{Entry, Resolved},
 };
@@ -98,7 +98,7 @@ fn inherited_history_offsets(
         let Some(thread) = &call.thread else {
             continue;
         };
-        if thread.parent_thread_id.is_none() {
+        if !matches!(thread.role, ThreadRole::Delegated { .. }) {
             continue;
         }
         let Some(client) = Builtin::observed_client(Some(thread.id.as_str()), None) else {

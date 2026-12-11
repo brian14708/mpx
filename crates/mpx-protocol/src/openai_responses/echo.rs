@@ -1,21 +1,11 @@
-use std::{
-    fmt,
-    sync::{Arc, LazyLock},
-};
+use std::{fmt, sync::Arc};
 
 use serde_json::{Map, Value, value::RawValue};
 
 type Fields = Map<String, Value>;
-type ParseEcho = LazyLock<Fields, Box<dyn FnOnce() -> Fields + Send + Sync>>;
 
 #[derive(Clone)]
-enum Source {
-    Request(Arc<ParseEcho>),
-    Fields(Arc<Fields>),
-}
-
-#[derive(Clone)]
-pub(crate) struct ResponseEcho(Source);
+pub(crate) struct ResponseEcho(Arc<Fields>);
 
 impl fmt::Debug for ResponseEcho {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -28,17 +18,14 @@ impl fmt::Debug for ResponseEcho {
 impl ResponseEcho {
     pub(crate) fn from_fields(mut fields: Fields) -> Self {
         fields.retain(|key, _| ECHOED.contains(&key.as_str()));
-        Self(Source::Fields(Arc::new(fields)))
+        Self(Arc::new(fields))
     }
 
-    pub(crate) fn from_request(body: Arc<Box<RawValue>>) -> Self {
-        Self(Source::Request(Arc::new(LazyLock::new(Box::new(
-            move || {
-                serde_json::from_str::<EchoedFields>(body.get())
-                    .map(|echoed| echoed.0)
-                    .unwrap_or_default()
-            },
-        )))))
+    pub(crate) fn from_request(body: &RawValue) -> Self {
+        let fields = serde_json::from_str::<EchoedFields>(body.get())
+            .map(|echoed| echoed.0)
+            .unwrap_or_default();
+        Self(Arc::new(fields))
     }
 
     /// Whether this response field is request echo or envelope metadata.
@@ -60,10 +47,7 @@ impl ResponseEcho {
     }
 
     pub(crate) fn fields(&self) -> Fields {
-        match &self.0 {
-            Source::Request(request) => LazyLock::force(request).clone(),
-            Source::Fields(fields) => fields.as_ref().clone(),
-        }
+        self.0.as_ref().clone()
     }
 }
 

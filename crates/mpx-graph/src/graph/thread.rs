@@ -1,10 +1,87 @@
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use mpx_protocol::Message;
 
-use crate::{Compaction, Locator, ThreadCall, agents::ThreadInfo, snapshot::Snapshot};
+use crate::{
+    BranchLineage, CallRecord, Compaction, LineageReason, Locator, Provenance, Result, Step,
+    Trajectory,
+    agents::ThreadInfo,
+    lineage::Entry,
+    snapshot::{CallPath, MessageNode, Snapshot},
+    trajectory::project_steps,
+};
 
 use super::{Graph, GraphMessage};
+
+static EMPTY_LABELS: BTreeMap<String, String> = BTreeMap::new();
+
+/// A call and its contribution to the thread's resolved history.
+#[derive(Clone, Copy)]
+pub struct ThreadCall<'a> {
+    /// Call identifier.
+    pub id: &'a str,
+    /// Number of submitted messages already present in the resolved input history.
+    pub submitted_from: usize,
+    /// A replacement of the model-visible context at this call.
+    pub compaction: Option<&'a Compaction>,
+    snapshot: &'a Snapshot,
+    path: &'a CallPath,
+}
+
+impl<'a> ThreadCall<'a> {
+    fn new(snapshot: &'a Snapshot, entry: &'a Entry) -> Self {
+        let path = &snapshot.calls[&entry.id];
+        Self {
+            id: &entry.id,
+            submitted_from: entry.submitted_from,
+            compaction: entry.compaction.as_deref(),
+            snapshot,
+            path,
+        }
+    }
+
+    /// Borrow the compact path and envelope for this call.
+    #[must_use]
+    pub const fn path(self) -> &'a CallPath {
+        self.path
+    }
+
+    /// Borrow the call envelope (with messages stored in the shared snapshot path).
+    #[must_use]
+    pub const fn record(self) -> &'a CallRecord {
+        &self.path.envelope
+    }
+
+    /// Read a suffix of this call's original submitted path in submission order.
+    ///
+    /// # Errors
+    /// Returns an error if `from` exceeds the call's submitted message count.
+    pub fn submitted(self, from: usize) -> Result<Vec<&'a MessageNode>> {
+        self.snapshot
+            .message_path(self.path.tip.as_deref(), self.path.length, from)
+    }
+}
+
+impl fmt::Debug for ThreadCall<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ThreadCall")
+            .field("id", &self.id)
+            .field("submitted_from", &self.submitted_from)
+            .field("compaction", &self.compaction)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for ThreadCall<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.submitted_from == other.submitted_from
+            && self.compaction == other.compaction
+    }
+}
+
+impl Eq for ThreadCall<'_> {}
 
 /// A conversation thread viewed through a selected call.
 #[derive(Clone, Copy)]
@@ -39,33 +116,21 @@ impl<'a> Thread<'a> {
         &self.graph.lineage.entries()[self.index].id
     }
 
-    /// Follow the preceding captured call, or the delegation at the start of this history.
-    #[must_use]
-    pub fn parent(self) -> Option<ThreadLink<'a>> {
-        let entry = &self.graph.lineage.entries()[self.index];
-        if let Some(index) = entry.parent {
-            let previous = Self::new(self.snapshot, self.graph, index);
-            return Some(entry.compaction.as_deref().map_or(
-                ThreadLink::Continuation(previous),
-                |compaction| ThreadLink::Compaction {
-                    previous,
-                    compaction,
-                },
-            ));
-        }
-        self.delegation()
-    }
-
     /// First call in this history.
     #[must_use]
     pub fn root(self) -> ThreadCall<'a> {
-        self.graph.lineage.root(self.index).call()
+        ThreadCall::new(self.snapshot, self.graph.lineage.root(self.index))
     }
 
     /// Calls in order from the root through the selected call.
     #[must_use]
     pub fn calls(self) -> Vec<ThreadCall<'a>> {
-        self.graph.lineage.calls(self.index)
+        self.graph
+            .lineage
+            .calls(self.index)
+            .into_iter()
+            .map(|entry| ThreadCall::new(self.snapshot, entry))
+            .collect()
     }
 
     /// Unresolved response ID preceding the known history.
@@ -86,7 +151,7 @@ impl<'a> Thread<'a> {
         while let Some(index) = next {
             let node = &self.graph.messages[index];
             messages.push(match &node.message {
-                GraphMessage::Submitted(id) => &self.snapshot.nodes[id.as_ref()].message,
+                GraphMessage::Submitted(node_idx) => &self.snapshot.nodes[*node_idx].message,
                 GraphMessage::Reply(message) => message,
             });
             next = node.parent;
@@ -109,8 +174,8 @@ impl<'a> Thread<'a> {
 
     /// Client-supplied labels from the latest request that supplied a nonempty map.
     #[must_use]
-    pub fn labels(self) -> Option<&'a crate::ThreadLabels> {
-        self.info().map(|thread| thread.labels)
+    pub fn labels(self) -> &'a BTreeMap<String, String> {
+        self.info().map_or(&EMPTY_LABELS, |thread| thread.labels)
     }
 
     /// Whether this is the session's identified main thread.
@@ -120,9 +185,9 @@ impl<'a> Thread<'a> {
             .is_some_and(|id| self.graph.lineage.thread_graph().main() == Some(id))
     }
 
-    /// The incoming [`ThreadLink::Delegation`] for this thread at any captured call.
+    /// The delegating parent thread and launch locations for this worker, when known.
     #[must_use]
-    pub fn delegation(self) -> Option<ThreadLink<'a>> {
+    pub fn delegation(self) -> Option<Delegation<'a>> {
         let parent = self.info()?.parent?;
         let lineage = &self.graph.lineage;
         let threads = lineage.thread_graph();
@@ -135,37 +200,86 @@ impl<'a> Thread<'a> {
             .and_then(|id| lineage.index(id))
             .or_else(|| lineage.identified_tips(parent_id).first().copied())
             .or_else(|| lineage.index(threads.latest_observed_call(parent_id)?))?;
-        Some(ThreadLink::Delegation {
+        Some(Delegation {
             parent: Self::new(self.snapshot, self.graph, index),
             launches: &parent.launches,
         })
+    }
+
+    /// Project this thread's resolved messages and calls into contiguous
+    /// consolidated [`Step`]s with colocated [`crate::Action`]s.
+    #[must_use]
+    pub fn steps(self) -> Vec<Step> {
+        let calls = self.calls();
+        let messages = self.messages();
+        project_steps(&calls, &messages)
+    }
+
+    /// Project this thread into a consolidated [`Trajectory`] carrying steps,
+    /// derived status, and unified lineage.
+    #[must_use]
+    pub fn to_trajectory(self) -> Trajectory {
+        let steps = self.steps();
+        let status = Trajectory::derive_status(&steps);
+        let first_step_id = steps.first().map(|step| step.step_id);
+        let session_id = self.snapshot.session();
+        let trajectory_id = self.id().unwrap_or_else(|| self.tip()).to_owned();
+        Trajectory::builder()
+            .trajectory_id(trajectory_id)
+            .maybe_session_id((!session_id.is_empty()).then(|| session_id.to_owned()))
+            .maybe_title(self.label())
+            .status(status)
+            .maybe_lineage(self.lineage())
+            .maybe_first_step_id(first_step_id)
+            .steps(steps)
+            .build()
+    }
+
+    /// Unified lineage descriptor for this thread when it has a resolved parent.
+    #[must_use]
+    pub fn lineage(self) -> Option<BranchLineage> {
+        let delegation = self.delegation()?;
+        let mut ancestors = Vec::new();
+        let mut cursor = Some(delegation.parent);
+        let mut guard = 0usize;
+        while let Some(parent) = cursor {
+            if guard > 64 {
+                break;
+            }
+            guard += 1;
+            if let Some(id) = parent.id() {
+                ancestors.push(id.to_owned());
+            }
+            cursor = parent.delegation().map(|d| d.parent);
+        }
+        ancestors.reverse();
+        let depth = ancestors.len().max(1);
+        Some(
+            BranchLineage::builder()
+                .parent_call_id(delegation.parent.tip())
+                .maybe_parent_thread_id(delegation.parent.id())
+                .reason(LineageReason::Subagent)
+                .maybe_anchor(delegation.launches.first().cloned())
+                .ancestor_thread_ids(ancestors)
+                .depth(depth)
+                .provenance(if delegation.launches.is_empty() {
+                    Provenance::Supplied
+                } else {
+                    Provenance::Inferred
+                })
+                .build(),
+        )
     }
 
     /// Terminal histories for this thread or, without an identity, this call-history root.
     ///
     /// Tips are ordered by descending capture order.
     pub fn tips(self) -> impl ExactSizeIterator<Item = Self> + 'a {
-        self.views(self.graph.lineage.thread_tips(self.index))
-    }
-
-    /// Terminal histories of threads delegated to by this thread.
-    ///
-    /// Scopes the view to direct workers in descending capture order.
-    pub fn worker_tips(self) -> impl Iterator<Item = Self> + 'a {
-        let parent = self.id();
-        self.views(self.graph.lineage.tip_indices())
-            .filter(move |worker| {
-                parent.is_some_and(|id| {
-                    worker
-                        .info()
-                        .and_then(|thread| thread.parent)
-                        .is_some_and(|parent| parent.thread_id == id)
-                })
-            })
-    }
-
-    fn views(self, indices: &'a [usize]) -> impl ExactSizeIterator<Item = Self> + 'a {
-        Self::from_indices(self.snapshot, self.graph, indices)
+        Self::from_indices(
+            self.snapshot,
+            self.graph,
+            self.graph.lineage.thread_tips(self.index),
+        )
     }
 
     fn info(self) -> Option<ThreadInfo<'a>> {
@@ -173,42 +287,15 @@ impl<'a> Thread<'a> {
     }
 }
 
-/// A transition from the selected call toward its history or delegating thread.
-#[non_exhaustive]
+/// The delegating parent thread and launch locations for a worker.
 #[derive(Debug, Clone, Copy)]
-pub enum ThreadLink<'a> {
-    /// The previous call in an ordinary continuation or replay.
-    Continuation(Thread<'a>),
-    /// The previous call across a context replacement.
-    Compaction {
-        /// The preceding resolved call in this thread.
-        previous: Thread<'a>,
-        /// The replacement context and its summary source, when known.
-        compaction: &'a Compaction,
-    },
-    /// The thread that launched this worker.
-    Delegation {
-        /// Parent view at the captured launch call when unique, otherwise at its newest tip
-        /// or latest observed call.
-        /// Use [`Thread::tips`] to see all terminal histories of this parent.
-        parent: Thread<'a>,
-        /// Captured launch locations, when available.
-        launches: &'a [Locator],
-    },
-}
-
-impl<'a> ThreadLink<'a> {
-    /// The thread view reached by following this link.
-    #[must_use]
-    pub const fn parent(self) -> Thread<'a> {
-        match self {
-            Self::Continuation(parent)
-            | Self::Compaction {
-                previous: parent, ..
-            }
-            | Self::Delegation { parent, .. } => parent,
-        }
-    }
+pub struct Delegation<'a> {
+    /// Parent view at the captured launch call when unique, otherwise at its newest tip
+    /// or latest observed call.
+    /// Use [`Thread::tips`] to see all terminal histories of this parent.
+    pub parent: Thread<'a>,
+    /// Captured launch locations, when available.
+    pub launches: &'a [Locator],
 }
 
 impl fmt::Debug for Thread<'_> {

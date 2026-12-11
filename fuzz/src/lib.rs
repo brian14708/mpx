@@ -4,7 +4,9 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use mpx_protocol::{ClientContext, ContentBlock, Endpoint, LossPolicy, ModelResponse, Protocol, Translator};
+use mpx_protocol::{
+    ClientContext, Endpoint, Extensions, LossPolicy, ModelResponse, Protocol, Translator,
+};
 use mpx_tower::transport::Body;
 
 pub mod protocol_input;
@@ -161,23 +163,12 @@ pub fn data_ok<T>(result: mpx_protocol::Result<T>) -> Option<T> {
 
 /// Clears unmodeled provider fields before checking the portable response object.
 pub fn clear_response_extra(response: &mut ModelResponse) {
-    response.extra = None;
-    response.usage.extra = None;
-    for rating in &mut response.safety {
-        rating.extra = None;
-    }
-    response.visit_blocks_mut(&mut |block| match block {
-        ContentBlock::Text { extra, .. }
-        | ContentBlock::Json { extra, .. }
-        | ContentBlock::Image { extra, .. }
-        | ContentBlock::File { extra, .. }
-        | ContentBlock::Audio { extra, .. }
-        | ContentBlock::Reasoning { extra, .. }
-        | ContentBlock::ToolCall { extra, .. }
-        | ContentBlock::ToolResult { extra, .. }
-        | ContentBlock::WebSearchResult { extra, .. }
-        | ContentBlock::Refusal { extra, .. } => *extra = None,
-        _ => {}
+    response.extensions = Extensions::new();
+    response.usage.extensions = Extensions::new();
+    response.visit_blocks_mut(|block| {
+        if let Some(extensions) = block.extensions_mut() {
+            *extensions = Extensions::new();
+        }
     });
 }
 

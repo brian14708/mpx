@@ -16,14 +16,14 @@ use tower_service::Service;
 
 use http_body_util::{BodyExt, Full};
 use mpx_protocol::{
-    BoxError, Error, ModelRequest, ModelResponseBody, Protocol, ResponseId, Translator,
-    UpstreamScope, adapter::ProtocolAdapter,
+    Error, ModelRequest, ModelResponseBody, Protocol, ResponseId, Translator, UpstreamScope,
+    adapter::ProtocolAdapter,
 };
 
-use crate::ServiceError;
+use crate::{BoxError, ResponseBody, ServiceError};
 
 pub(crate) type ResponseFuture =
-    Pin<Box<dyn Future<Output = Result<http::Response<ModelResponseBody>, ServiceError>> + Send>>;
+    Pin<Box<dyn Future<Output = Result<http::Response<ResponseBody>, ServiceError>> + Send>>;
 
 enum Dispatch {
     Upstream(
@@ -32,7 +32,7 @@ enum Dispatch {
         Option<Protocol>,
         Option<Body>,
     ),
-    Local(http::Response<ModelResponseBody>),
+    Local(http::Response<ResponseBody>),
 }
 
 #[derive(Clone)]
@@ -150,11 +150,10 @@ fn validate_origin(
     {
         return Ok(());
     }
-    Err(Error::InvalidRequest {
-        protocol: Protocol::Responses,
-        message: "previous_response_id has no authorized origin on the selected provider account"
-            .to_owned(),
-    })
+    Err(Error::invalid_request(
+        Protocol::Responses,
+        "previous_response_id has no authorized origin on the selected provider account",
+    ))
 }
 
 /// A [`crate::ModelService`] that dispatches through an injected HTTP transport.
@@ -207,20 +206,19 @@ impl<C> UpstreamService<C> {
     pub(crate) fn prepare_retry(
         &self,
         request: &mut http::Request<ModelRequest>,
-        response: &http::Response<ModelResponseBody>,
+        response: &http::Response<ResponseBody>,
     ) -> bool {
+        let ResponseBody::Model(ModelResponseBody::Error(error)) = response.body() else {
+            return false;
+        };
         self.scope_for(request).is_some_and(|upstream| {
-            if self
-                .translator
-                .prepare_cache_retry(request, &upstream, response)
-            {
-                return true;
-            }
-            let ModelResponseBody::Error(error) = response.body() else {
-                return false;
-            };
-            self.translator
-                .prepare_retry_for_upstream(request, &upstream, response.status(), error)
+            self.translator.prepare_retry(
+                request,
+                &upstream,
+                response.status(),
+                response.extensions(),
+                error,
+            )
         })
     }
 
@@ -254,11 +252,11 @@ impl<C> UpstreamService<C> {
         let PreparedHttpRequest { mut wire, reply } = if is_passthrough_request(request) {
             encode_native_request(&self.translator, request, upstream.protocol)?
         } else {
-            let scope = Self::scope(upstream, request).ok_or_else(|| Error::Request {
-                message: "a model request requires an upstream protocol".to_owned(),
+            let scope = Self::scope(upstream, request).ok_or_else(|| {
+                Error::invalid_request(None, "a model request requires an upstream protocol")
             })?;
             if let Some(response) = self.translator.local_token_count(request, scope.protocol)? {
-                return Ok(Dispatch::Local(response));
+                return Ok(Dispatch::Local(response.map(ResponseBody::Model)));
             }
             validate_origin(request, upstream)?;
             self.translator
@@ -289,7 +287,7 @@ fn native_generation_protocol(
         .ok()?
         .into_parts();
     let endpoint = translator.detect(&parts)?;
-    (matches!(endpoint.operation(), Operation::Generate)).then_some(endpoint.protocol())
+    (endpoint.operation() == Some(&Operation::Generate)).then_some(endpoint.protocol())
 }
 
 impl<C, B> Service<http::Request<ModelRequest>> for UpstreamService<C>
@@ -299,7 +297,7 @@ where
     C::Error: Into<BoxError>,
     B: UpstreamBody,
 {
-    type Response = http::Response<ModelResponseBody>;
+    type Response = http::Response<ResponseBody>;
     type Error = ServiceError;
     type Future = ResponseFuture;
 

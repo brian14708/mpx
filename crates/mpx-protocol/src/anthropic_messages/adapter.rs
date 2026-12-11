@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::json::{insert_option, take_object, take_str};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, ClientContext, ContentBlock, DiagnosticKind, Endpoint,
-    Error, Extra, MediaSource, Message, ModelRequest, ModelResponse, OutputFormat,
+    Error, Extensions, MediaSource, Message, ModelRequest, ModelResponse, OutputFormat,
     OutputFormatKind, Protocol, ProtocolAdapter, ReasoningEffort, ReasoningParams, ReasoningSeal,
     ReasoningSummary, Result, Role, SamplingParams, SearchResult, StopReason, StreamDecoder,
     StreamEncoder, Tool, ToolArguments, ToolCallId, ToolChoice, Usage,
@@ -53,7 +53,7 @@ pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelR
     }
     let mut message = response.to_message();
     // ModelResponse envelope fields such as stop_sequence do not belong in a history message.
-    message.extra = None;
+    message.extensions = Extensions::new();
     request.messages.push(message);
     true
 }
@@ -121,12 +121,13 @@ impl ProtocolAdapter for MessagesAdapter {
         if let Some(value) = wire.system {
             let content = decode_content(value, cx)?;
             if !content.is_empty() {
-                let mut extra = Extra::new(Protocol::Messages);
-                extra.sub_object_or_insert("system");
+                let mut extensions = Extensions::new();
+                extensions.wire_object_or_insert(Protocol::Messages, "system");
                 messages.push(Message {
                     role: Role::System.into(),
                     content,
-                    extra: Some(extra),
+                    protocol: Some(Protocol::Messages),
+                    extensions,
                 });
             }
         }
@@ -135,7 +136,8 @@ impl ProtocolAdapter for MessagesAdapter {
             Message {
                 role,
                 content: decode_content(message.content, cx)?,
-                extra: wire::extra_fields(message.extra),
+                protocol: Some(Protocol::Messages),
+                extensions: wire::extra_fields(message.extra),
             }
             .split_tool_results(Role::User, &mut messages);
         }
@@ -161,11 +163,11 @@ impl ProtocolAdapter for MessagesAdapter {
                     reasoning.effort = Some(parse_provider_effort(&effort));
                 } else if let Some(effort) = turn_effort(&messages) {
                     reasoning.effort = Some(effort);
-                    if let Some(extra) =
-                        Extra::get_or_insert_for(&mut reasoning.extra, Protocol::Messages)
-                    {
-                        extra.insert(TURN_EFFORT.to_owned(), Value::Bool(true));
-                    }
+                    reasoning.extensions.insert_wire_field(
+                        Protocol::Messages,
+                        TURN_EFFORT,
+                        Value::Bool(true),
+                    );
                 }
             }
             // Effort without thinking (Claude Code's title requests) does not
@@ -183,14 +185,11 @@ impl ProtocolAdapter for MessagesAdapter {
         let metadata = wire.metadata.unwrap_or_default();
         let session_id = session_id_field(&metadata)
             .or_else(|| metadata.get("user_id").and_then(claude_session_id));
-        let assistant_prefill = crate::AssistantPrefill::infer(&messages)
-            .filter(|prefill| *prefill == crate::AssistantPrefill::Answer);
-        let extra = wire::extra_fields(extra);
+        let extensions = wire::extra_fields(extra);
         Ok(ModelRequest {
             model: wire.model,
             session_id,
             messages,
-            assistant_prefill,
             tools,
             tool_choice,
             sampling: SamplingParams {
@@ -202,7 +201,7 @@ impl ProtocolAdapter for MessagesAdapter {
                 seed: None,
                 presence_penalty: None,
                 frequency_penalty: None,
-                extra: None,
+                extensions: Extensions::new(),
             },
             reasoning,
             output_format,
@@ -211,7 +210,8 @@ impl ProtocolAdapter for MessagesAdapter {
             stream: wire.stream.unwrap_or(false),
             metadata,
             continuation: None,
-            extra,
+            protocol: Some(Protocol::Messages),
+            extensions,
             ..ModelRequest::default()
         })
     }
@@ -252,10 +252,13 @@ impl ProtocolAdapter for MessagesAdapter {
             model: wire.model,
             service_tier,
             content,
+            citations: Vec::new(),
+            prompt_token_ids: Vec::new(),
+            completion_token_ids: Vec::new(),
             stop_reason,
             usage: decode_usage(wire.usage.unwrap_or_default()),
-            safety: Vec::new(),
-            extra: wire::extra_fields(wire.extra),
+            protocol: Some(Protocol::Messages),
+            extensions: wire::extra_fields(wire.extra),
         })
     }
 
@@ -283,9 +286,8 @@ impl ProtocolAdapter for MessagesAdapter {
         let mut expects_thinking = false;
         for block in &response.content {
             let mut block = Cow::Borrowed(block);
-            if block
-                .extra()
-                .is_some_and(|extra| extra.protocol == Protocol::Responses)
+            if response.protocol == Some(Protocol::Responses)
+                && block.extensions().is_some_and(|ext| !ext.is_empty())
             {
                 crate::openai_responses::strip_block_bookkeeping(block.to_mut());
             }
@@ -299,7 +301,7 @@ impl ProtocolAdapter for MessagesAdapter {
             }
             content.extend(blocks);
         }
-        let mut object = response_extra(response.extra.as_ref(), cx)?;
+        let mut object = response_extra(&response.extensions, cx)?;
         object.insert(
             "id".to_owned(),
             Value::String(policy::message_id(&response.id)),
@@ -324,7 +326,7 @@ impl ProtocolAdapter for MessagesAdapter {
 
     fn encode_error(&self, error: &ApiError) -> http::Response<Box<RawValue>> {
         json_response(
-            error.status(),
+            error.http_status(),
             serde_json::value::to_raw_value(&policy::error_body(error)).expect("JSON value"),
         )
     }
@@ -346,25 +348,14 @@ fn encode_messages_request(
     let portable = crate::media::portable_files(req, Protocol::Messages, cx)?;
     let req = portable.as_ref().unwrap_or(req);
     let source = client.map(|client| client.endpoint().protocol());
-    if req.assistant_prefill.is_none()
-        && !cx.counts_tokens()
-        && crate::AssistantPrefill::infer(&req.messages) == Some(crate::AssistantPrefill::Answer)
-    {
-        cx.diagnose(
-            DiagnosticKind::Approximated,
-            Protocol::Messages,
-            "messages.assistant_prefill",
-            "Messages treats a final assistant answer as a prefill",
-        )?;
-    }
     if req.continuation.is_some() {
         return Err(Error::InvalidRequest {
-            protocol: Protocol::Messages,
+            protocol: Some(Protocol::Messages),
             message: "Messages does not support previous_response_id continuation".to_owned(),
         });
     }
     let profile = cx.model_capabilities(Protocol::Messages, &req.model);
-    let mut object = request_extra(req.extra.as_ref(), cx)?;
+    let mut object = request_extra(&req.extensions, cx)?;
     object.insert("model".to_owned(), Value::String(req.model.clone()));
     let max_tokens = if let Some(value) = req.sampling.max_output_tokens {
         value
@@ -520,19 +511,23 @@ fn encode_messages_request(
     let leading = prefix
         .iter()
         .take_while(|message| {
-            message.extra.as_ref().is_some_and(|extra| {
-                extra.protocol == Protocol::Messages && extra.sub_object("system").is_some()
-            }) || (source != Some(Protocol::Messages)
-                && message.extra.as_ref().is_none_or(Extra::is_empty)
-                && message
-                    .content
-                    .iter()
-                    .all(|block| matches!(block, ContentBlock::Text { .. })))
+            message
+                .extensions
+                .wire_object(Protocol::Messages, "system")
+                .is_some()
+                || (source != Some(Protocol::Messages)
+                    && !message.extensions.has_wire_payload_fields()
+                    && message
+                        .content
+                        .iter()
+                        .all(|block| matches!(block, ContentBlock::Text { .. })))
         })
         .count();
     let (instructions, messages) = req.messages.split_at(leading);
-    for block in instructions.iter().flat_map(|message| &message.content) {
-        system.extend(encode_blocks(block, Target::Request, cx)?);
+    for message in instructions {
+        for block in &message.content {
+            system.extend(encode_blocks(block, Target::Request, cx)?);
+        }
     }
     if let Some(text) = format_instruction {
         system.push(json!({"type":"text","text":text}));
@@ -564,6 +559,29 @@ fn encode_sampling(
     cx: &AdapterContext,
 ) -> Result<()> {
     let sampling = &req.sampling;
+    for (path, supplied) in [
+        ("sampling.seed", sampling.seed.is_some()),
+        (
+            "sampling.presence_penalty",
+            sampling.presence_penalty.is_some(),
+        ),
+        (
+            "sampling.frequency_penalty",
+            sampling.frequency_penalty.is_some(),
+        ),
+    ] {
+        if supplied {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::Messages,
+                path,
+                "Anthropic Messages does not support this sampling control",
+            )?;
+        }
+    }
+    let _ = sampling
+        .extensions
+        .wire_fields_for(Protocol::Messages, cx, "sampling.extra")?;
     let requested =
         sampling.temperature.is_some() || sampling.top_p.is_some() || sampling.top_k.is_some();
     if thinking || !supports_sampling {
@@ -670,9 +688,11 @@ fn turn_effort(messages: &[Message]) -> Option<crate::EnumToken<ReasoningEffort>
     messages
         .iter()
         .rev()
-        .filter_map(|message| message.extra.as_ref())
-        .filter(|extra| extra.protocol == Protocol::Messages)
-        .filter_map(|extra| extra.fields().get("output_config"))
+        .filter_map(|message| {
+            message
+                .extensions
+                .wire_field(Protocol::Messages, "output_config")
+        })
         .filter_map(|config| config.get("effort").and_then(Value::as_str))
         .map(parse_provider_effort)
         .find(|effort| effort.value().is_some())
@@ -742,15 +762,15 @@ fn recover_legacy_reasoning(
                 ContentBlock::Reasoning {
                     seal: Some(existing),
                     ..
-                } => existing == &seal,
+                } => existing.as_ref() == &seal,
                 _ => false,
             });
             if !already_present {
                 content.push(ContentBlock::Reasoning {
                     text: String::new(),
                     summary: Vec::new(),
-                    extra: None,
-                    seal: Some(seal),
+                    extensions: Extensions::new(),
+                    seal: Some(Box::new(seal)),
                     redacted: false,
                 });
             }
@@ -800,7 +820,7 @@ pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentB
     match kind.parse::<BlockKind>().ok() {
         Some(BlockKind::Text) => Ok(ContentBlock::Text {
             text: wire::take_string(&mut map, "text").unwrap_or_default(),
-            extra: wire::extra_fields(map),
+            extensions: wire::extra_fields(map),
         }),
         Some(BlockKind::Document) if document_text(&map).is_some() => {
             let text = document_text(&map).unwrap_or_default();
@@ -809,7 +829,7 @@ pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentB
             map.insert("type".to_owned(), Value::String(kind));
             Ok(ContentBlock::Text {
                 text,
-                extra: wire::extra_fields(map),
+                extensions: wire::extra_fields(map),
             })
         }
         Some(BlockKind::ToolReference) => {
@@ -822,7 +842,7 @@ pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentB
             map.insert("type".to_owned(), Value::String(kind));
             Ok(ContentBlock::Text {
                 text: format!("Tool {name} is loaded and can be called now."),
-                extra: wire::extra_fields(map),
+                extensions: wire::extra_fields(map),
             })
         }
         Some(block_kind @ (BlockKind::Image | BlockKind::Document)) => {
@@ -837,13 +857,13 @@ pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentB
                 ContentBlock::File {
                     source,
                     filename,
-                    extra: wire::extra_fields(map),
+                    extensions: wire::extra_fields(map),
                 }
             } else {
                 ContentBlock::Image {
                     source,
                     detail: None,
-                    extra: wire::extra_fields(map),
+                    extensions: wire::extra_fields(map),
                 }
             };
             Ok(block)
@@ -856,18 +876,20 @@ pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentB
             seal: wire::take_string(&mut map, "signature")
                 .filter(|value| !value.is_empty())
                 .map(signature::decode_signature)
-                .transpose()?,
+                .transpose()?
+                .map(Box::new),
             redacted: false,
-            extra: wire::extra_fields(map),
+            extensions: wire::extra_fields(map),
         }),
         Some(BlockKind::RedactedThinking) => Ok(ContentBlock::Reasoning {
             text: String::new(),
             summary: Vec::new(),
             seal: wire::take_string(&mut map, "data")
                 .map(signature::decode_signature)
-                .transpose()?,
+                .transpose()?
+                .map(Box::new),
             redacted: true,
-            extra: wire::extra_fields(map),
+            extensions: wire::extra_fields(map),
         }),
         Some(block_kind @ (BlockKind::ToolUse | BlockKind::ServerToolUse)) => {
             let id = ToolCallId::new(
@@ -885,9 +907,9 @@ pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentB
                 },
                 id,
                 name: wire::take_string(&mut map, "name").unwrap_or_default(),
-                arguments: ToolArguments::new(input.to_string()),
-                seal,
-                extra: wire::extra_fields(map),
+                arguments: ToolArguments::json(input.to_string()),
+                seal: seal.map(Box::new),
+                extensions: wire::extra_fields(map),
             })
         }
         Some(BlockKind::ToolResult) => {
@@ -904,7 +926,7 @@ pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentB
                 content,
                 is_error: wire::take_bool(&mut map, "is_error").unwrap_or(false),
                 discovered_tools: None,
-                extra: wire::extra_fields(map),
+                extensions: wire::extra_fields(map),
             })
         }
         Some(BlockKind::WebSearchToolResult) => {
@@ -922,7 +944,7 @@ pub(crate) fn decode_block(value: Value, cx: &AdapterContext) -> Result<ContentB
             Ok(ContentBlock::WebSearchResult {
                 query,
                 results,
-                extra: wire::extra_fields(map),
+                extensions: wire::extra_fields(map),
             })
         }
         _ => {
@@ -942,7 +964,7 @@ fn decode_search_result(value: Value) -> SearchResult {
             title: None,
             url: None,
             text: Some(value.to_string()),
-            extra: None,
+            extensions: Extensions::new(),
         };
     };
     let _kind = map.remove("type");
@@ -951,7 +973,7 @@ fn decode_search_result(value: Value) -> SearchResult {
         url: wire::take_string(&mut map, "url"),
         text: wire::take_string(&mut map, "snippet")
             .or_else(|| wire::take_string(&mut map, "text")),
-        extra: wire::extra_fields(map),
+        extensions: wire::extra_fields(map),
     }
 }
 
@@ -990,10 +1012,8 @@ fn document_text(map: &Map<String, Value>) -> Option<String> {
 }
 
 /// Re-encodes a text block that came from a native non-text Messages block.
-fn native_text_block(text: &str, extra: Option<&Extra>) -> Option<Value> {
-    let fields = extra
-        .filter(|extra| extra.protocol == Protocol::Messages)?
-        .fields();
+fn native_text_block(text: &str, extensions: &Extensions) -> Option<Value> {
+    let fields = extensions.wire(Protocol::Messages)?;
     let mut block = fields.clone();
     match fields.get("type").and_then(Value::as_str)? {
         "tool_reference" => {}
@@ -1059,9 +1079,9 @@ pub(crate) fn encode_blocks(
     if let ContentBlock::WebSearchResult {
         query,
         results,
-        extra,
+        extensions,
     } = block
-        && native_search_call_id(extra.as_ref()).is_none()
+        && native_search_call_id(extensions).is_none()
     {
         return match target {
             Target::Response => {
@@ -1094,8 +1114,10 @@ pub(crate) fn server_tool_use_id() -> String {
 }
 
 /// Returns the call a native Messages search result answers.
-pub(crate) fn native_search_call_id(extra: Option<&Extra>) -> Option<&str> {
-    Extra::field_for(extra, Protocol::Messages, "tool_use_id").and_then(Value::as_str)
+pub(crate) fn native_search_call_id(extensions: &Extensions) -> Option<&str> {
+    extensions
+        .wire_field(Protocol::Messages, "tool_use_id")
+        .and_then(Value::as_str)
 }
 
 /// Builds the `server_tool_use` block that precedes a synthesized search result.
@@ -1112,7 +1134,9 @@ pub(crate) fn search_result_block(id: &str, results: &[SearchResult]) -> Value {
     let content = results
         .iter()
         .map(|result| {
-            let page_age = Extra::field_for(result.extra.as_ref(), Protocol::Messages, "page_age")
+            let page_age = result
+                .extensions
+                .wire_field(Protocol::Messages, "page_age")
                 .cloned()
                 .unwrap_or(Value::Null);
             json!({
@@ -1179,14 +1203,14 @@ pub(crate) fn encode_block_for(
     cx: &AdapterContext,
 ) -> Result<Option<Value>> {
     match block {
-        ContentBlock::Json { value, extra } => Ok(Some(with_extra(
+        ContentBlock::Json { value, extensions } => Ok(Some(with_extra(
             json!({"type":"text","text":value.to_string()}),
-            extra.as_ref(),
+            extensions,
             cx,
             "content.text",
         )?)),
-        ContentBlock::Text { text, extra } => {
-            if let Some(native) = native_text_block(text, extra.as_ref()) {
+        ContentBlock::Text { text, extensions } => {
+            if let Some(native) = native_text_block(text, extensions) {
                 return Ok(Some(native));
             }
             // Anthropic rejects empty text blocks in requests.
@@ -1195,21 +1219,23 @@ pub(crate) fn encode_block_for(
             }
             Ok(Some(with_extra(
                 json!({"type":"text","text":text}),
-                extra.as_ref(),
+                extensions,
                 cx,
                 "content.text",
             )?))
         }
-        ContentBlock::Image { source, extra, .. } => Ok(Some(with_extra(
+        ContentBlock::Image {
+            source, extensions, ..
+        } => Ok(Some(with_extra(
             json!({"type":"image","source":encode_media_source(source)}),
-            extra.as_ref(),
+            extensions,
             cx,
             "content.image",
         )?)),
         ContentBlock::File {
             source,
             filename,
-            extra,
+            extensions,
         } => {
             let Some(source) = encode_document_source(source, filename.as_deref(), cx)? else {
                 let media_type = crate::media::effective_media_type(source);
@@ -1227,7 +1253,7 @@ pub(crate) fn encode_block_for(
             }
             Ok(Some(with_extra(
                 value,
-                extra.as_ref(),
+                extensions,
                 cx,
                 "content.document",
             )?))
@@ -1238,14 +1264,14 @@ pub(crate) fn encode_block_for(
             summary,
             seal,
             redacted,
-            extra,
+            extensions,
         } => encode_reasoning_block(
             block,
             text,
             summary,
-            seal.as_ref(),
+            seal.as_deref(),
             *redacted,
-            extra.as_ref(),
+            extensions,
             target,
             cx,
         ),
@@ -1254,7 +1280,7 @@ pub(crate) fn encode_block_for(
             name,
             arguments,
             seal,
-            extra,
+            extensions,
             ..
         } => {
             let input = tool_input(arguments.as_str(), cx)?;
@@ -1262,8 +1288,8 @@ pub(crate) fn encode_block_for(
                 id,
                 name,
                 input,
-                seal.as_ref(),
-                extra.as_ref(),
+                seal.as_deref(),
+                extensions,
                 block.tool_executor().unwrap_or_default(),
                 cx,
             )
@@ -1274,14 +1300,14 @@ pub(crate) fn encode_block_for(
             name,
             content,
             is_error,
-            extra,
+            extensions,
             ..
         } => encode_tool_result(
             call_id,
             name.as_deref(),
             content,
             *is_error,
-            extra.as_ref(),
+            extensions,
             None,
             cx,
         )
@@ -1289,11 +1315,12 @@ pub(crate) fn encode_block_for(
         ContentBlock::WebSearchResult {
             query: _,
             results,
-            extra,
+            extensions,
         } => {
-            let native_content = Extra::field_for(extra.as_ref(), Protocol::Messages, "content")
+            let native_content = extensions
+                .wire_field(Protocol::Messages, "content")
                 .filter(|_| results.is_empty());
-            let id = native_search_call_id(extra.as_ref()).unwrap_or_default();
+            let id = native_search_call_id(extensions).unwrap_or_default();
             let mut value = if let Some(content) = native_content {
                 json!({"type":"web_search_tool_result","tool_use_id":id,"content":content})
             } else {
@@ -1301,10 +1328,10 @@ pub(crate) fn encode_block_for(
                 // Keep each native result's own fields, such as its encrypted content.
                 if let Some(content) = value["content"].as_array_mut() {
                     for (encoded, result) in content.iter_mut().zip(results) {
-                        if let (Value::Object(encoded), Some(extra)) = (encoded, &result.extra)
-                            && extra.protocol == Protocol::Messages
+                        if let (Value::Object(encoded), Some(fields)) =
+                            (encoded, result.extensions.wire(Protocol::Messages))
                         {
-                            for (key, field) in extra.fields() {
+                            for (key, field) in fields {
                                 encoded.insert(key.clone(), field.clone());
                             }
                         }
@@ -1313,11 +1340,9 @@ pub(crate) fn encode_block_for(
                 value
             };
             if let Value::Object(map) = &mut value
-                && let Some(extra) = extra
-                    .as_ref()
-                    .filter(|extra| extra.protocol == Protocol::Messages)
+                && let Some(fields) = extensions.wire(Protocol::Messages)
             {
-                for (key, field) in extra.fields() {
+                for (key, field) in fields {
                     if key != "content" {
                         map.entry(key.clone()).or_insert_with(|| field.clone());
                     }
@@ -1325,7 +1350,7 @@ pub(crate) fn encode_block_for(
             }
             Ok(Some(value))
         }
-        ContentBlock::Refusal { text, extra } => {
+        ContentBlock::Refusal { text, extensions } => {
             cx.diagnose(
                 DiagnosticKind::Approximated,
                 Protocol::Messages,
@@ -1334,7 +1359,7 @@ pub(crate) fn encode_block_for(
             )?;
             Ok(Some(with_extra(
                 json!({"type":"text","text":text}),
-                extra.as_ref(),
+                extensions,
                 cx,
                 "content.refusal",
             )?))
@@ -1361,27 +1386,38 @@ fn encode_reasoning_block(
     summary: &[String],
     seal: Option<&ReasoningSeal>,
     redacted: bool,
-    extra: Option<&Extra>,
+    extensions: &Extensions,
     target: Target,
     cx: &AdapterContext,
 ) -> Result<Option<Value>> {
     let foreign_seal =
         seal.filter(|seal| target == Target::Response && signature::is_foreign_seal(seal));
     let signature = if let Some(seal) = foreign_seal {
-        Some(signature::wrap_foreign_seal(seal, extra))
+        Some(signature::wrap_foreign_seal(seal, extensions))
     } else {
         seal.filter(|seal| seal.protocol == Protocol::Messages && !seal.value.is_empty())
             .map(|seal| seal.value.clone())
     };
     // The Responses item ID is carried in the signature. Responses item
     // metadata does not belong on the Messages thinking block itself.
-    let extra =
-        extra.filter(|extra| target != Target::Response || extra.protocol != Protocol::Responses);
+    let filtered;
+    let extensions = if target == Target::Response
+        && extensions.wire(Protocol::Responses).is_some()
+    {
+        filtered = {
+            let mut ext = extensions.clone();
+            ext.remove_namespace(Extensions::wire_namespace(Protocol::Responses).as_ref());
+            ext
+        };
+        &filtered
+    } else {
+        extensions
+    };
     if redacted {
         if let Some(data) = signature {
             return Ok(Some(with_extra(
                 json!({"type":"redacted_thinking","data":data}),
-                extra,
+                extensions,
                 cx,
                 "content.redacted_thinking",
             )?));
@@ -1433,20 +1469,21 @@ fn encode_reasoning_block(
         "thinking": text,
         "signature": signature.unwrap_or_default(),
     });
-    Ok(Some(with_extra(value, extra, cx, "content.thinking")?))
+    Ok(Some(with_extra(value, extensions, cx, "content.thinking")?))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn encode_tool_use(
     id: &ToolCallId,
     name: &str,
     input: Value,
     seal: Option<&ReasoningSeal>,
-    extra: Option<&Extra>,
+    extensions: &Extensions,
     executor: crate::ToolExecutor,
     cx: &AdapterContext,
 ) -> Result<Value> {
     let id = encode_call_id(id, seal, cx)?;
-    let name = crate::openai_responses::flat_call_name(name, extra);
+    let name = crate::openai_responses::flat_call_name(name, extensions);
     let kind = if executor == crate::ToolExecutor::Provider {
         "server_tool_use"
     } else {
@@ -1454,18 +1491,19 @@ pub(super) fn encode_tool_use(
     };
     with_extra(
         json!({"type":kind,"id":id,"name":name,"input":input}),
-        extra,
+        extensions,
         cx,
         "content.tool_use",
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_tool_result(
     call_id: &ToolCallId,
     _name: Option<&str>,
     content: &[ContentBlock],
     is_error: bool,
-    extra: Option<&Extra>,
+    extensions: &Extensions,
     seal: Option<&ReasoningSeal>,
     cx: &AdapterContext,
 ) -> Result<Value> {
@@ -1476,7 +1514,7 @@ fn encode_tool_result(
     let call_id = encode_call_id(call_id, seal, cx)?;
     with_extra(
         json!({"type":"tool_result","tool_use_id":call_id,"content":encoded,"is_error":is_error}),
-        extra,
+        extensions,
         cx,
         "content.tool_result",
     )
@@ -1512,6 +1550,10 @@ fn encode_media_source(source: &MediaSource) -> Value {
             json!({"type":"base64","media_type":media_type,"data":data})
         }
         MediaSource::File { file_id, .. } => json!({"type":"file","file_id":file_id}),
+        MediaSource::Blob(blob) => {
+            let url = blob.uri.as_deref().or(blob.digest.as_deref()).unwrap_or_default();
+            json!({"type":"url","url":url})
+        }
     }
 }
 
@@ -1532,7 +1574,7 @@ fn encode_document_source(
         }
         MediaSource::Base64 { .. } => crate::media::inline_text(source, media_type.as_deref())
             .map(|text| json!({"type":"text","media_type":"text/plain","data":text})),
-        MediaSource::Url { .. } => None,
+        MediaSource::Url { .. } | MediaSource::Blob(_) => None,
     };
     if encoded.is_none() {
         cx.diagnose(
@@ -1563,7 +1605,7 @@ fn encode_messages(
                 ..
             } = block
             {
-                seals.insert(id, seal);
+                seals.insert(id, seal.as_ref());
             }
         }
     }
@@ -1582,7 +1624,7 @@ fn encode_messages(
                 name,
                 content: result_content,
                 is_error,
-                extra,
+                extensions,
                 ..
             } = block
             {
@@ -1591,7 +1633,7 @@ fn encode_messages(
                     name.as_deref(),
                     result_content,
                     *is_error,
-                    extra.as_ref(),
+                    extensions,
                     seals.get(call_id).copied(),
                     cx,
                 )?);
@@ -1599,19 +1641,9 @@ fn encode_messages(
                 content.extend(encode_blocks(block, Target::Request, cx)?);
             }
         }
-        let extra = match &message.extra {
-            Some(extra) if extra.protocol == Protocol::Messages => extra.fields().clone(),
-            Some(extra) if !extra.is_empty() => {
-                cx.diagnose(
-                    DiagnosticKind::Dropped,
-                    Protocol::Messages,
-                    "messages.extra",
-                    "message extension belongs to another protocol",
-                )?;
-                Map::new()
-            }
-            _ => Map::new(),
-        };
+        let extra = message
+            .extensions
+            .wire_fields_for(Protocol::Messages, cx, "messages.extra")?;
         // Anthropic rejects messages without content. Empty system turns
         // remain available for provider-native message metadata.
         if content.is_empty() && role != wire::WireRole::System {
@@ -1708,7 +1740,7 @@ fn decode_tool(value: Value) -> Tool {
         return Tool::Hosted {
             protocol: Protocol::Messages,
             json: value,
-            extra: None,
+            extensions: Extensions::new(),
         };
     };
     let kind = wire::take_string(&mut map, "type");
@@ -1721,7 +1753,8 @@ fn decode_tool(value: Value) -> Tool {
             parameters: map.remove("input_schema").unwrap_or_else(|| json!({})),
             strict: wire::take_bool(&mut map, "strict"),
             defer_loading: wire::take_bool(&mut map, "defer_loading"),
-            extra: wire::extra_fields(map),
+            metadata: None,
+            extensions: wire::extra_fields(map),
         }
     } else {
         if let Some(kind) = kind {
@@ -1730,7 +1763,7 @@ fn decode_tool(value: Value) -> Tool {
         Tool::Hosted {
             protocol: Protocol::Messages,
             json: Value::Object(map),
-            extra: None,
+            extensions: Extensions::new(),
         }
     }
 }
@@ -1743,7 +1776,8 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
             parameters,
             strict,
             defer_loading,
-            extra,
+            metadata: _,
+            extensions,
         } => {
             let schema = policy::object_schema(parameters);
             if &schema != parameters {
@@ -1764,10 +1798,13 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
             if let Some(defer_loading) = defer_loading {
                 value["defer_loading"] = Value::Bool(*defer_loading);
             }
-            Ok(Some(with_extra(value, extra.as_ref(), cx, "tools")?))
+            Ok(Some(with_extra(value, extensions, cx, "tools")?))
         }
         Tool::Custom {
-            name, description, ..
+            name,
+            description,
+            extensions,
+            ..
         } => {
             cx.diagnose(
                 DiagnosticKind::Fallback,
@@ -1775,9 +1812,11 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
                 "tools.custom",
                 "free-form tool became a function taking one input string",
             )?;
-            Ok(Some(
-                json!({"type":"custom","name":name,"description":description,"input_schema":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}),
-            ))
+            let mut value = json!({"type":"custom","name":name,"input_schema":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}});
+            if let Some(description) = description {
+                value["description"] = Value::String(description.clone());
+            }
+            Ok(Some(with_extra(value, extensions, cx, "tools")?))
         }
         Tool::Hosted { protocol, json, .. } if *protocol == Protocol::Messages => {
             Ok(Some(json.clone()))
@@ -1922,7 +1961,7 @@ fn decode_reasoning(value: Option<Value>) -> Result<(Option<ReasoningParams>, bo
     );
     if map.contains_key("budget_tokens") || mode == Some(ThinkingMode::Enabled) {
         return Err(Error::InvalidRequest {
-            protocol: Protocol::Messages,
+            protocol: Some(Protocol::Messages),
             message: "Messages reasoning uses adaptive thinking and output_config.effort"
                 .to_owned(),
         });
@@ -1933,8 +1972,9 @@ fn decode_reasoning(value: Option<Value>) -> Result<(Option<ReasoningParams>, bo
     Ok((
         Some(ReasoningParams {
             effort: None,
+            budget: None,
             summary,
-            extra: wire::extra_fields(map),
+            extensions: wire::extra_fields(map),
         }),
         off,
     ))
@@ -1976,20 +2016,9 @@ fn encode_reasoning(
     let Some(reasoning) = reasoning else {
         return Ok(plan);
     };
-    let mut map = Extra::owned_fields(reasoning.extra.as_ref(), Protocol::Messages);
-    if let Some(extra) = reasoning
-        .extra
-        .as_ref()
-        .filter(|extra| extra.protocol != Protocol::Messages)
-        && !extra.fields().is_empty()
-    {
-        cx.diagnose(
-            DiagnosticKind::Dropped,
-            Protocol::Messages,
-            "thinking",
-            "reasoning extension belongs to another protocol",
-        )?;
-    }
+    let mut map = reasoning
+        .extensions
+        .wire_fields_for(Protocol::Messages, cx, "thinking")?;
     let turn_effort = map.remove(TURN_EFFORT).is_some();
     let wire_type = map.get("type").and_then(Value::as_str);
     let thinking_type = wire_type.and_then(|value| value.parse::<ThinkingMode>().ok());
@@ -2074,7 +2103,7 @@ fn decode_output_config(
     let effort = take_str(&mut map, "effort");
     let format = map
         .remove("format")
-        .and_then(|value| crate::tool::decode_flat_output_format(value, Protocol::Messages));
+        .and_then(|value| crate::tool::decode_flat_output_format(Protocol::Messages, value));
     (format, effort, map)
 }
 
@@ -2092,6 +2121,11 @@ enum FormatPlan {
 const JSON_INSTRUCTION: &str = "Respond with a single JSON object and nothing else.";
 
 fn encode_output_format(format: &OutputFormat, cx: &AdapterContext) -> Result<FormatPlan> {
+    let _ = format.extensions.wire_fields_for(
+        Protocol::Messages,
+        cx,
+        "output_config.format.extra",
+    )?;
     match (format.kind.value(), &format.schema) {
         (Some(OutputFormatKind::JsonSchema), Some(schema)) if !schema.is_null() => {
             // output_config.format takes only a type and a schema.
@@ -2108,7 +2142,19 @@ fn encode_output_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Fo
             )?;
             Ok(FormatPlan::Instruction(JSON_INSTRUCTION.to_owned()))
         }
-        (Some(OutputFormatKind::Text) | None, _) => Ok(FormatPlan::None),
+        (Some(OutputFormatKind::Text), _) => Ok(FormatPlan::None),
+        (None, _) => {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::Messages,
+                "output_config.format",
+                format!(
+                    "unsupported output format `{}` was omitted",
+                    format.kind.text()
+                ),
+            )?;
+            Ok(FormatPlan::None)
+        }
     }
 }
 
@@ -2121,7 +2167,8 @@ pub(crate) fn decode_usage(mut usage: WireUsage) -> Usage {
         cached_input_tokens: usage.cache_read_input_tokens,
         cache_writes,
         reasoning_tokens,
-        extra: wire::extra_fields(usage.extra),
+        granular: Vec::new(),
+        extensions: wire::extra_fields(usage.extra),
     }
 }
 
@@ -2153,7 +2200,11 @@ pub(crate) fn encode_usage(
     usage: &Usage,
     service_tier: Option<&crate::EnumToken<crate::ServiceTier>>,
 ) -> Value {
-    let mut map = Extra::owned_fields(usage.extra.as_ref(), Protocol::Messages);
+    let mut map = usage
+        .extensions
+        .wire(Protocol::Messages)
+        .cloned()
+        .unwrap_or_default();
     for (key, count) in [
         ("input_tokens", usage.input_tokens),
         ("output_tokens", usage.output_tokens),
@@ -2202,26 +2253,29 @@ pub(crate) fn encode_usage(
     Value::Object(map)
 }
 
-fn request_extra(extra: Option<&Extra>, cx: &AdapterContext) -> Result<Map<String, Value>> {
-    extra_map(extra, cx, "request.extra")
+fn request_extra(extensions: &Extensions, cx: &AdapterContext) -> Result<Map<String, Value>> {
+    extra_map(extensions, cx, "request.extra")
 }
 
-fn response_extra(extra: Option<&Extra>, cx: &AdapterContext) -> Result<Map<String, Value>> {
-    Extra::response_header_for(extra, Protocol::Messages, cx, "response.extra")
-        .map(Extra::into_fields)
+fn response_extra(extensions: &Extensions, cx: &AdapterContext) -> Result<Map<String, Value>> {
+    extensions.response_header_wire_for(Protocol::Messages, cx, "response.extra")
 }
 
-fn extra_map(extra: Option<&Extra>, cx: &AdapterContext, path: &str) -> Result<Map<String, Value>> {
-    Extra::fields_for(extra, Protocol::Messages, cx, path)
+fn extra_map(
+    extensions: &Extensions,
+    cx: &AdapterContext,
+    path: &str,
+) -> Result<Map<String, Value>> {
+    extensions.wire_fields_for(Protocol::Messages, cx, path)
 }
 
 pub(crate) fn with_extra(
     value: Value,
-    extra: Option<&Extra>,
+    extensions: &Extensions,
     cx: &AdapterContext,
     path: &str,
 ) -> Result<Value> {
-    Extra::merge_into(value, extra, Protocol::Messages, cx, path)
+    extensions.merge_wire_into(value, Protocol::Messages, cx, path)
 }
 
 fn fallback_error_message(status: StatusCode) -> String {
@@ -2335,6 +2389,10 @@ fn decode_call_id(
     } else {
         id
     };
+    if !cx.options.seal_reasoning_in_tool_ids || id.as_str().len() > cx.options.max_sealed_id_bytes
+    {
+        return Ok((id, None));
+    }
     let Some(mut map) = call_id_fields(id.as_str()) else {
         return Ok((id, None));
     };

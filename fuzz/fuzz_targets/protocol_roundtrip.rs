@@ -127,14 +127,8 @@ fuzz_target!(|input: RoundtripInput| {
     let vendor_decoded = translator
         .decode_request(http::Request::from_parts(parts.clone(), vendor_wire))
         .expect("generated request with vendor fields decodes");
-    assert_eq!(
-        vendor_decoded
-            .body()
-            .extra
-            .as_ref()
-            .map(|extra| extra.protocol()),
-        Some(origin)
-    );
+    assert_eq!(vendor_decoded.body().protocol, Some(origin));
+    assert!(!vendor_decoded.body().extensions.is_empty());
     let wire = to_raw_value(&wire).unwrap();
     let mut decoded = translator
         .decode_request(http::Request::from_parts(parts, wire))
@@ -148,7 +142,7 @@ fuzz_target!(|input: RoundtripInput| {
         .expect("re-encoded native request decodes");
     assert_eq!(expected, *actual.body());
     // Unknown native fields are intentionally omitted from this supported-subset test.
-    decoded.body_mut().extra = None;
+    decoded.body_mut().extensions = mpx_protocol::Extensions::new();
     decoded.body_mut().metadata.clear();
     let encoded = translator
         .encode_request(&decoded, target)
@@ -197,11 +191,12 @@ fuzz_target!(|input: RoundtripInput| {
     accumulator.extend(response.to_stream_events());
     assert_eq!(accumulator.finish(), response);
 
-    let native = block_on(translator.encode_generation(
-        http::Response::new(ModelResponseBody::Complete(response.clone())),
-        &ClientContext::new(origin),
-    ))
-    .expect("supported response encodes");
+    let native = translator
+        .encode_generation(
+            http::Response::new(ModelResponseBody::Complete(response.clone())),
+            &ClientContext::new(origin),
+        )
+        .expect("supported response encodes");
     let (parts, GenerationBody::Json(raw)) = native.into_parts() else {
         panic!("expected JSON for a buffered response");
     };
@@ -222,7 +217,8 @@ fuzz_target!(|input: RoundtripInput| {
         }
         let client = ClientContext::new(Endpoint::from(target).with_stream(streaming))
             .with_include_usage(true);
-        let encoded = block_on(translator.encode_generation(decoded, &client))
+        let encoded = translator
+            .encode_generation(decoded, &client)
             .expect("supported response translates");
         let decoded = translator
             .decode_generation(encoded, target)

@@ -474,7 +474,7 @@ fn request_rows(
                 </td></tr>
             }
             for (row, estimates) in rows {
-                let prompt = row.usage.reported_prompt_tokens();
+                let prompt = row.usage.reported_prompt_tokens().map(u128::from);
                 let output = row.usage.output_tokens.map(u128::from);
                 let exact_duration = duration(row.duration_ns);
                 let elapsed = compact_duration(row.duration_ns);
@@ -555,19 +555,12 @@ fn request_rows(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
-    use std::collections::BTreeMap;
-
+mod tests {
     use super::*;
-    use mpx_protocol::{
-        Diagnostic, DiagnosticKind, DiagnosticSeverity, DiagnosticStage, Protocol, Usage,
-    };
-    use mpx_store::{
-        AttemptLog, Bundle, ConversationKey, Event, HttpMetadata, RawBody, RawExchange, RequestLog,
-        Sqlite, StoreBackend,
-    };
+    use crate::trace::web::test_support::{captured_prompt, page, viewer_router};
+    use mpx_protocol::{Diagnostic, DiagnosticKind, DiagnosticSeverity, DiagnosticStage, Protocol};
+    use mpx_store::{Sqlite, StoreBackend};
     use serde_json::json;
-    use topcoat::router::{Body, Router, to_bytes};
 
     fn filters(uri: &str) -> Filters {
         let (parts, ()) = http::Request::builder()
@@ -630,16 +623,8 @@ pub(super) mod tests {
             ])
             .await
             .unwrap();
-        let router = Router::builder()
-            .with(Viewer::new(store).await)
-            .page(requests_page)
-            .build();
-        let response = router
-            .handle(http::Request::get("/requests").body(Body::empty()).unwrap())
-            .await;
-        assert_eq!(response.status(), http::StatusCode::OK);
-        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let html = str::from_utf8(&bytes).unwrap();
+        let router = viewer_router(&store).await;
+        let html = page(&router, "/requests").await;
         for id in ["one", "multiple"] {
             let warning_target = format!(r#"href="/request?id={id}#translation-warnings-title""#);
             let warning = html
@@ -670,28 +655,16 @@ pub(super) mod tests {
         latest.attempts.push(retry);
         let latest_id = latest.request.request_id.clone();
         store.ingest(bundles).await.unwrap();
-        let router = Router::builder()
-            .with(Viewer::new(store).await)
-            .page(session_page)
-            .page(super::super::detail::request_page)
-            .build();
-        let get = |path: &str| http::Request::get(path).body(Body::empty()).unwrap();
-        let session = router.handle(get("/session?id=session")).await;
-        assert_eq!(session.status(), http::StatusCode::OK);
-        let body = to_bytes(session.into_body(), usize::MAX).await.unwrap();
-        let html = str::from_utf8(&body).unwrap();
+        let router = viewer_router(&store).await;
+        let html = page(&router, "/session?id=session").await;
         assert!(html.contains(r#"id="request-list""#));
         assert!(!html.contains(">Transcript</a>"));
         assert!(html.contains(r#"#request-list" rel="next">Older"#));
         assert!(html.contains(&format!(
             r#"href="/request?id={latest_id}#attempt-1">Attempt 2</a>"#
         )));
-        let detail = router
-            .handle(get(&format!("/request?id={latest_id}")))
-            .await;
-        assert_eq!(detail.status(), http::StatusCode::OK);
-        let body = to_bytes(detail.into_body(), usize::MAX).await.unwrap();
-        assert!(str::from_utf8(&body).unwrap().contains(r#"id="attempt-1""#));
+        let detail = page(&router, &format!("/request?id={latest_id}")).await;
+        assert!(detail.contains(r#"id="attempt-1""#));
     }
 
     #[tokio::test]
@@ -700,20 +673,8 @@ pub(super) mod tests {
         let mut bundle = captured_prompt("request", 1, "abc", 10, None);
         bundle.request.event.http.user_agent = Some("Codex-TUI/0.174.0 (Linux)".into());
         store.ingest(vec![bundle]).await.unwrap();
-        let router = Router::builder()
-            .with(Viewer::new(store).await)
-            .page(session_page)
-            .build();
-        let response = router
-            .handle(
-                http::Request::get("/session?id=session")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await;
-        assert_eq!(response.status(), http::StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let html = str::from_utf8(&body).unwrap();
+        let router = viewer_router(&store).await;
+        let html = page(&router, "/session?id=session").await;
         assert!(html.contains(">Codex-TUI/0.174.0<"));
         assert!(html.contains(">test<"));
     }
@@ -744,21 +705,8 @@ pub(super) mod tests {
             ])
             .await
             .unwrap();
-        let router = Router::builder()
-            .with(Viewer::new(store).await)
-            .page(session_page)
-            .build();
-        let response = router
-            .handle(
-                http::Request::builder()
-                    .uri("/session?id=session&after=1&after_id=first")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await;
-        assert_eq!(response.status(), http::StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let html = str::from_utf8(&body).unwrap();
+        let router = viewer_router(&store).await;
+        let html = page(&router, "/session?id=session&after=1&after_id=first").await;
         assert!(html.contains("href=\"/request?id=second\""));
         assert!(!html.contains("href=\"/request?id=first\""));
         assert!(html.contains(concat!(
@@ -773,131 +721,5 @@ pub(super) mod tests {
         assert!(!html.contains(">Reuse "));
         assert!(!html.contains("outside prefix"));
         assert!(!html.contains("shortfall"));
-    }
-
-    #[tokio::test]
-    async fn reuse_stops_at_the_first_difference_and_requires_a_completed_match_in_scope() {
-        let store = Sqlite::memory().await.unwrap();
-        let mut overlapping = captured_prompt("overlapping", 1, "abcd", 101, Some(0));
-        overlapping.attempts[0].event.observed_at = 12;
-        let mut failed = captured_prompt("failed", 2, "abcd", 101, Some(0));
-        failed.attempts[0].event.outcome = Outcome::Error;
-        let mut other_endpoint = captured_prompt("other-endpoint", 4, "abcd", 101, Some(0));
-        other_endpoint.attempts[0].event.http.url =
-            Some("https://other.example/v1/responses".into());
-        store
-            .ingest(vec![
-                overlapping,
-                failed,
-                other_endpoint,
-                captured_prompt("first", 7, "axcd", 101, Some(0)),
-                captured_prompt("second", 9, "abcd", 101, Some(0)),
-            ])
-            .await
-            .unwrap();
-        let rows = store
-            .request_summaries(OWNER, RequestQuery::default())
-            .await
-            .unwrap();
-        let reuse = reuse::load(&store, "session", &rows).await.unwrap();
-        assert_eq!(reuse.reusable, 25);
-        store
-            .ingest(vec![captured_prompt("longer", 14, "abcde", 100, Some(0))])
-            .await
-            .unwrap();
-        let reuse = reuse::load(&store, "session", &rows).await.unwrap();
-        assert_eq!(reuse.reusable, 105);
-
-        let mut late = captured_prompt("late", 5, "abcd", 101, Some(0));
-        let raw = late.attempts[0]
-            .raw
-            .as_mut()
-            .unwrap()
-            .request
-            .as_mut()
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&raw.bytes).unwrap();
-        raw.bytes = serde_json::to_vec_pretty(&body).unwrap();
-        store.ingest(vec![late]).await.unwrap();
-        let reuse = reuse::load(&store, "session", &rows).await.unwrap();
-        assert_eq!(reuse.reusable, 206);
-
-        store.prune(OWNER, 7, 10).await.unwrap();
-        let reuse = reuse::load(&store, "session", &rows).await.unwrap();
-        assert_eq!(reuse.reusable, 105);
-    }
-
-    pub(in super::super) fn captured_prompt(
-        id: &str,
-        started_at: u64,
-        messages: &str,
-        input_tokens: u64,
-        cache_reads: Option<u64>,
-    ) -> Bundle {
-        let protocol = Protocol::Responses;
-        let event = Event {
-            started_at,
-            observed_at: started_at + 1,
-            duration_ns: 1,
-            time_to_first_token_ns: None,
-            time_per_output_token_ns: None,
-            protocol: Some(protocol.as_str().into()),
-            operation: Some("generate".into()),
-            provider: None,
-            model: Some("test".into()),
-            response_model: None,
-            service_tier: None,
-            http: HttpMetadata {
-                url: Some("https://upstream.example/v1/responses".into()),
-                ..HttpMetadata::default()
-            },
-            outcome: Outcome::Complete,
-            error: None,
-            streaming: false,
-            stream_end: None,
-            usage: Usage::builder()
-                .input_tokens(input_tokens)
-                .maybe_cached_input_tokens(cache_reads)
-                .build(),
-            cost: None,
-            trace: None,
-            attributes: BTreeMap::new(),
-            source: None,
-        };
-        let messages: Vec<_> = messages
-            .chars()
-            .map(|text| json!({"role": "user", "content": text.to_string()}))
-            .collect();
-        let raw = RawExchange {
-            request: Some(RawBody {
-                complete: true,
-                bytes: serde_json::to_vec(&json!({"model": "test", "input": messages})).unwrap(),
-            }),
-            response: None,
-        };
-        Bundle {
-            request: RequestLog {
-                call_kind: None,
-                owner: OWNER.into(),
-                request_id: id.into(),
-                conversation: ConversationKey::from_session(OWNER, "session"),
-                event: event.clone(),
-                diagnostics: Vec::new(),
-                transcript_omission: None,
-                raw: Some(raw.clone()),
-                raw_omission: None,
-            },
-            attempts: vec![AttemptLog {
-                ordinal: 0,
-                estimate: None,
-                event,
-                sent_tier: None,
-                cache_write_hint: mpx_protocol::CacheWriteHint::default(),
-                usage_incomplete: false,
-                raw: Some(raw),
-                raw_omission: None,
-            }],
-            call: None,
-        }
     }
 }

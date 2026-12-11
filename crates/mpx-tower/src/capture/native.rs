@@ -80,7 +80,7 @@ impl NativeRequest {
     fn detect_endpoint(&self, head: &Parts) -> Option<Endpoint> {
         self.translator
             .detect(head)
-            .filter(|endpoint| !endpoint.is_native())
+            .filter(|endpoint| !endpoint.is_passthrough())
     }
 
     pub(super) fn decode_request(
@@ -126,10 +126,10 @@ impl NativeRequest {
                 return Ok(None);
             };
             self.translator
-                .session_id_from_wire_hint(protocol, headers, json)
+                .session_id_from_wire(protocol, headers, json)
         };
         let Some(endpoint) =
-            endpoint.filter(|endpoint| matches!(endpoint.operation(), Operation::Generate))
+            endpoint.filter(|endpoint| endpoint.operation() == Some(&Operation::Generate))
         else {
             let session = session_hint()
                 .map(|hint| hint.or_else(header_session))
@@ -244,7 +244,11 @@ impl NativeResponse {
     ) -> mpx_protocol::Result<()> {
         if let NativeResponseState::Stream(stream) = &mut self.state {
             let (framing, decoder) = stream.as_mut();
-            if framing.push(bytes, |frame| decoder.push(frame, &mut observe))? {
+            if framing.push(bytes, |frame| {
+                decoder
+                    .push(frame, &mut observe)
+                    .map(mpx_protocol::StreamStatus::is_complete)
+            })? {
                 self.state = NativeResponseState::Terminal;
             }
         }
@@ -261,7 +265,11 @@ impl NativeResponse {
             NativeResponseState::Stream(stream) => {
                 if eof {
                     let (framing, mut decoder) = *stream;
-                    if !framing.finish(|frame| decoder.push(frame, &mut observe))? {
+                    if !framing.finish(|frame| {
+                    decoder
+                        .push(frame, &mut observe)
+                        .map(mpx_protocol::StreamStatus::is_complete)
+                })? {
                         decoder.finish(observe)?;
                     }
                 }
@@ -509,6 +517,7 @@ mod tests {
                     cost: None,
                     trace: None,
                     attributes: std::collections::BTreeMap::new(),
+                    extensions: mpx_protocol::Extensions::new(),
                     source: None,
                 },
                 diagnostics: Vec::new(),

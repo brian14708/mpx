@@ -1,6 +1,7 @@
 use mpx_graph::{CallOutcome, MessageGraph, Result, snapshot::Snapshot};
 use mpx_protocol::{
-    ApiError, ApiErrorKind, CacheWrite, ContentBlock, Extra, GenerationBody, MediaSource, Message,
+    ApiError, ApiErrorKind, CacheWrite, ContentBlock, Extensions, GenerationBody, MediaSource,
+    Message,
     ModelResponse, ModelResponseBody, Protocol, ReasoningSeal, Role, SearchResult, StopReason,
     Translator, Usage,
 };
@@ -199,7 +200,7 @@ fn atif_preserves_repeated_supported_media() -> Result<()> {
     let image = |source| ContentBlock::Image {
         source,
         detail: None,
-        extra: None,
+        extensions: Extensions::new(),
     };
     let png = image(MediaSource::Base64 {
         media_type: "image/png".into(),
@@ -363,7 +364,7 @@ fn atif_renders_readable_and_opaque_provider_compaction() -> Result<()> {
 
 #[test]
 fn atif_projects_visible_content_without_mpx_metadata() -> Result<()> {
-    let extra = Extra::from_fields(
+    let extra = Extensions::from_wire_fields(
         Protocol::Messages,
         [("cache_control", json!({"type": "ephemeral"}))],
     );
@@ -373,11 +374,11 @@ fn atif_projects_visible_content_without_mpx_metadata() -> Result<()> {
         .content(vec![
             ContentBlock::Text {
                 text: "visible".into(),
-                extra: Some(extra.clone()),
+                extensions: extra.clone(),
             },
             ContentBlock::Json {
                 value: json!({"answer": 42}),
-                extra: None,
+                extensions: Extensions::new(),
             },
             ContentBlock::File {
                 source: MediaSource::File {
@@ -386,7 +387,7 @@ fn atif_projects_visible_content_without_mpx_metadata() -> Result<()> {
                     owner: Some(Protocol::Responses),
                 },
                 filename: Some("report.pdf".into()),
-                extra: None,
+                extensions: Extensions::new(),
             },
             ContentBlock::WebSearchResult {
                 query: Some("weather".into()),
@@ -397,18 +398,21 @@ fn atif_projects_visible_content_without_mpx_metadata() -> Result<()> {
                         .text("Sunny")
                         .build(),
                 ],
-                extra: None,
+                extensions: Extensions::new(),
             },
             ContentBlock::native(Protocol::Messages, native.clone(), vec![]),
         ])
-        .extra(extra.clone())
+        .extensions(extra.clone())
         .build();
     let reasoning = ContentBlock::Reasoning {
         text: String::new(),
         summary: vec![],
-        seal: Some(ReasoningSeal::new(Protocol::Messages, "signature")),
+        seal: Some(Box::new(ReasoningSeal::new(
+            Protocol::Messages,
+            "signature",
+        ))),
         redacted: true,
-        extra: None,
+        extensions: Extensions::new(),
     };
     let answer = ModelResponse::builder()
         .id("answer")
@@ -434,8 +438,8 @@ fn atif_projects_visible_content_without_mpx_metadata() -> Result<()> {
     for step in document["steps"].as_array().unwrap() {
         assert!(step.get("extra").is_none());
     }
-    let captured = graph.snapshot().call("call")?.unwrap();
-    assert_eq!(captured.request.messages[0].extra.as_ref(), Some(&extra));
+    let captured = graph.snapshot().call("call").unwrap();
+    assert_eq!(captured.request.messages[0].extensions, extra);
     Ok(())
 }
 
@@ -470,17 +474,7 @@ fn atif_exports_stored_tool_names_and_definitions() -> Result<()> {
     let wire = ::http::Request::post("/v1/responses")
         .body(wire.to_string().into())
         .unwrap();
-    let mut input = translator.decode_http_request(wire).unwrap().into_body();
-    input.tools.push(
-        serde_json::from_value(json!({
-            "type": "hosted", "protocol": "responses", "json": {
-                "type": "namespace", "name": "old", "tools": [
-                    {"type": "function", "name": "legacy", "parameters": {"type": "object"}}
-                ]
-            }
-        }))
-        .unwrap(),
-    );
+    let input = translator.decode_http_request(wire).unwrap().into_body();
     let wire_response = json!({
         "id": "reply", "model": "model", "status": "completed", "output": [
             {"type": "function_call", "name": "lookup", "call_id": "lookup", "arguments": "{}"},
@@ -488,8 +482,7 @@ fn atif_exports_stored_tool_names_and_definitions() -> Result<()> {
             {"type": "function_call", "name": "inspect", "namespace": "clock", "call_id": "clock", "arguments": "{}"},
             {"type": "function_call", "name": "review__list", "call_id": "flat", "arguments": "{}"},
             {"type": "function_call", "name": "inspect", "namespace": "review", "call_id": "review", "arguments": "{}"},
-            {"type": "custom_tool_call", "name": "edit", "namespace": "review", "call_id": "edit", "input": "x"},
-            {"type": "function_call", "name": "legacy", "namespace": "old", "call_id": "legacy", "arguments": "{}"}
+            {"type": "custom_tool_call", "name": "edit", "namespace": "review", "call_id": "edit", "input": "x"}
         ]
     });
     let upstream = http::Response::new(GenerationBody::Json(serde_json::value::to_raw_value(
@@ -511,10 +504,7 @@ fn atif_exports_stored_tool_names_and_definitions() -> Result<()> {
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        names,
-        ["lookup", "inspect", "review__list", "edit", "legacy"]
-    );
+    assert_eq!(names, ["lookup", "inspect", "review__list", "edit"]);
     assert_eq!(
         definitions[0]["function"]["parameters"]["properties"]["extra"],
         json!({"type": "string"})
@@ -536,7 +526,6 @@ fn atif_exports_stored_tool_names_and_definitions() -> Result<()> {
             "review__list",
             "inspect",
             "edit",
-            "legacy"
         ]
     );
     assert!(step.get("extra").is_none());

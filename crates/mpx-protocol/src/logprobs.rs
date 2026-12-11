@@ -4,17 +4,48 @@ use serde_json::Value;
 
 /// Request for token log probabilities and their top alternatives.
 #[non_exhaustive]
-#[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
-pub struct Logprobs {
-    /// Explicitly enable or disable log probabilities.
-    pub enabled: Option<bool>,
-    /// Number of alternatives to report for each token.
-    pub top: Option<u32>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum Logprobs {
+    /// Explicitly disable log probabilities.
+    Disabled,
+    /// Enable log probabilities, optionally requesting up to `top` alternatives per token.
+    Enabled {
+        /// Number of alternatives to report for each token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        top: Option<u32>,
+    },
+}
+
+impl Logprobs {
+    /// Returns whether log probabilities are enabled.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled { .. })
+    }
+
+    /// Returns the requested number of top alternatives when enabled.
+    #[must_use]
+    pub const fn top(self) -> Option<u32> {
+        match self {
+            Self::Enabled { top } => top,
+            Self::Disabled => None,
+        }
+    }
+
+    pub(crate) const fn from_wire(enabled: Option<bool>, top: Option<u32>) -> Option<Self> {
+        match (enabled, top) {
+            (Some(false), _) => Some(Self::Disabled),
+            (Some(true), top) => Some(Self::Enabled { top }),
+            (None, Some(top)) => Some(Self::Enabled { top: Some(top) }),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Probability of one generated token.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Builder, Serialize, Deserialize)]
 pub struct TokenLogprob {
     /// Token text as reported by the provider.
@@ -32,6 +63,7 @@ pub struct TokenLogprob {
 
 /// Probability of one alternative token.
 #[non_exhaustive]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Builder, Serialize, Deserialize)]
 pub struct TokenAlternative {
     /// Token text as reported by the provider.

@@ -12,32 +12,27 @@ use http_body_util::StreamBody;
 use mpx_protocol::{ClientContext, Endpoint, Protocol, StreamEvent, Translator};
 use serde_json::{Value, json};
 
-use super::{collect_body, sse_data};
-
-const PROTOCOLS: [Protocol; 5] = [
-    Protocol::ChatCompletions,
-    Protocol::Responses,
-    Protocol::Messages,
-    Protocol::GenerateContent,
-    Protocol::Interactions,
-];
+use super::{ALL_PROTOCOLS as PROTOCOLS, collect_body, collect_json, request, sse_data, sse_json};
 
 const STREAMS: [&str; 5] = [
     concat!(
-        include_str!("../../src/openai_chat/fixtures/stream.sse"),
+        include_str!("../../../src/openai_chat/fixtures/stream.sse"),
         "\n"
     ),
     concat!(
-        include_str!("../../src/openai_responses/fixtures/stream.sse"),
+        include_str!("../../../src/openai_responses/fixtures/stream.sse"),
         "\n"
     ),
     concat!(
-        include_str!("../../src/anthropic_messages/fixtures/stream.sse"),
+        include_str!("../../../src/anthropic_messages/fixtures/stream.sse"),
         "\n"
     ),
-    concat!(include_str!("../../src/gemini/fixtures/stream.sse"), "\n"),
     concat!(
-        include_str!("../../src/interactions/fixtures/stream.sse"),
+        include_str!("../../../src/gemini/fixtures/stream.sse"),
+        "\n"
+    ),
+    concat!(
+        include_str!("../../../src/interactions/fixtures/stream.sse"),
         "\n"
     ),
 ];
@@ -276,7 +271,8 @@ async fn content_events_are_held_until_inspected_and_replayed() {
     let start = StreamEvent::MessageStart {
         id: "m".to_owned(),
         model: "m".to_owned(),
-        extra: None,
+        protocol: None,
+        extensions: mpx_protocol::Extensions::new(),
     };
     assert!(!start.is_content());
     assert!(!StreamEvent::Ping.is_content());
@@ -315,4 +311,74 @@ async fn content_events_are_held_until_inspected_and_replayed() {
     let held = stream.inspect_until_content(<[_]>::len).await;
     assert_eq!(held, 4);
     assert_eq!(stream.into_events().await.unwrap(), events);
+}
+
+#[tokio::test]
+async fn stream_edits_are_reencoded_for_both_client_formats() {
+    use mpx_tower::transport::HttpReply as _;
+
+    let translator = Translator::default();
+    let complete = Bytes::from_static(br#"{"id":"c","model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"before"}}]}"#);
+    let endpoint = Endpoint::from(Protocol::ChatCompletions).with_stream(true);
+    let stream_client = ClientContext::new(endpoint);
+    let normalized = translator
+        .decode_response(
+            Response::new(http_body_util::Full::new(complete)),
+            Protocol::ChatCompletions,
+        )
+        .await
+        .unwrap();
+    let outgoing = translator
+        .encode_response(normalized, &stream_client)
+        .await
+        .unwrap();
+    let stream = collect_body(outgoing.into_body()).await;
+    let upstream = || {
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(http_body_util::Full::new(stream.clone()))
+            .unwrap()
+    };
+
+    for streaming in [false, true] {
+        let request = translator
+            .decode_http_request(request(
+                "/v1/chat/completions",
+                &json!({
+                    "model":"m","messages":[{"role":"user","content":"hi"}],"stream":streaming
+                }),
+            ))
+            .unwrap();
+        let prepared = translator
+            .encode_http_request(&request, Protocol::ChatCompletions)
+            .unwrap();
+        let mut response = prepared.reply.decode(upstream()).await.unwrap();
+        let mpx_tower::ResponseBody::Model(mpx_protocol::ModelResponseBody::Stream(events)) =
+            response.body_mut()
+        else {
+            panic!("expected SSE events");
+        };
+        *events = std::mem::take(events).map(|mut event| {
+            if let StreamEvent::BlockDelta {
+                delta: mpx_protocol::BlockDelta::Text(text),
+                ..
+            } = &mut event
+            {
+                *text = "edited".into();
+            }
+            event
+        });
+        let response = prepared.reply.encode(response).await.unwrap();
+        if streaming {
+            let frames = sse_json(&collect_body(response.into_body()).await).await;
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame["choices"][0]["delta"]["content"] == "edited")
+            );
+        } else {
+            let wire = collect_json(response.into_body()).await;
+            assert_eq!(wire["choices"][0]["message"]["content"], "edited");
+        }
+    }
 }

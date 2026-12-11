@@ -7,22 +7,17 @@ use serde_json::{Map, Value};
 
 use crate::{
     ApiError, Diagnostic, DiagnosticKind, DiagnosticSeverity, DiagnosticStage, Diagnostics,
-    Endpoint, Error, LossPolicy, ModelCapabilities, ModelRequest, ModelResponse, Protocol, Result,
-    StreamDecoder, StreamEncoder,
-    http_headers::{filtered_request_headers, forward_header},
+    Endpoint, Error, LossPolicy, ModelRequest, ModelResponse, Protocol, Result, StreamDecoder,
+    StreamEncoder,
+    capability::ModelCapabilities,
+    headers::{filtered_request_headers, forward_header},
     openai_responses::ResponseEcho,
 };
 
 /// Features an adapter can provide, queryable without matching protocol names.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Builder)]
-pub struct Capabilities {
-    /// Whether a final assistant message can be used as a prefill.
-    #[builder(default)]
-    pub assistant_prefill: bool,
-    /// Whether a prefill can continue reasoning with no visible answer yet.
-    #[builder(default)]
-    pub reasoning_prefill: bool,
+pub struct AdapterCapabilities {
     /// Whether the provider supports continuation by response identifier.
     #[builder(default)]
     pub server_continuation: bool,
@@ -50,7 +45,7 @@ pub struct Capabilities {
     pub count_tokens: bool,
 }
 
-impl Default for Capabilities {
+impl Default for AdapterCapabilities {
     fn default() -> Self {
         Self::builder().build()
     }
@@ -137,19 +132,16 @@ impl ClientContext {
     pub(crate) fn from_request(
         endpoint: Endpoint,
         request: &ModelRequest,
-        wire: Option<&Arc<Box<RawValue>>>,
+        wire: Option<&RawValue>,
         headers: &HeaderMap,
     ) -> Self {
         Self {
             include_usage: endpoint.protocol() == Protocol::ChatCompletions
-                && request
-                    .extensions
-                    .chat
-                    .is_some_and(|extension| extension.include_usage),
+                && wire.is_some_and(chat_include_usage),
             model: request.model.clone(),
             response_echo: wire
                 .filter(|_| endpoint.protocol() == Protocol::Responses)
-                .map(|wire| ResponseEcho::from_request(Arc::clone(wire))),
+                .map(ResponseEcho::from_request),
             ..Self::from_headers(endpoint, headers)
         }
     }
@@ -181,14 +173,32 @@ impl ClientContext {
     }
 }
 
+fn chat_include_usage(wire: &RawValue) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Wire {
+        stream_options: Option<StreamOptions>,
+    }
+    #[derive(serde::Deserialize)]
+    struct StreamOptions {
+        #[serde(default)]
+        include_usage: bool,
+    }
+    memchr::memmem::find(wire.get().as_bytes(), b"include_usage").is_some()
+        && serde_json::from_str::<Wire>(wire.get())
+            .ok()
+            .and_then(|wire| wire.stream_options)
+            .is_some_and(|options| options.include_usage)
+}
+
 /// Configuration passed to adapters by a [`crate::Translator`].
 ///
 /// Set these values through [`crate::Translator::builder`]; adapters read
 /// them from [`AdapterContext::options`].
 #[non_exhaustive]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Builder)]
 pub struct AdapterOptions {
     /// Whether loss diagnostics are warnings or errors.
+    #[builder(default)]
     pub loss_policy: LossPolicy,
     /// `max_tokens` supplied when Anthropic Messages omits its required value.
     ///
@@ -199,35 +209,33 @@ pub struct AdapterOptions {
     /// Whether to repair unmatched, split, and misplaced tool history for
     /// translated routes and for Messages, `generateContent`, and Chat
     /// Completions targets.
+    #[builder(default = true)]
     pub repair_history: bool,
     /// Whether call IDs may carry a reasoning seal or mark a thinking block for replay.
+    #[builder(default = true)]
     pub seal_reasoning_in_tool_ids: bool,
     /// Maximum encoded size of a sealed or marked tool-call identifier.
+    #[builder(default = 2048)]
     pub max_sealed_id_bytes: usize,
     /// Whether unsupported rich content may become descriptive text.
+    #[builder(default = true)]
     pub content_fallbacks: bool,
     /// Maximum bytes in a complete normalized upstream response.
+    #[builder(default = 16 * 1024 * 1024)]
     pub max_response_bytes: usize,
     /// Maximum bytes in one upstream SSE event, including its wire fields.
+    #[builder(default = 32 * 1024 * 1024)]
     pub max_sse_event_bytes: usize,
     /// Additional inbound headers safe to forward upstream.
+    #[builder(default)]
     pub forward_headers: Vec<HeaderName>,
 }
 
 impl Default for AdapterOptions {
     fn default() -> Self {
-        Self {
-            loss_policy: LossPolicy::Warn,
-            default_max_tokens: None,
-            default_prompt_cache_duration: Some(Duration::from_hours(1)),
-            repair_history: true,
-            seal_reasoning_in_tool_ids: true,
-            max_sealed_id_bytes: 2048,
-            content_fallbacks: true,
-            max_response_bytes: 16 * 1024 * 1024,
-            max_sse_event_bytes: 32 * 1024 * 1024,
-            forward_headers: Vec::new(),
-        }
+        Self::builder()
+            .default_prompt_cache_duration(Duration::from_hours(1))
+            .build()
     }
 }
 
@@ -410,7 +418,7 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
     }
 
     /// Returns capabilities used by translation and continuation policy.
-    fn capabilities(&self) -> Capabilities {
+    fn capabilities(&self) -> AdapterCapabilities {
         self.protocol().capabilities()
     }
 
@@ -444,17 +452,23 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
     ///
     /// Return `true` after editing the request. Return `false` and leave the request
     /// as received when the response cannot be continued. The default uses the
-    /// protocol's built-in rules when the adapter advertises [`Capabilities::pause_turn`].
+    /// protocol's built-in rules when the adapter advertises [`AdapterCapabilities::pause_turn`].
     fn prepare_continuation(&self, request: &mut ModelRequest, response: &ModelResponse) -> bool {
         self.capabilities().pause_turn && self.protocol().prepare_continuation(request, response)
     }
 
-    /// Repairs a model request after the upstream rejects one of its parameters.
+    /// Repairs a model request after the upstream rejects one of its parameters
+    /// and may learn constraints for `upstream`.
     ///
     /// Return `true` after editing the request for redispatch. Return `false`
     /// without editing it when there is no known repair. The translator calls
     /// this hook for generation requests rejected with HTTP 400.
-    fn prepare_retry(&self, _request: &mut http::Request<ModelRequest>, _error: &ApiError) -> bool {
+    fn prepare_retry(
+        &self,
+        _request: &mut http::Request<ModelRequest>,
+        _upstream: &crate::UpstreamScope,
+        _error: &ApiError,
+    ) -> bool {
         false
     }
 
@@ -467,19 +481,6 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
         _upstream: &crate::UpstreamScope,
     ) -> bool {
         false
-    }
-
-    /// Repairs a rejected request and may learn constraints for this upstream.
-    ///
-    /// Return true if the request was edited. By default this delegates to
-    /// [`Self::prepare_retry`].
-    fn prepare_retry_for_upstream(
-        &self,
-        request: &mut http::Request<ModelRequest>,
-        _upstream: &crate::UpstreamScope,
-        error: &ApiError,
-    ) -> bool {
-        self.prepare_retry(request, error)
     }
 
     /// Returns the response extension field carrying a continuation token, when used.
@@ -532,7 +533,7 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
 
     /// Rewrites an encoded generation request as a native token-count request.
     ///
-    /// Called only when [`Capabilities::count_tokens`] is set. `generation` is the
+    /// Called only when [`AdapterCapabilities::count_tokens`] is set. `generation` is the
     /// output of [`ProtocolAdapter::encode_request`] for `request`.
     /// The default applies the built-in family's
     /// endpoint, wrapping, and field rules.

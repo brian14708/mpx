@@ -1,4 +1,4 @@
-use mpx_graph::{CallOutcome, CallRecord, Error, MessageGraph, Result, ThreadMetadata};
+use mpx_graph::{CallOutcome, CallRecord, Error, MessageGraph, Result, ThreadMetadata, ThreadRole};
 use mpx_protocol::{ContentBlock, Continuation, Message, ModelRequest, ModelResponse};
 use serde_json::Value;
 
@@ -11,15 +11,13 @@ pub(super) fn atif_branches(snapshot: &MessageGraph) -> Result<Vec<Value>> {
     Ok(documents)
 }
 
-pub(super) fn atif_session(snapshot: &MessageGraph) -> Result<Value> {
-    let mut document = None;
+pub(super) fn atif_session(snapshot: &MessageGraph) -> Result<Vec<Value>> {
+    let mut documents = Vec::new();
     crate::trace::atif::visit_session(snapshot, None, |value| {
-        if document.replace(value).is_some() {
-            return Err(Error::Invalid("session emitted multiple ATIF documents"));
-        }
-        Ok(())
+        documents.push(value);
+        Ok::<_, Error>(())
     })?;
-    document.ok_or(Error::Invalid("session emitted no ATIF document"))
+    Ok(documents)
 }
 
 pub(super) fn request(messages: Vec<Message>, previous: Option<&str>) -> ModelRequest {
@@ -73,8 +71,14 @@ pub(super) fn trajectory_reply_texts(trajectory: &Value) -> Vec<&str> {
 
 pub(super) fn codex_observation(thread: &str, parent: Option<&str>) -> ThreadMetadata {
     ThreadMetadata {
-        parent_thread_id: parent.map(|id| format!("codex:{id}")),
-        user_thread_matches_session: parent.is_none().then_some(thread == "conversation"),
+        role: parent.map_or(
+            ThreadRole::User {
+                matches_session: thread == "conversation",
+            },
+            |parent| ThreadRole::Delegated {
+                parent: format!("codex:{parent}"),
+            },
+        ),
         ..ThreadMetadata::new(format!("codex:{thread}"))
     }
 }

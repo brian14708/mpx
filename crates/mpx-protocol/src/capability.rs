@@ -1,8 +1,10 @@
+//! Model-level wire defaults and route-level feature support manifests.
+
 use bon::Builder;
 
 use crate::{
-    AssistantPrefill, ContentBlock, Error, ModelRequest, OutputFormatKind, Protocol,
-    ReasoningEffort, Result, Tool, gemini::ThinkingLevel,
+    ContentBlock, Error, ModelRequest, OutputFormatKind, Protocol, ReasoningEffort, Result, Tool,
+    gemini::ThinkingLevel,
 };
 
 /// Reasoning effort labels accepted by the selected destination.
@@ -104,7 +106,8 @@ pub enum Support {
 ///
 /// Supply the manifest using [`crate::RequestContext::set_route_capabilities`]
 /// after routing. Omitted features are unsupported when a manifest is present.
-#[derive(Debug, Clone, Default, Builder)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Builder)]
 pub struct RouteCapabilities {
     /// Streaming response output.
     #[builder(default)]
@@ -136,12 +139,6 @@ pub struct RouteCapabilities {
     /// Provider-side continuation by response ID.
     #[builder(default)]
     pub continuation: Support,
-    /// Continuation from a final assistant answer supplied inline.
-    #[builder(default)]
-    pub assistant_prefill: Support,
-    /// Continuation from a final assistant reasoning prefix supplied inline.
-    #[builder(default)]
-    pub reasoning_prefill: Support,
     /// Native counting, local estimation, or no counting support.
     #[builder(default)]
     pub token_count: Support,
@@ -152,7 +149,7 @@ impl RouteCapabilities {
         let check = |path: &str, requested, support| {
             if requested && support == Support::Unsupported {
                 Err(Error::InvalidRequest {
-                    protocol,
+                    protocol: Some(protocol),
                     message: format!("{path} is unsupported on the selected route"),
                 })
             } else {
@@ -161,15 +158,6 @@ impl RouteCapabilities {
         };
         check("stream", request.stream, self.streaming)?;
         check("reasoning", request.reasoning.is_some(), self.reasoning)?;
-        match request.assistant_prefill {
-            Some(AssistantPrefill::Answer) => {
-                check("assistant_prefill", true, self.assistant_prefill)?;
-            }
-            Some(AssistantPrefill::Reasoning) => {
-                check("reasoning_prefill", true, self.reasoning_prefill)?;
-            }
-            None => {}
-        }
         check(
             "continuation",
             request.continuation.is_some(),
@@ -180,7 +168,7 @@ impl RouteCapabilities {
                 check("output_format.strict", true, self.strict_output)?;
                 if !format.kind.is(OutputFormatKind::JsonSchema) || format.schema.is_none() {
                     return Err(Error::InvalidRequest {
-                        protocol,
+                        protocol: Some(protocol),
                         message: "output_format.strict requires a JSON schema".to_owned(),
                     });
                 }

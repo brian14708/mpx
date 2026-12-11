@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use crate::{
     Locator, ObservedCall, ObservedMessageNode, THREAD_NAME_LABEL, ThreadLabels, ThreadMetadata,
-    lineage::Resolved,
+    ThreadRole, lineage::Resolved,
 };
 
 mod antigravity;
@@ -24,12 +24,14 @@ pub(crate) use builtin::{unique, user_text};
 struct ResolvedThread {
     /// Labels from the latest request that supplied a nonempty map.
     labels: ThreadLabels,
+    /// Order `(sequence, call_id)` of the request that supplied `labels`.
+    labels_at: Option<(u64, String)>,
     /// Resolved direct parent, if any.
     parent: Option<ThreadParent>,
-    /// Latest captured call by sequence and call ID.
-    latest_call: String,
+    /// Latest captured call by `(sequence, call_id)`.
+    latest: (u64, String),
+    /// Earliest captured call by `(sequence, call_id)`.
     first: (u64, String),
-    sequence: u64,
 }
 
 /// Resolved agent identities and relationships for one conversation.
@@ -67,7 +69,7 @@ impl ThreadGraph {
     pub(crate) fn latest_observed_call(&self, id: &str) -> Option<&str> {
         self.threads
             .get(id)
-            .map(|thread| thread.latest_call.as_str())
+            .map(|thread| thread.latest.1.as_str())
     }
 
     pub(crate) fn inherit(&mut self, call: &ObservedCall<'_>, id: String) {
@@ -142,45 +144,47 @@ impl Observations {
             Entry::Vacant(entry) => {
                 entry.insert(ResolvedThread {
                     labels: request_labels.cloned().unwrap_or_default(),
+                    labels_at: request_labels.map(|_| (call.sequence, call.id.to_owned())),
                     parent: None,
-                    latest_call: call.id.to_owned(),
+                    latest: (call.sequence, call.id.to_owned()),
                     first: (call.sequence, call.id.to_owned()),
-                    sequence: call.sequence,
                 });
-            }
-            Entry::Occupied(mut entry)
-                if call.order() > (entry.get().sequence, entry.get().latest_call.as_str()) =>
-            {
-                let thread = entry.get_mut();
-                call.id.clone_into(&mut thread.latest_call);
-                thread.sequence = call.sequence;
-                if let Some(labels) = request_labels {
-                    thread.labels = labels.clone();
-                }
             }
             Entry::Occupied(mut entry) => {
                 let thread = entry.get_mut();
+                if call.order() > (thread.latest.0, thread.latest.1.as_str()) {
+                    thread.latest.0 = call.sequence;
+                    call.id.clone_into(&mut thread.latest.1);
+                }
                 if call.order() < (thread.first.0, thread.first.1.as_str()) {
-                    thread.first = (call.sequence, call.id.to_owned());
+                    thread.first.0 = call.sequence;
+                    call.id.clone_into(&mut thread.first.1);
+                }
+                if let Some(labels) = request_labels
+                    && thread
+                        .labels_at
+                        .as_ref()
+                        .is_none_or(|(seq, id)| call.order() > (*seq, id.as_str()))
+                {
+                    thread.labels = labels.clone();
+                    thread.labels_at = Some((call.sequence, call.id.to_owned()));
                 }
             }
         }
     }
 
     fn thread(&mut self, call: &ObservedCall<'_>, thread: &ThreadMetadata) {
-        let ThreadMetadata {
-            id,
-            parent_thread_id,
-            user_thread_matches_session,
-            ..
-        } = thread;
+        let ThreadMetadata { id, role, .. } = thread;
         let labels = (!thread.labels.is_empty()).then_some(&thread.labels);
         self.call(id, call, labels);
-        if let Some(parent) = parent_thread_id {
-            self.parent(id, parent, LinkEvidence::ThreadMetadata, None, None);
-        }
-        if let Some(matches) = user_thread_matches_session {
-            *self.user_threads.entry(id.clone()).or_default() |= *matches;
+        match role {
+            ThreadRole::Delegated { parent } => {
+                self.parent(id, parent, LinkEvidence::ThreadMetadata, None, None);
+            }
+            ThreadRole::User { matches_session } => {
+                *self.user_threads.entry(id.clone()).or_default() |= *matches_session;
+            }
+            ThreadRole::Unspecified => {}
         }
         self.identified.insert(id.clone());
     }
@@ -377,7 +381,9 @@ mod tests {
                 observations.thread(
                     &call,
                     &ThreadMetadata {
-                        user_thread_matches_session: Some(session_match),
+                        role: ThreadRole::User {
+                            matches_session: session_match,
+                        },
                         ..ThreadMetadata::new(call.id)
                     },
                 );
@@ -393,7 +399,14 @@ mod tests {
         let final_call = call("final", 3);
         let missing = call("missing", 4);
         let mut observations = Observations::default();
+        // Observe in out-of-order sequence: unlabeled latest call first, then earlier labeled calls.
         observations.call("codex:main", &main, None);
+        observations.call("codex:worker", &missing, None);
+        observations.call(
+            "codex:worker",
+            &earlier,
+            Some(&BTreeMap::from([("name".into(), "Earlier label".into())])),
+        );
         observations.call(
             "codex:worker",
             &final_call,
@@ -402,12 +415,6 @@ mod tests {
                 ("team".into(), "platform".into()),
             ])),
         );
-        observations.call(
-            "codex:worker",
-            &earlier,
-            Some(&BTreeMap::from([("name".into(), "Earlier label".into())])),
-        );
-        observations.call("codex:worker", &missing, None);
         observations.parent(
             "codex:worker",
             "codex:main",

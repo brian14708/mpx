@@ -19,8 +19,8 @@
 //! | `OpenAI` Responses and Chat Completions | General-purpose GPT-5.6 or later |
 //! | Gemini `generateContent` and Interactions | General-purpose Gemini 3 or later |
 //!
-//! Callers select upstreams that meet these baselines. Use [`ModelCapabilities`]
-//! to override model-specific wire defaults and [`RouteCapabilities`] to describe
+//! Callers select upstreams that meet these baselines. Use [`capability::ModelCapabilities`]
+//! to override model-specific wire defaults and [`capability::RouteCapabilities`] to describe
 //! end-to-end feature support.
 //!
 //! # Request classification
@@ -35,7 +35,7 @@
 //! over built-in detection.
 //!
 //! Generation and token counting take JSON as `Box<serde_json::value::RawValue>`.
-//! Model discovery and retained Responses operations use [`Endpoint::local_response`].
+//! Model discovery and retained Responses operations use [`Translator::local_response`].
 //!
 //! ```
 //! use mpx_protocol::{Operation, Protocol, Translator};
@@ -83,14 +83,14 @@
 
 mod accumulator;
 mod anthropic_messages;
-mod capability;
+mod blob;
+pub mod capability;
 mod diagnostic;
 mod enum_token;
 mod error;
 mod extensions;
-mod extra;
 mod gemini;
-mod http_headers;
+pub mod headers;
 mod interactions;
 pub mod json;
 mod logprobs;
@@ -100,20 +100,15 @@ mod native_content;
 mod openai_chat;
 mod openai_responses;
 mod operation;
-mod prompt_cache;
+pub mod prompt_cache;
 mod protocol;
-pub use prompt_cache::{
-    AutomaticCache, Breakpoint, Lifetime, PromptBoundary, PromptCache, PromptGap, WirePrompt,
-    WirePromptSection,
-};
+pub use prompt_cache::PromptCache;
 mod generation;
 mod protocol_adapter;
 mod reasoning;
 mod request;
 mod request_context;
 mod response;
-mod response_headers;
-mod retention;
 mod route;
 mod sse;
 mod stream;
@@ -126,16 +121,14 @@ mod validate;
 #[cfg(test)]
 mod adapter_test_support;
 #[cfg(test)]
-mod content_shape_tests;
-#[cfg(test)]
 mod test_support;
 
 /// Traits and context for registering protocol adapters through [`crate::TranslatorBuilder::adapters`].
 pub mod adapter {
     pub use crate::protocol_adapter::{
-        AdapterContext, AdapterOptions, Capabilities, ProtocolAdapter,
+        AdapterCapabilities, AdapterContext, AdapterOptions, ProtocolAdapter,
     };
-    pub use crate::sse::{SseEvent, StreamDecoder, StreamEncoder};
+    pub use crate::sse::{StreamDecoder, StreamEncoder};
 }
 
 /// Extension traits for model requests and responses carried in `http` types.
@@ -148,49 +141,43 @@ pub mod prelude {
 }
 
 pub use accumulator::ResponseAccumulator;
-pub use capability::{ModelCapabilities, ReasoningLevels, RouteCapabilities, Support};
+pub use blob::{
+    BlobReference, TruncatedFields, TruncationInfo, TruncationStrategy, truncate_utf8_preview,
+};
 pub use diagnostic::{
     Diagnostic, DiagnosticKind, DiagnosticSeverity, DiagnosticStage, Diagnostics, LossPolicy,
 };
 pub use enum_token::EnumToken;
-pub use error::{ApiError, ApiErrorKind, BoxError, Error, Result};
-pub use extensions::{ChatExtension, Extensions};
-pub use extra::{Extra, ExtraProtocolMismatch, ReasoningSeal};
+pub use error::{ApiError, ApiErrorKind, Error, ErrorInfo, Result};
+pub use extensions::{Extensions, WIRE_NAMESPACE_PREFIX};
 pub use generation::GenerationBody;
-pub use http_headers::{filtered_request_headers, strip_connection_headers};
 pub use logprobs::{Logprobs, TokenAlternative, TokenLogprob};
 pub use message::{
     AudioFormat, ContentBlock, ImageDetail, MediaSource, Message, NativeCompaction, Role,
     SearchResult, ToolArguments, ToolCallId, ToolExecutor,
 };
-pub use openai_responses::SocketTurn;
 pub use operation::{ModelCatalog, Operation};
 pub use protocol::{InvalidProtocolName, Protocol};
 pub use protocol_adapter::ClientContext;
-pub use reasoning::{invalid_signature_position, strip_reasoning_from};
-pub use request::{AssistantPrefill, Continuation, ModelRequest, PromptCacheRetention, ResponseId};
+pub use reasoning::ReasoningSeal;
+pub use request::{Continuation, ModelRequest, ResponseId};
 pub use request_context::{RequestContext, RequestExt};
-pub use response::ModelResponseBody;
-pub use response::{
-    ModelResponse, RefusalCause, SafetyCategory, SafetyProbability, SafetyRating, StopReason,
-    TokenCount,
-};
-pub use response_headers::passthrough_response_headers;
-pub use sse::{ResponseStreamDecoder, SseEvent, SseEvents};
-
-pub use retention::{ResponseRetention, ResponseScope, ResponsesStore};
+pub use response::{Citation, ModelResponse, ModelResponseBody, RefusalCause, StopReason, TokenCount};
 pub use route::{Endpoint, Route};
+pub use sse::{ResponseStreamDecoder, SseEvent, SseEvents, StreamStatus};
 pub use stream::EventStream;
 pub use stream::{BlockDelta, StreamEvent, TextAnnotation};
 pub use tool::{
     OutputFormat, OutputFormatKind, ReasoningEffort, ReasoningParams, ReasoningSummary,
-    SamplingParams, Tool, ToolChoice,
+    SamplingParams, Tool, ToolChoice, ToolMetadata,
 };
 pub use translator::{
     PreparedRequest, ReplyTranslator, TokenCountPolicy, Translator, TranslatorBuilder,
 };
 pub use upstream_cache::UpstreamScope;
-pub use usage::{CacheWrite, CacheWriteHint, RequestUsageHints, ServiceTier, Usage};
+pub use usage::{
+    CacheWrite, CacheWriteHint, GranularTokenUsage, Modality, RequestUsageHints, ServiceTier, Usage,
+};
 
 pub(crate) use adapter::{AdapterContext, ProtocolAdapter, StreamDecoder, StreamEncoder};
 

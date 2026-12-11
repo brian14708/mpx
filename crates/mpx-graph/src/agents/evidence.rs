@@ -1,5 +1,4 @@
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 
 use crate::Locator;
 
@@ -16,10 +15,13 @@ impl LaunchPrompt {
     pub(crate) fn from_tool_call(id: &str, name: &str, arguments: &Value) -> Self {
         let mut arguments = arguments.clone();
         arguments.sort_all_objects();
+        let arguments_digest = mpx_protocol::json::digest_counted(&arguments)
+            .expect("JSON Value is always serializable")
+            .0;
         Self {
             tool_call_id: id.to_owned(),
             tool_name: name.to_owned(),
-            arguments_digest: Sha256::digest(arguments.to_string().as_bytes()).into(),
+            arguments_digest,
         }
     }
 }

@@ -11,8 +11,9 @@ use std::{
 };
 
 use clap::ValueEnum;
-use mpx_protocol::{BoxError, Protocol};
+use mpx_protocol::Protocol;
 use mpx_store::{Recorder, RecorderConfig};
+use mpx_tower::BoxError;
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
@@ -236,6 +237,10 @@ fn bypass_proxy() -> String {
     let existing = env::var("no_proxy")
         .or_else(|_| env::var("NO_PROXY"))
         .unwrap_or_default();
+    bypass_proxy_with(&existing)
+}
+
+fn bypass_proxy_with(existing: &str) -> String {
     if existing.is_empty() {
         "127.0.0.1".to_owned()
     } else {
@@ -540,5 +545,137 @@ mod tests {
             .map(OsString::from)
             .to_vec();
         assert!(configure_agy(&mut args).is_err());
+    }
+
+    #[test]
+    fn configure_codex_inserts_provider_overrides_in_scope() {
+        let mut args = ["exec", "resume", "--model", "gpt-5", "session-1"]
+            .map(OsString::from)
+            .to_vec();
+        configure_codex(&mut args, "http://127.0.0.1:9999/sess", true).unwrap();
+        assert_eq!(args[0], "exec");
+        assert_eq!(args[1], "resume");
+        assert_eq!(args[2], "-c");
+        assert_eq!(args[3], r#"model_provider="mpx""#);
+        assert_eq!(args[4], "-c");
+        let provider = args[5].to_str().unwrap();
+        assert!(provider.contains(r#"base_url = "http://127.0.0.1:9999/sess/v1""#));
+        assert!(provider.contains(r#"remote_compaction = "unsupported""#));
+        assert_eq!(args[6..], ["--model", "gpt-5", "session-1"]);
+
+        let mut plain = ["hello"].map(OsString::from).to_vec();
+        configure_codex(&mut plain, "http://127.0.0.1:9999/sess", false).unwrap();
+        assert_eq!(plain[0], "-c");
+        assert!(!plain[3].to_str().unwrap().contains("remote_compaction"));
+        assert_eq!(plain[4], "hello");
+    }
+
+    #[test]
+    fn codex_override_and_config_checks_reject_provider_conflicts() {
+        for conflicting in [
+            vec!["--oss"],
+            vec!["--local-provider=ollama"],
+            vec!["--remote", "https://example.com"],
+            vec!["-c", "model_provider=\"openai\""],
+            vec!["--config=model_providers.mpx.base_url=\"https://example.com\""],
+            vec!["-copenai_base_url=\"https://example.com\""],
+        ] {
+            let args: Vec<_> = conflicting.into_iter().map(OsString::from).collect();
+            assert!(
+                check_codex_overrides(&args).is_err(),
+                "expected {args:?} to be rejected"
+            );
+        }
+
+        // Safe overrides and arguments after `--` are accepted.
+        let allowed = [
+            "-c",
+            "approval_policy=\"never\"",
+            "--",
+            "--oss",
+            "-c",
+            "model_provider=\"other\"",
+        ]
+        .map(OsString::from);
+        check_codex_overrides(&allowed).unwrap();
+
+        assert!(check_codex_config("model_provider = \"openai\"").is_err());
+        assert!(check_codex_config("model_providers.custom.name = \"x\"").is_err());
+        assert!(check_codex_config("openai_base_url = \"https://x\"").is_err());
+        assert!(check_codex_config("sandbox_mode = \"read-only\"").is_ok());
+    }
+
+    #[test]
+    fn codex_scope_locates_exec_and_nested_subcommands() {
+        let to_args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(codex_scope(&to_args(&[])), 0);
+        assert_eq!(codex_scope(&to_args(&["--model", "gpt-5", "prompt"])), 0);
+        assert_eq!(codex_scope(&to_args(&["exec", "prompt"])), 1);
+        assert_eq!(codex_scope(&to_args(&["-m", "gpt-5", "e", "prompt"])), 3);
+        assert_eq!(codex_scope(&to_args(&["exec", "resume", "sess"])), 2);
+        assert_eq!(
+            codex_scope(&to_args(&[
+                "-c", "k=v", "exec", "--color", "never", "review"
+            ])),
+            6
+        );
+        assert_eq!(codex_scope(&to_args(&["--", "exec", "resume"])), 0);
+    }
+
+    #[test]
+    fn configure_claude_merges_settings_and_rejects_conflicts() {
+        let mut args = [
+            "--settings",
+            r#"{"theme":"light","env":{"CUSTOM":"1"}}"#,
+            "--",
+            "prompt",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        let file = configure_claude(&mut args, "http://127.0.0.1:8888/s", "tok", true).unwrap();
+        assert_eq!(args[0], "--settings");
+        assert_eq!(args[1], file.path());
+        assert_eq!(args[2..], ["--", "prompt"]);
+        let settings: serde_json::Value =
+            serde_json::from_reader(fs::File::open(file.path()).unwrap()).unwrap();
+        assert_eq!(settings["theme"], "light");
+        assert_eq!(settings["env"]["CUSTOM"], "1");
+        assert_eq!(
+            settings["env"]["ANTHROPIC_BASE_URL"],
+            "http://127.0.0.1:8888/s"
+        );
+        assert_eq!(settings["env"]["ANTHROPIC_AUTH_TOKEN"], "tok");
+        assert_eq!(
+            settings["env"]["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"],
+            "1"
+        );
+        assert_eq!(settings["env"]["ANTHROPIC_API_KEY"], "");
+
+        let mut conflicting = [
+            "--settings",
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://other"}}"#,
+        ]
+        .map(OsString::from)
+        .to_vec();
+        assert!(
+            configure_claude(&mut conflicting, "http://127.0.0.1:8888/s", "tok", false).is_err()
+        );
+
+        let mut non_object_env = ["--settings", r#"{"env":"bad"}"#]
+            .map(OsString::from)
+            .to_vec();
+        assert!(
+            configure_claude(&mut non_object_env, "http://127.0.0.1:8888/s", "tok", false).is_err()
+        );
+    }
+
+    #[test]
+    fn bypass_proxy_appends_loopback_address() {
+        assert_eq!(bypass_proxy_with(""), "127.0.0.1");
+        assert_eq!(
+            bypass_proxy_with("localhost,.internal"),
+            "localhost,.internal,127.0.0.1"
+        );
+        assert!(bypass_proxy().ends_with("127.0.0.1"));
     }
 }

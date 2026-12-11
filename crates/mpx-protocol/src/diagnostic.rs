@@ -65,6 +65,7 @@ impl DiagnosticStage {
 }
 
 /// How prominently a translation diagnostic should be presented.
+#[non_exhaustive]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticSeverity {
@@ -190,30 +191,5 @@ mod tests {
         assert_eq!(log.len(), 3);
         assert_eq!(log.emissions(), 5);
         assert_eq!(log.entries(), [first, second, third]);
-    }
-
-    #[test]
-    fn diagnostic_stage_round_trips() {
-        let staged: Diagnostic = serde_json::from_value(serde_json::json!({
-            "stage": "client_request_decode",
-            "kind": "approximated",
-            "protocol": "messages",
-            "path": "messages[0].role",
-            "message": "role changed"
-        }))
-        .unwrap();
-        assert_eq!(staged.stage, DiagnosticStage::ClientRequestDecode);
-        assert_eq!(
-            serde_json::to_value(&staged).unwrap()["stage"],
-            "client_request_decode"
-        );
-
-        let missing_stage = serde_json::from_value::<Diagnostic>(serde_json::json!({
-            "kind": "dropped",
-            "protocol": "responses",
-            "path": "response.logprobs",
-            "message": "scores omitted"
-        }));
-        assert!(missing_stage.is_err());
     }
 }

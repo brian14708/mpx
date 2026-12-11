@@ -3,7 +3,12 @@ use futures_util::{Stream, StreamExt};
 use http::{Method, StatusCode, header, request::Parts};
 use serde_json::{Map, Value, json};
 
-use mpx_protocol::{Error, Protocol, Result, SocketTurn, strip_connection_headers};
+use mpx_protocol::{Error, Protocol, Result, headers::strip_connection_headers};
+
+#[derive(Debug, Clone, Copy)]
+struct SocketTurn {
+    warmup: bool,
+}
 
 use super::{Body, bytes_body, collect_upstream, from_slice, sse};
 
@@ -30,7 +35,18 @@ impl ResponsesSocket {
     pub fn warmup_response(
         request: &http::Request<mpx_protocol::ModelRequest>,
     ) -> Option<http::Response<mpx_protocol::ModelResponseBody>> {
-        SocketTurn::warmup_response(request)
+        request
+            .extensions()
+            .get::<SocketTurn>()
+            .filter(|turn| turn.warmup)?;
+        let response = mpx_protocol::ModelResponse::builder()
+            .id(String::new())
+            .model(request.body().model.clone())
+            .stop_reason(mpx_protocol::StopReason::EndTurn)
+            .build();
+        Some(http::Response::new(mpx_protocol::ModelResponseBody::Complete(
+            response,
+        )))
     }
 
     /// Sets the maximum size of a WebSocket JSON frame.
@@ -55,7 +71,7 @@ impl ResponsesSocket {
         let mut turn: Map<String, Value> = from_slice(Protocol::Responses, frame)?;
         if turn.remove("type").as_ref().and_then(Value::as_str) != Some("response.create") {
             return Err(Error::InvalidRequest {
-                protocol: Protocol::Responses,
+                protocol: Some(Protocol::Responses),
                 message: "expected a response.create WebSocket frame".to_owned(),
             });
         }
@@ -69,11 +85,11 @@ impl ResponsesSocket {
                 |query| format!("/v1/responses?{query}"),
             );
             parts.uri = http::Uri::try_from(uri).map_err(|error| Error::InvalidRequest {
-                protocol: Protocol::Responses,
+                protocol: Some(Protocol::Responses),
                 message: error.to_string(),
             })?;
         }
-        parts.extensions.insert(SocketTurn::new(warmup));
+        parts.extensions.insert(SocketTurn { warmup });
         strip_connection_headers(&mut parts.headers);
         parts.headers.remove(header::CONTENT_LENGTH);
         parts.headers.insert(

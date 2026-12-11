@@ -1,7 +1,7 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
 use bon::Builder;
-use mpx_protocol::{ApiError, Message, ModelRequest, ModelResponse, ResponseId};
+use mpx_protocol::{ApiError, Extensions, Message, ModelRequest, ModelResponse, ResponseId};
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
@@ -102,7 +102,8 @@ impl CallOutcome {
 }
 
 /// An address in an exact capture. Message and block indices are zero-based.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Locator {
     /// The captured call as a whole.
     Call(String),
@@ -135,36 +136,55 @@ impl Locator {
 }
 
 /// Client-supplied labels for a captured thread.
-pub type ThreadLabels = BTreeMap<String, String>;
+pub(crate) type ThreadLabels = BTreeMap<String, String>;
 
 /// Reserved label key used for display.
-pub const THREAD_NAME_LABEL: &str = "name";
+pub(crate) const THREAD_NAME_LABEL: &str = "name";
+
+/// Client-reported role of a thread within the session.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ThreadRole {
+    /// Client reported a thread ID without a user or parent relationship.
+    #[default]
+    Unspecified,
+    /// Client-reported user thread, indicating whether its ID matches the session.
+    User {
+        /// Whether the reported user thread ID matches the captured session ID.
+        matches_session: bool,
+    },
+    /// Client-reported worker delegated from a parent thread.
+    Delegated {
+        /// ID of the delegating parent thread.
+        parent: String,
+    },
+}
 
 /// Captured thread metadata for a single call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadMetadata {
     /// Thread ID within the captured session.
     pub id: String,
+    /// Client-reported role of this thread within the session.
+    #[serde(default)]
+    pub role: ThreadRole,
     /// Key-value labels supplied by the client. The `name` key is the display label.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: ThreadLabels,
-    /// ID of the delegating thread, when reported by the client.
-    #[serde(rename = "parent")]
-    pub parent_thread_id: Option<String>,
-    /// Whether a client-reported user thread's ID matches the captured session ID.
-    /// Unset when the client did not report a user thread.
-    #[serde(rename = "main_candidate")]
-    pub user_thread_matches_session: Option<bool>,
+    /// Reverse-DNS/URI-namespaced thread extensions.
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
 }
 
 impl ThreadMetadata {
-    /// Create metadata without labels, a parent, or a main-thread marker.
+    /// Create metadata with [`ThreadRole::Unspecified`] and no labels.
     #[must_use]
     pub fn new(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
+            role: ThreadRole::Unspecified,
             labels: BTreeMap::new(),
-            parent_thread_id: None,
-            user_thread_matches_session: None,
+            extensions: Extensions::new(),
         }
     }
 
@@ -177,10 +197,7 @@ impl ThreadMetadata {
     pub(crate) fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty()
             || self.labels.keys().any(|key| key.trim().is_empty())
-            || self
-                .parent_thread_id
-                .as_deref()
-                .is_some_and(|parent| parent.trim().is_empty())
+            || matches!(&self.role, ThreadRole::Delegated { parent } if parent.trim().is_empty())
         {
             return Err(Error::Invalid("invalid thread metadata"));
         }
@@ -216,6 +233,10 @@ pub struct CallRecord {
     pub user_agent: Option<String>,
     /// Terminal or partial outcome as observed by the application.
     pub outcome: CallOutcome,
+    /// Reverse-DNS/URI-namespaced call extensions.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
 }
 
 impl CallRecord {
@@ -267,17 +288,33 @@ mod tests {
     }
 
     #[test]
-    fn thread_metadata_round_trips_key_value_labels() {
-        for (encoded, matches) in [("true", Some(true)), ("false", Some(false)), ("null", None)] {
-            let json = format!(
-                r#"{{"id":"codex:child","labels":{{"kind":"thread_spawn","name":"Reviewer"}},"parent":"codex:root","main_candidate":{encoded}}}"#,
-            );
-            let thread: ThreadMetadata = serde_json::from_str(&json).unwrap();
-            assert_eq!(thread.parent_thread_id.as_deref(), Some("codex:root"));
-            assert_eq!(thread.label(), Some("Reviewer"));
-            assert_eq!(thread.labels["kind"], "thread_spawn");
-            assert_eq!(thread.user_thread_matches_session, matches);
-            assert_eq!(serde_json::to_string(&thread).unwrap(), json);
+    fn thread_metadata_round_trips_roles_and_labels() {
+        for role in [
+            ThreadRole::Unspecified,
+            ThreadRole::User {
+                matches_session: true,
+            },
+            ThreadRole::User {
+                matches_session: false,
+            },
+            ThreadRole::Delegated {
+                parent: "codex:root".to_owned(),
+            },
+        ] {
+            let thread = ThreadMetadata {
+                id: "codex:child".to_owned(),
+                role,
+                labels: BTreeMap::from([
+                    ("kind".to_owned(), "thread_spawn".to_owned()),
+                    ("name".to_owned(), "Reviewer".to_owned()),
+                ]),
+                extensions: Extensions::new(),
+            };
+            let json = serde_json::to_string(&thread).unwrap();
+            let decoded: ThreadMetadata = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, thread);
+            assert_eq!(decoded.label(), Some("Reviewer"));
+            assert_eq!(decoded.labels["kind"], "thread_spawn");
         }
     }
 }

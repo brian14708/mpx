@@ -73,10 +73,7 @@ impl ToolView {
             .to_owned();
         Ok(Self {
             name,
-            description: value
-                .get("description")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
+            description: tool.description().map(str::to_owned),
             payload: serde_json::to_string_pretty(&value)?,
         })
     }

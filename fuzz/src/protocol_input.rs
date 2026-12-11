@@ -45,6 +45,7 @@ impl CaseKind {
 pub struct Fixture {
     pub protocol: Protocol,
     pub name: &'static str,
+    pub request: &'static [u8],
     pub response: &'static [u8],
     pub stream: &'static [u8],
 }
@@ -54,6 +55,11 @@ macro_rules! fixture {
         Fixture {
             protocol: Protocol::$protocol,
             name: $name,
+            request: include_bytes!(concat!(
+                "../../crates/mpx-protocol/src/",
+                $module,
+                "/fixtures/request.json"
+            )),
             response: include_bytes!(concat!(
                 "../../crates/mpx-protocol/src/",
                 $module,

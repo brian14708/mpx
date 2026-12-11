@@ -8,11 +8,10 @@ use serde_json::{Map, Value, json};
 use crate::json::{merge_missing, nonempty};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, ContentBlock, DiagnosticKind, DiagnosticSeverity,
-    Endpoint, EnumToken, Error, Extra, MediaSource, Message, ModelRequest, ModelResponse,
+    Endpoint, EnumToken, Error, Extensions, MediaSource, Message, ModelRequest, ModelResponse,
     OutputFormat, OutputFormatKind, Protocol, ReasoningEffort, ReasoningParams, ReasoningSeal,
-    ReasoningSummary, RefusalCause, Result, Role, SafetyProbability, SafetyRating, SamplingParams,
-    SearchResult, StopReason, Tool, ToolArguments, ToolCallId, ToolChoice, Usage,
-    request::take_session_id,
+    ReasoningSummary, RefusalCause, Result, Role, SamplingParams, SearchResult, StopReason, Tool,
+    ToolArguments, ToolCallId, ToolChoice, Usage, request::take_session_id,
 };
 
 use super::compat;
@@ -20,8 +19,8 @@ use super::wire::{
     Blob, Candidate, Content, ErrorEnvelope, FileData, FinishReason, FunctionCall,
     FunctionCallingConfig, FunctionCallingMode, FunctionDeclaration, FunctionResponse,
     GenerateContentRequest, GenerateContentResponse, GenerationConfig, Part, PromptFeedback,
-    ProviderError, ResponseMimeType, RpcStatus, SafetyRating as WireSafetyRating, ThinkingConfig,
-    ThinkingLevel, Tool as WireTool, ToolConfig, UsageMetadata, WireRole,
+    ProviderError, ResponseMimeType, RpcStatus, ThinkingConfig, ThinkingLevel, Tool as WireTool,
+    ToolConfig, UsageMetadata, WireRole,
 };
 
 const PROTOCOL: Protocol = Protocol::GenerateContent;
@@ -35,7 +34,7 @@ const HISTORY_CONTINUE: &str = "Continue.";
 const EXECUTABLE_CODE: &str = "executableCode";
 const CODE_EXECUTION_RESULT: &str = "codeExecutionResult";
 pub(crate) const CONTINUATION_TOKEN_FIELD: &str = "continuationToken";
-// Wire sub-objects whose unmodeled fields are kept in `Extra::nested`.
+// Wire sub-objects whose unmodeled fields are kept in `Extensions`.
 const CANDIDATE: &str = "candidate";
 // Candidate serde consumes this field before extensions are collected.
 const ORIGINAL_FINISH_REASON: &str = "finishReason";
@@ -44,28 +43,50 @@ const INLINE_DATA: &str = "inlineData";
 const FILE_DATA: &str = "fileData";
 const FUNCTION_CALL: &str = "functionCall";
 const FUNCTION_RESPONSE: &str = "functionResponse";
+const EXPLICIT_OUTPUT_MARKER: &str = "output";
 
 pub(super) fn take_continuation_token(fields: &mut Map<String, Value>) -> Option<Value> {
     let snake_case = fields.remove("continuation_token");
     fields.remove(CONTINUATION_TOKEN_FIELD).or(snake_case)
 }
 
+pub(super) fn take_continuation_token_from_extensions(
+    extensions: &mut Extensions,
+) -> Option<Value> {
+    let snake_case = extensions.remove_wire_field(PROTOCOL, "continuation_token");
+    extensions
+        .remove_wire_field(PROTOCOL, CONTINUATION_TOKEN_FIELD)
+        .or(snake_case)
+}
+
 pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelResponse) -> bool {
     if !response.stop_reason.is(StopReason::RequiresContinuation) {
         return false;
     }
-    let Some(token) = Extra::field_for(response.extra.as_ref(), PROTOCOL, CONTINUATION_TOKEN_FIELD)
+    let Some(token) = response
+        .extensions
+        .wire_field(PROTOCOL, CONTINUATION_TOKEN_FIELD)
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
     else {
         return false;
     };
 
-    let Some(extra) = Extra::get_or_insert_for(&mut request.extra, PROTOCOL) else {
+    if let Some(protocol) = request.protocol {
+        if protocol != PROTOCOL {
+            return false;
+        }
+    } else if request.extensions.has_wire_payload_fields() {
         return false;
-    };
-    extra.remove("continuation_token");
-    extra.insert(CONTINUATION_TOKEN_FIELD.to_owned(), json!(token));
+    } else {
+        request.protocol = Some(PROTOCOL);
+    }
+    request
+        .extensions
+        .remove_wire_field(PROTOCOL, "continuation_token");
+    request
+        .extensions
+        .insert_wire_field(PROTOCOL, CONTINUATION_TOKEN_FIELD, json!(token));
     // A fixed cumulative maximum must increase on every continuation.
     request.sampling.max_output_tokens = None;
     true
@@ -94,14 +115,15 @@ pub(super) fn decode_request(
             Origin::Request(0),
             cx,
         )?;
-        let extra = make_extra(content.extra);
-        if !parts.is_empty() || extra.is_some() {
+        let extensions = make_extra(content.extra);
+        if !parts.is_empty() || !extensions.is_empty() {
             messages.insert(
                 0,
                 Message {
                     role: Role::System.into(),
                     content: parts,
-                    extra,
+                    protocol: Some(PROTOCOL),
+                    extensions,
                 },
             );
         }
@@ -136,7 +158,6 @@ pub(super) fn decode_request(
         model,
         session_id,
         messages,
-        assistant_prefill: None,
         tools,
         tool_choice,
         sampling,
@@ -147,7 +168,8 @@ pub(super) fn decode_request(
         stream: endpoint.stream(),
         metadata: Map::new(),
         continuation: None,
-        extra: make_extra(extra),
+        protocol: Some(PROTOCOL),
+        extensions: make_extra(extra),
         ..ModelRequest::default()
     };
     Ok(request)
@@ -295,18 +317,19 @@ fn defer_interrupted_model_text(
                     "contents",
                     "tool results were moved ahead of intervening assistant content",
                 )?;
-                let extra = if message.content.is_empty() {
-                    message.extra.take()
+                let extensions = if message.content.is_empty() {
+                    std::mem::take(&mut message.extensions)
                 } else {
-                    None
+                    Extensions::new()
                 };
                 output.push(Message {
                     role: message.role.clone(),
                     content: results,
-                    extra,
+                    protocol: message.protocol,
+                    extensions,
                 });
             }
-            if !message.content.is_empty() || message.extra.is_some() {
+            if !message.content.is_empty() || !message.extensions.is_empty() {
                 held.push(message);
             }
             if pending.is_empty() {
@@ -326,7 +349,7 @@ pub(super) fn encode_request(
     let translated = source.is_some_and(|source| source != PROTOCOL);
     if req.continuation.is_some() {
         return Err(Error::InvalidRequest {
-            protocol: PROTOCOL,
+            protocol: Some(PROTOCOL),
             message: "Gemini generateContent does not support server-side continuation".to_owned(),
         });
     }
@@ -354,7 +377,7 @@ pub(super) fn encode_request(
     for message in leading {
         merge_missing(
             &mut instruction_extra,
-            take_extra(message.extra.as_ref(), cx, "systemInstruction")?,
+            take_extra(&message.extensions, cx, "systemInstruction")?,
         );
         parts.extend(encode_blocks(
             &message.content,
@@ -373,7 +396,7 @@ pub(super) fn encode_request(
     if let Some(config) = &generation_config {
         validate_candidate_count(config)?;
     }
-    let mut extra = take_extra(req.extra.as_ref(), cx, "extra")?;
+    let mut extra = take_extra(&req.extensions, cx, "extra")?;
     for field in [
         "contents",
         "systemInstruction",
@@ -499,7 +522,6 @@ pub(super) fn response_from_wire(
     let mut feedback_extra = Map::new();
     let mut content = Vec::new();
     let mut finish_reason = None;
-    let mut safety = Vec::new();
     let mut search = None;
     if let Some(mut candidate) = candidate {
         if let Some(token) = take_continuation_token(&mut candidate.extra) {
@@ -510,7 +532,6 @@ pub(super) fn response_from_wire(
         candidate_extra = candidate.extra;
         finish_reason = candidate.finish_reason;
         mark_finish_reason(finish_reason.as_ref(), &mut candidate_extra);
-        safety = decode_safety(candidate.safety_ratings);
         if let Some(candidate_content) = candidate.content {
             content = decode_blocks(
                 candidate_content.parts,
@@ -526,7 +547,6 @@ pub(super) fn response_from_wire(
     if let Some(feedback) = wire.prompt_feedback {
         blocked = feedback.is_blocked();
         feedback_extra = prompt_feedback_fields(feedback.block_reason, feedback.extra);
-        safety.extend(decode_safety(feedback.safety_ratings));
     }
     let has_tool_call = crate::response::has_tool_calls(&content);
     let stop_reason = normalized_stop_reason(finish_reason.as_ref(), blocked, has_tool_call);
@@ -536,10 +556,13 @@ pub(super) fn response_from_wire(
         model: wire.model_version.unwrap_or_default(),
         service_tier: None,
         content,
+        citations: Vec::new(),
+        prompt_token_ids: Vec::new(),
+        completion_token_ids: Vec::new(),
         stop_reason,
         usage: decode_usage(wire.usage_metadata),
-        safety,
-        extra: response_extras(response_extra, candidate_extra, feedback_extra),
+        protocol: Some(PROTOCOL),
+        extensions: response_extras(response_extra, candidate_extra, feedback_extra),
     })
 }
 
@@ -548,20 +571,33 @@ pub(super) fn response_extras(
     fields: Map<String, Value>,
     candidate: Map<String, Value>,
     feedback: Map<String, Value>,
-) -> Option<Extra> {
-    let mut extra = Extra::from_fields(PROTOCOL, fields);
+) -> Extensions {
+    let mut extensions = Extensions::from_wire(PROTOCOL, fields);
     if !candidate.is_empty() {
-        extra.insert_sub_object(CANDIDATE, candidate);
+        extensions.insert_wire_object(PROTOCOL, CANDIDATE, candidate);
     }
     if !feedback.is_empty() {
-        extra.insert_sub_object(PROMPT_FEEDBACK, feedback);
+        extensions.insert_wire_object(PROTOCOL, PROMPT_FEEDBACK, feedback);
     }
-    (!extra.is_empty()).then_some(extra)
+    extensions
 }
 
 /// Takes the unmodeled fields of the selected candidate.
-pub(super) fn take_candidate_extra(extra: &mut Extra) -> Map<String, Value> {
-    extra.take_sub_object(CANDIDATE)
+pub(super) fn take_candidate_extra(extensions: &mut Extensions) -> Map<String, Value> {
+    extensions
+        .remove_wire_object(PROTOCOL, CANDIDATE)
+        .unwrap_or_default()
+}
+
+fn take_object(fields: &mut Map<String, Value>, key: &str) -> Map<String, Value> {
+    match fields.remove(key) {
+        Some(Value::Object(object)) => object,
+        Some(other) => {
+            fields.insert(key.to_owned(), other);
+            Map::new()
+        }
+        None => Map::new(),
+    }
 }
 
 /// Filters response envelope fields that are written from the normalized response.
@@ -611,7 +647,7 @@ pub(super) fn grounding_block(candidate: &Map<String, Value>) -> Option<ContentB
             title: web["title"].as_str().map(str::to_owned),
             url: web["uri"].as_str().map(str::to_owned),
             text: None,
-            extra: None,
+            extensions: Extensions::new(),
         })
         .collect();
     if queries.is_empty() && results.is_empty() {
@@ -620,7 +656,7 @@ pub(super) fn grounding_block(candidate: &Map<String, Value>) -> Option<ContentB
     Some(ContentBlock::WebSearchResult {
         query: (!queries.is_empty()).then(|| queries.join("; ")),
         results,
-        extra: None,
+        extensions: Extensions::new(),
     })
 }
 
@@ -701,11 +737,12 @@ pub(super) fn encode_response(
     response: &ModelResponse,
     cx: &AdapterContext,
 ) -> Result<GenerateContentResponse> {
-    let mut extra = Extra::response_header_for(response.extra.as_ref(), PROTOCOL, cx, "extra")?;
-    let mut candidate_extra = take_candidate_extra(&mut extra);
+    let mut extra = response
+        .extensions
+        .response_header_wire_for(PROTOCOL, cx, "extra")?;
+    let mut candidate_extra = take_object(&mut extra, CANDIDATE);
     let stop_reason = encode_finish_reason(&response.stop_reason, &mut candidate_extra);
-    let feedback_extra = extra.take_sub_object(PROMPT_FEEDBACK);
-    let mut extra = extra.into_fields();
+    let feedback_extra = take_object(&mut extra, PROMPT_FEEDBACK);
     if let Some(token) = take_continuation_token(&mut extra) {
         candidate_extra.insert(CONTINUATION_TOKEN_FIELD.to_owned(), token);
     }
@@ -732,7 +769,6 @@ pub(super) fn encode_response(
                 extra: Map::new(),
             }),
             finish_reason: Some(stop_reason),
-            safety_ratings: encode_safety(&response.safety, cx)?,
             index: Some(0),
             extra: candidate_extra,
         }],
@@ -764,7 +800,8 @@ fn decode_message(
             Origin::Request(message_index),
             cx,
         )?,
-        extra: make_extra(content.extra),
+        protocol: Some(PROTOCOL),
+        extensions: make_extra(content.extra),
     })
 }
 
@@ -876,7 +913,8 @@ fn drop_second_answers<'a>(
         Some(content) => Cow::Owned(Message {
             role: message.role.clone(),
             content,
-            extra: message.extra.clone(),
+            protocol: message.protocol,
+            extensions: message.extensions.clone(),
         }),
         None => Cow::Borrowed(message),
     })
@@ -1007,7 +1045,7 @@ fn encode_message(message: &Message, message_index: usize, cx: &AdapterContext) 
             cx,
         )?,
         extra: take_extra(
-            message.extra.as_ref(),
+            &message.extensions,
             cx,
             &format!("messages[{message_index}].extra"),
         )?,
@@ -1077,9 +1115,9 @@ pub(super) fn decode_part(
             ContentBlock::Reasoning {
                 text,
                 summary: Vec::new(),
-                seal: thought_signature,
+                seal: thought_signature.map(Box::new),
                 redacted: false,
-                extra: make_extra(part_extra),
+                extensions: make_extra(part_extra),
             }
         } else {
             // Only `thought: true` parts are reasoning. A signature on
@@ -1090,7 +1128,7 @@ pub(super) fn decode_part(
             }
             ContentBlock::Text {
                 text,
-                extra: make_extra(part_extra),
+                extensions: make_extra(part_extra),
             }
         }
     } else if let Some(blob) = part.inline_data {
@@ -1152,9 +1190,9 @@ pub(super) fn decode_part(
             executor: crate::ToolExecutor::Client,
             id: ToolCallId::new(id),
             name,
-            arguments: ToolArguments::new(call.args.to_string()),
-            seal: thought_signature,
-            extra: extras_with(part_extra, [(FUNCTION_CALL, call.extra)]),
+            arguments: ToolArguments::json(call.args.to_string()),
+            seal: thought_signature.map(Box::new),
+            extensions: extras_with(part_extra, [(FUNCTION_CALL, call.extra)]),
         }
     } else if let Some(response) = part.function_response {
         let call_id = response.id.unwrap_or_default();
@@ -1175,22 +1213,22 @@ pub(super) fn decode_part(
             content,
             is_error,
             discovered_tools: None,
-            extra: extras_with(part_extra, [(FUNCTION_RESPONSE, response.extra)]),
+            extensions: extras_with(part_extra, [(FUNCTION_RESPONSE, response.extra)]),
         }
     } else if thought_signature.is_some() || part.thought.unwrap_or(false) {
         ContentBlock::Reasoning {
             text: String::new(),
             summary: Vec::new(),
-            seal: thought_signature,
+            seal: thought_signature.map(Box::new),
             redacted: false,
-            extra: make_extra(part_extra),
+            extensions: make_extra(part_extra),
         }
     } else if let Some(text) = code_execution_text(&part_extra) {
         // Code Gemini ran is text to other protocols; the original part
         // returns to Gemini from the extra fields.
         ContentBlock::Text {
             text,
-            extra: make_extra(part_extra),
+            extensions: make_extra(part_extra),
         }
     } else {
         let value = Part {
@@ -1250,26 +1288,26 @@ fn code_execution_text(fields: &Map<String, Value>) -> Option<String> {
     Some(text)
 }
 
-fn media_block(source: MediaSource, extra: Option<Extra>) -> ContentBlock {
+fn media_block(source: MediaSource, extensions: Extensions) -> ContentBlock {
     let media_type = crate::media::effective_media_type(&source);
     let media_type = media_type.as_deref();
     if media_type.is_some_and(|value| value.starts_with("image/")) {
         ContentBlock::Image {
             source,
             detail: None,
-            extra,
+            extensions,
         }
     } else if media_type.is_some_and(|value| value.starts_with("audio/")) {
         ContentBlock::Audio {
             source,
-            extra,
+            extensions,
             format: None,
         }
     } else {
         ContentBlock::File {
             source,
             filename: None,
-            extra,
+            extensions,
         }
     }
 }
@@ -1290,14 +1328,20 @@ fn decode_function_result(
             .and_then(Value::as_str)
         {
             // Remember that this text was an explicit output string on the wire.
+            let mut extensions = Extensions::new();
+            extensions.insert_wire_object(
+                PROTOCOL,
+                EXPLICIT_OUTPUT_MARKER,
+                std::iter::empty::<(&str, Value)>(),
+            );
             content.push(ContentBlock::Text {
                 text: text.to_owned(),
-                extra: Some(Extra::new(PROTOCOL)),
+                extensions,
             });
         } else {
             content.push(ContentBlock::Json {
                 value: response,
-                extra: None,
+                extensions: Extensions::new(),
             });
         }
     }
@@ -1352,19 +1396,24 @@ pub(super) fn encode_part(
 ) -> Result<Option<Part>> {
     let mut part = Part::default();
     match block {
-        ContentBlock::Json { value, extra } => {
+        ContentBlock::Json { value, extensions } => {
             part.text = Some(value.to_string());
-            part.extra = take_part_extra(extra.as_ref(), target, cx, &format!("{path}.extra"))?;
+            part.extra = take_part_extra(extensions, target, cx, &format!("{path}.extra"))?;
         }
-        ContentBlock::Text { text, extra } => {
-            let mut fields = take_part_extra(extra.as_ref(), target, cx, &format!("{path}.extra"))?;
+        ContentBlock::Text { text, extensions } => {
+            let mut fields = take_part_extra(extensions, target, cx, &format!("{path}.extra"))?;
             part.thought_signature = match fields.remove(THOUGHT_SIGNATURE) {
                 Some(Value::String(signature)) => Some(signature),
                 _ => None,
             };
-            if [EXECUTABLE_CODE, CODE_EXECUTION_RESULT]
-                .iter()
-                .any(|key| fields.contains_key(*key))
+            if [
+                EXECUTABLE_CODE,
+                "executable_code",
+                CODE_EXECUTION_RESULT,
+                "code_execution_result",
+            ]
+            .iter()
+            .any(|key| fields.contains_key(*key))
             {
                 // The text rendering of code execution is not sent back.
                 part.extra = fields;
@@ -1378,7 +1427,7 @@ pub(super) fn encode_part(
             summary,
             seal,
             redacted,
-            extra,
+            extensions,
         } => {
             if !summary.is_empty() {
                 cx.diagnose(
@@ -1405,13 +1454,25 @@ pub(super) fn encode_part(
             }
             part.text = Some(value);
             part.thought = Some(true);
-            part.thought_signature = encode_seal(seal.as_ref(), target, cx, path)?;
-            part.extra = take_part_extra(extra.as_ref(), target, cx, &format!("{path}.extra"))?;
+            part.thought_signature = encode_seal(seal.as_deref(), target, cx, path)?;
+            part.extra = take_part_extra(extensions, target, cx, &format!("{path}.extra"))?;
         }
-        ContentBlock::Image { source, extra, .. }
-        | ContentBlock::File { source, extra, .. }
-        | ContentBlock::Audio { source, extra, .. } => {
-            let effective = crate::media::effective_media_type(source);
+        ContentBlock::Image {
+            source: media_source,
+            extensions,
+            ..
+        }
+        | ContentBlock::File {
+            source: media_source,
+            extensions,
+            ..
+        }
+        | ContentBlock::Audio {
+            source: media_source,
+            extensions,
+            ..
+        } => {
+            let effective = crate::media::effective_media_type(media_source);
             if let Some(media_type) = effective.as_deref().filter(|media_type| {
                 media_type.starts_with("image/") && !compat::accepts_image_type(media_type)
             }) {
@@ -1426,16 +1487,15 @@ pub(super) fn encode_part(
                 ));
                 return Ok(Some(part));
             }
-            encode_media(source, effective, &mut part);
-            let mut extra =
-                Extra::cloned_for(extra.as_ref(), PROTOCOL, cx, &format!("{path}.extra"))?;
+            encode_media(media_source, effective, &mut part);
+            let mut extra = take_extra(extensions, cx, &format!("{path}.extra"))?;
             if let Some(blob) = &mut part.inline_data {
-                blob.extra = extra.take_sub_object(INLINE_DATA);
+                blob.extra = take_object(&mut extra, INLINE_DATA);
             }
             if let Some(file) = &mut part.file_data {
-                file.extra = extra.take_sub_object(FILE_DATA);
+                file.extra = take_object(&mut extra, FILE_DATA);
             }
-            part.extra = extra.into_fields();
+            part.extra = extra;
             if matches!(
                 block,
                 ContentBlock::File {
@@ -1461,39 +1521,49 @@ pub(super) fn encode_part(
             name,
             arguments,
             seal,
-            extra,
+            extensions,
             ..
         } => {
             let args =
                 arguments
                     .value_or_empty_object()
                     .map_err(|error| Error::InvalidRequest {
-                        protocol: PROTOCOL,
+                        protocol: Some(PROTOCOL),
                         message: format!("{path}.arguments is not valid JSON: {error}"),
                     })?;
-            part.thought_signature = encode_seal(seal.as_ref(), target, cx, path)?;
-            let name = crate::openai_responses::flat_call_name(name, extra.as_ref());
-            let mut extra =
-                Extra::cloned_for(extra.as_ref(), PROTOCOL, cx, &format!("{path}.extra"))?;
+            let args = if args.is_object() {
+                args
+            } else {
+                cx.diagnose(
+                    DiagnosticKind::Approximated,
+                    PROTOCOL,
+                    format!("{path}.arguments"),
+                    "non-object tool call arguments were wrapped as {\"input\": ...} for Gemini",
+                )?;
+                json!({ "input": args })
+            };
+            part.thought_signature = encode_seal(seal.as_deref(), target, cx, path)?;
+            let name = crate::openai_responses::flat_call_name(name, extensions);
+            let mut extra = take_extra(extensions, cx, &format!("{path}.extra"))?;
             part.function_call = Some(FunctionCall {
                 id: nonempty(id.as_str()),
                 name: wire_function_name(&name, cx, &format!("{path}.name"))?,
                 args,
-                extra: extra.take_sub_object(FUNCTION_CALL),
+                extra: take_object(&mut extra, FUNCTION_CALL),
             });
-            part.extra = extra.into_fields();
+            part.extra = extra;
         }
         ContentBlock::ToolResult {
             call_id,
             name,
             content,
             is_error,
-            extra,
+            extensions,
             ..
         } => {
             let Some(name) = name.as_ref().filter(|name| !name.is_empty()) else {
                 return Err(Error::InvalidRequest {
-                    protocol: PROTOCOL,
+                    protocol: Some(PROTOCOL),
                     message: format!(
                         "{path}.name is required for Gemini functionResponse `{}`",
                         call_id.as_str()
@@ -1501,18 +1571,17 @@ pub(super) fn encode_part(
                 });
             };
             let (response, parts) = encode_function_result(content, *is_error, path, cx)?;
-            let mut extra =
-                Extra::cloned_for(extra.as_ref(), PROTOCOL, cx, &format!("{path}.extra"))?;
+            let mut extra = take_extra(extensions, cx, &format!("{path}.extra"))?;
             part.function_response = Some(FunctionResponse {
                 id: nonempty(call_id.as_str()),
                 name: Some(wire_function_name(name, cx, &format!("{path}.name"))?),
                 response,
                 parts,
-                extra: extra.take_sub_object(FUNCTION_RESPONSE),
+                extra: take_object(&mut extra, FUNCTION_RESPONSE),
             });
-            part.extra = extra.into_fields();
+            part.extra = extra;
         }
-        ContentBlock::Refusal { text, extra } => {
+        ContentBlock::Refusal { text, extensions } => {
             cx.diagnose(
                 DiagnosticKind::Fallback,
                 PROTOCOL,
@@ -1520,7 +1589,7 @@ pub(super) fn encode_part(
                 "a refusal block was encoded as visible Gemini text",
             )?;
             part.text = Some(text.clone());
-            part.extra = take_extra(extra.as_ref(), cx, &format!("{path}.extra"))?;
+            part.extra = take_extra(extensions, cx, &format!("{path}.extra"))?;
         }
         ContentBlock::Native {
             protocol: PROTOCOL,
@@ -1576,6 +1645,18 @@ fn encode_media(source: &MediaSource, media_type: Option<String>, part: &mut Par
                 extra: Map::new(),
             });
         }
+        MediaSource::Blob(blob) => {
+            part.file_data = Some(FileData {
+                mime_type,
+                file_uri: blob
+                    .uri
+                    .as_deref()
+                    .or(blob.digest.as_deref())
+                    .unwrap_or_default()
+                    .to_owned(),
+                extra: Map::new(),
+            });
+        }
     }
 }
 
@@ -1600,11 +1681,11 @@ fn encode_function_result(
         }),
         _ => None,
     };
-    let (mut value, parts) = if let [ContentBlock::Text { text, extra }] = content {
+    let (mut value, parts) = if let [ContentBlock::Text { text, extensions }] = content {
         // Other protocols can provide a JSON object as their entire text result.
-        let object = if extra
-            .as_ref()
-            .is_some_and(|extra| extra.protocol == PROTOCOL)
+        let object = if extensions
+            .wire_object(PROTOCOL, EXPLICIT_OUTPUT_MARKER)
+            .is_some()
         {
             None
         } else {
@@ -1620,15 +1701,14 @@ fn encode_function_result(
         let mut media = Vec::new();
         let mut text = Vec::new();
         for (index, block) in content.iter().enumerate() {
-            if structured.is_some() && matches!(block, ContentBlock::Json { extra: None, .. }) {
+            if structured.is_some()
+                && matches!(block, ContentBlock::Json { extensions, .. } if extensions.is_empty())
+            {
                 continue;
             }
-            if let Some(part) = encode_part(
-                block,
-                &format!("{path}.content[{index}]"),
-                Target::Request,
-                cx,
-            )? {
+            if let Some(part) =
+                encode_part(block, &format!("{path}.content[{index}]"), Target::Request, cx)?
+            {
                 if part.inline_data.is_some() || part.file_data.is_some() {
                     media.push(part);
                 } else if let Some(value) = part.text {
@@ -1657,7 +1737,7 @@ fn decode_tools(tools: Vec<WireTool>) -> Result<Vec<Tool>> {
         for declaration in tool.function_declarations {
             if declaration.extra.contains_key("parameters") {
                 return Err(Error::InvalidRequest {
-                    protocol: PROTOCOL,
+                    protocol: Some(PROTOCOL),
                     message: "Gemini function declarations use parametersJsonSchema".to_owned(),
                 });
             }
@@ -1669,14 +1749,15 @@ fn decode_tools(tools: Vec<WireTool>) -> Result<Vec<Tool>> {
                     .unwrap_or_else(|| Value::Object(Map::new())),
                 strict: None,
                 defer_loading: None,
-                extra: make_extra(declaration.extra),
+                metadata: None,
+                extensions: make_extra(declaration.extra),
             });
         }
         if !tool.extra.is_empty() {
             decoded.push(Tool::Hosted {
                 protocol: PROTOCOL,
                 json: Value::Object(tool.extra),
-                extra: None,
+                extensions: Extensions::new(),
             });
         }
     }
@@ -1706,7 +1787,8 @@ fn encode_tools<'a>(
                 parameters,
                 strict,
                 defer_loading,
-                extra,
+                metadata: _,
+                extensions,
             } => {
                 if strict.is_some() || defer_loading.is_some() {
                     cx.diagnose(
@@ -1722,7 +1804,7 @@ fn encode_tools<'a>(
                     parameters_json_schema: (!parameters.is_null()
                         && !parameters.as_object().is_some_and(Map::is_empty))
                     .then(|| parameters.clone()),
-                    extra: take_extra(extra.as_ref(), cx, &format!("tools[{index}].extra"))?,
+                    extra: take_extra(extensions, cx, &format!("tools[{index}].extra"))?,
                 });
             }
             Tool::Hosted {
@@ -1856,7 +1938,7 @@ fn encode_tool_choice<'a>(
         ToolChoice::Named(name) => ("ANY", vec![wire_function_name(name, cx, "tool_choice")?]),
         ToolChoice::NamedCustom(_) => {
             return Err(Error::InvalidRequest {
-                protocol: PROTOCOL,
+                protocol: Some(PROTOCOL),
                 message: "this protocol cannot require a free-form custom tool".to_owned(),
             });
         }
@@ -1913,7 +1995,7 @@ fn validate_candidate_count(config: &GenerationConfig) -> Result<()> {
             .is_some_and(|count| count > 1)
     }) {
         return Err(Error::InvalidRequest {
-            protocol: PROTOCOL,
+            protocol: Some(PROTOCOL),
             message: "candidateCount exceeds the supported single candidate".to_owned(),
         });
     }
@@ -1935,7 +2017,7 @@ fn decode_generation_config(
         .transpose()?;
     if config.extra.contains_key("responseSchema") || config.extra.contains_key("response_schema") {
         return Err(Error::InvalidRequest {
-            protocol: PROTOCOL,
+            protocol: Some(PROTOCOL),
             message: "Gemini structured output uses responseJsonSchema".to_owned(),
         });
     }
@@ -1957,14 +2039,14 @@ fn decode_generation_config(
             schema: schema_value,
             name: schema_name,
             strict: None,
-            extra: None,
+            extensions: Extensions::new(),
         }),
         Some(ResponseMimeType::Text) => Some(OutputFormat {
             kind: EnumToken::with_text(OutputFormatKind::Text, "text/plain"),
             schema: schema_value,
             name: schema_name,
             strict: None,
-            extra: None,
+            extensions: Extensions::new(),
         }),
         Some(ResponseMimeType::Unknown(mime)) => {
             output_extra.insert("responseMimeType".to_owned(), Value::String(mime));
@@ -1978,7 +2060,7 @@ fn decode_generation_config(
             schema: Some(schema),
             name: schema_name,
             strict: None,
-            extra: None,
+            extensions: Extensions::new(),
         }),
     };
     let mut generation_extra = config.extra;
@@ -1992,7 +2074,7 @@ fn decode_generation_config(
         seed: config.seed,
         presence_penalty: config.presence_penalty,
         frequency_penalty: config.frequency_penalty,
-        extra: make_extra(generation_extra),
+        extensions: make_extra(generation_extra),
     };
     Ok((sampling, reasoning, output_format))
 }
@@ -2005,7 +2087,7 @@ fn decode_thinking_config(
     let effort = if let Some(budget) = thinking.thinking_budget {
         if compat::generation(&model.to_ascii_lowercase()) != Some(3) {
             return Err(Error::InvalidRequest {
-                protocol: PROTOCOL,
+                protocol: Some(PROTOCOL),
                 message: "Gemini reasoning uses thinkingLevel instead of thinkingBudget".to_owned(),
             });
         }
@@ -2013,12 +2095,12 @@ fn decode_thinking_config(
             .as_i64()
             .and_then(|budget| i32::try_from(budget).ok())
             .ok_or_else(|| Error::InvalidRequest {
-                protocol: PROTOCOL,
+                protocol: Some(PROTOCOL),
                 message: "thinkingBudget must be an integer".to_owned(),
             })?;
         if thinking.thinking_level.is_some() || budget < -1 {
             return Err(Error::InvalidRequest {
-                protocol: PROTOCOL,
+                protocol: Some(PROTOCOL),
                 message:
                     "thinkingBudget must be -1 or nonnegative and cannot accompany thinkingLevel"
                         .to_owned(),
@@ -2049,6 +2131,7 @@ fn decode_thinking_config(
     };
     Ok(ReasoningParams {
         effort,
+        budget: None,
         summary: thinking.include_thoughts.map(|include| {
             if include {
                 ReasoningSummary::Auto.into()
@@ -2056,7 +2139,7 @@ fn decode_thinking_config(
                 ReasoningSummary::None.into()
             }
         }),
-        extra: make_extra(thinking.extra),
+        extensions: make_extra(thinking.extra),
     })
 }
 
@@ -2081,12 +2164,15 @@ fn encode_generation_config(
         seed: sampling.seed,
         presence_penalty: sampling.presence_penalty,
         frequency_penalty: sampling.frequency_penalty,
-        extra: take_extra(sampling.extra.as_ref(), cx, "sampling.extra")?,
+        extra: take_extra(&sampling.extensions, cx, "sampling.extra")?,
         ..GenerationConfig::default()
     };
     if let Some(reasoning) = &req.reasoning {
         config.thinking_config = Some(encode_thinking_config(
-            reasoning, &req.model, translated, cx,
+            reasoning,
+            &req.model,
+            translated,
+            cx,
         )?);
     }
     if let Some(output) = &req.output_format {
@@ -2113,7 +2199,7 @@ fn encode_generation_config(
         }
         merge_missing(
             &mut config.extra,
-            take_extra(output.extra.as_ref(), cx, "output_format.extra")?,
+            take_extra(&output.extensions, cx, "output_format.extra")?,
         );
     }
     Ok(Some(config))
@@ -2125,7 +2211,7 @@ fn encode_thinking_config(
     translated: bool,
     cx: &AdapterContext,
 ) -> Result<ThinkingConfig> {
-    let mut extra = take_extra(reasoning.extra.as_ref(), cx, "reasoning.extra")?;
+    let mut extra = take_extra(&reasoning.extensions, cx, "reasoning.extra")?;
     for field in [
         "thinkingLevel",
         "thinking_level",
@@ -2184,13 +2270,14 @@ pub(super) fn decode_usage(usage: Option<UsageMetadata>) -> Usage {
             cached_input_tokens: cached,
             cache_writes: Vec::new(),
             reasoning_tokens: thoughts,
-            extra: make_extra(usage.extra),
+            granular: Vec::new(),
+            extensions: make_extra(usage.extra),
         }
     })
 }
 
 pub(super) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<UsageMetadata> {
-    if usage.cache_creation_input() != 0 {
+    if usage.cache_write_tokens() != 0 {
         cx.diagnose_with_severity(
             DiagnosticSeverity::Info,
             DiagnosticKind::Approximated,
@@ -2199,7 +2286,7 @@ pub(super) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<UsageMe
             "Gemini includes cache-write tokens in promptTokenCount without a separate cache-write count",
         )?;
     }
-    let mut extra = take_response_metadata(usage.extra.as_ref(), cx, "usage.extra")?;
+    let mut extra = take_response_metadata(&usage.extensions, cx, "usage.extra")?;
     extra.remove("totalTokenCount");
     Ok(UsageMetadata {
         prompt_token_count: usage.wire_prompt_tokens(),
@@ -2211,73 +2298,11 @@ pub(super) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<UsageMe
     })
 }
 
-pub(super) fn decode_safety(ratings: Vec<WireSafetyRating>) -> Vec<SafetyRating> {
-    ratings
-        .into_iter()
-        .map(|rating| SafetyRating {
-            category: rating.category.map_or_else(EnumToken::default, |text| {
-                let value = text
-                    .strip_prefix("HARM_CATEGORY_")
-                    .filter(|name| !name.bytes().any(|byte| byte.is_ascii_lowercase()))
-                    .and_then(|name| name.to_ascii_lowercase().parse().ok());
-                EnumToken::from_parsed(value, text)
-            }),
-            probability: rating.probability.map(|text| {
-                let value = match text.as_str() {
-                    "HARM_PROBABILITY_UNSPECIFIED" => Some(SafetyProbability::Unspecified),
-                    "NEGLIGIBLE" => Some(SafetyProbability::Negligible),
-                    "LOW" => Some(SafetyProbability::Low),
-                    "MEDIUM" => Some(SafetyProbability::Medium),
-                    "HIGH" => Some(SafetyProbability::High),
-                    _ => None,
-                };
-                EnumToken::from_parsed(value, text)
-            }),
-            blocked: rating.blocked.unwrap_or(false),
-            extra: make_extra(rating.extra),
-        })
-        .collect()
-}
-
-pub(super) fn encode_safety(
-    ratings: &[SafetyRating],
-    cx: &AdapterContext,
-) -> Result<Vec<WireSafetyRating>> {
-    ratings
-        .iter()
-        .enumerate()
-        .map(|(index, rating)| {
-            Ok(WireSafetyRating {
-                category: Some(rating.category.value().map_or_else(
-                    || rating.category.text().to_owned(),
-                    |category| {
-                        format!(
-                            "HARM_CATEGORY_{}",
-                            <&'static str>::from(category).to_ascii_uppercase()
-                        )
-                    },
-                )),
-                probability: rating.probability.as_ref().map(|probability| {
-                    match probability.value() {
-                        Some(SafetyProbability::Unspecified) => {
-                            "HARM_PROBABILITY_UNSPECIFIED".to_owned()
-                        }
-                        Some(value) => <&'static str>::from(value).to_ascii_uppercase(),
-                        None => probability.text().to_owned(),
-                    }
-                }),
-                blocked: Some(rating.blocked),
-                extra: take_extra(rating.extra.as_ref(), cx, &format!("safety[{index}].extra"))?,
-            })
-        })
-        .collect()
-}
-
 pub(super) fn decode_error_from_value(value: Value) -> Result<crate::StreamEvent> {
     let envelope: ErrorEnvelope =
         serde_json::from_value(value).map_err(|error| Error::json(PROTOCOL, error))?;
     Ok(crate::StreamEvent::Error {
-        error: api_error_from_provider(envelope.error, None),
+        error: Box::new(api_error_from_provider(envelope.error, None)),
     })
 }
 
@@ -2311,7 +2336,7 @@ fn api_error_from_provider(
 pub(super) fn encode_error_value(error: &ApiError) -> ErrorEnvelope {
     ErrorEnvelope {
         error: ProviderError {
-            code: Some(error.status().as_u16()),
+            code: Some(error.http_status().as_u16()),
             message: error.message.clone(),
             // A foreign provider code (e.g. `invalid_request_error`) is not a
             // google.rpc status, which Gemini clients switch on.
@@ -2352,41 +2377,44 @@ const fn error_status(kind: ApiErrorKind) -> RpcStatus {
     }
 }
 
-pub(super) fn make_extra(fields: Map<String, Value>) -> Option<Extra> {
-    Extra::from_unknown(PROTOCOL, fields)
+pub(super) fn make_extra(fields: Map<String, Value>) -> Extensions {
+    Extensions::from_wire(PROTOCOL, fields)
 }
 
 pub(super) fn take_extra(
-    extra: Option<&Extra>,
+    extensions: &Extensions,
     cx: &AdapterContext,
     path: &str,
 ) -> Result<Map<String, Value>> {
-    Extra::fields_for(extra, PROTOCOL, cx, path)
+    extensions.wire_fields_for(PROTOCOL, cx, path)
 }
 
 fn take_part_extra(
-    extra: Option<&Extra>,
+    extensions: &Extensions,
     target: Target,
     cx: &AdapterContext,
     path: &str,
 ) -> Result<Map<String, Value>> {
     match target {
-        Target::Request => take_extra(extra, cx, path),
-        Target::Response => take_response_metadata(extra, cx, path),
+        Target::Request => take_extra(extensions, cx, path),
+        Target::Response => take_response_metadata(extensions, cx, path),
     }
 }
 
 pub(super) fn take_response_metadata(
-    extra: Option<&Extra>,
+    extensions: &Extensions,
     cx: &AdapterContext,
     path: &str,
 ) -> Result<Map<String, Value>> {
-    if let Some(extra) = extra.filter(|extra| extra.protocol == Protocol::Responses) {
-        if extra.is_empty() {
+    let responses_ns = Extensions::wire_namespace(Protocol::Responses);
+    if extensions.iter().all(|(ns, _)| {
+        !ns.starts_with(crate::extensions::WIRE_NAMESPACE_PREFIX) || ns == responses_ns
+    }) && let Some(fields) = extensions.wire(Protocol::Responses)
+    {
+        if !extensions.has_wire_payload_fields() {
             return Ok(Map::new());
         }
-        if extra
-            .fields()
+        if fields
             .get("annotations")
             .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
         {
@@ -2398,18 +2426,17 @@ pub(super) fn take_response_metadata(
             )?;
             return Ok(Map::new());
         }
-        let only_bookkeeping = extra.nested().values().all(Map::is_empty)
-            && extra
-                .fields()
-                .iter()
-                .all(|(key, value)| match key.as_str() {
+        let only_bookkeeping = fields.iter().all(|(key, value)| {
+            value.as_object().is_some_and(Map::is_empty)
+                || match key.as_str() {
                     "annotations" | "logprobs" => value.as_array().is_some_and(Vec::is_empty),
                     "id" => value.is_string(), // Responses item ID; not part of the answer.
                     "total_tokens" if path == "usage.extra" => value.is_u64(),
                     _ => false,
-                });
+                }
+        });
         if !only_bookkeeping {
-            return take_extra(Some(extra), cx, path);
+            return take_extra(extensions, cx, path);
         }
         cx.diagnose_with_severity(
             DiagnosticSeverity::Info,
@@ -2420,21 +2447,21 @@ pub(super) fn take_response_metadata(
         )?;
         return Ok(Map::new());
     }
-    take_extra(extra, cx, path)
+    take_extra(extensions, cx, path)
 }
 
 /// Wraps an object's unmodeled fields with those of its sub-objects.
 fn extras_with<const N: usize>(
     fields: Map<String, Value>,
     sub_objects: [(&str, Map<String, Value>); N],
-) -> Option<Extra> {
-    let mut extra = Extra::from_fields(PROTOCOL, fields);
+) -> Extensions {
+    let mut extensions = Extensions::from_wire(PROTOCOL, fields);
     for (key, fields) in sub_objects {
         if !fields.is_empty() {
-            extra.insert_sub_object(key, fields);
+            extensions.insert_wire_object(PROTOCOL, key, fields);
         }
     }
-    (!extra.is_empty()).then_some(extra)
+    extensions
 }
 
 pub(super) fn prompt_feedback_fields(
@@ -2454,7 +2481,6 @@ pub(super) fn prompt_feedback(mut extra: Map<String, Value>) -> Option<PromptFee
     (block_reason.is_some() || !extra.is_empty()).then_some(PromptFeedback {
         block_reason,
         extra,
-        ..PromptFeedback::default()
     })
 }
 
@@ -2513,7 +2539,6 @@ pub(super) fn response_chunk(
                 })
             },
             finish_reason,
-            safety_ratings: Vec::new(),
             index: Some(0),
             extra: Map::new(),
         }],

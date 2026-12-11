@@ -2,7 +2,8 @@ use serde_json::{Map, Value, json};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::{AsRefStr, Display, EnumString};
 
-use crate::{AutomaticCache, Lifetime, Protocol};
+use super::{AutomaticCache, Lifetime};
+use crate::Protocol;
 
 pub(super) const CACHE_CONTROL: &str = "cache_control";
 pub(super) const PROMPT_CACHE_BREAKPOINT: &str = "prompt_cache_breakpoint";

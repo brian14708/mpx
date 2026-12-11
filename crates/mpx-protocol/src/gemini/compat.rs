@@ -126,8 +126,8 @@ pub(crate) fn restore_function_name(name: &str) -> Cow<'_, str> {
     String::from_utf8(restored).map_or(Cow::Borrowed(name), Cow::Owned)
 }
 
-pub(crate) fn model_reasoning_levels(model: &str) -> crate::ReasoningLevels {
-    use crate::ReasoningLevels;
+pub(crate) fn model_reasoning_levels(model: &str) -> crate::capability::ReasoningLevels {
+    use crate::capability::ReasoningLevels;
 
     let model = model.rsplit_once('/').map_or(model, |(_, id)| id);
     let model = model.to_ascii_lowercase();

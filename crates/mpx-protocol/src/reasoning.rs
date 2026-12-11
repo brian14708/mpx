@@ -1,6 +1,37 @@
-//! Provider reasoning settings and history repair.
+//! Provider reasoning settings and opaque reasoning seals.
 
-use crate::{ContentBlock, Message, ReasoningEffort, ReasoningSummary, Role};
+use bon::Builder;
+use serde::{Deserialize, Serialize};
+
+use crate::{Protocol, ReasoningEffort, ReasoningSummary};
+
+/// A reasoning signature or encrypted reasoning payload.
+///
+/// The value is opaque. Its origin protocol controls whether it can be emitted
+/// directly or needs to be carried in another protocol's opaque fields.
+#[non_exhaustive]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Builder, Serialize, Deserialize)]
+pub struct ReasoningSeal {
+    /// Protocol that created the opaque value.
+    pub protocol: Protocol,
+    /// Signature, `thoughtSignature`, or encrypted reasoning text.
+    #[builder(into)]
+    pub value: String,
+    /// ID of the Responses reasoning item, when available for replay.
+    pub item_id: Option<String>,
+}
+
+impl ReasoningSeal {
+    /// Creates an opaque seal for `protocol`.
+    pub fn new(protocol: Protocol, value: impl Into<String>) -> Self {
+        Self {
+            protocol,
+            value: value.into(),
+            item_id: None,
+        }
+    }
+}
 
 pub(crate) fn parse_provider_effort(text: &str) -> crate::EnumToken<ReasoningEffort> {
     let value = match text.trim().to_ascii_lowercase().as_str() {
@@ -33,96 +64,10 @@ pub(crate) fn parse_provider_summary(text: &str) -> crate::EnumToken<ReasoningSu
     crate::EnumToken::from_parsed(value, text.to_owned())
 }
 
-/// Finds the block an Anthropic invalid-signature refusal names.
-///
-/// Claude signs a thinking block for the conversation and account that made
-/// it, and refuses a request replaying one it does not accept with HTTP 400:
-/// ``messages.3.content.20: Invalid `signature` in `thinking` block``, or
-/// "bound to a different conversation". Returns the message and content
-/// indices from the `messages.N.content.M` path of such a refusal, or `None`
-/// for any other error message.
-///
-/// The indices count the Messages wire request, which can differ slightly
-/// from [`crate::ModelRequest::messages`] (system messages and merged turns);
-/// [`strip_reasoning_from`] removes every later reasoning block too, so
-/// passing an earlier position only removes more.
-#[must_use]
-pub fn invalid_signature_position(message: &str) -> Option<(usize, usize)> {
-    let normalized = message.replace('`', "").to_ascii_lowercase();
-    let refused = [
-        "invalid signature in thinking block",
-        "bound to a different conversation",
-        "not created in this conversation",
-        "invalid data in redacted_thinking block",
-    ]
-    .iter()
-    .any(|phrase| normalized.contains(phrase));
-    if !refused {
-        return None;
-    }
-    let mut rest = normalized.as_str();
-    while let Some(at) = rest.find("messages.") {
-        rest = &rest[at + "messages.".len()..];
-        let Some((message, after)) = leading_number(rest) else {
-            continue;
-        };
-        let Some(after) = after.strip_prefix(".content.") else {
-            continue;
-        };
-        if let Some((block, _)) = leading_number(after) {
-            return Some((message, block));
-        }
-    }
-    None
-}
-
-fn leading_number(text: &str) -> Option<(usize, &str)> {
-    let end = text
-        .find(|ch: char| !ch.is_ascii_digit())
-        .unwrap_or(text.len());
-    Some((text[..end].parse().ok()?, &text[end..]))
-}
-
-/// Removes reasoning from `messages[message].content[block]` onward.
-///
-/// Every reasoning block at or after the position is removed, in that
-/// message and all later ones: a signature covers the turns before it, so
-/// blocks after a refused one are refused too. An assistant message left
-/// with no content is removed. Other content is unchanged. Returns the
-/// number of reasoning blocks removed.
-pub fn strip_reasoning_from(messages: &mut Vec<Message>, message: usize, block: usize) -> usize {
-    let mut removed = 0;
-    for (index, current) in messages.iter_mut().enumerate().skip(message) {
-        let first = if index == message { block } else { 0 };
-        let mut position = 0;
-        current.content.retain(|content| {
-            let keep = position < first || !matches!(content, ContentBlock::Reasoning { .. });
-            position += 1;
-            removed += usize::from(!keep);
-            keep
-        });
-    }
-    if removed > 0 {
-        let mut index = 0;
-        messages.retain(|current| {
-            let keep =
-                index < message || !current.role.is(Role::Assistant) || !current.content.is_empty();
-            index += 1;
-            keep
-        });
-    }
-    removed
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        invalid_signature_position, parse_provider_effort, parse_provider_summary,
-        strip_reasoning_from,
-    };
-    use crate::{
-        ContentBlock, EnumToken, Message, ReasoningEffort, ReasoningSeal, ReasoningSummary, Role,
-    };
+    use super::{parse_provider_effort, parse_provider_summary};
+    use crate::{EnumToken, ReasoningEffort, ReasoningSummary};
     use serde_json::json;
 
     #[test]
@@ -150,64 +95,5 @@ mod tests {
             EnumToken::with_text(ReasoningSummary::None, "hidden")
         );
         assert_eq!(EnumToken::from(ReasoningSummary::None).text(), "none");
-    }
-
-    fn thinking(text: &str) -> ContentBlock {
-        ContentBlock::Reasoning {
-            text: text.to_owned(),
-            summary: Vec::new(),
-            seal: Some(ReasoningSeal::new(crate::Protocol::Messages, "sig")),
-            redacted: false,
-            extra: None,
-        }
-    }
-
-    #[test]
-    fn refusal_names_the_refused_block() {
-        assert_eq!(
-            invalid_signature_position(
-                "messages.3.content.20: Invalid `signature` in `thinking` block. The block is \
-                 bound to a different conversation."
-            ),
-            Some((3, 20))
-        );
-        assert_eq!(
-            invalid_signature_position("messages.1.content.0: Invalid signature in thinking block"),
-            Some((1, 0))
-        );
-        assert_eq!(
-            invalid_signature_position("messages.1.content.0: Field required"),
-            None
-        );
-        assert_eq!(
-            invalid_signature_position("Invalid signature in thinking block"),
-            None
-        );
-    }
-
-    #[test]
-    fn reasoning_from_the_position_onward_is_removed() {
-        let mut messages = vec![
-            Message::text(Role::User, "q"),
-            Message {
-                role: Role::Assistant.into(),
-                content: vec![thinking("a"), ContentBlock::text("x"), thinking("b")],
-                extra: None,
-            },
-            Message::text(Role::User, "q2"),
-            Message {
-                role: Role::Assistant.into(),
-                content: vec![thinking("c")],
-                extra: None,
-            },
-            Message::text(Role::User, "q3"),
-        ];
-        assert_eq!(strip_reasoning_from(&mut messages, 1, 1), 2);
-        assert_eq!(messages.len(), 4);
-        assert_eq!(
-            messages[1].content,
-            vec![thinking("a"), ContentBlock::text("x")]
-        );
-        assert_eq!(messages[3], Message::text(Role::User, "q3"));
     }
 }

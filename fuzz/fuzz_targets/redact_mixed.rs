@@ -3,8 +3,8 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use mpx_fuzz::redact::{MAX_TOKENS, assert_restores, assert_session_consistent, mappings};
-use mpx_redact::{Matcher, RedactionSession, Replacement, Rules, Slot};
+use mpx_fuzz::redact::{MAX_TOKENS, assert_map_consistent, assert_restores};
+use mpx_redact::{Matcher, Redactor, Replacement, Rules, Slot};
 
 #[derive(Debug, Arbitrary)]
 enum Permanent {
@@ -39,19 +39,21 @@ fuzz_target!(|input: Input| {
         (
             Matcher::literal("secret-A"),
             if collision {
-                Replacement::template("<{}>", &shared()).unwrap()
+                Replacement::template("<{}>", shared()).unwrap()
             } else {
-                Replacement::kind("SECRET").unwrap()
+                Replacement::marker("SECRET").unwrap()
             },
         ),
         (
             Matcher::literal("secret-B"),
             match input.permanent {
                 Permanent::Mask => Replacement::mask("[permanent]"),
-                Permanent::Template => {
-                    Replacement::permanent_template("[permanent-{}]", &[Slot::base32(12)]).unwrap()
-                }
-                Permanent::Collision => Replacement::permanent_template("<{}>", &shared()).unwrap(),
+                Permanent::Template => Replacement::template("[permanent-{}]", [Slot::base32(12)])
+                    .unwrap()
+                    .permanent(),
+                Permanent::Collision => Replacement::template("<{}>", shared())
+                    .unwrap()
+                    .permanent(),
             },
         ),
         (
@@ -78,59 +80,26 @@ fuzz_target!(|input: Input| {
         })
         .chain(std::iter::once("|secret-A|".to_owned()))
         .collect();
-    let mut session = RedactionSession::new()
+    let mut redactor = Redactor::new(&rules)
         .with_hmac_key(&input.key)
         .with_scope(&input.scope);
     if input.fallback {
         // A fallback for the permanent rule stays permanent.
-        session = session.with_fallback(Replacement::kind("FALLBACK").unwrap());
+        redactor = redactor.with_fallback(Replacement::marker("FALLBACK").unwrap());
     }
     for field in &fields {
-        session.reserve_replacements_in(field, &rules);
+        redactor.reserve(field);
     }
     let mut issued = Vec::with_capacity(fields.len());
-    let mut permanent = None;
     for original in &fields {
-        let before = mappings(&session);
-        match session.mask_reserved(original, &rules) {
+        match redactor.mask(original) {
             Ok(masked) => {
-                if permanent.is_none() {
-                    permanent = session
-                        .replacement_map()
-                        .replacements_for("secret-B")
-                        .next()
-                        .map(str::to_owned);
-                }
-                if original.contains("secret-B") {
-                    let replacement = permanent.as_deref().expect("permanent mask was recorded");
-                    match input.permanent {
-                        _ if replacement.starts_with("{{FALLBACK_") => {
-                            assert!(collision && input.fallback, "unneeded fallback");
-                        }
-                        Permanent::Collision => assert_eq!(replacement, "<shared>"),
-                        Permanent::Mask => assert_eq!(replacement, "[permanent]"),
-                        Permanent::Template => {
-                            let generated = replacement
-                                .strip_prefix("[permanent-")
-                                .and_then(|value| value.strip_suffix(']'))
-                                .expect("permanent template shape");
-                            assert_eq!(generated.len(), 12);
-                            assert!(
-                                generated
-                                    .bytes()
-                                    .all(|byte| matches!(byte, b'a'..=b'z' | b'2'..=b'7'))
-                            );
-                        }
-                    }
-                }
-                let expected =
-                    original.replace("secret-B", permanent.as_deref().unwrap_or("secret-B"));
+                let masked = masked.into_owned();
                 assert!(!masked.contains("secret-A"));
                 assert!(!masked.contains("secret-B"));
-                issued.push((masked, expected));
+                issued.push((original.as_str(), masked));
             }
             Err(error) => {
-                assert_eq!(mappings(&session), before);
                 assert!(
                     collision && matches!(error, mpx_redact::Error::ReplacementUnavailable { .. }),
                     "generated disjoint mixed rules must mask: {error}"
@@ -138,8 +107,35 @@ fuzz_target!(|input: Input| {
             }
         }
     }
-    for (masked, expected) in &issued {
-        assert_restores(&session, masked, expected, &input.cuts);
+    let map = redactor.finish();
+    let permanent = map
+        .forward_entries()
+        .find(|&(orig, _)| orig == "secret-B")
+        .map(|(_, rep)| rep);
+    if let Some(replacement) = permanent {
+        match input.permanent {
+            _ if replacement.starts_with("{{FALLBACK_") => {
+                assert!(collision && input.fallback, "unneeded fallback");
+            }
+            Permanent::Collision => assert_eq!(replacement, "<shared>"),
+            Permanent::Mask => assert_eq!(replacement, "[permanent]"),
+            Permanent::Template => {
+                let generated = replacement
+                    .strip_prefix("[permanent-")
+                    .and_then(|value| value.strip_suffix(']'))
+                    .expect("permanent template shape");
+                assert_eq!(generated.len(), 12);
+                assert!(
+                    generated
+                        .bytes()
+                        .all(|byte| matches!(byte, b'a'..=b'z' | b'2'..=b'7'))
+                );
+            }
+        }
     }
-    assert_session_consistent(&session);
+    for (original, masked) in &issued {
+        let expected = original.replace("secret-B", permanent.unwrap_or("secret-B"));
+        assert_restores(&map, masked, &expected, &input.cuts);
+    }
+    assert_map_consistent(&map);
 });

@@ -44,10 +44,19 @@ fn launch_label(arguments: &Value, prompt: &str) -> String {
         .collect()
 }
 
-pub(super) fn observe(
+struct HistoryIndex<'a, 'nodes> {
+    nodes: &'nodes BTreeMap<&'a str, ObservedMessageNode<'a>>,
+    roots: HashMap<&'a str, &'a str>,
+    latest: HashMap<&'a str, &'nodes ObservedCall<'a>>,
+    groups: HashMap<&'a str, Option<String>>,
+    first: HashMap<&'a str, (&'nodes ObservedCall<'a>, usize)>,
+    reply_launches: HashMap<(&'a str, LaunchPrompt), Vec<(&'nodes ObservedCall<'a>, usize)>>,
+}
+
+pub(super) fn observe<'a>(
     session_id: &str,
-    calls: &[&ObservedCall<'_>],
-    nodes: &BTreeMap<&str, ObservedMessageNode<'_>>,
+    calls: &[&'a ObservedCall<'a>],
+    nodes: &'a BTreeMap<&'a str, ObservedMessageNode<'a>>,
     observed: &mut Observations,
 ) {
     let mut roots = HashMap::new();
@@ -133,175 +142,162 @@ pub(super) fn observe(
     }
     observed.identified.extend(main_histories.iter().cloned());
     observed.main_history = unique(main_histories.into_iter());
-    observe_named_launches(nodes, &roots, &latest, &groups, &first, observed);
-    observe_launches(
+    let index = HistoryIndex {
         nodes,
-        &roots,
-        &latest,
-        &groups,
-        observed,
-        &first,
-        &reply_launches,
-    );
+        roots,
+        latest,
+        groups,
+        first,
+        reply_launches,
+    };
+    index.observe_named_launches(observed);
+    index.observe_launches(observed);
 }
 
-fn observe_named_launches(
-    nodes: &BTreeMap<&str, ObservedMessageNode<'_>>,
-    roots: &HashMap<&str, &str>,
-    latest: &HashMap<&str, &ObservedCall<'_>>,
-    groups: &HashMap<&str, Option<String>>,
-    first: &HashMap<&str, (&ObservedCall<'_>, usize)>,
-    observed: &mut Observations,
-) {
-    for (id, node) in nodes {
-        let Some(&root) = roots.get(id) else {
-            continue;
-        };
-        let Some(parent) = groups.get(root).and_then(Option::as_deref) else {
-            continue;
-        };
-        let known = latest[root].client_namespace(Some(parent));
-        for (block, content) in node.message.content.iter().enumerate() {
-            let ContentBlock::Text { text, .. } = content else {
-                continue;
-            };
+impl HistoryIndex<'_, '_> {
+    fn observe_named_launches(&self, observed: &mut Observations) {
+        for (id, node) in self.nodes {
             if !node.message.role.is(Role::User) {
                 continue;
             }
-            let Some((child, label)) = unique(Builtin::eligible(known).filter_map(|client| {
-                let (id, label) = client.client_launch(text)?;
-                Some((format!("{}:{id}", client.namespace()), label))
-            })) else {
+            let Some(&root) = self.roots.get(id) else {
                 continue;
             };
-            let (launch, message) = first[id];
-            if observed.identified.contains(&child)
-                && observed.threads.get(&child).is_some_and(|thread| {
-                    launch.order() < (thread.first.0, thread.first.1.as_str())
-                })
+            let Some(parent) = self.groups.get(root).and_then(Option::as_deref) else {
+                continue;
+            };
+            let known = self.latest[root].client_namespace(Some(parent));
+            for (block, content) in node.message.content.iter().enumerate() {
+                let ContentBlock::Text { text, .. } = content else {
+                    continue;
+                };
+                let Some((child, label)) = unique(Builtin::eligible(known).filter_map(|client| {
+                    let (id, label) = client.client_launch(text)?;
+                    Some((format!("{}:{id}", client.namespace()), label))
+                })) else {
+                    continue;
+                };
+                let (launch, message) = self.first[id];
+                if observed.identified.contains(&child)
+                    && observed.threads.get(&child).is_some_and(|thread| {
+                        launch.order() < (thread.first.0, thread.first.1.as_str())
+                    })
+                {
+                    observed.parent(
+                        &child,
+                        parent,
+                        LinkEvidence::ClientLaunch,
+                        label,
+                        Some(Locator::Input {
+                            call: launch.id.to_owned(),
+                            message,
+                            block: Some(block),
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    fn observe_launches(&self, observed: &mut Observations) {
+        let mut prompts = HashMap::new();
+        for (&root, call) in &self.latest {
+            let Some(agent) = self.groups[&root].as_deref() else {
+                continue;
+            };
+            let known = call.client_namespace(Some(agent));
+            let root_prompts = user_text_blocks(&self.nodes[root].message).flat_map(|text| {
+                let wrapped = unique(Builtin::eligible(known).filter_map(|client| {
+                    Some((Some(client.namespace()), client.wrapped_prompt(text)?))
+                }));
+                std::iter::once((None, text)).chain(wrapped)
+            });
+            for (format, prompt) in root_prompts {
+                let prompt = prompt.trim();
+                if prompt.is_empty() {
+                    continue;
+                }
+                // Plain prompts can be submitted in shorter preparatory calls.
+                let length = if format.is_some() { 0 } else { call.length };
+                let entry = prompts
+                    .entry((format, prompt))
+                    .or_insert((length, Some(agent)));
+                if length > entry.0 {
+                    *entry = (length, Some(agent));
+                } else if length == entry.0 && entry.1 != Some(agent) {
+                    entry.1 = None;
+                }
+            }
+        }
+        for (root, node, block_index, block) in successful_launches(self.nodes, &self.roots) {
+            let ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+                ..
+            } = block
+            else {
+                continue;
+            };
+            let Some(parent) = self.groups.get(root).and_then(Option::as_deref) else {
+                continue;
+            };
+            let Ok(arguments) = arguments.value() else {
+                continue;
+            };
+            let known = self.latest[root].client_namespace(Some(parent));
+            let custom = Builtin::eligible(known).filter_map(|c| {
+                let prompt = c.launch_prompt(name, &arguments)?.trim();
+                (!prompt.is_empty()).then_some((Some(c.namespace()), prompt))
+            });
+            let Some((format, prompt)) =
+                unique(custom.chain(plain_launch(name, &arguments).map(|p| (None, p))))
+            else {
+                continue;
+            };
+            let Some((_, Some(child))) = prompts.get(&(format, prompt)).copied() else {
+                continue;
+            };
+            let identity = LaunchPrompt::from_tool_call(id.as_str(), name, &arguments);
+            let (call, message) = self.first[node];
+            let prior_reply = unique(
+                self.reply_launches
+                    .get(&(root, identity.clone()))
+                    .into_iter()
+                    .flatten()
+                    .filter(|(earlier, _)| earlier.order() < call.order()),
+            );
+            let (call, locator) = if let Some(&(call, block)) = prior_reply {
+                (
+                    call,
+                    Locator::Reply {
+                        call: call.id.to_owned(),
+                        block: Some(block),
+                    },
+                )
+            } else {
+                (
+                    call,
+                    Locator::Input {
+                        call: call.id.to_owned(),
+                        message,
+                        block: Some(block_index),
+                    },
+                )
+            };
+            if observed
+                .threads
+                .get(child)
+                .is_some_and(|thread| call.order() < (thread.first.0, thread.first.1.as_str()))
             {
                 observed.parent(
-                    &child,
+                    child,
                     parent,
-                    LinkEvidence::ClientLaunch,
-                    label,
-                    Some(Locator::Input {
-                        call: launch.id.to_owned(),
-                        message,
-                        block: Some(block),
-                    }),
+                    LinkEvidence::LaunchPrompt(identity),
+                    Some(launch_label(&arguments, prompt)),
+                    Some(locator),
                 );
             }
-        }
-    }
-}
-
-fn observe_launches(
-    nodes: &BTreeMap<&str, ObservedMessageNode<'_>>,
-    roots: &HashMap<&str, &str>,
-    latest: &HashMap<&str, &ObservedCall<'_>>,
-    groups: &HashMap<&str, Option<String>>,
-    observed: &mut Observations,
-    first: &HashMap<&str, (&ObservedCall<'_>, usize)>,
-    reply_launches: &HashMap<(&str, LaunchPrompt), Vec<(&ObservedCall<'_>, usize)>>,
-) {
-    let mut prompts = HashMap::new();
-    for (&root, call) in latest {
-        let Some(agent) = groups[&root].as_deref() else {
-            continue;
-        };
-        let known = call.client_namespace(Some(agent));
-        let root_prompts = user_text_blocks(&nodes[root].message).flat_map(|text| {
-            let wrapped = unique(Builtin::eligible(known).filter_map(|client| {
-                Some((Some(client.namespace()), client.wrapped_prompt(text)?))
-            }));
-            std::iter::once((None, text)).chain(wrapped)
-        });
-        for (format, prompt) in root_prompts {
-            let prompt = prompt.trim();
-            if prompt.is_empty() {
-                continue;
-            }
-            // Plain prompts can be submitted in shorter preparatory calls.
-            let length = if format.is_some() { 0 } else { call.length };
-            let entry = prompts
-                .entry((format, prompt))
-                .or_insert((length, Some(agent)));
-            if length > entry.0 {
-                *entry = (length, Some(agent));
-            } else if length == entry.0 && entry.1 != Some(agent) {
-                entry.1 = None;
-            }
-        }
-    }
-    for (root, node, block_index, block) in successful_launches(nodes, roots) {
-        let ContentBlock::ToolCall {
-            id,
-            name,
-            arguments,
-            ..
-        } = block
-        else {
-            continue;
-        };
-        let Some(parent) = groups.get(root).and_then(Option::as_deref) else {
-            continue;
-        };
-        let Ok(arguments) = arguments.value() else {
-            continue;
-        };
-        let known = latest[root].client_namespace(Some(parent));
-        let custom = Builtin::eligible(known).filter_map(|c| {
-            let prompt = c.launch_prompt(name, &arguments)?.trim();
-            (!prompt.is_empty()).then_some((Some(c.namespace()), prompt))
-        });
-        let Some((format, prompt)) =
-            unique(custom.chain(plain_launch(name, &arguments).map(|p| (None, p))))
-        else {
-            continue;
-        };
-        let Some((_, Some(child))) = prompts.get(&(format, prompt)).copied() else {
-            continue;
-        };
-        let identity = LaunchPrompt::from_tool_call(id.as_str(), name, &arguments);
-        let (call, message) = first[node];
-        let prior_reply = unique(
-            reply_launches
-                .get(&(root, identity.clone()))
-                .into_iter()
-                .flatten()
-                .filter(|(earlier, _)| earlier.order() < call.order()),
-        );
-        let (call, locator) = if let Some(&(call, block)) = prior_reply {
-            (
-                call,
-                Locator::Reply {
-                    call: call.id.to_owned(),
-                    block: Some(block),
-                },
-            )
-        } else {
-            (
-                call,
-                Locator::Input {
-                    call: call.id.to_owned(),
-                    message,
-                    block: Some(block_index),
-                },
-            )
-        };
-        if observed
-            .threads
-            .get(child)
-            .is_some_and(|thread| call.order() < (thread.first.0, thread.first.1.as_str()))
-        {
-            observed.parent(
-                child,
-                parent,
-                LinkEvidence::LaunchPrompt(identity),
-                Some(launch_label(&arguments, prompt)),
-                Some(locator),
-            );
         }
     }
 }
@@ -411,4 +407,75 @@ fn user_text_blocks(message: &Message) -> impl Iterator<Item = &str> {
         ContentBlock::Text { text, .. } if message.role.is(Role::User) => Some(text.as_str()),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn plain_launch_detects_supported_delegation_tools() {
+        assert_eq!(
+            plain_launch("Agent", &json!({"prompt": "  audit module  "})),
+            Some("audit module")
+        );
+        assert_eq!(
+            plain_launch("Task", &json!({"Prompt": "run checks"})),
+            Some("run checks")
+        );
+        assert_eq!(
+            plain_launch("subagent", &json!({"prompt": "explore repo"})),
+            Some("explore repo")
+        );
+        assert_eq!(
+            plain_launch(
+                "task",
+                &json!({"subagent_type": "explore", "prompt": "find callers"})
+            ),
+            Some("find callers")
+        );
+        assert_eq!(
+            plain_launch("task", &json!({"prompt": "ordinary task"})),
+            None
+        );
+        assert_eq!(
+            plain_launch("task", &json!({"subagent_type": "   ", "prompt": "blank"})),
+            None
+        );
+        assert_eq!(
+            plain_launch("spawn_agent", &json!({"message": "check build"})),
+            Some("check build")
+        );
+        assert_eq!(
+            plain_launch("spawn_agent", &json!({"prompt": "fallback prompt"})),
+            Some("fallback prompt")
+        );
+        assert_eq!(plain_launch("Agent", &json!({"prompt": "   "})), None);
+        assert_eq!(
+            plain_launch("lookup", &json!({"prompt": "not a launcher"})),
+            None
+        );
+    }
+
+    #[test]
+    fn launch_label_prefers_explicit_fields_and_normalizes_whitespace() {
+        assert_eq!(
+            launch_label(&json!({"description": "  Review   PR  "}), "fallback"),
+            "Review PR"
+        );
+        assert_eq!(
+            launch_label(&json!({"Role": "Codebase Researcher"}), "fallback"),
+            "Codebase Researcher"
+        );
+        assert_eq!(
+            launch_label(&json!({"task_name": "Build\tCheck"}), "fallback"),
+            "Build Check"
+        );
+        assert_eq!(
+            launch_label(&json!({"description": "  "}), "  fallback\nprompt "),
+            "fallback prompt"
+        );
+    }
 }

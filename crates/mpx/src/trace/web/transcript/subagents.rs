@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use mpx_graph::{MessageGraph, Thread};
+use mpx_graph::{Delegation, MessageGraph, Thread};
 use mpx_store::ConversationKey;
 use topcoat::{
     context::Cx,
-    view::{View, view},
+    view::{BoxView, View, ViewExt, view},
 };
 
 use super::conversation_url;
@@ -13,6 +13,29 @@ pub(super) struct Entry {
     label: String,
     href: String,
     current: bool,
+    children: Vec<Self>,
+}
+
+impl Entry {
+    pub(super) const fn has_children(&self) -> bool {
+        !self.children.is_empty()
+    }
+}
+
+struct Transcript<'a> {
+    call: &'a str,
+    history: &'a str,
+    label: String,
+}
+
+impl<'a> Transcript<'a> {
+    const fn new(call: &'a str, label: String) -> Self {
+        Self {
+            call,
+            history: call,
+            label,
+        }
+    }
 }
 
 pub(super) fn entries(
@@ -20,19 +43,9 @@ pub(super) fn entries(
     graph: &MessageGraph,
     primary: Thread<'_>,
     selected: Thread<'_>,
-) -> mpx_graph::Result<Vec<Entry>> {
+) -> Vec<Entry> {
     let primary_compaction = detached_compaction(primary);
-    let selected_compaction = detached_compaction(selected);
-    let primary_selected = selected.tip() == primary.tip()
-        || match (primary_compaction, selected_compaction) {
-            (Some(start), Some(selected_start)) => start == selected_start,
-            (None, None) => match (primary.id(), selected.id()) {
-                (Some(primary), Some(selected)) => primary == selected,
-                (None, None) => primary.calls().iter().any(|call| call.id == selected.tip()),
-                _ => false,
-            },
-            _ => false,
-        };
+    let primary_selected = is_primary_history(primary, selected);
     let primary_call = if primary_selected {
         selected.tip()
     } else {
@@ -48,8 +61,9 @@ pub(super) fn entries(
     let selected_unidentified_root = selected.id().is_none().then(|| selected.root().id);
     let mut continuations = Vec::new();
     let mut agents = Vec::new();
+    let branches = main_branches(primary, selected, selected.is_main() && !primary_selected);
     // A pinned call can still open after a newer call takes its place among the tips.
-    for thread in std::iter::once(selected).chain(graph.tips()?) {
+    for thread in std::iter::once(selected).chain(graph.tips()) {
         let call = thread.tip();
         if call == primary.tip() || call == primary_call {
             continue;
@@ -59,7 +73,7 @@ pub(super) fn entries(
                 continuations.push((call, start));
             }
         } else if let Some(id) = thread.id() {
-            if !threads.insert(id) {
+            if (thread.is_main() && primary.is_main()) || !threads.insert(id) {
                 continue;
             }
             let fallback = if thread.delegation().is_some() {
@@ -91,37 +105,172 @@ pub(super) fn entries(
     };
     let primary_label = match (primary_compaction, primary.id()) {
         (Some(start), _) => continuation_label(start),
-        (None, Some(_)) if agents.is_empty() && continuations.is_empty() => {
+        (None, Some(_)) if branches.is_empty() && agents.is_empty() && continuations.is_empty() => {
             thread_label(primary, "Conversation")
         }
         (None, Some(_)) => "Main conversation".to_owned(),
         (None, None) => "Conversation".to_owned(),
     };
-    let entry = |call, label| Entry {
-        label,
-        href: conversation_url(key, Some(call)),
-        current: call == selected.tip(),
-    };
-    let mut entries = vec![entry(primary_call, primary_label)];
-    entries.extend(
+    let mut transcripts = vec![Transcript {
+        call: primary_call,
+        history: primary.tip(),
+        label: primary_label,
+    }];
+    transcripts.extend(branches.into_iter().map(|(call, history)| Transcript {
+        call,
+        history,
+        label: format!("Conversation branch ({})", short_id(history)),
+    }));
+    transcripts.extend(
         continuations
             .into_iter()
-            .map(|(call, start)| entry(call, continuation_label(start))),
+            .map(|(call, start)| Transcript::new(call, continuation_label(start))),
     );
-    for group in agents.chunk_by(|left, right| left.1 == right.1) {
-        entries.extend(group.iter().map(|(call, label)| {
-            let label = if group.len() > 1 {
-                format!("{label} ({})", short_id(call))
+    transcripts.extend(agent_entries(&agents));
+    if !transcripts.iter().any(|entry| entry.call == selected.tip()) {
+        transcripts.push(Transcript::new(
+            selected.tip(),
+            "Conversation branch".to_owned(),
+        ));
+    }
+    nest(key, graph, selected.tip(), &transcripts)
+}
+
+fn is_primary_history(primary: Thread<'_>, selected: Thread<'_>) -> bool {
+    if selected.tip() == primary.tip() {
+        return true;
+    }
+    match (detached_compaction(primary), detached_compaction(selected)) {
+        (Some(start), Some(selected_start)) => start == selected_start,
+        (None, None)
+            if (primary.is_main() && selected.is_main())
+                || (primary.id().is_none() && selected.id().is_none()) =>
+        {
+            primary.calls().iter().any(|call| call.id == selected.tip())
+        }
+        (None, None) => primary.id() == selected.id(),
+        _ => false,
+    }
+}
+
+fn main_branches<'a>(
+    primary: Thread<'a>,
+    selected: Thread<'a>,
+    pin_selected: bool,
+) -> Vec<(&'a str, &'a str)> {
+    if !primary.is_main() {
+        return Vec::new();
+    }
+    let mut pinned = false;
+    primary
+        .tips()
+        .filter(|tip| tip.tip() != primary.tip() && detached_compaction(*tip).is_none())
+        .map(|tip| {
+            if pin_selected && !pinned && tip.calls().iter().any(|call| call.id == selected.tip()) {
+                pinned = true;
+                (selected.tip(), tip.tip())
             } else {
-                label.clone()
-            };
-            entry(call, label)
-        }));
+                (tip.tip(), tip.tip())
+            }
+        })
+        .collect()
+}
+
+fn agent_entries<'a>(agents: &'a [(&'a str, String)]) -> impl Iterator<Item = Transcript<'a>> {
+    agents
+        .chunk_by(|left, right| left.1 == right.1)
+        .flat_map(|group| {
+            group.iter().map(|(call, label)| {
+                let label = if group.len() > 1 {
+                    format!("{label} ({})", short_id(call))
+                } else {
+                    label.clone()
+                };
+                Transcript::new(call, label)
+            })
+        })
+}
+
+fn nest(
+    key: &ConversationKey,
+    graph: &MessageGraph,
+    selected: &str,
+    transcripts: &[Transcript<'_>],
+) -> Vec<Entry> {
+    let histories: Vec<_> = transcripts
+        .iter()
+        .map(|entry| {
+            graph.thread(entry.history).map(|thread| {
+                // Links to earlier requests keep their place in the current tree.
+                if thread.tip() == selected && !thread.is_main() && thread.id().is_some() {
+                    thread
+                        .tips()
+                        .find(|tip| tip.calls().iter().any(|call| call.id == selected))
+                        .unwrap_or(thread)
+                } else {
+                    thread
+                }
+            })
+        })
+        .collect();
+    let mut by_thread = HashMap::<_, Vec<_>>::new();
+    for (index, history) in histories.iter().enumerate() {
+        if let Some(id) = history.and_then(Thread::id) {
+            by_thread.entry(id).or_default().push(index);
+        }
     }
-    if !entries.iter().any(|entry| entry.current) {
-        entries.push(entry(selected.tip(), "Conversation branch".to_owned()));
+    let mut descendants = vec![Vec::new(); transcripts.len()];
+    let mut roots = Vec::new();
+    for (index, history) in histories.iter().enumerate() {
+        let parent = history.and_then(Thread::delegation).and_then(|link| {
+            let Delegation { parent, launches } = link;
+            let candidates = by_thread.get(parent.id()?)?;
+            let mut matches = candidates.iter().copied().filter(|&candidate| {
+                let Some(branch) = histories[candidate] else {
+                    return false;
+                };
+                if launches.is_empty() {
+                    branch.tip() == parent.tip()
+                        && parent.tips().all(|tip| tip.root().id == parent.root().id)
+                } else {
+                    branch
+                        .calls()
+                        .iter()
+                        .any(|call| launches.iter().any(|launch| launch.call_id() == call.id))
+                }
+            });
+            let parent_index = matches.next()?;
+            matches.next().is_none().then_some(parent_index)
+        });
+        if let Some(parent) = parent {
+            descendants[parent].push(index);
+        } else {
+            roots.push(index);
+        }
     }
-    Ok(entries)
+    roots
+        .into_iter()
+        .map(|index| build_entry(key, selected, transcripts, &descendants, index))
+        .collect()
+}
+
+fn build_entry(
+    key: &ConversationKey,
+    selected: &str,
+    transcripts: &[Transcript<'_>],
+    descendants: &[Vec<usize>],
+    index: usize,
+) -> Entry {
+    let transcript = &transcripts[index];
+    Entry {
+        label: transcript.label.clone(),
+        href: conversation_url(key, Some(transcript.call)),
+        current: transcript.call == selected,
+        children: descendants[index]
+            .iter()
+            .map(|&child| build_entry(key, selected, transcripts, descendants, child))
+            .collect(),
+    }
 }
 
 fn detached_compaction(thread: Thread<'_>) -> Option<&str> {
@@ -145,10 +294,17 @@ fn thread_label(thread: Thread<'_>, fallback: &str) -> String {
 }
 
 pub(super) fn active_label(entries: &[Entry]) -> &str {
-    entries
-        .iter()
-        .find(|entry| entry.current)
-        .map_or("Conversation", |entry| entry.label.as_str())
+    current_entry(entries).map_or("Conversation", |entry| entry.label.as_str())
+}
+
+fn current_entry(entries: &[Entry]) -> Option<&Entry> {
+    entries.iter().find_map(|entry| {
+        if entry.current {
+            Some(entry)
+        } else {
+            current_entry(&entry.children)
+        }
+    })
 }
 
 pub(super) fn navigation(cx: &Cx, entries: Vec<Entry>) -> impl View {
@@ -165,15 +321,30 @@ pub(super) fn navigation(cx: &Cx, entries: Vec<Entry>) -> impl View {
                 </summary>
                 <ul class="transcript-switcher-list">
                     for entry in entries {
-                        <li class="min-w-0">
-                            <a href=(entry.href) class="transcript-switcher-link" title=(&entry.label)
-                                if entry.current { aria-current="page" }>
-                                <span>(entry.label)</span>
-                            </a>
-                        </li>
+                        (branch_view(cx, entry))
                     }
                 </ul>
             </details>
         </nav>
     }
+}
+
+fn branch_view(cx: &Cx, entry: Entry) -> BoxView<'static> {
+    let cx = cx.clone();
+    view! {
+        <li class="min-w-0">
+            <a href=(entry.href) class="transcript-switcher-link" title=(&entry.label)
+                if entry.current { aria-current="page" }>
+                <span>(entry.label)</span>
+            </a>
+            if !entry.children.is_empty() {
+                <ul class="transcript-switcher-children">
+                    for child in entry.children {
+                        (branch_view(cx, child))
+                    }
+                </ul>
+            }
+        </li>
+    }
+    .boxed()
 }

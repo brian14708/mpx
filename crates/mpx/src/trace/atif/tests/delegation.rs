@@ -1,9 +1,8 @@
 use mpx_graph::{
-    CallOutcome, MessageGraph, Result, Thread, ThreadLink, ThreadMetadata, classify_call,
-    snapshot::Snapshot,
+    CallOutcome, Delegation, MessageGraph, Result, Thread, ThreadMetadata, snapshot::Snapshot,
 };
 use mpx_protocol::{ContentBlock, Message, Role};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::support::{
     atif_branches, codex_observation, record, request, response, trajectory_replies,
@@ -28,7 +27,7 @@ fn launch_messages(id: &str, name: &str, arguments: &Value, is_error: bool) -> [
                 content: vec![ContentBlock::text("result")],
                 discovered_tools: None,
                 is_error,
-                extra: None,
+                extensions: mpx_protocol::Extensions::new(),
             }])
             .build(),
     ]
@@ -120,60 +119,6 @@ fn atif_embeds_nested_agents_on_the_branch_with_a_unique_launch() -> Result<()> 
 }
 
 #[test]
-fn unidentified_client_pairs_delegation_results_with_calls_on_the_same_path() -> Result<()> {
-    let mut snapshot = Snapshot::empty("conversation");
-    let root = Message::text(Role::User, "main prompt");
-    let capture = |id, sequence, messages| {
-        let request = request(messages, None);
-        let user_agent = "unrecognized-client/1.0";
-        let mut call = record(
-            id,
-            sequence,
-            request,
-            CallOutcome::complete(response(id, "reply")),
-        );
-        assert_eq!(
-            classify_call("session", &[("user-agent", user_agent)], Some(&mut call)),
-            None
-        );
-        assert!(call.thread.is_none());
-        assert!(call.agent.is_none());
-        call.user_agent = Some(user_agent.into());
-        call
-    };
-    for (id, name, prompt, is_error) in [
-        ("failed", "Agent", "failed worker", true),
-        ("unrelated", "lookup", "unrelated tool", false),
-        ("successful", "Agent", "successful worker", false),
-    ] {
-        let messages = std::iter::once(root.clone())
-            .chain(launch_messages(
-                "shared",
-                name,
-                &json!({"prompt":prompt}),
-                is_error,
-            ))
-            .collect();
-        snapshot.push(capture(id, 1, messages))?;
-    }
-    for id in ["failed worker", "successful worker"] {
-        snapshot.push(capture(id, 2, vec![Message::text(Role::User, id)]))?;
-    }
-    let graph = MessageGraph::from_snapshot(snapshot);
-    assert_eq!(graph.thread("failed worker")?.and_then(Thread::id), None);
-    let worker = graph
-        .thread("successful worker")?
-        .expect("successful launch identifies the worker");
-    let parent = graph
-        .thread("successful")?
-        .expect("successful launch identifies the parent");
-    let link = worker.delegation().expect("worker has a resolved parent");
-    assert_eq!(link.parent().id(), parent.id());
-    assert_eq!(link.parent().tip(), "successful");
-    Ok(())
-}
-
-#[test]
 fn unanchored_subagent_branch_remains_a_top_level_trajectory() -> Result<()> {
     let mut snapshot = Snapshot::empty("conversation");
     for (sequence, id) in [(1, "main-a"), (2, "main-b"), (3, "worker")] {
@@ -235,10 +180,8 @@ fn thread_metadata_worker_embeds_when_the_parent_has_several_tips() -> Result<()
     snapshot.push(child)?;
 
     let graph = MessageGraph::from_snapshot(snapshot);
-    let worker = graph.thread("worker")?.unwrap();
-    let ThreadLink::Delegation { parent, launches } = worker.delegation().unwrap() else {
-        panic!("expected delegation link");
-    };
+    let worker = graph.thread("worker").unwrap();
+    let Delegation { parent, launches } = worker.delegation().unwrap();
     assert_eq!(parent.tip(), "parent-right");
     assert_eq!(launches, []);
 
@@ -314,17 +257,12 @@ fn combines_thread_metadata_with_launches_across_tool_formats() -> Result<()> {
         snapshot.push(call)?;
     }
     let graph = MessageGraph::from_snapshot(snapshot);
-    assert!(
-        graph
-            .thread("ordinary-task")?
-            .and_then(Thread::id)
-            .is_none()
-    );
-    let main = graph.thread("main")?.unwrap();
+    assert!(graph.thread("ordinary-task").and_then(Thread::id).is_none());
+    let main = graph.thread("main").unwrap();
     for id in ["worker-a", "worker-b", "worker-c", "explicit"] {
-        let worker = graph.thread(id)?.unwrap();
+        let worker = graph.thread(id).unwrap();
         assert_eq!(
-            worker.delegation().and_then(|link| link.parent().id()),
+            worker.delegation().and_then(|link| link.parent.id()),
             main.id()
         );
     }
@@ -398,24 +336,19 @@ fn claude_forked_skill_links_to_the_main_history_that_records_the_launch() -> Re
         snapshot.push(call)?;
     }
     let graph = MessageGraph::from_snapshot(snapshot.clone());
-    let worker = graph.thread("worker-start")?.unwrap();
-    let worker_end = graph.thread("worker-end")?.unwrap();
+    let worker = graph.thread("worker-start").unwrap();
+    let worker_end = graph.thread("worker-end").unwrap();
     assert_eq!(worker_end.id(), worker.id());
     assert_eq!(worker_end.label(), worker.label());
-    let ThreadLink::Delegation { parent, launches } = worker.delegation().unwrap() else {
-        panic!("expected the worker's launch");
-    };
-    let ThreadLink::Delegation {
+    let Delegation { parent, launches } = worker.delegation().unwrap();
+    let Delegation {
         launches: end_launches,
         ..
-    } = worker_end.delegation().unwrap()
-    else {
-        panic!("expected the worker's launch on its continuation");
-    };
+    } = worker_end.delegation().unwrap();
     assert_eq!(end_launches, launches);
-    assert_eq!(parent.id(), graph.thread("main")?.and_then(Thread::id));
+    assert_eq!(parent.id(), graph.thread("main").and_then(Thread::id));
     assert_eq!(worker.label(), Some("review"));
-    assert!(graph.thread("classifier")?.and_then(Thread::id).is_none());
+    assert!(graph.thread("classifier").and_then(Thread::id).is_none());
 
     snapshot.push(record(
         "other-main-branch",
@@ -425,11 +358,11 @@ fn claude_forked_skill_links_to_the_main_history_that_records_the_launch() -> Re
     ))?;
     let graph = MessageGraph::from_snapshot(snapshot);
     let parent = graph
-        .thread("worker-end")?
+        .thread("worker-end")
         .unwrap()
         .delegation()
         .unwrap()
-        .parent();
+        .parent;
     assert_eq!(parent.tip(), "main");
     assert_eq!(
         parent.tips().map(Thread::tip).collect::<Vec<_>>(),
@@ -578,58 +511,5 @@ fn streamed_atif_follows_the_main_branch_to_its_tip() -> Result<()> {
         document["subagent_trajectories"][0]["trajectory_id"],
         "worker-call"
     );
-    Ok(())
-}
-
-#[test]
-fn a_late_tool_result_can_confirm_an_earlier_launch_but_a_late_launch_cannot() -> Result<()> {
-    let root = Message::text(Role::User, "parent request");
-    let [tool, result] =
-        launch_messages("spawn", "Agent", &json!({"prompt": "worker prompt"}), false);
-    for earlier_reply in [true, false] {
-        let parent_response = if earlier_reply {
-            Some(CallOutcome::complete(
-                mpx_protocol::ModelResponse::builder()
-                    .id("parent")
-                    .model("model")
-                    .content(tool.content.clone())
-                    .build(),
-            ))
-        } else {
-            None
-        };
-        let snapshot = Snapshot::from_calls(
-            "conversation",
-            [
-                record(
-                    "parent",
-                    1,
-                    request(vec![root.clone()], None),
-                    parent_response.unwrap_or_else(|| {
-                        CallOutcome::complete(response("parent", "before launch"))
-                    }),
-                ),
-                record(
-                    "worker",
-                    2,
-                    request(vec![Message::text(Role::User, "worker prompt")], None),
-                    CallOutcome::complete(response("worker", "done")),
-                ),
-                record(
-                    "parent-result",
-                    3,
-                    request(vec![root.clone(), tool.clone(), result.clone()], None),
-                    CallOutcome::complete(response("parent-result", "done")),
-                ),
-            ],
-        )?;
-        assert_eq!(
-            MessageGraph::from_snapshot(snapshot)
-                .thread("worker")?
-                .and_then(Thread::delegation)
-                .is_some(),
-            earlier_reply
-        );
-    }
     Ok(())
 }

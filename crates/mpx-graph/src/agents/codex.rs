@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use mpx_protocol::{ContentBlock, Message};
 use serde::Deserialize;
 
-use crate::{CallKind, THREAD_NAME_LABEL, ThreadMetadata, classifier::Classification};
+use crate::{CallKind, THREAD_NAME_LABEL, ThreadMetadata, ThreadRole, classifier::Classification};
 
 use super::builtin::{header, summary_body};
 
@@ -29,12 +29,13 @@ struct TurnMetadata {
     subagent_kind: Option<String>,
 }
 
-pub(super) fn observe_headers(
-    session_id: &str,
-    headers: &[(&str, &str)],
-) -> Option<Classification> {
-    let metadata: TurnMetadata =
-        serde_json::from_str(header(headers.iter().copied(), TURN_METADATA)?).ok()?;
+pub(super) fn observe_headers(session_id: &str, headers: &[(&str, &str)]) -> Classification {
+    let Some(raw) = header(headers.iter().copied(), TURN_METADATA) else {
+        return Classification::default();
+    };
+    let Ok(metadata) = serde_json::from_str::<TurnMetadata>(raw) else {
+        return Classification::default();
+    };
     let thread_id = metadata
         .thread_id
         .as_deref()
@@ -47,10 +48,10 @@ pub(super) fn observe_headers(
         .filter(|kind| !kind.is_empty());
     let spawned = kind.is_some_and(is_spawned);
     if !spawned && (source != "user" || kind.is_some()) {
-        return Some(Classification {
+        return Classification {
             kind: Some(CallKind::Auxiliary),
             ..Classification::default()
-        });
+        };
     }
     let nickname = clean(metadata.agent_nickname);
     let agent_name = clean(metadata.agent_name);
@@ -75,27 +76,32 @@ pub(super) fn observe_headers(
             labels.insert(key.to_owned(), value);
         }
     }
-    let id = thread_id?.to_owned();
+    let Some(id) = thread_id.map(str::to_owned) else {
+        return Classification::default();
+    };
     let matches_session = id == session_id;
     let thread = if spawned {
+        let parent = metadata
+            .parent_thread_id
+            .or_else(|| header(headers.iter().copied(), PARENT_THREAD).map(str::to_owned));
         ThreadMetadata {
+            role: parent.map_or(ThreadRole::Unspecified, |parent| ThreadRole::Delegated {
+                parent,
+            }),
             labels: with_name(labels, Some(subagent_label(label))),
-            parent_thread_id: metadata
-                .parent_thread_id
-                .or_else(|| header(headers.iter().copied(), PARENT_THREAD).map(str::to_owned)),
             ..ThreadMetadata::new(id)
         }
     } else {
         ThreadMetadata {
+            role: ThreadRole::User { matches_session },
             labels: with_name(labels, label),
-            user_thread_matches_session: Some(matches_session),
             ..ThreadMetadata::new(id)
         }
     };
-    Some(Classification {
+    Classification {
         thread: Some(thread),
         ..Classification::default()
-    })
+    }
 }
 
 fn is_spawned(kind: &str) -> bool {
@@ -103,7 +109,9 @@ fn is_spawned(kind: &str) -> bool {
 }
 
 fn clean(value: Option<String>) -> Option<String> {
-    value.filter(|value| !value.trim().is_empty())
+    let value = value?;
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn with_name(

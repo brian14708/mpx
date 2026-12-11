@@ -4,8 +4,8 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, BlockDelta, ChatExtension, ClientContext, ContentBlock,
-    DiagnosticKind, Endpoint, Error, Extra, ImageDetail, MediaSource, Message, ModelRequest,
+    AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock,
+    DiagnosticKind, Endpoint, Error, Extensions, ImageDetail, MediaSource, Message, ModelRequest,
     ModelResponse, OutputFormat, OutputFormatKind, Protocol, ProtocolAdapter, ReasoningEffort,
     ReasoningParams, RequestUsageHints, Result, Role, SamplingParams, StopReason, Tool,
     ToolArguments, ToolCallId, ToolChoice, Usage,
@@ -85,7 +85,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             .find(|(path, _)| has_extra_field(&wire.extra, path))
         {
             return Err(Error::InvalidRequest {
-                protocol: Protocol::ChatCompletions,
+                protocol: Some(Protocol::ChatCompletions),
                 message: format!("{} is not supported; {replacement}", path.join(".")),
             });
         }
@@ -94,7 +94,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             Some(Value::Number(count)) if count.as_u64() == Some(1) => {}
             Some(_) => {
                 return Err(Error::InvalidRequest {
-                    protocol: Protocol::ChatCompletions,
+                    protocol: Some(Protocol::ChatCompletions),
                     message: "n must be 1; multiple choices are not supported".to_owned(),
                 });
             }
@@ -109,7 +109,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             let path = format!("messages[{index}]");
             if message.role.as_ref() == "function" {
                 return Err(Error::InvalidRequest {
-                    protocol: Protocol::ChatCompletions,
+                    protocol: Some(Protocol::ChatCompletions),
                     message: format!("{path} must use the tool role"),
                 });
             }
@@ -163,17 +163,9 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             .and_then(|value| u32::try_from(value).ok());
         let mut shared = ModelRequest::default();
         shared.take_openai_shared(&mut wire.extra);
-        let extra = make_extra(wire.extra);
-        let stream_include_usage = wire
-            .stream_options
-            .is_some_and(|options| options.include_usage);
-        let extensions = crate::Extensions {
-            chat: stream_include_usage.then_some(ChatExtension {
-                include_usage: true,
-            }),
-            ..crate::Extensions::default()
-        };
+        let extensions = make_extra(wire.extra);
         Ok(ModelRequest {
+            protocol: Some(Protocol::ChatCompletions),
             model,
             session_id,
             messages,
@@ -188,18 +180,16 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
                 seed: wire.seed,
                 presence_penalty: wire.presence_penalty,
                 frequency_penalty: wire.frequency_penalty,
-                extra: None,
+                extensions: Extensions::new(),
             },
             reasoning,
             output_format,
-            logprobs: (enabled.is_some() || top.is_some())
-                .then_some(crate::Logprobs { enabled, top }),
+            logprobs: crate::Logprobs::from_wire(enabled, top),
             parallel_tool_calls: wire.parallel_tool_calls,
             stream: wire.stream.unwrap_or(false) || endpoint.stream(),
-            extensions,
             metadata,
             continuation: None,
-            extra,
+            extensions,
             ..shared
         })
     }
@@ -263,7 +253,11 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         if let Some(created) = wire.created {
             extra.insert("created".to_owned(), Value::from(created));
         }
-        let message_extra = message.extra.map_or_else(Map::new, Extra::into_fields);
+        let message_extra = message
+            .extensions
+            .wire(Protocol::ChatCompletions)
+            .cloned()
+            .unwrap_or_default();
         let mut logprobs = std::collections::BTreeMap::new();
         if let Some(scores) = choice
             .extra
@@ -289,11 +283,15 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             }
         }
         Ok(ModelResponse {
+            protocol: Some(Protocol::ChatCompletions),
             id: wire.id,
             model: wire.model,
             service_tier,
             content: message.content,
             logprobs,
+            citations: Vec::new(),
+            prompt_token_ids: Vec::new(),
+            completion_token_ids: Vec::new(),
             stop_reason: finish_reason.as_ref().map_or_else(
                 || crate::response::inferred_stop_reason(has_tool_calls),
                 |finish| {
@@ -306,8 +304,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
                 },
             ),
             usage: decode_usage(wire.usage),
-            safety: Vec::new(),
-            extra: response_extras(extra, message_extra, choice.extra),
+            extensions: response_extras(extra, message_extra, choice.extra),
         })
     }
 
@@ -339,14 +336,14 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         cx: &AdapterContext,
     ) -> Result<http::Response<Box<RawValue>>> {
         let content = client_visible_content(&response.content);
-        let mut message = encode_response_message(&content, cx)?;
+        let mut message = encode_response_message(&content, response.protocol, cx)?;
         let ResponseExtra {
             fields: extra,
             message: message_extra,
             choice: mut choice_extra,
             created,
             object,
-        } = split_response_extra(response.extra.as_ref(), cx)?;
+        } = split_response_extra(&response.extensions, cx)?;
         if let Some(fields) = message_extra {
             message.extra = fields;
         }
@@ -415,7 +412,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             )
             .expect("static JSON")
         });
-        json_response(error.status(), body)
+        json_response(error.http_status(), body)
     }
 
     fn stream_decoder(&self) -> Box<dyn crate::StreamDecoder> {
@@ -488,6 +485,9 @@ fn encode_chat_request(
     } else {
         std::borrow::Cow::Borrowed(req.messages.as_slice())
     };
+    let reasoning_requested = req.reasoning.as_ref().is_some_and(|reasoning| {
+        reasoning.effort.as_ref().and_then(|effort| effort.value()) != Some(&ReasoningEffort::Off)
+    });
     let mut messages = WireMessages::default();
     if req.needs_json_hint() {
         let encoded = encode_message(
@@ -498,6 +498,7 @@ fn encode_chat_request(
             EncodeMode::History {
                 after_tool: false,
                 translated,
+                reasoning_requested,
             },
         )?;
         messages.extend(encoded);
@@ -512,6 +513,7 @@ fn encode_chat_request(
             EncodeMode::History {
                 after_tool,
                 translated,
+                reasoning_requested,
             },
         )?;
         messages.extend(encoded);
@@ -591,17 +593,11 @@ fn encode_chat_request(
         source == Some(Protocol::ChatCompletions),
         cx,
     )?;
-    let mut extra = same_extra(req.extra.as_ref(), cx, "extra")?;
-    extra.extend(same_extra(
-        req.sampling.extra.as_ref(),
-        cx,
-        "sampling.extra",
-    )?);
+    let mut extra = same_extra(&req.extensions, cx, "extra")?;
+    extra.extend(same_extra(&req.sampling.extensions, cx, "sampling.extra")?);
     if let Some(logprobs) = req.logprobs {
-        if let Some(enabled) = logprobs.enabled.or_else(|| logprobs.top.map(|_| true)) {
-            extra.insert("logprobs".to_owned(), json!(enabled));
-        }
-        if let Some(top) = logprobs.top {
+        extra.insert("logprobs".to_owned(), json!(logprobs.is_enabled()));
+        if let Some(top) = logprobs.top() {
             extra.insert("top_logprobs".to_owned(), json!(top));
         }
     }
@@ -663,9 +659,9 @@ fn encode_chat_request(
         crate::json::to_raw(Protocol::ChatCompletions, &wire)?,
     )?;
     if cx.check_unmarked_chat && !has_cache_fields(&wire) {
-        let hints = UnmarkedChatHints {
-            body: request.body().clone(),
-            usage: RequestUsageHints {
+        let hints = UnmarkedChatHints::new(
+            request.body(),
+            RequestUsageHints {
                 cache_write: unmarked_chat_write_hint(),
                 model: Some(wire.model),
                 service_tier: wire
@@ -674,7 +670,7 @@ fn encode_chat_request(
                     .and_then(Value::as_str)
                     .map(crate::EnumToken::from),
             },
-        };
+        );
         request.extensions_mut().insert(hints);
     }
     Ok(request)
@@ -838,16 +834,16 @@ pub(crate) fn detect(path: &str) -> Option<Endpoint> {
     Some(Protocol::ChatCompletions.into())
 }
 
-pub(crate) fn make_extra(fields: Map<String, Value>) -> Option<Extra> {
-    Extra::from_unknown(Protocol::ChatCompletions, fields)
+pub(crate) fn make_extra(fields: Map<String, Value>) -> Extensions {
+    Extensions::from_wire(Protocol::ChatCompletions, fields)
 }
 
 pub(crate) fn same_extra(
-    extra: Option<&Extra>,
+    extensions: &Extensions,
     cx: &AdapterContext,
     path: &str,
 ) -> Result<Map<String, Value>> {
-    let mut fields = Extra::fields_for(extra, Protocol::ChatCompletions, cx, path)?;
+    let mut fields = extensions.wire_fields_for(Protocol::ChatCompletions, cx, path)?;
     strip_retired_message_fields(&mut fields);
     Ok(fields)
 }
@@ -859,15 +855,15 @@ pub(super) fn response_extras(
     fields: Map<String, Value>,
     message: Map<String, Value>,
     choice: Map<String, Value>,
-) -> Option<Extra> {
-    let mut extra = Extra::from_fields(Protocol::ChatCompletions, fields);
+) -> Extensions {
+    let mut extensions = Extensions::from_wire(Protocol::ChatCompletions, fields);
     if !message.is_empty() {
-        extra.insert_sub_object(Extra::MESSAGE, message);
+        extensions.insert_wire_object(Protocol::ChatCompletions, Extensions::MESSAGE, message);
     }
     if !choice.is_empty() {
-        extra.insert_sub_object(CHOICE, choice);
+        extensions.insert_wire_object(Protocol::ChatCompletions, CHOICE, choice);
     }
-    (!extra.is_empty()).then_some(extra)
+    extensions
 }
 
 /// Model response fields split back into their original wire objects.
@@ -882,13 +878,13 @@ pub(super) struct ResponseExtra {
 
 /// Splits response extra so its message and choice fields return to those objects.
 pub(super) fn split_response_extra(
-    extra: Option<&Extra>,
+    extensions: &Extensions,
     cx: &AdapterContext,
 ) -> Result<ResponseExtra> {
-    let mut extra = Extra::response_header_for(extra, Protocol::ChatCompletions, cx, "extra")?;
-    let mut message = extra.take_sub_object(Extra::MESSAGE);
-    let mut choice = extra.take_sub_object(CHOICE);
-    let mut fields = extra.into_fields();
+    let mut fields =
+        extensions.response_header_wire_for(Protocol::ChatCompletions, cx, "extra")?;
+    let mut message = take_object(&mut fields, Extensions::MESSAGE);
+    let mut choice = take_object(&mut fields, CHOICE);
     for object in [&mut message, &mut choice, &mut fields] {
         strip_retired_message_fields(object);
     }
@@ -941,7 +937,7 @@ fn decode_message(
             content: result_content,
             is_error: false,
             discovered_tools: None,
-            extra: None,
+            extensions: Extensions::new(),
         });
     } else {
         if let Some(name) = wire.name {
@@ -953,14 +949,14 @@ fn decode_message(
                 summary: Vec::new(),
                 seal: None,
                 redacted: false,
-                extra: None,
+                extensions: Extensions::new(),
             });
         }
         content.extend(decode_content(wire.content)?);
         if let Some(refusal) = wire.refusal {
             content.push(ContentBlock::Refusal {
                 text: refusal,
-                extra: None,
+                extensions: Extensions::new(),
             });
         }
         if let Some(audio) = wire.audio {
@@ -974,9 +970,10 @@ fn decode_message(
         }
     }
     Ok(Message {
+        protocol: Some(Protocol::ChatCompletions),
         role,
         content,
-        extra: make_extra(extra),
+        extensions: make_extra(extra),
     })
 }
 
@@ -999,7 +996,7 @@ fn decode_content_part(mut part: ContentPartWire) -> Result<ContentBlock> {
             if let Some(text) = part.text {
                 Ok(ContentBlock::Text {
                     text,
-                    extra: make_extra(part.extra),
+                    extensions: make_extra(part.extra),
                 })
             } else {
                 native_content_part(part)
@@ -1013,18 +1010,20 @@ fn decode_content_part(mut part: ContentPartWire) -> Result<ContentBlock> {
                 };
                 let detail = detail.map(crate::EnumToken::parse_text);
                 part.extra.append(&mut image_extra);
-                let mut extra = make_extra(part.extra);
+                let mut extensions = make_extra(part.extra);
                 if detail.as_ref().is_some_and(|detail| {
                     matches!(detail.value(), Some(ImageDetail::Original) | None)
                 }) {
-                    extra
-                        .get_or_insert_with(|| Extra::new(Protocol::ChatCompletions))
-                        .insert_sub_object("image_url", [("detail", Value::Null)]);
+                    extensions.insert_wire_object(
+                        Protocol::ChatCompletions,
+                        "image_url",
+                        [("detail", Value::Null)],
+                    );
                 }
                 Ok(ContentBlock::Image {
                     source: decode_image_source(url),
                     detail,
-                    extra,
+                    extensions,
                 })
             } else {
                 native_content_part(part)
@@ -1039,7 +1038,7 @@ fn decode_content_part(mut part: ContentPartWire) -> Result<ContentBlock> {
                         data: audio.data.into(),
                     },
                     format: audio.format.map(crate::EnumToken::parse_text),
-                    extra: make_extra(part.extra),
+                    extensions: make_extra(part.extra),
                 })
             } else {
                 native_content_part(part)
@@ -1084,7 +1083,7 @@ fn decode_content_part(mut part: ContentPartWire) -> Result<ContentBlock> {
                 Ok(ContentBlock::File {
                     source,
                     filename: file.filename,
-                    extra: make_extra(extra),
+                    extensions: make_extra(extra),
                 })
             } else {
                 native_content_part(part)
@@ -1092,7 +1091,7 @@ fn decode_content_part(mut part: ContentPartWire) -> Result<ContentBlock> {
         }
         ContentPartKind::Refusal => Ok(ContentBlock::Refusal {
             text: part.refusal.or(part.text).unwrap_or_default(),
-            extra: make_extra(part.extra),
+            extensions: make_extra(part.extra),
         }),
         ContentPartKind::Unknown(_) => native_content_part(part),
     }
@@ -1143,7 +1142,7 @@ fn decode_audio_output(audio: AudioOutputWire, content: &mut Vec<ContentBlock>) 
                 data: audio.data.into(),
             },
             format: audio.format.map(crate::EnumToken::parse_text),
-            extra: make_extra(audio.extra),
+            extensions: make_extra(audio.extra),
         });
     }
     if let Some(transcript) = audio.transcript {
@@ -1194,7 +1193,7 @@ fn decode_tool_call(
     } else {
         (
             call.function.name.unwrap_or_default(),
-            ToolArguments::new(call.function.arguments.unwrap_or_else(|| "{}".to_owned())),
+            ToolArguments::json(call.function.arguments.unwrap_or_else(|| "{}".to_owned())),
         )
     };
     Ok(ContentBlock::ToolCall {
@@ -1203,7 +1202,7 @@ fn decode_tool_call(
         name,
         arguments,
         seal: None,
-        extra: make_extra(extra),
+        extensions: make_extra(extra),
     })
 }
 
@@ -1266,7 +1265,7 @@ fn strip_retired_message_fields(fields: &mut Map<String, Value>) {
 
 pub(super) fn retired_chat_shape(path: &str) -> Error {
     Error::InvalidRequest {
-        protocol: Protocol::ChatCompletions,
+        protocol: Some(Protocol::ChatCompletions),
         message: format!("{path} contains a retired Chat compatibility field or content shape"),
     }
 }
@@ -1397,7 +1396,11 @@ enum EncodeMode {
     /// A model response being returned to the client.
     Reply,
     /// Request history being replayed to the provider.
-    History { after_tool: bool, translated: bool },
+    History {
+        after_tool: bool,
+        translated: bool,
+        reasoning_requested: bool,
+    },
 }
 
 impl EncodeMode {
@@ -1450,16 +1453,38 @@ fn encode_regular_message(
     let mut tool_calls = Vec::new();
     let mut reasoning = Vec::new();
     let mut refusal = Vec::new();
+    let mut audio_output = None;
     for (index, block) in message.content.iter().enumerate() {
         let block_path = format!("{path}.content[{index}]");
         match block {
+            ContentBlock::Audio {
+                source: MediaSource::Base64 { media_type, data },
+                format,
+                extensions,
+            } if mode.is_reply() && audio_output.is_none() => {
+                let mut audio_extra = same_extra(extensions, cx, &format!("{block_path}.extra"))?;
+                let transcript = take_str(&mut audio_extra, "transcript");
+                let wire_format = format
+                    .as_ref()
+                    .map(|token| token.text().to_owned())
+                    .or_else(|| {
+                        let fmt = audio_format(media_type);
+                        (!fmt.is_empty()).then_some(fmt)
+                    });
+                audio_output = Some(AudioOutputWire {
+                    data: data.to_string(),
+                    transcript,
+                    format: wire_format,
+                    extra: audio_extra,
+                });
+            }
             ContentBlock::Text { .. }
             | ContentBlock::Json { .. }
             | ContentBlock::Image { .. }
             | ContentBlock::File { .. }
             | ContentBlock::Audio { .. }
             | ContentBlock::Native { .. } => {
-                if let Some(part) = encode_content_part(block, cx, &block_path)? {
+                if let Some(part) = encode_content_part(block, message.protocol, cx, &block_path)? {
                     parts.push(part);
                 }
             }
@@ -1468,15 +1493,12 @@ fn encode_regular_message(
                 summary,
                 seal,
                 redacted,
-                extra,
+                extensions,
             } => {
                 if !redacted {
                     reasoning.extend([text.clone(), summary.join("\n")]);
                 }
-                if seal.is_some()
-                    || *redacted
-                    || extra.as_ref().is_some_and(|extra| !extra.is_empty())
-                {
+                if seal.is_some() || *redacted || extensions.has_wire_payload_fields() {
                     cx.diagnose(
                         DiagnosticKind::Dropped,
                         Protocol::ChatCompletions,
@@ -1492,12 +1514,12 @@ fn encode_regular_message(
                 name,
                 arguments,
                 seal,
-                extra,
+                extensions,
                 ..
             } => {
-                let mut call_extra = same_extra(extra.as_ref(), cx, &block_path)?;
+                let mut call_extra = same_extra(extensions, cx, &block_path)?;
                 strip_thought_signature(&mut call_extra);
-                let name = crate::openai_responses::flat_call_name(name, extra.as_ref());
+                let name = crate::openai_responses::flat_call_name(name, extensions);
                 if seal.is_some() {
                     cx.diagnose(
                         DiagnosticKind::Dropped,
@@ -1543,7 +1565,11 @@ fn encode_regular_message(
             }
         }
     }
-    if let EncodeMode::History { after_tool, .. } = mode
+    if let EncodeMode::History {
+        after_tool,
+        reasoning_requested: true,
+        ..
+    } = mode
         && message.role.is(Role::Assistant)
         && (after_tool || !tool_calls.is_empty())
         && reasoning.is_empty()
@@ -1556,7 +1582,7 @@ fn encode_regular_message(
         )?;
         reasoning.push(" ".to_owned());
     }
-    let mut extra = same_extra(message.extra.as_ref(), cx, &format!("{path}.extra"))?;
+    let mut extra = same_extra(&message.extensions, cx, &format!("{path}.extra"))?;
     Ok(MessageWire {
         role: wire_role,
         content: parts_to_content_joined(
@@ -1569,16 +1595,21 @@ fn encode_regular_message(
         tool_calls,
         refusal: join_nonempty(refusal),
         reasoning_content: join_nonempty(reasoning),
-        audio: None,
+        audio: audio_output,
         extra,
     })
 }
 
-fn encode_response_message(content: &[ContentBlock], cx: &AdapterContext) -> Result<MessageWire> {
+fn encode_response_message(
+    content: &[ContentBlock],
+    source: Option<Protocol>,
+    cx: &AdapterContext,
+) -> Result<MessageWire> {
     let message = Message {
+        protocol: source,
         role: Role::Assistant.into(),
         content: content.to_vec(),
-        extra: None,
+        extensions: Extensions::new(),
     };
     // Join model response text directly because providers can split an answer
     // into blocks mid-sentence, as with Anthropic citations.
@@ -1615,7 +1646,7 @@ fn encode_tool_message(
             name,
             content,
             is_error,
-            extra,
+            extensions,
             ..
         } = block
         else {
@@ -1635,9 +1666,9 @@ fn encode_tool_message(
                 "Chat Completions has no tool-result error flag",
             )?;
         }
-        let mut message_extra = same_extra(message.extra.as_ref(), cx, &format!("{path}.extra"))?;
+        let mut message_extra = same_extra(&message.extensions, cx, &format!("{path}.extra"))?;
         message_extra.extend(same_extra(
-            extra.as_ref(),
+            extensions,
             cx,
             &format!("{path}.content[{index}]"),
         )?);
@@ -1647,7 +1678,9 @@ fn encode_tool_message(
             let content_path = format!("{path}.content[{index}].content[{content_index}]");
             match block {
                 ContentBlock::Image { .. } => {
-                    if let Some(part) = encode_content_part(block, cx, &content_path)? {
+                    if let Some(part) =
+                        encode_content_part(block, message.protocol, cx, &content_path)?
+                    {
                         images.push(part);
                     }
                 }
@@ -1670,7 +1703,9 @@ fn encode_tool_message(
                     }
                 }
                 _ => {
-                    if let Some(part) = encode_content_part(block, cx, &content_path)? {
+                    if let Some(part) =
+                        encode_content_part(block, message.protocol, cx, &content_path)?
+                    {
                         parts.push(part);
                     }
                 }
@@ -1737,30 +1772,29 @@ fn flatten_result_text(content: &[ContentBlock]) -> Vec<ContentPartWire> {
 
 fn encode_content_part(
     block: &ContentBlock,
+    source_protocol: Option<Protocol>,
     cx: &AdapterContext,
     path: &str,
 ) -> Result<Option<ContentPartWire>> {
     match block {
-        ContentBlock::Json { value, extra } => Ok(Some(text_part(
+        ContentBlock::Json { value, extensions } => Ok(Some(text_part(
             value.to_string(),
-            same_extra(extra.as_ref(), cx, path)?,
+            same_extra(extensions, cx, path)?,
         ))),
-        ContentBlock::Text { text, extra } => Ok(Some(text_part(
+        ContentBlock::Text { text, extensions } => Ok(Some(text_part(
             text.clone(),
-            same_extra(extra.as_ref(), cx, path)?,
+            same_extra(extensions, cx, path)?,
         ))),
         ContentBlock::Image {
             source,
             detail,
-            extra,
+            extensions,
         } => {
-            let mut fields = same_extra(extra.as_ref(), cx, path)?;
+            let mut fields = same_extra(extensions, cx, path)?;
             let unmodeled = take_str(&mut fields, "detail");
             let detail = match detail {
                 Some(detail)
-                    if extra
-                        .as_ref()
-                        .is_some_and(|extra| extra.protocol() == Protocol::ChatCompletions)
+                    if source_protocol == Some(Protocol::ChatCompletions)
                         && matches!(detail.value(), Some(ImageDetail::Original) | None)
                         && detail
                             .value()
@@ -1806,6 +1840,20 @@ fn encode_content_part(
                         extra: fields,
                     })
                 }
+                MediaSource::Blob(blob) => {
+                    let Some(uri) = blob.uri.as_deref() else {
+                        return Err(Error::InvalidRequest {
+                            protocol: Some(Protocol::ChatCompletions),
+                            message: "blob image reference must be hydrated or carry a URI before encoding"
+                                .to_owned(),
+                        });
+                    };
+                    ImageUrlWire::Object(ImageUrlObjectWire {
+                        url: uri.to_owned(),
+                        detail,
+                        extra: fields,
+                    })
+                }
             };
             Ok(Some(ContentPartWire {
                 kind: ContentPartKind::ImageUrl,
@@ -1815,10 +1863,10 @@ fn encode_content_part(
         }
         ContentBlock::Audio {
             source: MediaSource::Base64 { media_type, data },
-            extra,
+            extensions,
             ..
         } => {
-            let mut fields = same_extra(extra.as_ref(), cx, path)?;
+            let mut fields = same_extra(extensions, cx, path)?;
             fields.remove("format");
             Ok(Some(ContentPartWire {
                 kind: ContentPartKind::InputAudio,
@@ -1833,7 +1881,7 @@ fn encode_content_part(
         ContentBlock::File {
             source,
             filename,
-            extra,
+            extensions,
         } => {
             let media_type = effective_media_type(source);
             // Chat reads PDF files only; a provider file's type is its owner's to check.
@@ -1861,7 +1909,7 @@ fn encode_content_part(
                     Map::new(),
                 )));
             }
-            let fields = same_extra(extra.as_ref(), cx, path)?;
+            let fields = same_extra(extensions, cx, path)?;
             let file = match source {
                 MediaSource::File { file_id, .. } => FileWire {
                     file_id: Some(file_id.clone()),
@@ -1882,6 +1930,21 @@ fn encode_content_part(
                     filename: filename.clone(),
                     extra: fields,
                 },
+                MediaSource::Blob(blob) => {
+                    let Some(uri) = blob.uri.as_deref() else {
+                        return Err(Error::InvalidRequest {
+                            protocol: Some(Protocol::ChatCompletions),
+                            message: "blob file reference must be hydrated or carry a URI before encoding"
+                                .to_owned(),
+                        });
+                    };
+                    FileWire {
+                        file_id: None,
+                        file_data: Some(uri.to_owned()),
+                        filename: filename.clone(),
+                        extra: fields,
+                    }
+                }
             };
             Ok(Some(ContentPartWire {
                 kind: ContentPartKind::File,
@@ -1989,7 +2052,7 @@ fn decode_tool(value: Value, cx: &AdapterContext, path: &str) -> Result<Tool> {
         return Ok(Tool::Hosted {
             protocol: Protocol::ChatCompletions,
             json: value,
-            extra: None,
+            extensions: Extensions::new(),
         });
     };
     match object.get("type").and_then(Value::as_str) {
@@ -1999,22 +2062,25 @@ fn decode_tool(value: Value, cx: &AdapterContext, path: &str) -> Result<Tool> {
                 protocol: Protocol::ChatCompletions,
                 message: format!("{path}.function must be an object"),
             })?;
-            let mut extra = object
+            let top_extra = object
                 .iter()
-                .filter(|(key, _)| key.as_str() != "type" && key.as_str() != "function")
+                .filter(|(key, _)| !matches!(key.as_str(), "type" | "function" | "defer_loading"))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect::<Map<_, _>>();
-            extra.extend(
-                function
-                    .iter()
-                    .filter(|(key, _)| {
-                        !matches!(
-                            key.as_str(),
-                            "name" | "description" | "parameters" | "strict"
-                        )
-                    })
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
+            let fn_extra = function
+                .iter()
+                .filter(|(key, _)| {
+                    !matches!(
+                        key.as_str(),
+                        "name" | "description" | "parameters" | "strict"
+                    )
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<Map<_, _>>();
+            let mut extensions = make_extra(top_extra);
+            if !fn_extra.is_empty() {
+                extensions.insert_wire_object(Protocol::ChatCompletions, "function", fn_extra);
+            }
             Ok(Tool::Function {
                 name: function
                     .get("name")
@@ -2031,7 +2097,8 @@ fn decode_tool(value: Value, cx: &AdapterContext, path: &str) -> Result<Tool> {
                     .unwrap_or_else(|| json!({})),
                 strict: function.get("strict").and_then(Value::as_bool),
                 defer_loading: object.get("defer_loading").and_then(Value::as_bool),
-                extra: make_extra(extra),
+                metadata: None,
+                extensions,
             })
         }
         Some("custom") => {
@@ -2042,11 +2109,20 @@ fn decode_tool(value: Value, cx: &AdapterContext, path: &str) -> Result<Tool> {
                     protocol: Protocol::ChatCompletions,
                     message: format!("{path}.custom must be an object"),
                 })?;
-            let extra = object
+            let top_extra = object
                 .iter()
                 .filter(|(key, _)| key.as_str() != "type" && key.as_str() != "custom")
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect();
+            let custom_extra = custom
+                .iter()
+                .filter(|(key, _)| !matches!(key.as_str(), "name" | "description" | "format"))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<Map<_, _>>();
+            let mut extensions = make_extra(top_extra);
+            if !custom_extra.is_empty() {
+                extensions.insert_wire_object(Protocol::ChatCompletions, "custom", custom_extra);
+            }
             Ok(Tool::Custom {
                 name: custom
                     .get("name")
@@ -2058,7 +2134,7 @@ fn decode_tool(value: Value, cx: &AdapterContext, path: &str) -> Result<Tool> {
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 format: custom.get("format").cloned(),
-                extra: make_extra(extra),
+                extensions,
             })
         }
         _ => {
@@ -2071,7 +2147,7 @@ fn decode_tool(value: Value, cx: &AdapterContext, path: &str) -> Result<Tool> {
             Ok(Tool::Hosted {
                 protocol: Protocol::ChatCompletions,
                 json: value,
-                extra: None,
+                extensions: Extensions::new(),
             })
         }
     }
@@ -2085,10 +2161,11 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext, path: &str) -> Result<Option<Va
             parameters,
             strict,
             defer_loading,
-            extra,
+            metadata: _,
+            extensions,
         } => {
-            let extra = same_extra(extra.as_ref(), cx, path)?;
-            let mut function = Map::new();
+            let mut object = extensions.wire_fields_for(Protocol::ChatCompletions, cx, path)?;
+            let mut function = take_object(&mut object, "function");
             function.insert("name".to_owned(), Value::String(name.clone()));
             if let Some(description) = description {
                 function.insert("description".to_owned(), Value::String(description.clone()));
@@ -2097,12 +2174,6 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext, path: &str) -> Result<Option<Va
             if let Some(strict) = strict {
                 function.insert("strict".to_owned(), Value::Bool(*strict));
             }
-            for (key, value) in extra {
-                if key != "type" && key != "function" && key != "defer_loading" {
-                    function.insert(key, value);
-                }
-            }
-            let mut object = Map::new();
             object.insert("type".to_owned(), Value::String("function".to_owned()));
             object.insert("function".to_owned(), Value::Object(function));
             if let Some(defer_loading) = defer_loading {
@@ -2114,9 +2185,10 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext, path: &str) -> Result<Option<Va
             name,
             description,
             format,
-            extra,
+            extensions,
         } => {
-            let mut custom = same_extra(extra.as_ref(), cx, path)?;
+            let mut object = extensions.wire_fields_for(Protocol::ChatCompletions, cx, path)?;
+            let mut custom = take_object(&mut object, "custom");
             custom.insert("name".to_owned(), Value::String(name.clone()));
             if let Some(description) = description {
                 custom.insert("description".to_owned(), Value::String(description.clone()));
@@ -2124,7 +2196,9 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext, path: &str) -> Result<Option<Va
             if let Some(format) = format {
                 custom.insert("format".to_owned(), format.clone());
             }
-            Ok(Some(json!({"type": "custom", "custom": custom})))
+            object.insert("type".to_owned(), Value::String("custom".to_owned()));
+            object.insert("custom".to_owned(), Value::Object(custom));
+            Ok(Some(Value::Object(object)))
         }
         Tool::Hosted { protocol, json, .. } if *protocol == Protocol::ChatCompletions => Ok(Some(
             reshape_function_tool(json).unwrap_or_else(|| json.clone()),
@@ -2290,12 +2364,12 @@ fn decode_output_format(value: Value, cx: &AdapterContext) -> Result<Option<Outp
         schema,
         name,
         strict,
-        extra: make_extra(fields),
+        extensions: make_extra(fields),
     }))
 }
 
 fn encode_output_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Option<Value>> {
-    let mut extra = same_extra(format.extra.as_ref(), cx, "response_format.extra")?;
+    let mut extra = same_extra(&format.extensions, cx, "response_format.extra")?;
     let Some(kind) = format.kind.value() else {
         return Ok(None);
     };
@@ -2304,6 +2378,8 @@ fn encode_output_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Op
         let mut schema = take_object(&mut extra, "json_schema");
         if let Some(name) = &format.name {
             schema.insert("name".to_owned(), Value::String(name.clone()));
+        } else if !schema.contains_key("name") {
+            schema.insert("name".to_owned(), Value::String("response".to_owned()));
         }
         if let Some(value) = &format.schema {
             schema.insert("schema".to_owned(), value.clone());
@@ -2329,7 +2405,7 @@ fn encode_reasoning_params(
     let Some(reasoning) = reasoning else {
         return Ok(None);
     };
-    let fields = same_extra(reasoning.extra.as_ref(), cx, "reasoning.extra")?;
+    let fields = same_extra(&reasoning.extensions, cx, "reasoning.extra")?;
     if !fields.is_empty() || reasoning.summary.is_some() {
         cx.diagnose(
             DiagnosticKind::Dropped,
@@ -2339,11 +2415,28 @@ fn encode_reasoning_params(
         )?;
     }
     let effort = match reasoning.effort.as_ref() {
-        Some(effort) if !native && effort.value() == Some(&ReasoningEffort::Max) => Some("xhigh"),
+        Some(effort) if !native && effort.value() == Some(&ReasoningEffort::Max) => {
+            cx.diagnose(
+                DiagnosticKind::Approximated,
+                Protocol::ChatCompletions,
+                "reasoning.effort",
+                "reasoning effort `max` was mapped to `xhigh` for Chat Completions",
+            )?;
+            Some("xhigh")
+        }
         Some(effort) if native || effort.value().is_some() => {
             Some(crate::reasoning::provider_effort_text(effort))
         }
-        _ => None,
+        Some(_) => {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::ChatCompletions,
+                "reasoning.effort",
+                "unrecognized foreign reasoning effort was omitted",
+            )?;
+            None
+        }
+        None => None,
     };
     Ok(effort.map(str::to_owned))
 }
@@ -2431,13 +2524,14 @@ pub(crate) fn decode_usage(usage: Option<UsageWire>) -> Usage {
         cached_input_tokens: cache_read,
         cache_writes,
         reasoning_tokens,
-        extra: make_extra(extra),
+        granular: Vec::new(),
+        extensions: make_extra(extra),
     }
 }
 
 /// Encodes usage; `prompt_tokens` counts cache reads and writes.
 pub(crate) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<UsageWire> {
-    let mut extra = same_extra(usage.extra.as_ref(), cx, "usage.extra")?;
+    let mut extra = same_extra(&usage.extensions, cx, "usage.extra")?;
     extra.remove("total_tokens");
     let prompt_extra = extra
         .remove("prompt_tokens_details")
@@ -2572,8 +2666,9 @@ fn client_visible_content(content: &[ContentBlock]) -> Vec<ContentBlock> {
             _ => None,
         })
         .collect();
-    let server_result = |extra: Option<&Extra>| {
-        Extra::field_for(extra, Protocol::Messages, "tool_use_id")
+    let server_result = |extensions: &Extensions| {
+        extensions
+            .wire_field(Protocol::Messages, "tool_use_id")
             .and_then(Value::as_str)
             .is_some_and(|id| hidden.contains(&id))
     };
@@ -2582,7 +2677,7 @@ fn client_visible_content(content: &[ContentBlock]) -> Vec<ContentBlock> {
         .filter(|block| match block {
             ContentBlock::ToolCall { name, .. } => !hidden_tool_call(name, block),
             ContentBlock::ToolResult { call_id, .. } => !hidden.contains(&call_id.as_str()),
-            ContentBlock::WebSearchResult { extra, .. } => !server_result(extra.as_ref()),
+            ContentBlock::WebSearchResult { extensions, .. } => !server_result(extensions),
             _ => true,
         })
         .cloned()

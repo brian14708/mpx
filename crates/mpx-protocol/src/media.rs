@@ -120,6 +120,13 @@ pub(crate) fn effective_media_type(source: &MediaSource) -> Option<String> {
             media_type,
             ..
         } => (media_type.as_deref(), media_type_of_url(file_id)),
+        MediaSource::Blob(blob) => (
+            Some(blob.media_type.as_str()),
+            blob.filename
+                .as_deref()
+                .and_then(media_type_of_filename)
+                .or_else(|| blob.uri.as_deref().and_then(media_type_of_url)),
+        ),
     };
     match given {
         Some(given) if !is_unspecific(given) => Some(given.to_owned()),
@@ -277,7 +284,7 @@ pub(crate) fn portable_files(
         for block in &req.messages[index].content {
             if let Some(owner) = foreign_owner(block, target) {
                 return Err(Error::InvalidRequest {
-                    protocol: target,
+                    protocol: Some(target),
                     message: format!(
                         "the latest message refers to a {} file stored by {owner}, which {target} cannot open; send its contents inline or by URL",
                         block.kind()

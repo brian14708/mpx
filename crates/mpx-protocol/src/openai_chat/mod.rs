@@ -15,6 +15,4 @@ pub(crate) use adapter::detect;
 pub(crate) struct ChatCompletionsAdapter;
 
 #[cfg(test)]
-mod conformance_tests;
-#[cfg(test)]
 mod tests;

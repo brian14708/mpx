@@ -2,12 +2,14 @@ use bytes::Bytes;
 use http::header;
 use mpx_protocol::{
     ContentBlock, DiagnosticKind, Endpoint, Error, LossPolicy, Message, Operation, Protocol, Role,
-    Route, RouteCapabilities, Translator, UpstreamScope, prelude::*,
+    Route, Translator, UpstreamScope,
+    capability::{ModelCapabilities, ReasoningLevels, RouteCapabilities},
+    prelude::*,
 };
 use mpx_tower::transport::HttpTranslator as _;
 use serde_json::{Value, json};
 
-use super::request;
+use super::{encode_request_json, request};
 
 #[test]
 fn detects_all_builtin_endpoints_and_configured_routes() {
@@ -127,8 +129,8 @@ fn requests_without_an_action_are_left_to_the_caller() {
     ));
 }
 
-#[tokio::test]
-async fn diagnostics_reject_loss_and_preserve_warnings() {
+#[test]
+fn diagnostics_reject_loss_and_preserve_warnings() {
     let mut request = http::Request::builder()
         .method("POST")
         .uri("/v1/messages")
@@ -239,8 +241,8 @@ fn request_fixtures() -> [(Protocol, &'static str, Value); 5] {
     ]
 }
 
-#[tokio::test]
-async fn supported_request_fields_survive_every_protocol_pair() {
+#[test]
+fn supported_request_fields_survive_every_protocol_pair() {
     let fixtures = request_fixtures();
     let translator = Translator::builder()
         .loss_policy(LossPolicy::Reject)
@@ -381,8 +383,8 @@ fn assert_dialogue(origin: Protocol, target: Protocol, messages: &Value) {
 }
 
 // Opaque provider-issued state must survive history re-encoding.
-#[tokio::test]
-async fn native_reasoning_state_survives_request_reencoding() {
+#[test]
+fn native_reasoning_state_survives_request_reencoding() {
     let translator = Translator::default();
     for (protocol, path, fixture, pointer) in [
         (
@@ -528,11 +530,8 @@ fn chat_translation_keeps_late_instructions_in_place() {
         json!({"role":"user","content":literal})
     );
     assert!(encoded.reply.diagnostics().is_empty());
-}
 
-#[test]
-fn chat_relay_preserves_mid_conversation_developer_turns() {
-    let inputs = json!({
+    let relay_inputs = json!({
         "model":"gpt-5.6-sol", "max_tokens":64, "system":"Initial rules",
         "messages":[
             {"role":"user","content":"First"},
@@ -546,11 +545,8 @@ fn chat_relay_preserves_mid_conversation_developer_turns() {
         base_uri: "https://relay.example".parse().unwrap(),
         account_id: None,
     };
-    let translator = Translator::builder()
-        .loss_policy(LossPolicy::Reject)
-        .build();
     let req = translator
-        .decode_http_request(request("/v1/messages", &inputs))
+        .decode_http_request(request("/v1/messages", &relay_inputs))
         .unwrap();
     let encoded = translator
         .encode_http_request_for_upstream(&req, &relay)
@@ -802,4 +798,125 @@ fn route_manifest_rejects_unsupported_strict_structured_output() {
             .to_string()
             .contains("output_format.strict")
     );
+}
+
+#[test]
+fn route_profile_selects_gemini_reasoning_dialect() {
+    let translator = Translator::default();
+
+    let mut profile = ModelCapabilities::for_model(Protocol::GenerateContent, "alias");
+    profile.reasoning_levels = ReasoningLevels::GeminiFlashExtended;
+    let mut decoded = translator
+        .decode_http_request(request(
+            "/v1/responses",
+            &json!({"model":"alias","input":"hi","reasoning":{"effort":"xhigh"}}),
+        ))
+        .unwrap();
+    decoded.context_mut().set_model_capabilities(Some(profile));
+    let gemini = encode_request_json(&translator, &decoded, Protocol::GenerateContent);
+    assert_eq!(
+        gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "xhigh"
+    );
+}
+
+#[test]
+fn chat_rejects_legacy_prefill_flags() {
+    let translator = Translator::default();
+    for field in ["prefix", "partial"] {
+        for value in [json!(true), json!(false), Value::Null] {
+            let input = json!({"model":"m","messages":[
+                {"role":"user","content":"hello"},
+                {"role":"assistant","content":"I am",(field):value}
+            ]});
+            assert!(
+                matches!(translator.decode_http_request(request("/v1/chat/completions", &input)),
+                Err(Error::InvalidRequest { message, .. }) if message.contains(field))
+            );
+        }
+    }
+}
+
+#[test]
+fn reencoding_never_keeps_edited_system_text_for_any_protocol() {
+    let cases = [
+        (
+            "/v1/chat/completions",
+            Protocol::ChatCompletions,
+            json!({"model":"m","messages":[
+                {"role":"system","content":"secret A"},
+                {"role":"developer","content":"secret B"},
+                {"role":"user","content":"hi"}]}),
+        ),
+        (
+            "/v1/messages",
+            Protocol::Messages,
+            json!({"model":"m","max_tokens":8,"system":"secret A",
+                "messages":[{"role":"user","content":"hi"}]}),
+        ),
+        (
+            "/v1/responses",
+            Protocol::Responses,
+            json!({"model":"m","instructions":"secret A","input":[
+                {"type":"message","role":"developer","content":"secret B"},
+                {"type":"message","role":"user","content":"hi"}]}),
+        ),
+        (
+            "/v1/responses",
+            Protocol::Responses,
+            json!({"model":"m","input":[
+                {"type":"message","role":"system","content":"secret A"},
+                {"type":"message","role":"user","content":"hi"}]}),
+        ),
+        (
+            "/v1beta/models/m:generateContent",
+            Protocol::GenerateContent,
+            json!({"systemInstruction":{"parts":[{"text":"secret A"}]},
+                "contents":[{"role":"user","parts":[{"text":"hi"}]}]}),
+        ),
+    ];
+    let translator = Translator::default();
+    for (path, protocol, input) in cases {
+        let mut decoded = translator
+            .decode_http_request(request(path, &input))
+            .expect("request decodes");
+        decoded.body_mut().visit_blocks_mut(|block| {
+            if let ContentBlock::Text { text, .. } = block {
+                *text = text.replace("secret", "masked");
+            }
+        });
+        let encoded = translator
+            .encode_http_request(&decoded, protocol)
+            .expect("request encodes");
+        let body = String::from_utf8(encoded.wire.into_body().to_vec()).expect("utf-8");
+        assert!(
+            !body.contains("secret"),
+            "{protocol}: edited text leaked: {body}"
+        );
+    }
+}
+
+#[test]
+fn wire_shape_markers_are_not_reported_as_dropped_fields() {
+    let translator = Translator::default();
+    let decoded = translator
+        .decode_http_request(request(
+            "/v1/chat/completions",
+            &json!({"model":"m","max_completion_tokens":8,"stream":true,
+                "stream_options":{"include_usage":true},
+                "messages":[{"role":"user","content":"hi"}]}),
+        ))
+        .expect("request decodes");
+    translator
+        .encode_http_request(&decoded, Protocol::Messages)
+        .expect("request encodes");
+    let dropped: Vec<_> = decoded
+        .context()
+        .unwrap()
+        .diagnostics()
+        .entries()
+        .into_iter()
+        .filter(|diagnostic| diagnostic.kind == DiagnosticKind::Dropped)
+        .collect();
+    assert!(dropped.is_empty(), "{dropped:?}");
 }

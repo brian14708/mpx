@@ -292,6 +292,7 @@ mod tests {
                         cost: None,
                         trace: None,
                         attributes: BTreeMap::new(),
+                        extensions: mpx_protocol::Extensions::new(),
                         source: None,
                     },
                     diagnostics: Vec::new(),

@@ -141,8 +141,8 @@ pub(crate) struct TokenDetails {
 
 pub(crate) use crate::json::{take_bool, take_string};
 
-pub(crate) fn extra_fields(map: Map<String, Value>) -> Option<crate::Extra> {
-    crate::Extra::from_unknown(crate::Protocol::Responses, map)
+pub(crate) fn extra_fields(map: Map<String, Value>) -> crate::Extensions {
+    crate::Extensions::from_wire(crate::Protocol::Responses, map)
 }
 
 pub(crate) fn json_error(error: serde_json::Error) -> crate::Error {

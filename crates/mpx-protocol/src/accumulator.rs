@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    ApiError, BlockDelta, ContentBlock, Extra, ModelResponse, StopReason, StreamEvent, Usage,
+    ApiError, BlockDelta, ContentBlock, Extensions, ModelResponse, StopReason, StreamEvent, Usage,
 };
 
 /// Builds a complete response from normalized stream events.
@@ -35,15 +35,23 @@ impl ResponseAccumulator {
     /// Applies one event.
     pub fn push(&mut self, event: StreamEvent) {
         match event {
-            StreamEvent::MessageStart { id, model, extra } => {
+            StreamEvent::MessageStart {
+                id,
+                model,
+                protocol,
+                extensions,
+            } => {
                 if !id.is_empty() {
                     self.response.id = id;
                 }
                 if !model.is_empty() {
                     self.response.model = model;
                 }
-                if extra.is_some() {
-                    self.response.extra = extra;
+                if protocol.is_some() {
+                    self.response.protocol = protocol;
+                }
+                if !extensions.is_empty() {
+                    self.response.extensions = extensions;
                 }
             }
             StreamEvent::BlockStart { index, block } => self.start_block(index, block),
@@ -53,21 +61,14 @@ impl ResponseAccumulator {
             StreamEvent::UsageUpdate { usage } => self.response.usage.apply_update(&usage),
             StreamEvent::ResponseId { id } => self.response.id = id,
             StreamEvent::ServiceTier { service_tier } => self.response.service_tier = service_tier,
-            StreamEvent::ResponseMetadata { extra } => {
-                if let Some(current) = self.response.extra.as_mut()
-                    && current.protocol == extra.protocol
-                {
-                    current.extend_same_protocol(extra);
-                } else {
-                    self.response.extra = Some(extra);
-                }
+            StreamEvent::ResponseMetadata { extensions } => {
+                self.response.extensions.extend_from(extensions);
             }
-            StreamEvent::Safety { ratings } => self.response.safety.extend(ratings),
             StreamEvent::MessageStop { stop_reason } => {
                 self.response.stop_reason = stop_reason;
                 self.stopped = true;
             }
-            StreamEvent::Error { error } => self.error = Some(error),
+            StreamEvent::Error { error } => self.error = Some(*error),
         }
     }
 
@@ -100,9 +101,44 @@ impl ResponseAccumulator {
                 text.push_str(value);
                 true
             }
+            (ContentBlock::Reasoning { summary, .. }, BlockDelta::ReasoningSummary(value)) => {
+                if let Some(last) = summary.last_mut() {
+                    last.push_str(value);
+                } else {
+                    summary.push(value.clone());
+                }
+                true
+            }
+            (
+                ContentBlock::Text { text, .. },
+                BlockDelta::ScoredText {
+                    text: value,
+                    refusal: false,
+                    logprobs,
+                },
+            )
+            | (
+                ContentBlock::Refusal { text, .. },
+                BlockDelta::ScoredText {
+                    text: value,
+                    refusal: true,
+                    logprobs,
+                },
+            ) => {
+                text.push_str(value);
+                self.response
+                    .logprobs
+                    .entry(position)
+                    .or_default()
+                    .extend(logprobs.iter().cloned());
+                true
+            }
             (ContentBlock::ToolCall { arguments, .. }, BlockDelta::ToolArguments(value))
                 if !complete_arguments =>
             {
+                if value.is_empty() {
+                    return true;
+                }
                 let json_placeholder = !arguments.is_text() && arguments.as_str() == "{}";
                 let arguments = arguments.as_mut_string();
                 if json_placeholder {
@@ -112,13 +148,6 @@ impl ResponseAccumulator {
                 true
             }
             _ => false,
-        }
-    }
-
-    /// Extends the accumulator with an event iterator.
-    pub fn extend(&mut self, events: impl IntoIterator<Item = StreamEvent>) {
-        for event in events {
-            self.push(event);
         }
     }
 
@@ -176,7 +205,25 @@ impl ResponseAccumulator {
         );
         self.response
     }
+}
 
+impl Extend<StreamEvent> for ResponseAccumulator {
+    fn extend<T: IntoIterator<Item = StreamEvent>>(&mut self, iter: T) {
+        for event in iter {
+            self.push(event);
+        }
+    }
+}
+
+impl FromIterator<StreamEvent> for ResponseAccumulator {
+    fn from_iter<T: IntoIterator<Item = StreamEvent>>(iter: T) -> Self {
+        let mut accumulator = Self::new();
+        accumulator.extend(iter);
+        accumulator
+    }
+}
+
+impl ResponseAccumulator {
     fn start_block(&mut self, index: u32, block: ContentBlock) {
         if self.continue_last_block
             && self.blocks.is_empty()
@@ -261,14 +308,15 @@ impl ResponseAccumulator {
                 *seal = Some(value);
             }
             (ContentBlock::Reasoning { redacted, .. }, BlockDelta::Redacted) => *redacted = true,
-            (ContentBlock::Text { extra, .. }, delta) => {
+            (ContentBlock::Text { extensions, .. }, delta) => {
                 if let Some(annotation) = delta.text_annotation()
-                    && extra
-                        .as_ref()
-                        .is_none_or(|extra| extra.protocol == annotation.protocol)
+                    && self
+                        .response
+                        .protocol
+                        .is_none_or(|protocol| protocol == annotation.protocol)
                 {
-                    let extra = extra.get_or_insert_with(|| Extra::new(annotation.protocol));
-                    annotation.insert_into(extra.fields_mut());
+                    self.response.protocol.get_or_insert(annotation.protocol);
+                    annotation.insert_into(extensions.wire_mut(annotation.protocol));
                 }
             }
             _ => {}
@@ -312,11 +360,77 @@ fn block_for_delta(delta: &BlockDelta) -> ContentBlock {
         BlockDelta::Refusal(_) | BlockDelta::ScoredText { refusal: true, .. } => {
             ContentBlock::Refusal {
                 text: String::new(),
-                extra: None,
+                extensions: Extensions::new(),
             }
         }
         BlockDelta::Native { protocol, json } => {
             ContentBlock::native(*protocol, json.clone(), vec![])
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{StopReason, ToolArguments};
+
+    #[test]
+    fn empty_tool_arguments_delta_preserves_empty_object_placeholder() {
+        let mut acc = ResponseAccumulator::new();
+        acc.push(StreamEvent::BlockStart {
+            index: 0,
+            block: ContentBlock::tool_call("call_1", "ping", ToolArguments::json("{}")),
+        });
+        acc.push(StreamEvent::BlockDelta {
+            index: 0,
+            delta: BlockDelta::ToolArguments(String::new()),
+        });
+        acc.push(StreamEvent::BlockStop { index: 0 });
+        acc.push(StreamEvent::MessageStop {
+            stop_reason: StopReason::ToolUse.into(),
+        });
+        let response = acc.finish();
+        let Some(ContentBlock::ToolCall { arguments, .. }) = response.content.first() else {
+            panic!("expected tool call block");
+        };
+        assert_eq!(arguments.as_str(), "{}");
+    }
+
+    #[test]
+    fn next_segment_merges_truncated_text_and_sums_usage() {
+        let mut acc = ResponseAccumulator::new();
+        acc.push(StreamEvent::BlockStart {
+            index: 0,
+            block: ContentBlock::text("hel"),
+        });
+        acc.push(StreamEvent::Usage {
+            usage: Usage {
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                ..Usage::default()
+            },
+        });
+        acc.push(StreamEvent::MessageStop {
+            stop_reason: StopReason::MaxTokens.into(),
+        });
+        acc.next_segment();
+        acc.push(StreamEvent::BlockStart {
+            index: 0,
+            block: ContentBlock::text("lo"),
+        });
+        acc.push(StreamEvent::Usage {
+            usage: Usage {
+                input_tokens: Some(12),
+                output_tokens: Some(3),
+                ..Usage::default()
+            },
+        });
+        acc.push(StreamEvent::MessageStop {
+            stop_reason: StopReason::EndTurn.into(),
+        });
+        let response = acc.finish();
+        assert_eq!(response.content, vec![ContentBlock::text("hello")]);
+        assert_eq!(response.usage.input_tokens, Some(22));
+        assert_eq!(response.usage.output_tokens, Some(8));
     }
 }

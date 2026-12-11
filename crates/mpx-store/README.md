@@ -47,14 +47,6 @@ Use `transcript.thread(call_id)` to read a history through a selected call or
 `transcript.tips()` to list the terminal histories. Use `mpx trace export` for
 ATIF output.
 
-## Parquet archive
-
-Enable the `parquet` feature and use `Sqlite::export_parquet` to export traces. Query `requests.parquet` and
-`attempts.parquet` for request and retry data. Use `sessions.parquet`,
-`calls.parquet`, and `messages.parquet` for conversation data. The
-`call_kind` column identifies the purpose of each call. Call rows preserve
-agent and thread evidence.
-
 ## Storage
 
 Use `Sqlite::prune` to remove old traces and `Sqlite::compact` to reclaim disk

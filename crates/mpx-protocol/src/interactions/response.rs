@@ -4,8 +4,8 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::{AsRefStr, Display, EnumString};
 
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, ContentBlock, DiagnosticKind, Extra, ModelResponse,
-    Result, StopReason, Usage,
+    AdapterContext, ApiError, ApiErrorKind, ContentBlock, DiagnosticKind, Extensions,
+    ModelResponse, Result, StopReason, Usage,
 };
 
 use super::{
@@ -39,13 +39,18 @@ pub(super) fn decode(mut wire: Map<String, Value>) -> Result<ModelResponse> {
         content.extend(decode_output(output)?);
     }
     let usage = decode_usage(crate::json::take_object(&mut wire, "usage"));
+    let stop_reason = crate::response::normalize_tool_stop_reason(
+        stop_from_status(&status),
+        crate::response::has_tool_calls(&content),
+    );
     Ok(ModelResponse {
         id,
         model,
-        stop_reason: stop_from_status(&status),
+        stop_reason,
         content,
         usage,
-        extra: extra(wire),
+        protocol: Some(PROTOCOL),
+        extensions: extra(wire),
         ..ModelResponse::default()
     })
 }
@@ -70,8 +75,9 @@ pub(super) fn encode(
     request_model: &str,
     cx: &AdapterContext,
 ) -> Result<Value> {
-    let mut wire = Extra::response_header_for(response.extra.as_ref(), PROTOCOL, cx, "response")?
-        .into_fields();
+    let mut wire = response
+        .extensions
+        .response_header_wire_for(PROTOCOL, cx, "response")?;
     wire.entry("object").or_insert_with(|| json!("interaction"));
     wire.insert("id".to_owned(), json!(response.id));
     let model = if response.model.is_empty() {
@@ -86,7 +92,7 @@ pub(super) fn encode(
         "status".to_owned(),
         json!(status_from_stop(
             &response.stop_reason,
-            response.extra.as_ref(),
+            &response.extensions,
             cx
         )?),
     );
@@ -95,14 +101,6 @@ pub(super) fn encode(
         json!(encode_steps(&response.content, cx)?),
     );
     wire.insert("usage".to_owned(), encode_usage(&response.usage, cx)?);
-    if !response.safety.is_empty() {
-        cx.diagnose(
-            DiagnosticKind::Dropped,
-            PROTOCOL,
-            "response.safety",
-            "interactions do not expose per-candidate safety ratings",
-        )?;
-    }
     Ok(Value::Object(wire))
 }
 
@@ -160,7 +158,7 @@ pub(super) fn stop_from_status(status: &str) -> crate::EnumToken<StopReason> {
 
 pub(super) fn status_from_stop(
     reason: &crate::EnumToken<StopReason>,
-    extra: Option<&Extra>,
+    extensions: &Extensions,
     cx: &AdapterContext,
 ) -> Result<InteractionStatus> {
     Ok(match reason.value() {
@@ -176,7 +174,7 @@ pub(super) fn status_from_stop(
                 .parse()
                 .unwrap_or_else(|_| InteractionStatus::Other(raw.to_owned()));
             if matches!(status, InteractionStatus::Other(_))
-                && Extra::field_for(extra, PROTOCOL, "status").and_then(Value::as_str) != Some(raw)
+                && extensions.wire_field(PROTOCOL, "status").and_then(Value::as_str) != Some(raw)
             {
                 cx.diagnose(
                     DiagnosticKind::Approximated,
@@ -206,13 +204,13 @@ pub(super) fn decode_usage(mut wire: Map<String, Value>) -> Usage {
         output_tokens: crate::json::take_opt_u64(&mut wire, "total_output_tokens")
             .map(|count| count.saturating_add(thoughts.unwrap_or(0))),
         reasoning_tokens: thoughts,
-        extra: extra(wire),
+        extensions: extra(wire),
         ..Usage::default()
     }
 }
 
 pub(super) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<Value> {
-    let mut wire = fields(usage.extra.as_ref(), cx, "usage")?;
+    let mut wire = fields(&usage.extensions, cx, "usage")?;
     // An unreported count is left out rather than reported as zero.
     for (key, count) in [
         ("total_input_tokens", usage.wire_prompt_tokens()),
@@ -225,7 +223,7 @@ pub(super) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<Value> 
             wire.insert(key.to_owned(), json!(count));
         }
     }
-    if usage.cache_creation_input() != 0 {
+    if usage.cache_write_tokens() != 0 {
         cx.note(
             DiagnosticKind::Approximated,
             PROTOCOL,

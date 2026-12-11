@@ -8,8 +8,7 @@ use {
     serde_json::{json, value::RawValue},
 };
 
-use crate::{Endpoint, Protocol};
-use crate::{ResponseScope, ResponsesStore, translator::json_response};
+use crate::{Endpoint, Protocol, Translator, translator::json_response};
 
 /// Model entries authorized for the caller of a model discovery request.
 ///
@@ -34,19 +33,6 @@ pub enum Operation {
         /// Model identifier.
         id: String,
     },
-    /// Fetch a retained response.
-    GetResponse {
-        /// Response identifier.
-        id: String,
-    },
-    /// Delete a retained response.
-    DeleteResponse {
-        /// Response identifier.
-        id: String,
-    },
-    /// A request handled by the caller as opaque HTTP. This marker exists only in memory.
-    #[serde(skip)]
-    Passthrough,
 }
 
 impl Operation {
@@ -58,28 +44,13 @@ impl Operation {
             Self::CountTokens => "count_tokens",
             Self::ListModels => "list_models",
             Self::GetModel { .. } => "get_model",
-            Self::GetResponse { .. } => "get_response",
-            Self::DeleteResponse { .. } => "delete_response",
-            Self::Passthrough => "passthrough",
         }
     }
 
     /// Whether the gateway serves this operation directly.
     #[must_use]
     pub const fn is_local(&self) -> bool {
-        matches!(
-            self,
-            Self::ListModels
-                | Self::GetModel { .. }
-                | Self::GetResponse { .. }
-                | Self::DeleteResponse { .. }
-        )
-    }
-
-    /// Whether the gateway forwards this operation as native HTTP.
-    #[must_use]
-    pub const fn is_native(&self) -> bool {
-        matches!(self, Self::Passthrough)
+        matches!(self, Self::ListModels | Self::GetModel { .. })
     }
 
     /// Whether the operation counts input tokens.
@@ -122,34 +93,24 @@ impl Operation {
                 },
                 models_protocol,
             ),
-            (&Method::GET | &Method::DELETE, path) if path.starts_with("/v1/responses/") => {
-                let id = decode_id(path.strip_prefix("/v1/responses/")?)?;
-                let operation = if parts.method == Method::DELETE {
-                    Self::DeleteResponse { id }
-                } else {
-                    Self::GetResponse { id }
-                };
-                (operation, Protocol::Responses)
-            }
             _ => return None,
         };
         Endpoint::from(protocol).with_operation(operation).ok()
     }
 }
 
-impl Endpoint {
-    /// Handles model discovery and retained Responses resource operations.
+impl Translator {
+    /// Handles local model discovery operations.
     ///
     /// Returns `None` if the operation should be dispatched upstream.
     #[must_use]
     pub fn local_response(
         &self,
+        endpoint: &Endpoint,
         parts: &Parts,
-        store: Option<&ResponsesStore>,
-        translator: &crate::Translator,
     ) -> Option<crate::Result<http::Response<Box<RawValue>>>> {
-        let protocol = self.protocol();
-        let response = match self.operation() {
+        let protocol = endpoint.protocol();
+        let response = match endpoint.operation()? {
             Operation::ListModels => {
                 let catalog = parts
                     .extensions
@@ -170,18 +131,6 @@ impl Endpoint {
                     .map(|model| raw_json(&model_entry(protocol, model)))
                     .ok_or_else(|| not_found(parts))
             }
-            Operation::GetResponse { id } => store
-                .zip(parts.extensions.get::<ResponseScope>())
-                .and_then(|(store, scope)| store.get(scope, id))
-                .map_or_else(
-                    || Err(not_found(parts)),
-                    |turn| translator.responses_resource(&turn.response),
-                ),
-            Operation::DeleteResponse { id } => store
-                .zip(parts.extensions.get::<ResponseScope>())
-                .is_some_and(|(store, scope)| store.delete(scope, id))
-                .then(|| raw_json(&json!({"id":id,"object":"response","deleted":true})))
-                .ok_or_else(|| not_found(parts)),
             _ => return None,
         };
         Some(response.map(|body| json_response(StatusCode::OK, body)))

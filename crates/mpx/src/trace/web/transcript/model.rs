@@ -1,7 +1,5 @@
 use mpx_graph::{CallOutcome, snapshot::CallPath};
-use mpx_protocol::{
-    AssistantPrefill, OutputFormatKind, RefusalCause, SamplingParams, StopReason, Tool, ToolChoice,
-};
+use mpx_protocol::{OutputFormatKind, RefusalCause, SamplingParams, StopReason, Tool, ToolChoice};
 use mpx_store::Outcome;
 use topcoat::{
     context::Cx,
@@ -105,6 +103,7 @@ fn request_fields(
     let call = &path.envelope;
     let request = &call.request;
     let format = request.output_format.as_ref();
+    let prompt_cache = request.prompt_cache.as_ref();
     let continuation = request.continuation.as_ref();
     [
         ("Call kind", Some(call.kind.as_str().to_owned())),
@@ -162,36 +161,21 @@ fn request_fields(
         ),
         (
             "Log probabilities",
-            request
-                .logprobs
-                .and_then(|logprobs| logprobs.enabled)
-                .map(yes_no),
+            request.logprobs.map(|l| yes_no(l.is_enabled())),
         ),
         (
             "Top log probabilities",
             request
                 .logprobs
-                .and_then(|logprobs| logprobs.top)
-                .map(|count| count.to_string()),
+                .and_then(mpx_protocol::Logprobs::top)
+                .map(|c| c.to_string()),
         ),
-        ("Prompt cache key", request.prompt_cache_key.clone()),
+        ("Prompt cache key", prompt_cache.and_then(|c| c.key.clone())),
         (
             "Prompt cache retention",
-            request
-                .prompt_cache_retention
-                .as_ref()
-                .map(|token| token.text().to_owned()),
-        ),
-        (
-            "Assistant prefill",
-            request.assistant_prefill.map(|prefill| {
-                match prefill {
-                    AssistantPrefill::Answer => "Answer",
-                    AssistantPrefill::Reasoning => "Reasoning",
-                    _ => "Unknown",
-                }
-                .to_owned()
-            }),
+            prompt_cache
+                .and_then(|c| c.retention.as_ref())
+                .map(ToString::to_string),
         ),
         (
             "Previous response ID",

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use http::{Request, Response, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Full};
 use mpx_protocol::{Endpoint, Protocol, Translator, UpstreamScope, prelude::*};
-use mpx_redact::{Matcher, RedactionSession, Replacement, ReplacementMap, Rules, Slot};
+use mpx_redact::{Matcher, Redactor, Replacement, ReplacementMap, Rules, Slot};
 use mpx_tower::{Ingress, IngressLayer, Upstream, UpstreamService};
 use mpx_tower::{Redaction, RedactionLayer};
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ use common::email_matcher;
 const SECRET: &str = "Nightjar Project";
 
 fn replacement() -> Replacement {
-    Replacement::kind("SECRET").unwrap()
+    Replacement::marker("SECRET").unwrap()
 }
 
 /// Builds ingress → redaction → upstream with the default translator.
@@ -59,7 +59,7 @@ async fn redaction_scrubs_opaque_cache_metadata_even_without_visible_matches() {
                 .unwrap()
                 .contains("prompt_cache_breakpoint")
         );
-        Ok::<_, mpx_protocol::BoxError>(Response::new(Full::new(Bytes::from_static(
+        Ok::<_, mpx_tower::BoxError>(Response::new(Full::new(Bytes::from_static(
             br#"{"id":"r","model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"done"}}]}"#,
         ))))
     });
@@ -88,7 +88,7 @@ async fn redaction_scrubs_opaque_cache_metadata_even_without_visible_matches() {
 async fn redaction_rejects_opaque_cache_prewarm_before_dispatch() {
     async fn unexpected_dispatch(
         _: Request<Body>,
-    ) -> Result<Response<Full<Bytes>>, mpx_protocol::BoxError> {
+    ) -> Result<Response<Full<Bytes>>, mpx_tower::BoxError> {
         panic!("redaction must not dispatch a prewarm as normal generation");
     }
 
@@ -123,7 +123,7 @@ async fn redaction_keeps_typed_cache_marks_on_the_masked_blocks() {
         );
         assert_eq!(parts[1]["text"], "suffix");
         assert!(parts[1].get("cache_control").is_none());
-        Ok::<_, mpx_protocol::BoxError>(Response::new(Full::new(Bytes::from_static(
+        Ok::<_, mpx_tower::BoxError>(Response::new(Full::new(Bytes::from_static(
             br#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}"#,
         ))))
     });
@@ -157,7 +157,7 @@ async fn masks_and_restores_provider_extension_values() {
             "choices":[{"index":0,"finish_reason":"stop","vendor_choice":alias,
                 "message":{"role":"assistant","content":"hi","vendor_message":alias}}]
         });
-        Ok::<_, mpx_protocol::BoxError>(Response::new(Full::new(Bytes::from(response.to_string()))))
+        Ok::<_, mpx_tower::BoxError>(Response::new(Full::new(Bytes::from(response.to_string()))))
     });
     let rules = Rules::new([(Matcher::literal(SECRET), replacement())]);
     let service = gateway(
@@ -215,7 +215,7 @@ async fn masks_promoted_request_fields_and_restores_service_tier() {
             } else {
                 response.to_string()
             };
-            Ok::<_, mpx_protocol::BoxError>(wire.body(Full::new(Bytes::from(body))).unwrap())
+            Ok::<_, mpx_tower::BoxError>(wire.body(Full::new(Bytes::from(body))).unwrap())
         });
         let service = gateway(
             transport,
@@ -258,14 +258,14 @@ async fn session_id_scopes_redaction_markers_and_aliases() {
         (Matcher::literal(SECRET), replacement()),
         (
             email_matcher(),
-            Replacement::template("{}@example.com", &[Slot::base16(16)]).unwrap(),
+            Replacement::template("{}@example.com", [Slot::base16(16)]).unwrap(),
         ),
     ]);
     let transport = service_fn(|request: Request<Body>| async move {
         let bytes = request.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         let text = body["messages"][0]["content"].as_str().unwrap();
-        Ok::<_, mpx_protocol::BoxError>(echo(text, false))
+        Ok::<_, mpx_tower::BoxError>(echo(text, false))
     });
     let gateway = gateway(
         transport,
@@ -306,14 +306,13 @@ async fn session_id_scopes_redaction_markers_and_aliases() {
         }
     };
     let [marker, alias] = send("session-a").await;
-    let expected_marker = RedactionSession::new()
+    let secret_rules = Rules::new([(Matcher::literal(SECRET), replacement())]);
+    let expected_marker = Redactor::new(&secret_rules)
         .with_hmac_key(b"gateway-test-secret")
         .with_scope("session-a")
-        .mask(
-            SECRET,
-            &Rules::new([(Matcher::literal(SECRET), replacement())]),
-        )
-        .unwrap();
+        .mask(SECRET)
+        .unwrap()
+        .into_owned();
     assert_eq!(marker, expected_marker);
     assert_eq!(send("session-a").await, [marker.clone(), alias.clone()]);
     let [other_marker, other_alias] = send("session-b").await;
@@ -372,14 +371,14 @@ async fn redacts_structured_tool_fields_and_restores_streamed_arguments() {
                     write!(&mut payload, "data: {frame}\n\n").unwrap();
                 }
                 payload.push_str("data: [DONE]\n\n");
-                Ok::<_, mpx_protocol::BoxError>(
+                Ok::<_, mpx_tower::BoxError>(
                     Response::builder()
                         .header(header::CONTENT_TYPE, "text/event-stream")
                         .body(Full::new(Bytes::from(payload)))
                         .unwrap(),
                 )
             } else {
-                Ok::<_, mpx_protocol::BoxError>(
+                Ok::<_, mpx_tower::BoxError>(
                     Response::builder()
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Full::new(Bytes::from(
@@ -460,7 +459,7 @@ async fn zero_hit_redaction_preserves_gemini_request_contents() {
             .find_map(|part| part.get("functionResponse"))
             .expect("function result reaches upstream");
         assert_eq!(result["response"]["sibling"], "keep");
-        Ok::<_, mpx_protocol::BoxError>(
+        Ok::<_, mpx_tower::BoxError>(
             Response::builder()
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Full::new(Bytes::from_static(
@@ -500,7 +499,7 @@ async fn masking_structured_tool_result_keeps_json_siblings() {
             body["contents"][2]["parts"][0]["functionResponse"]["response"],
             json!({"output": "\"", "sibling": "keep"})
         );
-        Ok::<_, mpx_protocol::BoxError>(
+        Ok::<_, mpx_tower::BoxError>(
             Response::builder()
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Full::new(Bytes::from_static(
@@ -567,22 +566,22 @@ async fn alias_collision_falls_back_and_restores_the_stream() {
         let digits = project.strip_prefix("project-cedar-").unwrap();
         assert_eq!(digits.len(), 4);
         assert!(digits.bytes().all(|byte| byte.is_ascii_digit()));
-        Ok::<_, mpx_protocol::BoxError>(echo(text, true))
+        Ok::<_, mpx_tower::BoxError>(echo(text, true))
     });
     let words = Slot::wordlist(["cedar"]).unwrap();
     let email = (
         email_matcher(),
-        Replacement::template("{}-{}@example.com", &[words.clone(), words.clone()]).unwrap(),
+        Replacement::template("{}-{}@example.com", [words.clone(), words.clone()]).unwrap(),
     );
     let project = (
         Matcher::regex(r"Project [A-Z][a-z]+").unwrap(),
-        Replacement::template("project-{}-{}", &[words, Slot::digits(4)]).unwrap(),
+        Replacement::template("project-{}-{}", [words, Slot::digits(4)]).unwrap(),
     );
     let rules = Rules::new([email, project]);
     let gateway = gateway(
         transport,
         RedactionLayer::new(rules)
-            .with_fallback(Replacement::kind("FALLBACK").unwrap())
+            .with_fallback(Replacement::marker("FALLBACK").unwrap())
             .with_replacement_map(),
         Protocol::ChatCompletions,
     );
@@ -641,10 +640,10 @@ async fn restores_complete_and_streamed_responses() {
             }
             assert_eq!(body["messages"][0]["content"], replacement);
             assert!(!std::str::from_utf8(&bytes).unwrap().contains(SECRET));
-            Ok::<_, mpx_protocol::BoxError>(echo(replacement, upstream_streams))
+            Ok::<_, mpx_tower::BoxError>(echo(replacement, upstream_streams))
         });
         let mask = if custom_template {
-            Replacement::template(r#"<redacted value="{}"/>"#, &[Slot::base16(12)]).unwrap()
+            Replacement::template(r#"<redacted value="{}"/>"#, [Slot::base16(12)]).unwrap()
         } else {
             replacement()
         };
@@ -688,7 +687,7 @@ async fn restores_across_protocols_and_preserves_original_marker_text() {
     const MESSAGES_STREAM: &str =
         include_str!("../../mpx-protocol/src/anthropic_messages/fixtures/stream.sse");
     let rules = Rules::new([(Matcher::literal(SECRET), replacement())]);
-    let literal = RedactionSession::new().mask(SECRET, &rules).unwrap();
+    let literal = Redactor::new(&rules).mask(SECRET).unwrap().into_owned();
     for (upstream_streams, client_streams) in [(false, false), (true, true), (true, false)] {
         let expected_literal = literal.clone();
         let transport = service_fn(move |request: Request<Body>| {
@@ -723,7 +722,7 @@ async fn restores_across_protocols_and_preserves_original_marker_text() {
                         .to_string(),
                     )
                 };
-                Ok::<_, mpx_protocol::BoxError>(
+                Ok::<_, mpx_tower::BoxError>(
                     Response::builder()
                         .header(header::CONTENT_TYPE, content_type)
                         .body(Full::new(Bytes::from(payload)))
@@ -766,7 +765,7 @@ async fn restores_across_protocols_and_preserves_original_marker_text() {
 async fn block_rule_returns_forbidden_before_dispatch() {
     async fn unexpected_dispatch(
         _: Request<Body>,
-    ) -> Result<Response<Full<Bytes>>, mpx_protocol::BoxError> {
+    ) -> Result<Response<Full<Bytes>>, mpx_tower::BoxError> {
         panic!("blocked requests must never dispatch");
     }
 
@@ -798,12 +797,13 @@ async fn rejected_redaction_releases_inner_capacity() {
     use std::convert::Infallible;
 
     use futures_util::FutureExt as _;
-    use mpx_protocol::{Message, ModelRequest, ModelResponseBody, Role};
+    use mpx_protocol::{Message, ModelRequest, Role};
+    use mpx_tower::ResponseBody;
     use tower::{Layer, Service, limit::ConcurrencyLimit};
 
     async fn unexpected_dispatch(
         _: Request<ModelRequest>,
-    ) -> Result<Response<ModelResponseBody>, Infallible> {
+    ) -> Result<Response<ResponseBody>, Infallible> {
         panic!("blocked requests must never dispatch");
     }
 
@@ -831,13 +831,13 @@ async fn rejected_redaction_releases_inner_capacity() {
 async fn a_collision_is_rejected_before_dispatch_by_default() {
     async fn unexpected_dispatch(
         _: Request<Body>,
-    ) -> Result<Response<Full<Bytes>>, mpx_protocol::BoxError> {
+    ) -> Result<Response<Full<Bytes>>, mpx_tower::BoxError> {
         panic!("strict mode must reject a collision before dispatch");
     }
 
     let rules = Rules::new([(
         email_matcher(),
-        Replacement::template("<{}>", &[Slot::number(0..=0)]).unwrap(),
+        Replacement::template("<{}>", [Slot::number(0..=0)]).unwrap(),
     )]);
     let gateway = gateway(
         service_fn(unexpected_dispatch),
@@ -863,7 +863,7 @@ async fn a_collision_is_rejected_before_dispatch_by_default() {
 
 #[tokio::test]
 async fn a_candidate_present_in_another_field_uses_the_configured_literal_fallback() {
-    let mask = Replacement::template("<{}>", &[Slot::number(0..=0)]).unwrap();
+    let mask = Replacement::template("<{}>", [Slot::number(0..=0)]).unwrap();
     let rules = Rules::new([(email_matcher(), mask)]);
     let transport = service_fn(|request: Request<Body>| async move {
         let bytes = request.into_body().collect().await.unwrap().to_bytes();
@@ -871,7 +871,7 @@ async fn a_candidate_present_in_another_field_uses_the_configured_literal_fallba
         let mask = body["messages"][0]["content"].as_str().unwrap();
         assert_eq!(mask, "[removed]");
         assert_eq!(body["messages"][1]["content"], r#"{"value":"<0>"}"#);
-        Ok::<_, mpx_protocol::BoxError>(echo(&format!("{mask} <0>"), false))
+        Ok::<_, mpx_tower::BoxError>(echo(&format!("{mask} <0>"), false))
     });
     let gateway = gateway(
         transport,
@@ -905,20 +905,19 @@ async fn a_candidate_present_in_another_field_uses_the_configured_literal_fallba
 async fn rejects_an_alias_and_fallback_reserved_in_a_later_tool_result() {
     async fn unexpected_dispatch(
         _: Request<Body>,
-    ) -> Result<Response<Full<Bytes>>, mpx_protocol::BoxError> {
+    ) -> Result<Response<Full<Bytes>>, mpx_tower::BoxError> {
         panic!("a request with no available replacement must fail before dispatch");
     }
 
     let key = b"gateway-test-secret";
     let private = "private";
-    let fallback = Replacement::kind("FALLBACK").unwrap();
-    let marker = RedactionSession::new()
+    let fallback = Replacement::marker("FALLBACK").unwrap();
+    let fallback_rules = Rules::new([(Matcher::literal(private), fallback.clone())]);
+    let marker = Redactor::new(&fallback_rules)
         .with_hmac_key(key)
-        .mask(
-            private,
-            &Rules::new([(Matcher::literal(private), fallback.clone())]),
-        )
-        .unwrap();
+        .mask(private)
+        .unwrap()
+        .into_owned();
     let escaped_fallback = marker.replacen('{', r"\u007b", 1);
     let history = format!(r#"{{"alias":"cedar","marker":"{escaped_fallback}"}}"#);
     let body = Bytes::from(
@@ -936,7 +935,7 @@ async fn rejects_an_alias_and_fallback_reserved_in_a_later_tool_result() {
     for (allow_fallback, rejected_template) in [(false, "{}"), (true, "{{FALLBACK_{}}}")] {
         let rules = Rules::new([(
             Matcher::literal(private),
-            Replacement::template("{}", &[Slot::literal("cedar")]).unwrap(),
+            Replacement::template("{}", [Slot::literal("cedar")]).unwrap(),
         )]);
         let mut layer = RedactionLayer::new(rules).with_hmac_key(key);
         if allow_fallback {
@@ -1020,7 +1019,7 @@ fn echo(replacement: &str, stream: bool) -> Response<Full<Bytes>> {
 async fn rejects_passthrough_before_dispatch() {
     async fn unexpected_dispatch(
         _: Request<Body>,
-    ) -> Result<Response<Full<Bytes>>, mpx_protocol::BoxError> {
+    ) -> Result<Response<Full<Bytes>>, mpx_tower::BoxError> {
         panic!("passthrough must be rejected before dispatch");
     }
 

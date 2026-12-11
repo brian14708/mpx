@@ -64,7 +64,7 @@ fn short_number(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
 }
 
 /// Selects Messages wire defaults from the Claude model family and version.
-pub(crate) fn configure_model(profile: &mut crate::ModelCapabilities, model: &str) {
+pub(crate) fn configure_model(profile: &mut crate::capability::ModelCapabilities, model: &str) {
     let Some((family, major, minor)) = claude_line(model) else {
         return;
     };

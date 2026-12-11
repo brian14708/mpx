@@ -16,7 +16,6 @@ sqlite = [
     "tokio/sync",
     "tokio/time",
 ]
-parquet = ["sqlite", "dep:parquet"]
 conformance = []
 
 [dependencies]
@@ -25,7 +24,6 @@ base64.workspace = true
 futures-util = { workspace = true, optional = true }
 mpx-graph.workspace = true
 mpx-protocol.workspace = true
-parquet = { workspace = true, features = ["zstd"], optional = true }
 percent-encoding = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }

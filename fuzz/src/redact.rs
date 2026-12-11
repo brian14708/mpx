@@ -1,12 +1,9 @@
 //! Shared `Arbitrary` generators and oracles for the redaction fuzz targets.
 
-use std::{collections::HashSet, ops::Range, sync::LazyLock};
+use std::{cmp::Reverse, collections::HashSet, ops::Range, sync::LazyLock};
 
 use arbitrary::Arbitrary;
-use mpx_redact::{
-    Error, Matcher, RedactionSession, Replacement, ReplacementMap, Restorer, Rules, Slot,
-    SlotGenerator,
-};
+use mpx_redact::{Error, Matcher, Redactor, Replacement, ReplacementMap, Restorer, Rules, Slot};
 
 /// Upper bounds that keep generated cases small and fast.
 pub const MAX_RULES: usize = 6;
@@ -87,15 +84,6 @@ impl SpanSpec {
     }
 }
 
-/// Emits one of a fixed set of alphanumeric values, as a well-behaved custom slot.
-struct Pick(Vec<String>);
-
-impl SlotGenerator for Pick {
-    fn generate(&self, seed: [u8; 32], _: usize, output: &mut String) {
-        output.push_str(&self.0[usize::from(seed[0]) % self.0.len()]);
-    }
-}
-
 #[derive(Debug, Arbitrary)]
 pub enum SlotSpec {
     Literal(String),
@@ -130,7 +118,9 @@ impl SlotSpec {
                 if values.is_empty() {
                     return None;
                 }
-                Slot::custom(Pick(values))
+                Slot::custom(move |seed, _, output| {
+                    output.push_str(&values[usize::from(seed[0]) % values.len()]);
+                })
             }
         })
     }
@@ -139,7 +129,7 @@ impl SlotSpec {
 /// A replacement whose permanence is chosen by the caller.
 #[derive(Debug, Arbitrary)]
 pub enum ReplacementSpec {
-    /// A `{{KIND_abcdefgh}}` marker; always reversible.
+    /// A `{{KIND_abcdefgh}}` marker; always reversible unless `permanent`.
     Kind(bool),
     /// `<{}>`: a framed replacement.
     Framed(SlotSpec),
@@ -153,28 +143,22 @@ pub enum ReplacementSpec {
 
 impl ReplacementSpec {
     /// Builds the replacement, or `None` when the generated template is invalid.
-    ///
-    /// # Panics
-    /// Panics if template validity depends on reversibility.
     #[must_use]
     pub fn build(&self, permanent: bool) -> Option<Replacement> {
-        let template = |pattern: &str, slots: &[Slot]| {
-            let reversible = Replacement::template(pattern, slots);
-            let fixed = Replacement::permanent_template(pattern, slots);
-            assert_eq!(
-                reversible.is_ok(),
-                fixed.is_ok(),
-                "template validity must not depend on reversibility"
-            );
-            if permanent { fixed } else { reversible }.ok()
-        };
+        let apply = |r: Replacement| if permanent { r.permanent() } else { r };
         match self {
-            Self::Kind(api) => Replacement::kind(if *api { "API_KEY" } else { "SECRET" }).ok(),
-            Self::Framed(slot) => template("<{}>", &[slot.build()?]),
-            Self::Alias(slot) => template("{}", &[slot.build()?]),
+            Self::Kind(api) => {
+                Replacement::marker(if *api { "API_KEY" } else { "SECRET" })
+                    .ok()
+                    .map(apply)
+            }
+            Self::Framed(slot) => Replacement::template("<{}>", [slot.build()?]).ok().map(apply),
+            Self::Alias(slot) => Replacement::template("{}", [slot.build()?]).ok().map(apply),
             Self::Symmetric(delimiter, slot) => {
                 let delimiter = SYMMETRIC[usize::from(*delimiter) % SYMMETRIC.len()];
-                template(&format!("{delimiter}{{}}{delimiter}"), &[slot.build()?])
+                Replacement::template(&format!("{delimiter}{{}}{delimiter}"), [slot.build()?])
+                    .ok()
+                    .map(apply)
             }
             Self::Template(pattern, slots) => {
                 let slots = slots
@@ -182,7 +166,7 @@ impl ReplacementSpec {
                     .take(MAX_ITEMS)
                     .map(SlotSpec::build)
                     .collect::<Option<Vec<_>>>()?;
-                template(short(pattern), &slots)
+                Replacement::template(short(pattern), slots).ok().map(apply)
             }
             Self::Block => Some(Replacement::block()),
         }
@@ -252,7 +236,6 @@ impl MatcherSpec {
                 let index = usize::from(*index) % REGEXES.len();
                 (COMPILED[index].clone(), REGEXES[index].1.to_owned())
             }
-            // Custom spans are positional, so any text exercises them.
             Self::Custom(detector) => (detector.matcher(), String::new()),
         })
     }
@@ -336,10 +319,9 @@ pub enum NoiseToken {
     Text(String),
 }
 
-/// Renders model output from tokens and every replacement the session issued.
+/// Renders model output from tokens and every replacement in `map`.
 #[must_use]
-pub fn render_noise(tokens: &[NoiseToken], session: &RedactionSession) -> String {
-    let map = session.replacement_map();
+pub fn render_noise(tokens: &[NoiseToken], map: &ReplacementMap) -> String {
     let issued: Vec<&str> = map.forward_entries().map(|(_, issued)| issued).collect();
     let floor = |text: &str, at: u8| text.floor_char_boundary(usize::from(at) % (text.len() + 1));
     let mut output = String::new();
@@ -372,7 +354,7 @@ pub fn render_noise(tokens: &[NoiseToken], session: &RedactionSession) -> String
     output
 }
 
-/// Optional session settings.
+/// Optional redactor settings.
 #[derive(Debug, Arbitrary)]
 pub struct SessionSpec {
     pub key: Option<Vec<u8>>,
@@ -381,28 +363,28 @@ pub struct SessionSpec {
 }
 
 impl SessionSpec {
-    /// Builds a fresh session. A fallback that is invalid is omitted.
+    /// Builds a fresh redactor bound to `rules`. An invalid fallback is omitted.
     #[must_use]
-    pub fn build(&self, permanent: bool) -> RedactionSession {
-        let mut session = RedactionSession::new().with_scope(&self.scope);
+    pub fn build<'a>(&self, rules: &'a Rules, permanent: bool) -> Redactor<'a> {
+        let mut redactor = Redactor::new(rules).with_scope(&self.scope);
         if let Some(key) = &self.key {
-            session = session.with_hmac_key(key);
+            redactor = redactor.with_hmac_key(key);
         }
         if let Some(fallback) = self
             .fallback
             .as_ref()
             .and_then(|spec| spec.build(permanent))
         {
-            session = session.with_fallback(fallback);
+            redactor = redactor.with_fallback(fallback);
         }
-        session
+        redactor
     }
 }
 
 /// Restores `text` in chunks split at `cuts`.
 #[must_use]
-pub fn restore_chunked(session: &RedactionSession, text: &str, cuts: &[u16]) -> String {
-    restore_chunks(session.restorer(), crate::split_str(text, cuts))
+pub fn restore_chunked(map: &ReplacementMap, text: &str, cuts: &[u16]) -> String {
+    restore_chunks(map.restorer(), crate::split_str(text, cuts))
 }
 
 /// Feeds `chunks` through `restorer` and finishes it.
@@ -413,40 +395,59 @@ pub fn restore_chunks<'a>(
 ) -> String {
     let mut output = String::new();
     for chunk in chunks {
-        output.push_str(&restorer.push(chunk));
+        restorer.push_into(chunk, &mut output);
     }
-    output.push_str(&restorer.finish());
+    restorer.finish_into(&mut output);
     output
 }
 
-/// Checks restoration against an independent expected value and chunk partitions.
-pub fn assert_restores(session: &RedactionSession, masked: &str, expected: &str, cuts: &[u16]) {
+/// Restores a JSON-encoded string value through `JsonRestorer` in chunks and checks
+/// that it parses back to `expected` while leaving object keys untouched.
+pub fn assert_json_restores(map: &ReplacementMap, masked: &str, expected: &str, cuts: &[u16]) {
+    let payload =
+        serde_json::json!([{ masked: "key" }, { "v": masked, "a": [masked] }]).to_string();
+    let mut restorer = map.json_restorer();
+    let mut output = String::new();
+    for chunk in crate::split_str(&payload, cuts) {
+        restorer.push_into(chunk, &mut output);
+    }
+    restorer.finish_into(&mut output);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&output).expect("JsonRestorer must emit valid JSON");
+    assert_eq!(parsed[1]["v"], expected, "JsonRestorer value mismatch");
     assert_eq!(
-        session.restore(masked),
-        expected,
-        "whole restore of {masked:?} with {:?}",
-        mappings(session)
+        parsed[1]["a"][0], expected,
+        "JsonRestorer array value mismatch"
     );
     assert_eq!(
-        restore_chunked(session, masked, cuts),
+        parsed[0][masked], "key",
+        "JsonRestorer must leave object keys unchanged"
+    );
+}
+
+/// Checks restoration against an independent expected value and chunk partitions.
+pub fn assert_restores(map: &ReplacementMap, masked: &str, expected: &str, cuts: &[u16]) {
+    assert_eq!(
+        map.restore(masked),
+        expected,
+        "whole restore of {masked:?} with {:?}",
+        map_mappings(map)
+    );
+    assert_eq!(
+        restore_chunked(map, masked, cuts),
         expected,
         "chunked restore of {masked:?} at {cuts:?}"
     );
+    assert_json_restores(map, masked, expected, cuts);
 }
 
 /// Checks that chunked restoration agrees with whole restoration.
-pub fn assert_restore_consistent(session: &RedactionSession, text: &str, cuts: &[u16]) {
+pub fn assert_restore_consistent(map: &ReplacementMap, text: &str, cuts: &[u16]) {
     assert_eq!(
-        restore_chunked(session, text, cuts),
-        session.restore(text),
+        restore_chunked(map, text, cuts),
+        map.restore(text),
         "chunked restore of {text:?} at {cuts:?}"
     );
-}
-
-/// Takes an ordered snapshot of both reversible and permanent mappings.
-#[must_use]
-pub fn mappings(session: &RedactionSession) -> Vec<(String, String)> {
-    map_mappings(&session.replacement_map())
 }
 
 /// Takes an ordered snapshot of a replacement map's forward mappings.
@@ -462,8 +463,7 @@ pub fn map_mappings(map: &ReplacementMap) -> Vec<(String, String)> {
 
 /// Checks that the replacement map's views agree and that each issued
 /// reversible replacement restores alone.
-pub fn assert_session_consistent(session: &RedactionSession) {
-    let map = session.replacement_map();
+pub fn assert_map_consistent(map: &ReplacementMap) {
     let entries: Vec<_> = map.entries().collect();
     assert!(
         entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
@@ -472,22 +472,8 @@ pub fn assert_session_consistent(session: &RedactionSession) {
     let forward: HashSet<_> = map.forward_entries().collect();
     for &(replacement, original) in &entries {
         assert_eq!(map.get(replacement), Some(original));
-        assert!(
-            map.replacements_for(original)
-                .any(|issued| issued == replacement)
-        );
         assert!(forward.contains(&(original, replacement)));
-        assert_eq!(
-            session.restore(replacement),
-            original,
-            "lone {replacement:?}"
-        );
-    }
-    for &(original, replacement) in &forward {
-        assert!(
-            map.replacements_for(original)
-                .any(|issued| issued == replacement)
-        );
+        assert_eq!(map.restore(replacement), original, "lone {replacement:?}");
     }
 }
 
@@ -497,31 +483,13 @@ pub fn assert_session_consistent(session: &RedactionSession) {
 /// Panics on any other error.
 pub fn assert_mask_error(error: &Error, detectors_can_fail: bool) {
     assert!(
-        matches!(
-            error,
-            Error::ReplacementUnavailable { .. } | Error::OverlappingReplacements | Error::Blocked
-        ) || detectors_can_fail && matches!(error, Error::DetectorFailed { .. }),
+        matches!(error, Error::ReplacementUnavailable { .. } | Error::Blocked)
+            || detectors_can_fail && matches!(error, Error::DetectorFailed { .. }),
         "unexpected masking failure: {error:?}"
     );
 }
 
-/// Runs `mask`, checking that any failure is legitimate and leaves the mappings unchanged.
-///
-/// # Errors
-/// Returns the masking error after checking it.
-pub fn mask_atomically(
-    session: &mut RedactionSession,
-    detectors_can_fail: bool,
-    mask: impl FnOnce(&mut RedactionSession) -> Result<String, Error>,
-) -> Result<String, Error> {
-    let before = mappings(session);
-    mask(session).inspect_err(|error| {
-        assert_mask_error(error, detectors_can_fail);
-        assert_eq!(mappings(session), before, "failed masking changed mappings");
-    })
-}
-
-/// Unions overlapping sorted spans, as masking does; adjacent spans stay separate.
+/// Unions overlapping sorted spans using leftmost-longest precedence; adjacent spans stay separate.
 #[must_use]
 pub fn merge_spans(spans: Vec<Range<usize>>) -> Vec<Range<usize>> {
     merge_tagged(spans.into_iter().map(|span| (span, ())).collect())
@@ -530,10 +498,10 @@ pub fn merge_spans(spans: Vec<Range<usize>>) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// [`merge_spans`] carrying a tag; each union keeps the earliest-sorted span's tag.
+/// [`merge_spans`] carrying a tag; each union keeps the leftmost, longest span's tag.
 #[must_use]
 pub fn merge_tagged<T>(mut spans: Vec<(Range<usize>, T)>) -> Vec<(Range<usize>, T)> {
-    spans.sort_by_key(|(span, _)| (span.start, span.end));
+    spans.sort_by_key(|(span, _)| (span.start, Reverse(span.end)));
     let mut merged: Vec<(Range<usize>, T)> = Vec::with_capacity(spans.len());
     for (span, tag) in spans {
         match merged.last_mut() {
@@ -545,15 +513,15 @@ pub fn merge_tagged<T>(mut spans: Vec<(Range<usize>, T)>) -> Vec<(Range<usize>, 
 }
 
 /// Checks that every merged match in `original` received a recorded replacement.
-pub fn assert_all_masked(session: &RedactionSession, original: &str, rules: &Rules) {
-    let map = session.replacement_map();
+pub fn assert_all_masked(map: &ReplacementMap, original: &str, rules: &Rules) {
     let spans = rules
-        .try_find(original)
+        .find(original)
         .expect("masking succeeded, so detection did");
-    for span in merge_spans(spans) {
+    let originals: HashSet<&str> = map.forward_entries().map(|(orig, _)| orig).collect();
+    for span in spans {
         let value = &original[span];
         assert!(
-            map.replacements_for(value).next().is_some(),
+            originals.contains(value),
             "match {value:?} in {original:?} has no replacement"
         );
     }

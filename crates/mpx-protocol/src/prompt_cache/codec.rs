@@ -11,7 +11,7 @@ use super::{
     },
 };
 use crate::{
-    AdapterContext, CacheWriteHint, ContentBlock, DiagnosticKind, Error, Extra, ModelRequest,
+    AdapterContext, CacheWriteHint, ContentBlock, DiagnosticKind, Error, Extensions, ModelRequest,
     Protocol, Result, Tool,
 };
 
@@ -28,7 +28,7 @@ impl DecodedCache {
     pub(crate) fn discard_opaque(&mut self, protocol: Protocol) -> Result<bool> {
         if self.options.values().any(prewarms) {
             return Err(Error::InvalidRequest {
-                protocol,
+                protocol: Some(protocol),
                 message: "redaction cannot forward opaque cache prewarm options".into(),
             });
         }
@@ -270,19 +270,14 @@ fn probe_key(body: &Value) -> String {
     format!("{BASE}{}", "_".repeat(suffix))
 }
 
-fn take_probe(extra: &mut Option<Extra>, key: &str) -> Option<Value> {
-    let extra_value = extra.as_mut()?;
-    let ids = extra_value.remove(key);
-    if ids.is_some() && extra_value.fields().is_empty() && extra_value.nested().is_empty() {
-        *extra = None;
-    }
-    ids
+fn take_probe(extensions: &mut Extensions, key: &str) -> Option<Value> {
+    extensions.take_any_wire_field(key)
 }
 
 fn take_block_probe(block: &mut ContentBlock, key: &str) -> Option<Value> {
     match block {
         ContentBlock::Native { json, .. } => json.as_object_mut()?.remove(key),
-        _ => take_probe(block.extra_slot_mut()?, key),
+        _ => take_probe(block.extensions_mut()?, key),
     }
 }
 
@@ -298,14 +293,16 @@ fn take_probes(request: &mut ModelRequest, key: &str) -> BTreeMap<usize, PromptG
     };
     for (index, tool) in request.tools.iter_mut().enumerate() {
         let ids = match tool {
-            Tool::Function { extra, .. } | Tool::Custom { extra, .. } => take_probe(extra, key),
+            Tool::Function { extensions, .. } | Tool::Custom { extensions, .. } => {
+                take_probe(extensions, key)
+            }
             Tool::Hosted { json, .. } => json.as_object_mut().and_then(|fields| fields.remove(key)),
         };
         record(ids, PromptGap::Tool(index));
     }
     for (index, message) in request.messages.iter_mut().enumerate() {
         record(
-            take_probe(&mut message.extra, key),
+            take_probe(&mut message.extensions, key),
             PromptGap::Message(index),
         );
         for (part, block) in message.content.iter_mut().enumerate() {
@@ -464,10 +461,11 @@ pub(crate) fn decode_request_cache(
         })
         .or_else(|| dialect.infer_automatic(has_recognized_mark));
     if automatic.is_some() || !breakpoints.is_empty() {
-        request.prompt_cache = Some(PromptCache {
-            automatic,
-            breakpoints,
-        });
+        let cache = request
+            .prompt_cache
+            .get_or_insert_with(PromptCache::default);
+        cache.automatic = automatic;
+        cache.breakpoints = breakpoints;
     }
     decoded.automatic = automatic;
     Ok((request, decoded))
@@ -538,7 +536,7 @@ pub(crate) fn validate_request_cache(
         && crate::gemini::has_cached_content(request)
     {
         return Err(Error::InvalidRequest {
-            protocol,
+            protocol: Some(protocol),
             message: "cachedContent requires its origin generation route".into(),
         });
     }
@@ -555,7 +553,7 @@ pub(crate) fn validate_request_cache(
                 .is_none_or(|expected| expected.prefix != mark.after.prefix)
             {
                 return Err(Error::InvalidRequest {
-                    protocol,
+                    protocol: Some(protocol),
                     message: format!(
                         "prompt_cache.breakpoints[{index}].after is stale; rebind the boundary after editing the prefix"
                     ),
@@ -587,13 +585,6 @@ impl RejectedCacheFields {
 }
 
 impl SentCacheFields {
-    pub(crate) fn from_encoded_request(protocol: Protocol, body: &RawValue) -> Option<Self> {
-        if !supports_cache_controls(protocol) || !has_cache_field(body.get().as_bytes()) {
-            return None;
-        }
-        Self::from_encoded_body(protocol, &serde_json::from_str(body.get()).ok()?)
-    }
-
     fn from_encoded_body(protocol: Protocol, body: &Value) -> Option<Self> {
         let mut fields = Vec::new();
         for key in [CACHE_CONTROL, PROMPT_CACHE_OPTIONS, PROMPT_CACHE_BREAKPOINT] {
@@ -719,7 +710,10 @@ pub(crate) struct CacheEncodeContext<'a> {
 impl CacheEncodeContext<'_> {
     pub(crate) fn is_cache_free_chat(&self, request: &ModelRequest) -> bool {
         self.protocol == Protocol::ChatCompletions
-            && request.prompt_cache.is_none()
+            && request
+                .prompt_cache
+                .as_ref()
+                .is_none_or(|cache| cache.automatic.is_none() && cache.breakpoints.is_empty())
             && self.decoded.options.is_empty()
             && self.decoded.opaque.is_empty()
     }
@@ -773,7 +767,7 @@ pub(crate) fn encode_request_cache(
     // The cache-free Chat wire can be inspected directly by the encoder.
     if cx.check_unmarked_chat
         && let Some(hints) = wire.extensions_mut().remove::<UnmarkedChatHints>()
-        && hints.body.get() == wire.body().get()
+        && hints.matches(wire.body())
     {
         wire.extensions_mut().insert(hints.usage);
         return Ok(());
@@ -792,6 +786,12 @@ pub(crate) fn encode_request_cache(
     )? {
         *wire.body_mut() = crate::json::to_raw(protocol, &body)?;
     }
+    if supports_cache_controls(protocol)
+        && has_cache_field(wire.body().get().as_bytes())
+        && let Some(sent) = SentCacheFields::from_encoded_body(protocol, &body)
+    {
+        wire.extensions_mut().insert(sent);
+    }
     Ok(())
 }
 
@@ -799,8 +799,35 @@ pub(crate) fn encode_request_cache(
 #[derive(Clone)]
 pub(crate) struct UnmarkedChatHints {
     // A wrapping adapter can edit the bytes after delegating to the built-in.
-    pub(crate) body: Box<RawValue>,
+    body_len: usize,
+    body_hash: u64,
     pub(crate) usage: crate::RequestUsageHints,
+}
+
+impl UnmarkedChatHints {
+    pub(crate) fn new(body: &RawValue, usage: crate::RequestUsageHints) -> Self {
+        let (body_len, body_hash) = raw_fingerprint(body);
+        Self {
+            body_len,
+            body_hash,
+            usage,
+        }
+    }
+
+    fn matches(&self, body: &RawValue) -> bool {
+        let (len, hash) = raw_fingerprint(body);
+        self.body_len == len && self.body_hash == hash
+    }
+}
+
+fn raw_fingerprint(body: &RawValue) -> (usize, u64) {
+    let bytes = body.get().as_bytes();
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (bytes.len(), hash)
 }
 
 pub(crate) fn contains_untyped_cache_fields(fields: &Map<String, Value>) -> bool {
@@ -1208,14 +1235,14 @@ fn prewarms(raw: &Value) -> bool {
 
 fn prewarm_error(protocol: Protocol) -> Error {
     Error::InvalidRequest {
-        protocol,
+        protocol: Some(protocol),
         message: "cache prewarm requires its origin route".into(),
     }
 }
 
 fn opt_out_error(protocol: Protocol) -> Error {
     Error::InvalidRequest {
-        protocol,
+        protocol: Some(protocol),
         message: "the selected route cannot honor the explicit prompt-cache opt-out".into(),
     }
 }

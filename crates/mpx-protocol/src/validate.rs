@@ -15,14 +15,6 @@ pub(crate) fn validate_request(
     source: Protocol,
     cx: &AdapterContext,
 ) -> Result<()> {
-    if let Some(prefill) = request.assistant_prefill
-        && crate::AssistantPrefill::infer(&request.messages) != Some(prefill)
-    {
-        return Err(Error::InvalidRequest {
-            protocol: target,
-            message: "assistant prefill requires a matching final assistant message".to_owned(),
-        });
-    }
     let mut calls = HashSet::new();
     for message in &request.messages {
         for block in &message.content {
@@ -30,7 +22,7 @@ pub(crate) fn validate_request(
                 && !calls.insert(id)
             {
                 return Err(Error::InvalidRequest {
-                    protocol: target,
+                    protocol: Some(target),
                     message: format!("duplicate tool-call identifier `{id}`"),
                 });
             }
@@ -46,7 +38,7 @@ pub(crate) fn validate_request(
                 })
             {
                 return Err(Error::InvalidRequest {
-                    protocol: target,
+                    protocol: Some(target),
                     message: format!(
                         "tool result `{call_id}` contains a nested {} block",
                         nested.kind()
@@ -72,7 +64,7 @@ pub(crate) fn validate_request(
                 && !calls.contains(call_id)
             {
                 return Err(Error::InvalidRequest {
-                    protocol: target,
+                    protocol: Some(target),
                     message: format!("tool result `{call_id}` has no matching call"),
                 });
             }
@@ -102,10 +94,9 @@ pub(crate) fn needs_repair(source: Protocol, target: Protocol) -> bool {
 
 /// Whether repair could change this history. Plain messages need no rebuild.
 pub(crate) fn history_may_change(request: &ModelRequest) -> bool {
-    let prefill = prefill_index(request);
     request.messages.iter().enumerate().any(|(index, message)| {
         let previous = index.checked_sub(1).map(|index| &request.messages[index]);
-        previous.is_some_and(|previous| can_merge_assistant(prefill, index, previous, message))
+        previous.is_some_and(|previous| can_merge_assistant(previous, message))
             || message.content.iter().any(|block| {
                 matches!(
                     block,
@@ -115,19 +106,8 @@ pub(crate) fn history_may_change(request: &ModelRequest) -> bool {
     })
 }
 
-fn prefill_index(request: &ModelRequest) -> Option<usize> {
-    request
-        .assistant_prefill
-        .map(|_| request.messages.len().saturating_sub(1))
-}
-
-fn can_merge_assistant(
-    prefill: Option<usize>,
-    index: usize,
-    previous: &Message,
-    message: &Message,
-) -> bool {
-    prefill != Some(index) && previous.role.is(Role::Assistant) && message.role.is(Role::Assistant)
+fn can_merge_assistant(previous: &Message, message: &Message) -> bool {
+    previous.role.is(Role::Assistant) && message.role.is(Role::Assistant)
 }
 
 /// Repairs tool history positionally while preserving exact call arguments.
@@ -153,6 +133,7 @@ pub(crate) fn repair_history(
 
     let mut call_names = HashMap::<ToolCallId, String>::new();
     let mut seen = HashSet::<ToolCallId>::new();
+    let mut next_suffix = HashMap::<ToolCallId, usize>::new();
     let mut repaired = Vec::with_capacity(request.messages.len());
     let mut exchange: Option<Exchange> = None;
     for mut message in request.messages.drain(..) {
@@ -176,7 +157,7 @@ pub(crate) fn repair_history(
                 let executor = block.tool_executor();
                 if let ContentBlock::ToolCall { id, name, .. } = block {
                     if seen.contains(id) && !in_message.contains(id) {
-                        let renamed = unique_id(id, &seen);
+                        let renamed = unique_id(id, &seen, &mut next_suffix);
                         cx.note(
                             DiagnosticKind::Approximated,
                             target,
@@ -286,6 +267,7 @@ impl Exchange {
             output.extend(self.following);
             return Ok(());
         }
+        let call_set: HashSet<&ToolCallId> = self.calls.iter().collect();
         let mut results = HashMap::<ToolCallId, ContentBlock>::new();
         let mut held = Vec::new();
         let mut moved = false;
@@ -296,7 +278,7 @@ impl Exchange {
                     rest.push(block);
                     continue;
                 };
-                if !self.calls.contains(call_id) {
+                if !call_set.contains(call_id) {
                     cx.diagnose(
                         DiagnosticKind::Fallback,
                         target,
@@ -329,7 +311,8 @@ impl Exchange {
                         message.role
                     },
                     content: rest,
-                    extra: message.extra,
+                    protocol: message.protocol,
+                    extensions: message.extensions,
                 });
             }
         }
@@ -359,13 +342,14 @@ impl Exchange {
                 content: vec![ContentBlock::text(MISSING_RESULT)],
                 is_error: true,
                 discovered_tools: None,
-                extra: None,
+                extensions: crate::Extensions::new(),
             });
         }
         output.push(Message {
             role: Role::Tool.into(),
             content,
-            extra: None,
+            protocol: None,
+            extensions: crate::Extensions::new(),
         });
         output.extend(held);
         Ok(())
@@ -423,12 +407,19 @@ fn is_empty_message(message: &Message) -> bool {
     })
 }
 
-fn unique_id(id: &ToolCallId, seen: &HashSet<ToolCallId>) -> ToolCallId {
-    // `seen` holds fewer entries than this range, so a free suffix exists.
-    (2..=seen.len().saturating_add(2))
-        .map(|suffix| ToolCallId::new(format!("{id}_{suffix}")))
-        .find(|candidate| !seen.contains(candidate))
-        .unwrap_or_else(|| id.clone())
+fn unique_id(
+    id: &ToolCallId,
+    seen: &HashSet<ToolCallId>,
+    next_suffix: &mut HashMap<ToolCallId, usize>,
+) -> ToolCallId {
+    let suffix = next_suffix.entry(id.clone()).or_insert(2);
+    loop {
+        let candidate = ToolCallId::new(format!("{id}_{suffix}"));
+        *suffix = suffix.saturating_add(1);
+        if !seen.contains(&candidate) {
+            return candidate;
+        }
+    }
 }
 
 /// Joins consecutive assistant messages; returns whether any were joined.
@@ -437,29 +428,23 @@ fn merge_split_assistant_messages(
     target: Protocol,
     cx: &AdapterContext,
 ) -> Result<bool> {
-    let prefill = prefill_index(request);
     if !request
         .messages
         .windows(2)
-        .enumerate()
-        .any(|(index, pair)| can_merge_assistant(prefill, index + 1, &pair[0], &pair[1]))
+        .any(|pair| can_merge_assistant(&pair[0], &pair[1]))
     {
         return Ok(false);
     }
 
     let mut merged: Vec<Message> = Vec::with_capacity(request.messages.len());
-    for (index, message) in request.messages.drain(..).enumerate() {
+    for message in request.messages.drain(..) {
         if let Some(previous) = merged.last_mut()
-            && can_merge_assistant(prefill, index, previous, &message)
+            && can_merge_assistant(previous, &message)
         {
             previous.content.extend(message.content);
-            if previous.extra.is_none() {
-                previous.extra = message.extra;
-            } else if message
-                .extra
-                .as_ref()
-                .is_some_and(|extra| !extra.is_empty())
-            {
+            if previous.extensions.is_empty() {
+                previous.extensions = message.extensions;
+            } else if message.extensions.has_wire_payload_fields() {
                 cx.diagnose(
                     DiagnosticKind::Dropped,
                     target,

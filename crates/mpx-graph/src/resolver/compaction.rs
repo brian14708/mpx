@@ -285,6 +285,12 @@ impl Replacement<Option<Source>> {
                 call: calls[source.call].id.to_owned(),
                 block: source.block,
             }),
+            trigger: None,
+            boundary: Some(crate::CompactionBoundary::Replace),
+            tokens_before: None,
+            tokens_after: None,
+            provenance: crate::Provenance::Inferred,
+            extensions: mpx_protocol::Extensions::new(),
         }
     }
 }

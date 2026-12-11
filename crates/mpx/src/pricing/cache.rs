@@ -12,7 +12,8 @@ use http::{Request, header};
 use http_body_util::{BodyExt as _, Empty, Limited};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
-use mpx_protocol::{BoxError, Protocol};
+use mpx_protocol::Protocol;
+use mpx_tower::BoxError;
 use serde::Deserialize;
 use serde_json::Number;
 use tokio::sync::watch;
@@ -499,5 +500,66 @@ mod tests {
         assert_eq!(rates[&RateBucket::CacheWriteLifetime(43200)], 5_000_000);
         assert!(pricing.source.starts_with("models.dev@sha256:"));
         Ok(())
+    }
+
+    #[test]
+    fn read_marks_expired_cache_as_stale_and_rejects_corrupt_json() -> Result<(), BoxError> {
+        use std::time::SystemTime;
+
+        const CATALOG: &[u8] = br#"{
+            "anthropic": {"models": {"claude": {"cost": {"input": 3, "output": 15}}}},
+            "openai": {"models": {"gpt": {"cost": {"input": 2, "output": 10}}}},
+            "google": {"models": {"gemini": {"cost": {"input": 1, "output": 2}}}}
+        }"#;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("models.json");
+        write(&path, CATALOG)?;
+
+        let file = File::options().write(true).open(&path)?;
+        file.set_modified(SystemTime::now() - REFRESH_INTERVAL - Duration::from_secs(60))?;
+        let (_pricing, fresh) = read(&path)?;
+        assert!(!fresh);
+
+        fs::write(&path, b"{corrupt json")?;
+        assert!(read(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parse_rejects_missing_providers_and_invalid_rates() {
+        // Missing required provider (google).
+        assert!(
+            parse(
+                br#"{
+                    "anthropic": {"models": {"claude": {"cost": {"input": 3, "output": 15}}}},
+                    "openai": {"models": {"gpt": {"cost": {"input": 2, "output": 10}}}}
+                }"#
+            )
+            .is_err()
+        );
+
+        // Negative rate.
+        assert!(
+            parse(
+                br#"{
+                    "anthropic": {"models": {"claude": {"cost": {"input": -1, "output": 15}}}},
+                    "openai": {"models": {"gpt": {"cost": {"input": 2, "output": 10}}}},
+                    "google": {"models": {"gemini": {"cost": {"input": 1, "output": 2}}}}
+                }"#
+            )
+            .is_err()
+        );
+
+        // Rate exceeding precision / overflow.
+        assert!(
+            parse(
+                br#"{
+                    "anthropic": {"models": {"claude": {"cost": {"input": 99999999999999999999, "output": 15}}}},
+                    "openai": {"models": {"gpt": {"cost": {"input": 2, "output": 10}}}},
+                    "google": {"models": {"gemini": {"cost": {"input": 1, "output": 2}}}}
+                }"#
+            )
+            .is_err()
+        );
     }
 }

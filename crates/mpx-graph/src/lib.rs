@@ -4,6 +4,7 @@ mod error;
 mod lineage;
 mod record;
 mod resolver;
+mod trajectory;
 
 mod agents;
 mod classifier;
@@ -12,9 +13,14 @@ pub mod snapshot;
 
 pub use classifier::classify_call;
 pub use error::{Error, Result};
-pub use graph::{MessageGraph, Thread, ThreadLink};
-pub use lineage::{Compaction, ThreadCall};
+pub use graph::{Delegation, MessageGraph, Thread, ThreadCall};
+pub use lineage::{Compaction, CompactionBoundary, CompactionTrigger};
 pub(crate) use lineage::{ObservedCall, ObservedMessageNode};
-pub use record::{
-    CallKind, CallOutcome, CallRecord, Locator, THREAD_NAME_LABEL, ThreadLabels, ThreadMetadata,
+pub use record::{CallKind, CallOutcome, CallRecord, Locator, ThreadMetadata, ThreadRole};
+pub(crate) use record::{THREAD_NAME_LABEL, ThreadLabels};
+pub use trajectory::{
+    Action, AgentMetadata, ApprovalAuthority, ApprovalDecision, ApprovalInfo, BranchLineage,
+    CanonicalAction, EnvironmentDefinition, LineageReason, McpServerDefinition, Principal,
+    Provenance, SandboxInfo, SkillDefinition, Step, StepPart, StepSource, SubagentDefinition,
+    Trajectory, TrajectoryStatus, VcsInfo,
 };

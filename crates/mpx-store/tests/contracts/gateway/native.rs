@@ -39,13 +39,13 @@ where
 }
 
 #[tokio::test]
-async fn bundle_sink_receives_native_responses_options() -> Result<(), mpx_protocol::BoxError> {
+async fn bundle_sink_receives_native_responses_options() -> Result<(), mpx_tower::BoxError> {
     const REPLY: &[u8] = br#"{"id":"resp_1","model":"served","status":"completed","output":[],"usage":{"input_tokens":8500,"output_tokens":200,"input_tokens_details":{"cached_tokens":500,"cache_write_tokens":7000}}}"#;
     let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let transport = service_fn(|request: Request<Body>| async {
         request.into_body().collect().await?;
-        Ok::<_, mpx_protocol::BoxError>(
+        Ok::<_, mpx_tower::BoxError>(
             Response::builder()
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Full::new(Bytes::from_static(REPLY)))?,
@@ -120,7 +120,7 @@ async fn bundle_sink_receives_native_responses_options() -> Result<(), mpx_proto
 }
 
 #[tokio::test]
-async fn native_usage_forwards_original_frames() -> Result<(), mpx_protocol::BoxError> {
+async fn native_usage_forwards_original_frames() -> Result<(), mpx_tower::BoxError> {
     use StreamEnd::{ClientCancelled, Complete, ObservationIncomplete, ProviderError};
     use http_body::Frame;
     use http_body_util::StreamBody;
@@ -314,7 +314,7 @@ async fn read_native_reply(mut body: Body, cancel: bool) -> mpx_protocol::Result
 
 #[tokio::test]
 async fn native_observation_builds_trajectories_without_changing_streams()
--> Result<(), mpx_protocol::BoxError> {
+-> Result<(), mpx_tower::BoxError> {
     const PREFIX: &str = concat!(
         "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"example\",\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"hello\"}}\n\n",
@@ -394,13 +394,13 @@ async fn native_observation_builds_trajectories_without_changing_streams()
     assert!(
         conversation
             .transcript
-            .thread(&truncated.request.request_id)?
+            .thread(&truncated.request.request_id)
             .is_some()
     );
     assert_eq!(
         conversation
             .transcript
-            .tips()?
+            .tips()
             .map(mpx_graph::Thread::tip)
             .collect::<Vec<_>>(),
         Vec::<&str>::new()
@@ -416,7 +416,7 @@ async fn native_observation_builds_trajectories_without_changing_streams()
 
 #[tokio::test]
 async fn native_capture_keeps_body_sessions_and_hashes_only_storage_keys()
--> Result<(), mpx_protocol::BoxError> {
+-> Result<(), mpx_tower::BoxError> {
     const RESPONSES_REQUEST: &[u8] =
         br#"{"model":"example","input":"hi","metadata":{"session_id":"responses"}}"#;
     const RESPONSES_REPLY: &[u8] = br#"{
@@ -528,7 +528,7 @@ async fn assert_hashed_claude_observation(claude: Bundle) -> mpx_store::Result<(
     db.ingest(vec![claude]).await?;
     let snapshot = db.conversation(&key).await?;
     assert_eq!(
-        snapshot.transcript.snapshot().call(&request_id)?,
+        snapshot.transcript.snapshot().call(&request_id),
         Some(captured)
     );
     let stored_session = key.conversation;
@@ -558,7 +558,7 @@ async fn assert_hashed_claude_observation(claude: Bundle) -> mpx_store::Result<(
 // Multi-threaded so capture finalization runs through `block_in_place`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_capture_decodes_compressed_and_error_responses_from_raw_bytes()
--> Result<(), mpx_protocol::BoxError> {
+-> Result<(), mpx_tower::BoxError> {
     use std::io::Write as _;
 
     let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -574,7 +574,7 @@ async fn native_capture_decodes_compressed_and_error_responses_from_raw_bytes()
             br#"{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}"#,
         )))?;
 
-    let outcome = async |reply: Response<Full<Bytes>>| -> Result<_, mpx_protocol::BoxError> {
+    let outcome = async |reply: Response<Full<Bytes>>| -> Result<_, mpx_tower::BoxError> {
         let (gateway, bundles) = native_gateway(service_fn(move |request: Request<Body>| {
             let reply = reply.clone();
             async move {

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    AdapterContext, Extra, ModelRequest, Protocol, Result, Tool,
+    AdapterContext, Extensions, ModelRequest, Protocol, Result, Tool,
     json::{array, merge_missing, take_array},
 };
 
@@ -14,7 +14,7 @@ pub(super) const TOOL_NAMESPACES: &str = "tool_namespaces";
 
 /// Moves a leading `additional_tools` item into the normalized tools and saves
 /// the item and namespace headers needed to reconstruct it.
-pub(super) fn lift(input: &mut Vec<Value>, tools: &mut Vec<Tool>, extra: &mut Option<Extra>) {
+pub(super) fn lift(input: &mut Vec<Value>, tools: &mut Vec<Tool>, extensions: &mut Extensions) {
     let Some(item) = input
         .first_mut()
         .and_then(Value::as_object_mut)
@@ -32,25 +32,20 @@ pub(super) fn lift(input: &mut Vec<Value>, tools: &mut Vec<Tool>, extra: &mut Op
 
     let (declarations, groups) = decode_declarations(declarations, ADDITIONAL_TOOLS);
     tools.extend(declarations);
-    if let Some(extra) = Extra::get_or_insert_for(extra, Protocol::Responses) {
-        extra.insert_sub_object(
-            ADDITIONAL_TOOLS,
-            Map::from_iter([
-                ("item".to_owned(), item),
-                ("groups".to_owned(), Value::Array(groups)),
-            ]),
-        );
-    }
+    extensions.insert_wire_object(
+        Protocol::Responses,
+        ADDITIONAL_TOOLS,
+        [("item", item), ("groups", Value::Array(groups))],
+    );
 }
 
-pub(super) fn decode_tools(declarations: Vec<Value>, extra: &mut Option<Extra>) -> Vec<Tool> {
+pub(super) fn decode_tools(declarations: Vec<Value>, extensions: &mut Extensions) -> Vec<Tool> {
     let (tools, groups) = decode_declarations(declarations, TOOL_NAMESPACES);
-    if !groups.is_empty()
-        && let Some(extra) = Extra::get_or_insert_for(extra, Protocol::Responses)
-    {
-        extra.insert_sub_object(
+    if !groups.is_empty() {
+        extensions.insert_wire_object(
+            Protocol::Responses,
             TOOL_NAMESPACES,
-            Map::from_iter([("groups".to_owned(), Value::Array(groups))]),
+            [("groups", Value::Array(groups))],
         );
     }
     tools
@@ -88,9 +83,8 @@ pub(super) fn decode_declarations(declarations: Vec<Value>, key: &str) -> (Vec<T
 
 fn decode_labeled_tool(value: Value, key: &str, mut label: Map<String, Value>) -> Tool {
     let mut tool = decode_declaration(value, &mut label);
-    if let Some(extra) = Extra::get_or_insert_for(tool.extra_slot_mut(), Protocol::Responses) {
-        extra.insert_sub_object(key, label);
-    }
+    tool.extensions_mut()
+        .insert_wire_object(Protocol::Responses, key, label);
     tool
 }
 
@@ -107,7 +101,7 @@ fn decode_declaration(mut value: Value, label: &mut Map<String, Value>) -> Tool 
         return Tool::Hosted {
             protocol: Protocol::Responses,
             json: value,
-            extra: None,
+            extensions: Extensions::new(),
         };
     }
     if function && !fields.contains_key("parameters") {
@@ -160,17 +154,22 @@ pub(super) fn encode(
     req: &ModelRequest,
     cx: &AdapterContext,
 ) -> Result<(Option<Vec<Value>>, Option<Value>)> {
-    let extra = req.extra.as_ref();
-    let source = label(extra, ADDITIONAL_TOOLS);
+    let extensions = &req.extensions;
+    let source = label(extensions, ADDITIONAL_TOOLS);
     let is_additional =
-        |tool: &&Tool| source.is_some() && label(tool.extra(), ADDITIONAL_TOOLS).is_some();
+        |tool: &&Tool| source.is_some() && label(tool.extensions(), ADDITIONAL_TOOLS).is_some();
     let mut regular = req
         .tools
         .iter()
         .filter(|tool| !is_additional(tool))
         .peekable();
     let regular = if regular.peek().is_some() {
-        Some(encode_declarations(regular, extra, TOOL_NAMESPACES, cx)?)
+        Some(encode_declarations(
+            regular,
+            extensions,
+            TOOL_NAMESPACES,
+            cx,
+        )?)
     } else {
         None
     };
@@ -182,7 +181,7 @@ pub(super) fn encode(
             .unwrap_or_default();
         let tools = encode_declarations(
             req.tools.iter().filter(is_additional),
-            extra,
+            extensions,
             ADDITIONAL_TOOLS,
             cx,
         )?;
@@ -196,18 +195,18 @@ pub(super) fn encode(
 
 pub(super) fn encode_declarations<'a>(
     tools: impl IntoIterator<Item = &'a Tool>,
-    extra: Option<&Extra>,
+    extensions: &Extensions,
     key: &str,
     cx: &AdapterContext,
 ) -> Result<Vec<Value>> {
-    let groups = array(label(extra, key).and_then(|source| source.get("groups")));
+    let groups = array(label(extensions, key).and_then(|source| source.get("groups")));
     let mut encoded = Vec::new();
     let mut positions = HashMap::new();
     for tool in tools {
         let Some(mut wire) = encode_tool(tool, cx)? else {
             continue;
         };
-        let Some(label) = label(tool.extra(), key) else {
+        let Some(label) = label(tool.extensions(), key) else {
             encoded.push(wire);
             continue;
         };
@@ -237,59 +236,31 @@ pub(super) fn encode_declarations<'a>(
     Ok(encoded)
 }
 
-fn label<'a>(extra: Option<&'a Extra>, key: &str) -> Option<&'a Map<String, Value>> {
-    extra
-        .filter(|extra| extra.protocol == Protocol::Responses)?
-        .sub_object(key)
+fn label<'a>(extensions: &'a Extensions, key: &str) -> Option<&'a Map<String, Value>> {
+    extensions.wire_object(Protocol::Responses, key)
 }
 
 fn label_namespace(label: &Map<String, Value>) -> Option<&str> {
     label.get("namespace")?.as_str()
 }
 
-pub(crate) fn declaration_namespace(extra: Option<&Extra>) -> Option<&str> {
-    label(extra, ADDITIONAL_TOOLS)
-        .or_else(|| label(extra, TOOL_NAMESPACES))
+pub(crate) fn declaration_namespace(extensions: &Extensions) -> Option<&str> {
+    label(extensions, ADDITIONAL_TOOLS)
+        .or_else(|| label(extensions, TOOL_NAMESPACES))
         .and_then(label_namespace)
-}
-
-pub(crate) fn legacy_namespace_members(json: &Value) -> impl Iterator<Item = Tool> {
-    let group = json
-        .as_object()
-        .filter(|group| group.get("type").and_then(Value::as_str) == Some("namespace"))
-        .and_then(|group| {
-            group
-                .get("name")
-                .and_then(Value::as_str)
-                .zip(group.get("tools").and_then(Value::as_array))
-        });
-    group.into_iter().flat_map(|(namespace, members)| {
-        let label = Map::from_iter([("namespace".to_owned(), json!(namespace))]);
-        members
-            .iter()
-            .cloned()
-            .map(move |member| decode_labeled_tool(member, TOOL_NAMESPACES, label.clone()))
-    })
 }
 
 /// Removes a declaration's Responses grouping metadata for translation.
 pub(super) fn take_tool_namespace(tool: &mut Tool) -> (Option<String>, bool) {
-    let additional = take_label(tool.extra_slot_mut(), ADDITIONAL_TOOLS);
+    let additional = take_label(tool.extensions_mut(), ADDITIONAL_TOOLS);
     let from_input = additional.is_some();
-    let label = additional.or_else(|| take_label(tool.extra_slot_mut(), TOOL_NAMESPACES));
+    let label = additional.or_else(|| take_label(tool.extensions_mut(), TOOL_NAMESPACES));
     (
         label.as_ref().and_then(label_namespace).map(str::to_owned),
         from_input,
     )
 }
 
-pub(super) fn take_label(extra: &mut Option<Extra>, key: &str) -> Option<Map<String, Value>> {
-    let source = extra
-        .as_mut()
-        .filter(|extra| extra.protocol == Protocol::Responses)?;
-    let label = source.remove_sub_object(key)?;
-    if source.fields().is_empty() && source.nested().is_empty() {
-        *extra = None;
-    }
-    Some(label)
+pub(super) fn take_label(extensions: &mut Extensions, key: &str) -> Option<Map<String, Value>> {
+    extensions.remove_wire_object(Protocol::Responses, key)
 }

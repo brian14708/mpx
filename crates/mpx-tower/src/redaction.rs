@@ -11,17 +11,19 @@ use std::{
 
 use futures_util::StreamExt;
 use mpx_protocol::{
-    ApiError, ApiErrorKind, BlockDelta, BoxError, ContentBlock, EnumToken, Error, EventStream,
-    Extra, ModelRequest, ModelResponseBody, PromptBoundary, RequestContext, StreamEvent, Tool,
+    ApiError, ApiErrorKind, BlockDelta, ContentBlock, EnumToken, Error, EventStream, Extensions,
+    ModelRequest, ModelResponseBody, prompt_cache::PromptBoundary, RequestContext, StreamEvent, Tool,
     ToolArguments, ToolChoice, prelude::*,
 };
 use serde_json::Value;
 use tower_layer::Layer;
 use tower_service::Service;
 
-use mpx_redact::{Error as RedactionError, RedactionSession, Replacement, Restorer, Rules};
+use mpx_redact::{
+    Error as RedactionError, JsonRestorer, Redactor, Replacement, ReplacementMap, Restorer, Rules,
+};
 
-use crate::{ModelService, ServiceError, transport::is_passthrough_request};
+use crate::{BoxError, ModelService, ServiceError, transport::is_passthrough_request};
 
 const DEFAULT_HMAC_KEY: &str = "mpx-redact-static-key-v1";
 
@@ -33,8 +35,8 @@ const DEFAULT_HMAC_KEY: &str = "mpx-redact-static-key-v1";
 /// use a versioned HMAC-SHA-256 derivation with the request session ID as scope. Raw passthrough
 /// routes are rejected. The client must be trusted to receive the restored values,
 /// since the upstream can echo any replacement it received.
-/// Streamed text beginning with a JSON object or array is buffered until the
-/// field closes so restored values retain valid JSON escaping and unchanged keys.
+/// Streamed text beginning with a JSON object or array and JSON tool arguments
+/// are restored incrementally with JSON string escaping and unchanged object keys.
 ///
 /// Call [`RedactionLayer::with_replacement_map`] to attach the issued
 /// [`mpx_redact::ReplacementMap`] to each response's Rust extensions.
@@ -48,7 +50,7 @@ const DEFAULT_HMAC_KEY: &str = "mpx-redact-static-key-v1";
 /// let translator = Translator::default();
 /// let rule = (
 ///     Matcher::regex(r"\bID-[0-9]+\b")?,
-///     Replacement::kind("SECRET")?,
+///     Replacement::marker("SECRET")?,
 /// );
 /// let rules = Rules::new([rule]);
 /// let layers = ServiceBuilder::new()
@@ -155,7 +157,7 @@ where
     S: ModelService + Clone,
     S::Future: Send + 'static,
 {
-    type Response = http::Response<ModelResponseBody>;
+    type Response = http::Response<crate::ResponseBody>;
     type Error = BoxError;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -164,8 +166,8 @@ where
     }
 
     fn call(&mut self, mut request: http::Request<ModelRequest>) -> Self::Future {
-        let session = match mask_request(&self.layer, &mut request) {
-            Ok(session) => session,
+        let replacements = match mask_request(&self.layer, &mut request) {
+            Ok(replacements) => replacements,
             Err(error) => {
                 // Dropping the ready handle releases any reservation made by poll_ready.
                 self.inner = self.inner.clone();
@@ -177,7 +179,7 @@ where
         Box::pin(async move {
             restore_response(
                 future.await.map_err(Into::into)?,
-                session,
+                replacements,
                 attach_replacement_map,
             )
         })
@@ -187,42 +189,39 @@ where
 fn mask_request(
     layer: &RedactionLayer,
     request: &mut http::Request<ModelRequest>,
-) -> Result<RedactionSession, BoxError> {
+) -> Result<ReplacementMap, BoxError> {
     if is_passthrough_request(request) {
-        let message = "redaction requires a normalized model endpoint".to_owned();
-        let error = match request.context().and_then(RequestContext::endpoint) {
-            Some(endpoint) => Error::InvalidRequest {
-                protocol: endpoint.protocol(),
-                message,
-            },
-            None => Error::Request { message },
-        };
-        return Err(error.into());
+        let protocol = request
+            .context()
+            .and_then(RequestContext::endpoint)
+            .map(mpx_protocol::Endpoint::protocol);
+        return Err(
+            Error::invalid_request(protocol, "redaction requires a normalized model endpoint")
+                .into(),
+        );
     }
-    let mut session = RedactionSession::new().with_hmac_key(layer.hmac_key.as_ref());
+    let mut redactor = Redactor::new(&layer.rules).with_hmac_key(layer.hmac_key.as_ref());
     if let Some(session_id) = request.body().session_id.as_deref()
         && !session_id.trim().is_empty()
     {
-        session = session.with_scope(session_id);
+        redactor = redactor.with_scope(session_id);
     }
     if let Some(fallback) = &layer.fallback {
-        session = session.with_fallback(fallback.clone());
+        redactor = redactor.with_fallback(fallback.clone());
     }
     // Reserve across every field before masking any, so no issued replacement
     // collides with text already present elsewhere in the request.
     let mut visitor = RequestFieldVisitor {
-        session: &mut session,
-        rules: &layer.rules,
+        redactor: &mut redactor,
         pass: RequestPass::Reserve,
     };
     visitor.request(request.body_mut())?;
     visitor.pass = RequestPass::Mask;
     PromptBoundary::edit_request(request.body_mut(), |body| visitor.request(body))?;
-    session.clear_reserved_replacements();
     if let Some(context) = request.extensions_mut().get_mut::<RequestContext>() {
         context.discard_opaque_cache_metadata()?;
     }
-    Ok(session)
+    Ok(redactor.finish())
 }
 
 fn redaction_error(error: RedactionError) -> BoxError {
@@ -243,9 +242,6 @@ pub(crate) fn classify_error(error: &RedactionError) -> Option<ApiError> {
             ApiErrorKind::InvalidRequest,
             "redaction_replacement_unavailable",
         ),
-        RedactionError::OverlappingReplacements => {
-            (ApiErrorKind::Internal, "redaction_overlapping_rules")
-        }
         RedactionError::DetectorFailed { .. } => {
             (ApiErrorKind::Internal, "redaction_detector_failed")
         }
@@ -283,7 +279,9 @@ trait FieldWalker {
         let mut changed = false;
         for block in blocks {
             changed |= self.block(block)?;
-            changed |= self.extra(block.extra_mut())?;
+            if let Some(extensions) = block.extensions_mut() {
+                changed |= self.extensions(extensions)?;
+            }
         }
         Ok(changed)
     }
@@ -336,7 +334,7 @@ trait FieldWalker {
                     changed |= self.optional_string(&mut result.title)?;
                     changed |= self.optional_string(&mut result.url)?;
                     changed |= self.optional_string(&mut result.text)?;
-                    changed |= self.extra(result.extra.as_mut())?;
+                    changed |= self.extensions(&mut result.extensions)?;
                 }
                 Ok(changed)
             }
@@ -361,30 +359,35 @@ trait FieldWalker {
         }
     }
 
-    fn extra(&mut self, extra: Option<&mut Extra>) -> Result<bool, Self::Error> {
-        extra.map_or(Ok(false), |extra| self.json_values(extra.values_mut()))
+    fn extensions(&mut self, extensions: &mut Extensions) -> Result<bool, Self::Error> {
+        if extensions.is_empty() {
+            return Ok(false);
+        }
+        self.json_values(extensions.values_mut())
     }
 
     fn tool(&mut self, tool: &mut Tool) -> Result<bool, Self::Error> {
         let namespaced = tool.namespace().is_some();
-        let (name, description, schema, extra) = match tool {
+        let (name, description, schema, extensions) = match tool {
             Tool::Function {
                 name,
                 description,
                 parameters,
-                extra,
+                extensions,
                 ..
-            } => (name, description, Some(parameters), extra),
+            } => (name, description, Some(parameters), extensions),
             Tool::Custom {
                 name,
                 description,
                 format,
-                extra,
+                extensions,
                 ..
-            } => (name, description, format.as_mut(), extra),
-            Tool::Hosted { json, extra, .. } => {
+            } => (name, description, format.as_mut(), extensions),
+            Tool::Hosted {
+                json, extensions, ..
+            } => {
                 let mut changed = self.json_value(json)?;
-                changed |= self.extra(extra.as_mut())?;
+                changed |= self.extensions(extensions)?;
                 return Ok(changed);
             }
             _ => return Ok(false),
@@ -394,7 +397,7 @@ trait FieldWalker {
         if let Some(schema) = schema {
             changed |= self.json_value(schema)?;
         }
-        changed |= self.extra(extra.as_mut())?;
+        changed |= self.extensions(extensions)?;
         Ok(changed)
     }
 
@@ -465,26 +468,22 @@ where
     }
 }
 
-struct RequestFieldVisitor<'a> {
-    session: &'a mut RedactionSession,
-    rules: &'a Rules,
+struct RequestFieldVisitor<'a, 'r> {
+    redactor: &'a mut Redactor<'r>,
     pass: RequestPass,
 }
 
-impl FieldWalker for RequestFieldVisitor<'_> {
+impl FieldWalker for RequestFieldVisitor<'_, '_> {
     type Error = BoxError;
 
     fn string(&mut self, text: &mut String) -> Result<bool, BoxError> {
         match self.pass {
             RequestPass::Reserve => {
-                self.session.reserve_replacements_in(text, self.rules);
+                self.redactor.reserve(text);
                 Ok(false)
             }
             RequestPass::Mask => {
-                let masked = self
-                    .session
-                    .mask_reserved_cow(text, self.rules)
-                    .map_err(redaction_error)?;
+                let masked = self.redactor.mask(text).map_err(redaction_error)?;
                 match masked {
                     Cow::Owned(masked) if masked != *text => {
                         *text = masked;
@@ -499,17 +498,17 @@ impl FieldWalker for RequestFieldVisitor<'_> {
     fn json_container_text(&mut self, text: &str) {
         // Also reserve the serialized form of structured text blocks.
         if matches!(self.pass, RequestPass::Reserve) {
-            self.session.reserve_replacements_in(text, self.rules);
+            self.redactor.reserve(text);
         }
     }
 }
 
-impl RequestFieldVisitor<'_> {
+impl RequestFieldVisitor<'_, '_> {
     fn request(&mut self, request: &mut ModelRequest) -> Result<bool, BoxError> {
         let mut changed = false;
         for message in &mut request.messages {
             changed |= self.blocks(&mut message.content)?;
-            changed |= self.extra(message.extra.as_mut())?;
+            changed |= self.extensions(&mut message.extensions)?;
         }
         for tool in &mut request.tools {
             changed |= self.tool(tool)?;
@@ -517,23 +516,21 @@ impl RequestFieldVisitor<'_> {
         for value in request.metadata.values_mut() {
             changed |= self.json_value(value)?;
         }
-        for field in [
-            &mut request.prompt_cache_key,
-            &mut request.safety_identifier,
-        ] {
-            changed |= self.optional_string(field)?;
+        if let Some(cache) = &mut request.prompt_cache {
+            changed |= self.optional_string(&mut cache.key)?;
+            changed |= self.enum_text(&mut cache.retention)?;
         }
+        changed |= self.optional_string(&mut request.safety_identifier)?;
         changed |= self.enum_text(&mut request.service_tier)?;
-        changed |= self.enum_text(&mut request.prompt_cache_retention)?;
         if let Some(output_format) = &mut request.output_format {
             if let Some(schema) = &mut output_format.schema {
                 changed |= self.json_value(schema)?;
             }
-            changed |= self.extra(output_format.extra.as_mut())?;
+            changed |= self.extensions(&mut output_format.extensions)?;
         }
-        changed |= self.extra(request.sampling.extra.as_mut())?;
+        changed |= self.extensions(&mut request.sampling.extensions)?;
         if let Some(reasoning) = &mut request.reasoning {
-            changed |= self.extra(reasoning.extra.as_mut())?;
+            changed |= self.extensions(&mut reasoning.extensions)?;
         }
         if let Some(choice) = request.tool_choice.as_mut()
             && let Some(ToolChoice::Native {
@@ -558,7 +555,7 @@ impl RequestFieldVisitor<'_> {
             }
             changed |= choice_changed;
         }
-        changed |= self.extra(request.extra.as_mut())?;
+        changed |= self.extensions(&mut request.extensions)?;
         Ok(changed)
     }
 }
@@ -571,32 +568,35 @@ fn json_container(text: &str) -> Option<Value> {
 }
 
 fn restore_response(
-    response: http::Response<ModelResponseBody>,
-    session: RedactionSession,
+    response: http::Response<crate::ResponseBody>,
+    replacements: ReplacementMap,
     attach_replacement_map: bool,
-) -> Result<http::Response<ModelResponseBody>, BoxError> {
-    if matches!(response.body(), ModelResponseBody::Passthrough(_)) {
+) -> Result<http::Response<crate::ResponseBody>, BoxError> {
+    if matches!(response.body(), crate::ResponseBody::Passthrough(_)) {
         return Err(Error::Body {
             message: "redaction requires a normalized model response".to_owned(),
         }
         .into());
     }
-    let replacements = session.replacement_map();
     let has_replacements = !replacements.is_empty();
     let (parts, body) = response.into_parts();
     let body = match body {
-        ModelResponseBody::Complete(mut response) if has_replacements => {
-            let mut restore = restoring(&session);
+        crate::ResponseBody::Model(ModelResponseBody::Complete(mut response))
+            if has_replacements =>
+        {
+            let mut restore = restoring(&replacements);
             restore.blocks(&mut response.content)?;
             restore.enum_text(&mut response.service_tier)?;
-            restore.extra(response.extra.as_mut())?;
-            restore.extra(response.usage.extra.as_mut())?;
-            restore_safety_extras(&session, &mut response.safety)?;
+            restore.extensions(&mut response.extensions)?;
+            restore.extensions(&mut response.usage.extensions)?;
             response.logprobs.clear();
-            ModelResponseBody::Complete(response)
+            crate::ResponseBody::Model(ModelResponseBody::Complete(response))
         }
-        ModelResponseBody::Stream(events) if has_replacements => {
-            ModelResponseBody::Stream(restore_stream(session, events))
+        crate::ResponseBody::Model(ModelResponseBody::Stream(events)) if has_replacements => {
+            crate::ResponseBody::Model(ModelResponseBody::Stream(restore_stream(
+                replacements.clone(),
+                events,
+            )))
         }
         body => body,
     };
@@ -607,18 +607,19 @@ fn restore_response(
     Ok(response)
 }
 
-/// Returns a walker that restores replacements issued by `session`.
-fn restoring(session: &RedactionSession) -> impl FieldWalker<Error = Error> + '_ {
-    |text: &mut String| Ok(restore_string(session, text))
+/// Returns a walker that restores replacements from `replacements`.
+fn restoring(replacements: &ReplacementMap) -> impl FieldWalker<Error = Error> + '_ {
+    |text: &mut String| Ok(restore_string(replacements, text))
 }
 
-fn restore_string(session: &RedactionSession, text: &mut String) -> bool {
-    let restored = session.restore(text);
-    if restored == *text {
-        return false;
+fn restore_string(replacements: &ReplacementMap, text: &mut String) -> bool {
+    match replacements.restore(text) {
+        Cow::Owned(restored) => {
+            *text = restored;
+            true
+        }
+        Cow::Borrowed(_) => false,
     }
-    *text = restored;
-    true
 }
 
 fn json_string(value: &Value) -> Result<String, Error> {
@@ -627,21 +628,10 @@ fn json_string(value: &Value) -> Result<String, Error> {
     })
 }
 
-fn restore_safety_extras(
-    session: &RedactionSession,
-    ratings: &mut [mpx_protocol::SafetyRating],
-) -> Result<bool, Error> {
-    let mut changed = false;
-    for rating in ratings {
-        changed |= restoring(session).extra(rating.extra.as_mut())?;
-    }
-    Ok(changed)
-}
-
 /// Returns the block text that later deltas of the same kind extend.
 fn block_text<'a>(
     block: &'a mut ContentBlock,
-    session: &RedactionSession,
+    replacements: &ReplacementMap,
 ) -> Option<(TextKind, &'a mut String)> {
     match block {
         ContentBlock::Text { text, .. } => Some((TextKind::Text, text)),
@@ -649,14 +639,14 @@ fn block_text<'a>(
         ContentBlock::Reasoning { text, summary, .. } => {
             if !text.is_empty() || summary.is_empty() {
                 for item in summary {
-                    restore_string(session, item);
+                    restore_string(replacements, item);
                 }
                 Some((TextKind::Reasoning, text))
             } else {
                 // Summary deltas extend the last summary item.
                 let (last, earlier) = summary.split_last_mut()?;
                 for item in earlier {
-                    restore_string(session, item);
+                    restore_string(replacements, item);
                 }
                 Some((TextKind::ReasoningSummary, last))
             }
@@ -688,28 +678,41 @@ enum StreamField {
     Text(TextKind, Restorer),
     /// Text block content that is only whitespace so far.
     PendingText(String),
-    /// Text block content that may be JSON, restored whole like a complete response.
-    JsonText(String),
-    Arguments {
-        input: String,
-        raw: bool,
-    },
+    /// Text block content that opens like JSON, restored incrementally with JSON escaping.
+    JsonText(JsonRestorer),
+    /// Tool call arguments, restored incrementally as JSON strings or raw text.
+    JsonArguments(JsonRestorer),
+    RawArguments(Restorer),
 }
 
 impl StreamField {
     /// Starts a text field and returns the restored text that can be emitted now.
     ///
-    /// Text blocks that open like a JSON container are buffered so replacements
-    /// inside their string literals are restored with JSON escaping.
-    fn text(kind: TextKind, session: &RedactionSession, text: String) -> (Self, String) {
+    /// Text blocks that open like a JSON container use [`JsonRestorer`] so
+    /// replacements inside string values stream with JSON escaping.
+    fn text(kind: TextKind, replacements: &ReplacementMap, text: String) -> (Self, String) {
         if kind == TextKind::Text {
-            match text.trim_start().chars().next() {
+            let trimmed = text.trim_start();
+            match trimmed.chars().next() {
                 None => return (Self::PendingText(text), String::new()),
-                Some('{' | '[') => return (Self::JsonText(text), String::new()),
+                Some('{') => match trimmed[1..].trim_start().chars().next() {
+                    None => return (Self::PendingText(text), String::new()),
+                    Some('"' | '}') => {
+                        let mut restorer = replacements.json_restorer();
+                        let emitted = restorer.push(&text);
+                        return (Self::JsonText(restorer), emitted);
+                    }
+                    Some(_) => {}
+                },
+                Some('[') => {
+                    let mut restorer = replacements.json_restorer();
+                    let emitted = restorer.push(&text);
+                    return (Self::JsonText(restorer), emitted);
+                }
                 Some(_) => {}
             }
         }
-        let mut restorer = session.restorer();
+        let mut restorer = replacements.restorer();
         let emitted = restorer.push(&text);
         (Self::Text(kind, restorer), emitted)
     }
@@ -718,33 +721,31 @@ impl StreamField {
         match self {
             Self::Text(kind, _) => StreamFieldKind::Text(*kind),
             Self::PendingText(_) | Self::JsonText(_) => StreamFieldKind::Text(TextKind::Text),
-            Self::Arguments { .. } => StreamFieldKind::Arguments,
+            Self::JsonArguments(_) | Self::RawArguments(_) => StreamFieldKind::Arguments,
         }
     }
 
-    fn finish(self, index: u32, session: &RedactionSession) -> Result<Option<StreamEvent>, Error> {
+    fn finish(self, index: u32) -> Option<StreamEvent> {
         let delta = match self {
             Self::Text(kind, restorer) => {
                 let text = restorer.finish();
                 (!text.is_empty()).then(|| kind.delta(text))
             }
             Self::PendingText(text) => (!text.is_empty()).then_some(BlockDelta::Text(text)),
-            Self::JsonText(mut text) => {
-                let value = json_container(&text);
-                restoring(session).encoded_json(&mut text, value)?;
+            Self::JsonText(restorer) => {
+                let text = restorer.finish();
                 (!text.is_empty()).then_some(BlockDelta::Text(text))
             }
-            Self::Arguments { mut input, raw } => {
-                if raw {
-                    restoring(session).string(&mut input)?;
-                } else {
-                    let value = serde_json::from_str(&input).ok();
-                    restoring(session).encoded_json(&mut input, value)?;
-                }
-                (!input.is_empty()).then_some(BlockDelta::ToolArguments(input))
+            Self::JsonArguments(restorer) => {
+                let text = restorer.finish();
+                (!text.is_empty()).then_some(BlockDelta::ToolArguments(text))
+            }
+            Self::RawArguments(restorer) => {
+                let text = restorer.finish();
+                (!text.is_empty()).then_some(BlockDelta::ToolArguments(text))
             }
         };
-        Ok(delta.map(|delta| StreamEvent::BlockDelta { index, delta }))
+        delta.map(|delta| StreamEvent::BlockDelta { index, delta })
     }
 }
 
@@ -777,8 +778,7 @@ impl StreamFieldKind {
 fn flush_closing_field(
     event: &StreamEvent,
     fields: &mut BTreeMap<u32, StreamField>,
-    session: &RedactionSession,
-) -> Result<Option<StreamEvent>, Error> {
+) -> Option<StreamEvent> {
     let index = match event {
         StreamEvent::BlockStart { index, .. } | StreamEvent::BlockStop { index } => index,
         StreamEvent::BlockDelta { index, delta }
@@ -788,49 +788,46 @@ fn flush_closing_field(
         {
             index
         }
-        _ => return Ok(None),
+        _ => return None,
     };
-    fields
-        .remove(index)
-        .map_or(Ok(None), |field| field.finish(*index, session))
+    fields.remove(index).and_then(|field| field.finish(*index))
 }
 
 fn restore_block_start(
     block: &mut ContentBlock,
     index: u32,
     fields: &mut BTreeMap<u32, StreamField>,
-    session: &RedactionSession,
+    replacements: &ReplacementMap,
 ) -> Result<(), Error> {
-    let mut restore = restoring(session);
+    let mut restore = restoring(replacements);
     if block.native_tool_call_name().is_some()
         && let ContentBlock::ToolCall { name, .. } = block
     {
         restore.string(name)?;
     }
-    restore.extra(block.extra_mut())?;
-    if let Some((kind, text)) = block_text(block, session) {
-        let (field, restored) = StreamField::text(kind, session, std::mem::take(text));
+    if let Some(extensions) = block.extensions_mut() {
+        restore.extensions(extensions)?;
+    }
+    if let Some((kind, text)) = block_text(block, replacements) {
+        let (field, restored) = StreamField::text(kind, replacements, std::mem::take(text));
         *text = restored;
         fields.insert(index, field);
     } else if let ContentBlock::ToolCall { arguments, .. } = block {
         let initial = arguments.as_str();
         let raw = arguments.is_text();
-        if raw || (!initial.is_empty() && initial != "{}") {
-            fields.insert(
-                index,
-                StreamField::Arguments {
-                    input: initial.to_owned(),
-                    raw,
-                },
-            );
-            *arguments = if raw {
-                ToolArguments::text("")
-            } else {
-                ToolArguments::new("")
-            };
+        if raw {
+            let mut restorer = replacements.restorer();
+            let emitted = restorer.push(initial);
+            *arguments = ToolArguments::text(emitted);
+            fields.insert(index, StreamField::RawArguments(restorer));
+        } else if !initial.is_empty() && initial != "{}" {
+            let mut restorer = replacements.json_restorer();
+            let emitted = restorer.push(initial);
+            *arguments = ToolArguments::json(emitted);
+            fields.insert(index, StreamField::JsonArguments(restorer));
         }
     } else {
-        restoring(session).block(block)?;
+        restoring(replacements).block(block)?;
     }
     Ok(())
 }
@@ -838,32 +835,27 @@ fn restore_block_start(
 fn restore_event(
     event: &mut StreamEvent,
     fields: &mut BTreeMap<u32, StreamField>,
-    session: &RedactionSession,
+    replacements: &ReplacementMap,
 ) -> Result<bool, Error> {
     match event {
         StreamEvent::BlockStart { index, block } => {
-            restore_block_start(block, *index, fields, session)?;
+            restore_block_start(block, *index, fields, replacements)?;
         }
-        StreamEvent::MessageStart { extra, .. } => {
-            restoring(session).extra(extra.as_mut())?;
-        }
-        StreamEvent::ResponseMetadata { extra } => {
-            restoring(session).extra(Some(extra))?;
+        StreamEvent::MessageStart { extensions, .. }
+        | StreamEvent::ResponseMetadata { extensions } => {
+            restoring(replacements).extensions(extensions)?;
         }
         StreamEvent::ServiceTier { service_tier } => {
-            restoring(session).enum_text(service_tier)?;
+            restoring(replacements).enum_text(service_tier)?;
         }
         StreamEvent::UsageUpdate { usage } | StreamEvent::Usage { usage } => {
-            restoring(session).extra(usage.extra.as_mut())?;
-        }
-        StreamEvent::Safety { ratings } => {
-            restore_safety_extras(session, ratings)?;
+            restoring(replacements).extensions(&mut usage.extensions)?;
         }
         StreamEvent::BlockDelta {
             delta: BlockDelta::Annotation(annotation),
             ..
         } => {
-            let mut restore = restoring(session);
+            let mut restore = restoring(replacements);
             for value in annotation.fields.values_mut() {
                 restore.json_value(value)?;
             }
@@ -872,7 +864,7 @@ fn restore_event(
             delta: BlockDelta::Native { json, .. },
             ..
         } => {
-            restoring(session).json_value(json)?;
+            restoring(replacements).json_value(json)?;
         }
         StreamEvent::BlockDelta { index, delta } => {
             if let BlockDelta::ScoredText { text, refusal, .. } = delta {
@@ -890,11 +882,12 @@ fn restore_event(
                 return Ok(true);
             };
             let field = fields.entry(*index).or_insert_with(|| match kind {
-                StreamFieldKind::Text(kind) => StreamField::text(kind, session, String::new()).0,
-                StreamFieldKind::Arguments => StreamField::Arguments {
-                    input: String::new(),
-                    raw: false,
-                },
+                StreamFieldKind::Text(kind) => {
+                    StreamField::text(kind, replacements, String::new()).0
+                }
+                StreamFieldKind::Arguments => {
+                    StreamField::JsonArguments(replacements.json_restorer())
+                }
             });
             return match (field, delta) {
                 (field @ StreamField::PendingText(_), BlockDelta::Text(text)) => {
@@ -903,14 +896,15 @@ fn restore_event(
                     };
                     pending.push_str(text);
                     let (next, restored) =
-                        StreamField::text(TextKind::Text, session, std::mem::take(pending));
+                        StreamField::text(TextKind::Text, replacements, std::mem::take(pending));
                     *field = next;
                     *text = restored;
                     Ok(!text.is_empty())
                 }
-                (StreamField::JsonText(buffer), BlockDelta::Text(text)) => {
-                    buffer.push_str(text);
-                    Ok(false)
+                (StreamField::JsonText(restorer), BlockDelta::Text(text))
+                | (StreamField::JsonArguments(restorer), BlockDelta::ToolArguments(text)) => {
+                    *text = restorer.push(text);
+                    Ok(!text.is_empty())
                 }
                 (
                     StreamField::Text(_, restorer),
@@ -918,13 +912,10 @@ fn restore_event(
                     | BlockDelta::Refusal(text)
                     | BlockDelta::Reasoning(text)
                     | BlockDelta::ReasoningSummary(text),
-                ) => {
+                )
+                | (StreamField::RawArguments(restorer), BlockDelta::ToolArguments(text)) => {
                     *text = restorer.push(text);
                     Ok(!text.is_empty())
-                }
-                (StreamField::Arguments { input, .. }, BlockDelta::ToolArguments(text)) => {
-                    input.push_str(text);
-                    Ok(false)
                 }
                 _ => unreachable!("the previous field was flushed before its kind changed"),
             };
@@ -941,7 +932,7 @@ fn stream_error(error: &Error) -> Error {
     }
 }
 
-fn restore_stream(session: RedactionSession, mut events: EventStream) -> EventStream {
+fn restore_stream(replacements: ReplacementMap, mut events: EventStream) -> EventStream {
     EventStream::from_stream(async_stream::try_stream! {
         let mut fields = BTreeMap::<u32, StreamField>::new();
         while let Some(item) = events.next().await {
@@ -952,21 +943,19 @@ fn restore_stream(session: RedactionSession, mut events: EventStream) -> EventSt
             }
             if matches!(event, StreamEvent::MessageStart { .. } | StreamEvent::MessageStop { .. }) {
                 for (index, field) in std::mem::take(&mut fields) {
-                    if let Some(tail) = field.finish(index, &session).map_err(|error| stream_error(&error))? {
+                    if let Some(tail) = field.finish(index) {
                         yield tail;
                     }
                 }
-            } else if let Some(tail) = flush_closing_field(&event, &mut fields, &session)
-                .map_err(|error| stream_error(&error))?
-            {
+            } else if let Some(tail) = flush_closing_field(&event, &mut fields) {
                 yield tail;
             }
-            if restore_event(&mut event, &mut fields, &session).map_err(|error| stream_error(&error))? {
+            if restore_event(&mut event, &mut fields, &replacements).map_err(|error| stream_error(&error))? {
                 yield event;
             }
         }
         for (index, field) in fields {
-            if let Some(tail) = field.finish(index, &session).map_err(|error| stream_error(&error))? {
+            if let Some(tail) = field.finish(index) {
                 yield tail;
             }
         }
@@ -982,7 +971,7 @@ mod tests {
     use mpx_redact::Matcher;
 
     fn replacement() -> Replacement {
-        Replacement::kind("SECRET").unwrap()
+        Replacement::marker("SECRET").unwrap()
     }
 
     #[test]
@@ -1037,13 +1026,14 @@ mod tests {
 
     #[tokio::test]
     async fn restores_interleaved_fields_and_flushes_truncated_tokens_at_block_end() {
-        let mut session = RedactionSession::new();
         let rules = Rules::new([
             (Matcher::literal("first"), replacement()),
             (Matcher::literal("second"), replacement()),
         ]);
-        let first = session.mask("first", &rules).unwrap();
-        let second = session.mask("second", &rules).unwrap();
+        let mut redactor = Redactor::new(&rules);
+        let first = redactor.mask("first").unwrap().into_owned();
+        let second = redactor.mask("second").unwrap().into_owned();
+        let replacements = redactor.finish();
         let first_split = first.len() / 2;
         let second_split = second.len() / 2;
         let events = EventStream::from_events(vec![
@@ -1055,7 +1045,7 @@ mod tests {
                 index: 2,
                 block: ContentBlock::Refusal {
                     text: second[..second_split].to_owned(),
-                    extra: None,
+                    extensions: Extensions::new(),
                 },
             },
             StreamEvent::BlockDelta {
@@ -1069,7 +1059,7 @@ mod tests {
             StreamEvent::BlockStop { index: 2 },
             StreamEvent::BlockStop { index: 1 },
         ]);
-        let actual = restore_stream(session, events).into_events().await.unwrap();
+        let actual = restore_stream(replacements, events).into_events().await.unwrap();
         assert_eq!(
             actual,
             [
@@ -1081,7 +1071,7 @@ mod tests {
                     index: 2,
                     block: ContentBlock::Refusal {
                         text: String::new(),
-                        extra: None
+                        extensions: Extensions::new(),
                     }
                 },
                 StreamEvent::BlockDelta {
@@ -1107,8 +1097,9 @@ mod tests {
         let secret = "a\"\\\n\0末";
         let rules = Rules::new([(Matcher::literal(secret), replacement())]);
         for close_block in [false, true] {
-            let mut session = RedactionSession::new();
-            let marker = session.mask(secret, &rules).unwrap();
+            let mut redactor = Redactor::new(&rules);
+            let marker = redactor.mask(secret).unwrap().into_owned();
+            let replacements = redactor.finish();
             let marker = marker.as_str();
             let masked =
                 serde_json::json!({marker: "key stays", "value": marker, "nested": [marker, 42]})
@@ -1125,48 +1116,66 @@ mod tests {
                     delta: BlockDelta::Text(ch.to_string()),
                 });
             }
-            let mut expected = vec![
-                StreamEvent::BlockStart {
-                    index: 0,
-                    block: ContentBlock::text(""),
-                },
-                StreamEvent::BlockDelta {
-                    index: 0,
-                    delta: BlockDelta::Text(expected.to_string()),
-                },
-            ];
             if close_block {
-                let stop = StreamEvent::BlockStop { index: 0 };
-                events.push(stop.clone());
-                expected.push(stop);
+                events.push(StreamEvent::BlockStop { index: 0 });
                 events.push(StreamEvent::BlockStart {
                     index: 1,
                     block: ContentBlock::text(format!("plain {marker}")),
                 });
-                expected.push(StreamEvent::BlockStart {
-                    index: 1,
-                    block: ContentBlock::text(format!("plain {secret}")),
-                });
             } else {
-                let stop = StreamEvent::MessageStop {
+                events.push(StreamEvent::MessageStop {
                     stop_reason: mpx_protocol::StopReason::EndTurn.into(),
-                };
-                events.push(stop.clone());
-                expected.push(stop);
+                });
             }
-            let actual = restore_stream(session, EventStream::from_events(events))
+            let actual = restore_stream(replacements, EventStream::from_events(events))
                 .into_events()
                 .await
                 .unwrap();
-            assert_eq!(actual, expected, "close_block={close_block}");
+            let mut block0_deltas = 0;
+            let mut block0 = String::new();
+            let mut block1 = String::new();
+            for event in &actual {
+                match event {
+                    StreamEvent::BlockStart {
+                        index: 0,
+                        block: ContentBlock::Text { text, .. },
+                    } => block0.push_str(text),
+                    StreamEvent::BlockDelta {
+                        index: 0,
+                        delta: BlockDelta::Text(text),
+                    } => {
+                        block0_deltas += 1;
+                        block0.push_str(text);
+                    }
+                    StreamEvent::BlockStart {
+                        index: 1,
+                        block: ContentBlock::Text { text, .. },
+                    }
+                    | StreamEvent::BlockDelta {
+                        index: 1,
+                        delta: BlockDelta::Text(text),
+                    } => block1.push_str(text),
+                    _ => {}
+                }
+            }
+            assert!(
+                block0_deltas > 1,
+                "JSON text should stream incrementally, got {block0_deltas} delta(s)"
+            );
+            let parsed: Value = serde_json::from_str(&block0).unwrap();
+            assert_eq!(parsed, expected, "close_block={close_block}");
+            if close_block {
+                assert_eq!(block1, format!("plain {secret}"));
+            }
         }
     }
 
     #[tokio::test]
     async fn restores_streamed_reasoning_and_summaries() {
-        let mut session = RedactionSession::new();
         let rules = Rules::new([(Matcher::literal("private"), replacement())]);
-        let marker = session.mask("private", &rules).unwrap();
+        let mut redactor = Redactor::new(&rules);
+        let marker = redactor.mask("private").unwrap().into_owned();
+        let replacements = redactor.finish();
         let split = marker.len() / 2;
         let events = EventStream::from_events(vec![
             StreamEvent::BlockStart {
@@ -1176,7 +1185,7 @@ mod tests {
                     summary: Vec::new(),
                     seal: None,
                     redacted: false,
-                    extra: None,
+                    extensions: Extensions::new(),
                 },
             },
             StreamEvent::BlockDelta {
@@ -1193,7 +1202,7 @@ mod tests {
             },
             StreamEvent::BlockStop { index: 0 },
         ]);
-        let actual = restore_stream(session, events).into_events().await.unwrap();
+        let actual = restore_stream(replacements, events).into_events().await.unwrap();
         let mut reasoning = String::new();
         let mut summary = String::new();
         for event in &actual {
@@ -1220,10 +1229,10 @@ mod tests {
             yield Ok(StreamEvent::BlockStart { index: 1, block: ContentBlock::text("safe {{SECRET_") });
             std::future::pending::<()>().await;
         });
-        let mut session = RedactionSession::new();
         let rules = Rules::new([(Matcher::literal("private"), replacement())]);
-        let _ = session.mask("private", &rules).unwrap();
-        let mut restored = restore_stream(session, events);
+        let mut redactor = Redactor::new(&rules);
+        let _ = redactor.mask("private").unwrap();
+        let mut restored = restore_stream(redactor.finish(), events);
         assert_eq!(
             restored.next().now_or_never().unwrap().unwrap().unwrap(),
             StreamEvent::BlockStart {

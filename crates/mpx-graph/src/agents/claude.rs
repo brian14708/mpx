@@ -164,4 +164,34 @@ mod tests {
         assert_eq!(request_kind([(header, "auxiliary"); 2].into_iter()), None);
         assert_eq!(request_kind(std::iter::empty()), None);
     }
+
+    #[test]
+    fn client_launch_parses_forked_skill_launch_tags() {
+        let valid = concat!(
+            "<local-command-stdout>Running in the background as @review</local-command-stdout>\n",
+            r#"<forked-skill-launch>{"agentId":"worker-1","skillName":"review"}</forked-skill-launch>"#,
+        );
+        assert_eq!(
+            client_launch(valid),
+            Some(("worker-1".to_owned(), Some("review".to_owned())))
+        );
+
+        let no_skill = concat!(
+            "<local-command-stdout>ok</local-command-stdout>",
+            r#"<forked-skill-launch>{"agentId":" worker-2 ","skillName":"  "}</forked-skill-launch>"#,
+        );
+        assert_eq!(client_launch(no_skill), Some(("worker-2".to_owned(), None)));
+
+        let blank_agent = concat!(
+            "<local-command-stdout>ok</local-command-stdout>",
+            r#"<forked-skill-launch>{"agentId":"  ","skillName":"review"}</forked-skill-launch>"#,
+        );
+        assert_eq!(client_launch(blank_agent), None);
+
+        let wrapped = format!("<transcript>{valid}</transcript>");
+        assert_eq!(client_launch(&wrapped), None);
+
+        let invalid_json = "<local-command-stdout>ok</local-command-stdout><forked-skill-launch>{bad}</forked-skill-launch>";
+        assert_eq!(client_launch(invalid_json), None);
+    }
 }

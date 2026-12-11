@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use super::{body, collect_body, request};
 
-#[tokio::test]
-async fn session_id_is_decoded_from_the_header() {
+#[test]
+fn session_id_is_decoded_from_the_header() {
     let translator = Translator::default();
     let input = json!({"model":"gpt-5.6-sol","input":"hello"});
     let raw = || request("/v1/responses", &input);
@@ -95,8 +95,8 @@ fn session_id_is_decoded_from_native_headers() {
     }
 }
 
-#[tokio::test]
-async fn session_id_is_decoded_from_native_body_context() {
+#[test]
+fn session_id_is_decoded_from_native_body_context() {
     let translator = Translator::default();
     let mut responses = request(
         "/v1/responses",
@@ -158,6 +158,7 @@ async fn session_id_is_decoded_from_native_body_context() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn session_sources_are_reconciled_and_forwarded() {
     let translator = Translator::builder()
         .forward_headers(vec![HeaderName::from_static("x-session-id")])
@@ -254,6 +255,35 @@ fn session_sources_are_reconciled_and_forwarded() {
             assert_eq!(forwarded, expected, "{path} {headers:?}");
         }
     }
+
+    // Re-encoding uses the normalized session ID and drops the header if cleared.
+    let mut decoded = translator
+        .decode_http_request(request(
+            "/v1/responses",
+            &json!({"model":"m","input":"hello","metadata":{"session_id":"wire-id"}}),
+        ))
+        .expect("request decodes");
+    let encoded = translator
+        .encode_http_request(&decoded, Protocol::GenerateContent)
+        .expect("Gemini request encodes");
+    assert_eq!(encoded.wire.headers()["x-session-id"], "wire-id");
+    let encoded_json: Value =
+        serde_json::from_slice(&encoded.wire.into_body()).expect("request body is JSON");
+    assert_eq!(encoded_json["labels"]["session_id"], "wire-id");
+
+    let encoded = translator
+        .encode_http_request(&decoded, Protocol::Messages)
+        .expect("request encodes");
+    assert_eq!(encoded.wire.headers()["x-session-id"], "wire-id");
+    let encoded_json: Value =
+        serde_json::from_slice(&encoded.wire.into_body()).expect("request body is JSON");
+    assert!(encoded_json.get("metadata").is_none());
+
+    decoded.body_mut().session_id = None;
+    let encoded = translator
+        .encode_http_request(&decoded, Protocol::Messages)
+        .expect("request encodes");
+    assert!(!encoded.wire.headers().contains_key("x-session-id"));
 }
 
 #[test]
@@ -326,7 +356,7 @@ fn conflicting_session_sources_are_rejected() {
             matches!(
                 &result,
                 Err(Error::InvalidRequest { protocol, message })
-                    if protocol == &expected_protocol && message == "conflicting session identifiers"
+                    if *protocol == Some(expected_protocol) && message == "conflicting session identifiers"
             ),
             "{result:?}"
         );
@@ -362,8 +392,8 @@ fn session_request(protocol: Protocol, fields: &Value) -> Request<Bytes> {
     request(path, &body)
 }
 
-#[tokio::test]
-async fn session_ids_round_trip_through_provider_bodies() {
+#[test]
+fn session_ids_round_trip_through_provider_bodies() {
     let translator = Translator::default();
     for (protocol, path, pointer, input) in [
         (
@@ -437,51 +467,22 @@ async fn session_ids_round_trip_through_provider_bodies() {
     }
 }
 
-#[tokio::test]
-async fn configured_session_header_uses_the_normalized_id() {
-    let name = HeaderName::from_static("x-session-id");
+#[test]
+fn encoded_requests_strip_credentials_queries_and_hop_by_hop_headers() {
     let translator = Translator::builder()
-        .forward_headers(vec![name.clone()])
+        .forward_headers(vec![
+            HeaderName::from_static("api-key"),
+            HeaderName::from_static("x-trace"),
+        ])
         .build();
-    let raw = request(
-        "/v1/responses",
-        &json!({"model":"m","input":"hello","metadata":{"session_id":"wire-id"}}),
-    );
-    let mut decoded = translator
-        .decode_http_request(raw)
-        .expect("request decodes");
-    let encoded = translator
-        .encode_http_request(&decoded, Protocol::GenerateContent)
-        .expect("Gemini request encodes");
-    assert_eq!(encoded.wire.headers()[&name], "wire-id");
-    let encoded: Value =
-        serde_json::from_slice(&encoded.wire.into_body()).expect("request body is JSON");
-    assert_eq!(encoded["labels"]["session_id"], "wire-id");
-
-    let encoded = translator
-        .encode_http_request(&decoded, Protocol::Messages)
-        .expect("request encodes");
-    assert_eq!(encoded.wire.headers()[&name], "wire-id");
-    let encoded: Value =
-        serde_json::from_slice(&encoded.wire.into_body()).expect("request body is JSON");
-    assert!(encoded.get("metadata").is_none());
-
-    decoded.body_mut().session_id = None;
-    let encoded = translator
-        .encode_http_request(&decoded, Protocol::Messages)
-        .expect("request encodes");
-    assert!(!encoded.wire.headers().contains_key(name));
-}
-
-#[tokio::test]
-async fn encoded_requests_strip_credentials_queries_and_hop_by_hop_headers() {
-    let translator = Translator::default();
     let mut raw = request(
         "/v1beta/models/gemini-3-flash-preview:streamGenerateContent?key=secret",
         &json!({"contents":[{"role":"user","parts":[{"text":"hello"}]}]}),
     );
     raw.headers_mut()
         .insert("authorization", HeaderValue::from_static("Bearer secret"));
+    raw.headers_mut()
+        .insert("api-key", HeaderValue::from_static("azure"));
     raw.headers_mut()
         .insert("x-api-key", HeaderValue::from_static("secret"));
     raw.headers_mut()
@@ -490,6 +491,8 @@ async fn encoded_requests_strip_credentials_queries_and_hop_by_hop_headers() {
         .insert("cookie", HeaderValue::from_static("session=secret"));
     raw.headers_mut()
         .insert("connection", HeaderValue::from_static("keep-alive"));
+    raw.headers_mut()
+        .insert("x-trace", HeaderValue::from_static("t"));
     let decoded = translator
         .decode_http_request(raw)
         .expect("request decodes");
@@ -497,64 +500,17 @@ async fn encoded_requests_strip_credentials_queries_and_hop_by_hop_headers() {
         .encode_http_request(&decoded, Protocol::GenerateContent)
         .expect("request encodes");
     assert_eq!(encoded.wire.uri().query(), Some("alt=sse"));
-    assert!(encoded.wire.headers().get("authorization").is_none());
-    assert!(encoded.wire.headers().get("x-api-key").is_none());
-    assert!(encoded.wire.headers().get("x-goog-api-key").is_none());
-    assert!(encoded.wire.headers().get("cookie").is_none());
-    assert!(encoded.wire.headers().get("connection").is_none());
-}
-
-#[tokio::test]
-async fn regenerated_sse_discards_original_body_and_connection_headers() {
-    let translator = Translator::default();
-    let client = ClientContext::new(Endpoint::from(Protocol::Responses).with_stream(true));
-    for upstream_is_stream in [false, true] {
-        let wire_body = if upstream_is_stream {
-            body(
-                "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-            )
-        } else {
-            body(
-                r#"{"id":"c","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#,
-            )
-        };
-        let encoding = if upstream_is_stream {
-            "text/event-stream"
-        } else {
-            "application/json"
-        };
-        let wire = Response::builder()
-            .header(header::CONTENT_TYPE, encoding)
-            .header(header::CONTENT_LENGTH, 1)
-            .header(header::ETAG, "\"upstream\"")
-            .header(header::CONNECTION, "x-upstream-only")
-            .header("x-upstream-only", "upstream framing")
-            .header("x-request-id", "request-123")
-            .body(wire_body)
-            .expect("test response is valid");
-        let decoded = translator
-            .decode_response(wire, Protocol::ChatCompletions)
-            .await
-            .expect("upstream response decodes");
-        let encoded = translator
-            .encode_response(decoded, &client)
-            .await
-            .expect("response encodes");
-        for name in ["content-length", "etag", "connection", "x-upstream-only"] {
-            assert!(
-                !encoded.headers().contains_key(name),
-                "unexpected header {name}"
-            );
-        }
-        assert_eq!(encoded.headers()[header::CONTENT_TYPE], "text/event-stream");
-        assert_eq!(encoded.headers()["x-request-id"], "request-123");
-        let bytes = collect_body(encoded.into_body()).await;
-        assert!(
-            std::str::from_utf8(&bytes)
-                .expect("SSE is UTF-8")
-                .contains("response.completed")
-        );
+    for name in [
+        "authorization",
+        "api-key",
+        "x-api-key",
+        "x-goog-api-key",
+        "cookie",
+        "connection",
+    ] {
+        assert!(encoded.wire.headers().get(name).is_none(), "{name}");
     }
+    assert_eq!(encoded.wire.headers()["x-trace"], "t");
 }
 
 #[test]
@@ -658,10 +614,15 @@ async fn model_responses_share_one_header_allowlist() {
         ),
     ];
     for (payload, content_type, status, stream) in cases {
-        for client_protocol in [Protocol::ChatCompletions, Protocol::Messages] {
+        for client_protocol in [
+            Protocol::ChatCompletions,
+            Protocol::Messages,
+            Protocol::Responses,
+        ] {
             let mut upstream = Response::builder()
                 .status(status)
                 .header(header::CONTENT_TYPE, content_type)
+                .header(header::ETAG, "\"upstream\"")
                 .header(header::CONNECTION, "X-RateLimit-Limit-Tokens")
                 .header("x-ratelimit-limit-tokens", "200");
             for (name, value) in upstream_headers() {
@@ -676,14 +637,29 @@ async fn model_responses_share_one_header_allowlist() {
             let encoded = translator.encode_response(decoded, &client).await.unwrap();
             let context = format!("{client_protocol} {status} stream={stream}");
             assert_forwarded(encoded.headers(), &context);
-            assert!(
-                !encoded.headers().contains_key("x-ratelimit-limit-tokens"),
+            for withheld in ["x-ratelimit-limit-tokens", "etag", "connection"] {
+                assert!(
+                    !encoded.headers().contains_key(withheld),
+                    "{context}: {withheld}"
+                );
+            }
+            assert_eq!(
+                encoded.headers()[header::CONTENT_TYPE],
+                if stream {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
                 "{context}"
             );
-            assert!(
-                encoded.headers().contains_key(header::CONTENT_TYPE),
-                "{context}"
-            );
+            if stream && client_protocol == Protocol::Responses {
+                let bytes = collect_body(encoded.into_body()).await;
+                assert!(
+                    std::str::from_utf8(&bytes)
+                        .expect("SSE is UTF-8")
+                        .contains("response.completed")
+                );
+            }
         }
     }
 }
@@ -716,10 +692,7 @@ async fn provider_text_error_survives_http_and_json_encoding() {
         .decode_response(upstream(), protocol)
         .await
         .unwrap();
-    let json = translator
-        .encode_generation(decoded, &client)
-        .await
-        .unwrap();
+    let json = translator.encode_generation(decoded, &client).unwrap();
     assert_eq!(json.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(json.headers()[header::CONTENT_TYPE], "application/json");
     let GenerationBody::Json(raw) = json.into_body() else {
@@ -811,30 +784,6 @@ fn passthrough_requests_drop_credentials_and_client_identity() {
     ] {
         assert!(!headers.contains_key(name), "{name} is dropped");
     }
-}
-
-#[test]
-fn model_requests_never_forward_azure_api_keys() {
-    let translator = Translator::builder()
-        .forward_headers(vec![
-            HeaderName::from_static("api-key"),
-            HeaderName::from_static("x-trace"),
-        ])
-        .build();
-    let mut raw = request(
-        "/v1/chat/completions",
-        &json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
-    );
-    raw.headers_mut()
-        .insert("api-key", HeaderValue::from_static("azure"));
-    raw.headers_mut()
-        .insert("x-trace", HeaderValue::from_static("t"));
-    let decoded = translator.decode_http_request(raw).unwrap();
-    let encoded = translator
-        .encode_http_request(&decoded, Protocol::ChatCompletions)
-        .unwrap();
-    assert!(!encoded.wire.headers().contains_key("api-key"));
-    assert_eq!(encoded.wire.headers()["x-trace"], "t");
 }
 
 #[test]

@@ -1,20 +1,19 @@
-use mpx_tower::transport::Body;
 use std::convert::Infallible;
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
 use mpx_protocol::{ModelCatalog, Protocol, TokenCountPolicy, Translator, prelude::*};
-use mpx_tower::{Client, ClientLayer, Ingress, IngressLayer, Upstream};
+use mpx_tower::{IngressLayer, transport::Body};
 use serde_json::{Value, json};
 use tower::{Layer, ServiceExt, service_fn};
 
-use super::{collect_json, post_json};
+use super::{collect_json, model_ingress, post_json, unexpected_dispatch};
 
 #[tokio::test]
 async fn model_discovery_returns_the_authorized_catalog() {
     let ingress = IngressLayer::new(Translator::default()).layer(service_fn(
-        async |_: Request<mpx_protocol::ModelRequest>| -> Result<Response<mpx_protocol::ModelResponseBody>, Infallible> {
+        async |_: Request<mpx_protocol::ModelRequest>| -> Result<Response<mpx_tower::ResponseBody>, Infallible> {
             panic!("model discovery must not call the upstream service");
         },
     ));
@@ -45,22 +44,6 @@ async fn responses_compaction_paths_are_regular_passthrough() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
-}
-
-fn model_ingress<T>(
-    translator: Translator,
-    transport: T,
-    protocol: Protocol,
-) -> Ingress<Client<T>> {
-    IngressLayer::new(translator.clone()).layer(
-        ClientLayer::new()
-            .with_translator(translator)
-            .default_upstream(Upstream::new(
-                protocol,
-                "https://example.test".parse().unwrap(),
-            ))
-            .layer(transport),
-    )
 }
 
 fn token_count_requests() -> [(Protocol, &'static str, Value, &'static str); 2] {
@@ -104,11 +87,7 @@ async fn token_counting_dispatches_to_native_upstreams() {
 
 #[tokio::test]
 async fn token_counting_estimates_for_a_chat_upstream() {
-    let transport = service_fn(
-        async |_: Request<Body>| -> Result<Response<Full<Bytes>>, Infallible> {
-            panic!("token counting must not dispatch to a Chat upstream");
-        },
-    );
+    let transport = service_fn(unexpected_dispatch);
     let translator = Translator::builder()
         .token_count_policy(TokenCountPolicy::AllowEstimate)
         .build();
@@ -131,18 +110,17 @@ async fn token_counting_estimates_for_a_chat_upstream() {
 
 #[tokio::test]
 async fn chat_token_counting_needs_both_estimate_policy_and_route_support() {
-    let transport = service_fn(
-        async |_: Request<Body>| -> Result<Response<Full<Bytes>>, Infallible> {
-            panic!("a rejected count must never dispatch");
-        },
-    );
+    let transport = service_fn(unexpected_dispatch);
     let strict = Translator::default();
     let opted_in = Translator::builder()
         .token_count_policy(TokenCountPolicy::AllowEstimate)
         .build();
     for (translator, capabilities) in [
         (strict, None),
-        (opted_in, Some(mpx_protocol::RouteCapabilities::default())),
+        (
+            opted_in,
+            Some(mpx_protocol::capability::RouteCapabilities::default()),
+        ),
     ] {
         let ingress = model_ingress(translator, transport, Protocol::ChatCompletions);
         let mut request = post_json(

@@ -18,9 +18,11 @@ pub(crate) fn encode_stream(
     let cx = AdapterContext::default();
     let mut frames = Vec::new();
     for event in events {
-        frames.extend(encoder.encode(event, &cx).expect("event encodes"));
+        encoder
+            .encode(event, &cx, &mut frames)
+            .expect("event encodes");
     }
-    frames.extend(encoder.finish(&cx).expect("stream finishes"));
+    encoder.finish(&cx, &mut frames).expect("stream finishes");
     frames
 }
 

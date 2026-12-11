@@ -13,6 +13,8 @@ pub(crate) enum Builtin {
 }
 
 impl Builtin {
+    pub(crate) const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::Antigravity];
+
     pub(crate) const fn namespace(self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -31,7 +33,7 @@ impl Builtin {
 
     fn headers(self, session: &str, headers: &[(&str, &str)]) -> Classification {
         match self {
-            Self::Codex => codex::observe_headers(session, headers).unwrap_or_default(),
+            Self::Codex => codex::observe_headers(session, headers),
             Self::Claude => claude::observe_headers(session, headers),
             Self::Antigravity => Classification::default(),
         }
@@ -43,6 +45,10 @@ impl Builtin {
             Self::Claude => claude::is_summary_prompt(prompt),
             Self::Antigravity => antigravity::is_summary_prompt(prompt),
         }
+    }
+
+    pub(crate) fn is_auxiliary_instructions(self, instructions: &str) -> bool {
+        self == Self::Antigravity && antigravity::is_auxiliary_instructions(instructions)
     }
 
     pub(crate) fn replacement_summary(self, text: &str, message_index: usize) -> Option<&str> {
@@ -96,6 +102,11 @@ impl Builtin {
         self == Self::Codex && codex::inherited_history_start(message)
     }
 
+    pub(crate) fn replay_instructions(self, text: &str) -> Option<String> {
+        (self == Self::Antigravity).then_some(())?;
+        antigravity::replay_instructions(text)
+    }
+
     pub(crate) fn replay_candidate(
         self,
         tool: &str,
@@ -110,22 +121,56 @@ impl Builtin {
         self,
         session: &str,
         headers: &[(&str, &str)],
+        first_message: Option<&Message>,
         last_message: Option<&Message>,
     ) -> Classification {
+        let user_agent = header(headers.iter().copied(), "user-agent");
         Classification {
-            recognized: header(headers.iter().copied(), "user-agent")
+            recognized: user_agent
                 .and_then(user_agent_product)
                 .is_some_and(|product| self.matches_user_agent(product)),
-            inferred_kind: last_message
-                .and_then(user_text)
-                .filter(|prompt| self.is_summary_prompt(prompt))
-                .map(|_| CallKind::Compaction),
+            inferred_kind: self.inferred_kind(first_message, last_message),
             ..self.headers(session, headers)
         }
     }
 
+    pub(crate) fn classify_stored(
+        self,
+        user_agent: Option<&str>,
+        first_message: Option<&Message>,
+        last_message: Option<&Message>,
+    ) -> Classification {
+        Classification {
+            recognized: user_agent
+                .and_then(user_agent_product)
+                .is_some_and(|product| self.matches_user_agent(product)),
+            inferred_kind: self.inferred_kind(first_message, last_message),
+            ..Classification::default()
+        }
+    }
+
+    fn inferred_kind(
+        self,
+        first_message: Option<&Message>,
+        last_message: Option<&Message>,
+    ) -> Option<CallKind> {
+        if last_message
+            .and_then(user_text)
+            .is_some_and(|prompt| self.is_summary_prompt(prompt))
+        {
+            return Some(CallKind::Compaction);
+        }
+        if first_message
+            .and_then(system_text)
+            .is_some_and(|instructions| self.is_auxiliary_instructions(instructions))
+        {
+            return Some(CallKind::Auxiliary);
+        }
+        None
+    }
+
     pub(crate) fn all() -> impl Iterator<Item = Self> {
-        [Self::Codex, Self::Claude, Self::Antigravity].into_iter()
+        Self::ALL.into_iter()
     }
 
     pub(crate) fn eligible(known: Option<&str>) -> impl Iterator<Item = Self> + '_ {
@@ -158,6 +203,13 @@ pub(crate) fn user_text(message: &Message) -> Option<&str> {
         return None;
     };
     (message.role.is(Role::User)).then(|| text.trim())
+}
+
+fn system_text(message: &Message) -> Option<&str> {
+    let [ContentBlock::Text { text, .. }] = message.content.as_slice() else {
+        return None;
+    };
+    (message.role.is(Role::System)).then(|| text.trim())
 }
 
 pub(super) fn line_block_matches(body: &str, text: &str) -> bool {
@@ -211,7 +263,7 @@ mod tests {
 
     use mpx_protocol::ModelRequest;
 
-    use crate::{CallOutcome, CallRecord, ThreadMetadata, classify_call};
+    use crate::{CallOutcome, CallRecord, ThreadMetadata, ThreadRole, classify_call};
 
     use super::*;
 
@@ -256,6 +308,9 @@ mod tests {
         assert_eq!(
             call.thread.unwrap(),
             ThreadMetadata {
+                role: ThreadRole::Delegated {
+                    parent: "codex:session".into(),
+                },
                 labels: BTreeMap::from([
                     ("agent_name".into(), "/root/check".into()),
                     ("kind".into(), "thread_spawn".into()),
@@ -263,7 +318,6 @@ mod tests {
                     ("nickname".into(), "Reviewer".into()),
                     ("source".into(), "subagent".into()),
                 ]),
-                parent_thread_id: Some("codex:session".into()),
                 ..ThreadMetadata::new("codex:child")
             }
         );
@@ -280,12 +334,14 @@ mod tests {
         assert_eq!(
             call.thread.unwrap(),
             ThreadMetadata {
+                role: ThreadRole::Delegated {
+                    parent: "codex:session".into(),
+                },
                 labels: BTreeMap::from([
                     ("kind".into(), "collab_spawn".into()),
                     ("name".into(), "Subagent".into()),
                     ("source".into(), "subagent".into()),
                 ]),
-                parent_thread_id: Some("codex:session".into()),
                 ..ThreadMetadata::new("codex:header-child")
             }
         );
@@ -298,11 +354,13 @@ mod tests {
         assert_eq!(
             call.thread.unwrap(),
             ThreadMetadata {
+                role: ThreadRole::Delegated {
+                    parent: "codex:session".into(),
+                },
                 labels: BTreeMap::from([
                     ("kind".into(), "collab_spawn".into()),
                     ("name".into(), "Subagent".into()),
                 ]),
-                parent_thread_id: Some("codex:session".into()),
                 ..ThreadMetadata::new("codex:source-omitted")
             }
         );
@@ -345,8 +403,12 @@ mod tests {
             let (call, _) = classify_request(session, headers, None);
             let thread = call.thread.unwrap();
             assert_eq!(thread.label(), Some("/root"));
-            assert_eq!(thread.user_thread_matches_session, Some(matches));
-            assert_eq!(thread.parent_thread_id, None);
+            assert_eq!(
+                thread.role,
+                ThreadRole::User {
+                    matches_session: matches,
+                }
+            );
         }
     }
 
@@ -413,6 +475,27 @@ mod tests {
         );
         assert_eq!(kind, Some(CallKind::Auxiliary));
         assert_eq!(selected.agent.as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn antigravity_title_generator_is_classified_as_auxiliary() {
+        let request = ModelRequest::builder()
+            .model("gemini-3.1-flash-lite")
+            .messages(vec![
+                Message::text(
+                    Role::System,
+                    "You are a conversation title generator. Respond with ONLY a short conversation title.",
+                ),
+                Message::text(Role::User, "how to implement ATIF"),
+            ])
+            .build();
+        let (call, kind) = classify_request(
+            "session",
+            [("user-agent", "google-genai-sdk/1.82.0")],
+            Some(&request),
+        );
+        assert_eq!(kind, Some(CallKind::Auxiliary));
+        assert_eq!(call.agent.as_deref(), Some("antigravity"));
     }
 
     #[test]

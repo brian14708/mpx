@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use mpx_protocol::{ContentBlock, Message, Protocol};
+use mpx_protocol::{ContentBlock, Extensions, Message, Protocol, Role};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -74,7 +74,11 @@ pub(crate) fn index_paths<'a, 'nodes>(
                 }
             }
             let message = if replay_message(&node.message) {
-                let message = message_fingerprint(&node.message, None)?;
+                let instructions = (path_length == 0)
+                    .then(|| replay_instructions(&node.message))
+                    .flatten();
+                let message =
+                    message_fingerprint(instructions.as_ref().unwrap_or(&node.message), None)?;
                 prefix = prefix.append(message);
                 Some(message)
             } else {
@@ -95,6 +99,22 @@ pub(crate) fn index_paths<'a, 'nodes>(
         }
     }
     Ok(paths)
+}
+
+fn replay_instructions(message: &Message) -> Option<Message> {
+    let [ContentBlock::Text { text, extensions }] = message.content.as_slice() else {
+        return None;
+    };
+    if !extensions.is_empty() {
+        return None;
+    }
+    if !message.role.is(Role::System) {
+        return None;
+    }
+    let rewritten = Builtin::all().find_map(|client| client.replay_instructions(text))?;
+    let mut normalized = message.clone();
+    normalized.content = vec![ContentBlock::text(rewritten)];
+    Some(normalized)
 }
 
 pub(crate) fn link_replays(
@@ -307,22 +327,115 @@ fn continued_input<'a>(
     (input, offset)
 }
 
-// Replayed tool JSON can change whitespace, so compare its parsed value. Every
-// other field remains significant: a mismatch may be a distinct generation.
 fn message_fingerprint(message: &Message, replay: Option<(Builtin, &str)>) -> Result<Fingerprint> {
+    let blocks = replay_content(message);
+    let role = message.role.value();
+    let blocks = if role == Some(&Role::Assistant) {
+        assistant_replay_blocks(blocks, message.protocol, replay)?
+    } else {
+        comparable_blocks(blocks, message.protocol, replay)?
+    };
     Ok(mpx_protocol::json::digest_counted(&(
-        message
-            .role
-            .value()
-            .map_or_else(|| message.role.text(), |role| role.as_str()),
-        comparable_blocks(replay_content(message), replay)?,
+        role.map_or_else(|| message.role.text(), |role| role.as_str()),
+        blocks,
     ))?
     .0)
 }
 
+fn assistant_replay_blocks(
+    blocks: &[ContentBlock],
+    protocol: Option<Protocol>,
+    replay: Option<(Builtin, &str)>,
+) -> Result<Vec<Value>> {
+    const SIGNATURE: &str = "thoughtSignature";
+    fn trailing_seal(block: &ContentBlock) -> Option<&str> {
+        match block {
+            ContentBlock::Reasoning {
+                text,
+                summary,
+                seal: Some(seal),
+                redacted: false,
+                extensions,
+            } if text.is_empty()
+                && summary.is_empty()
+                && extensions.is_empty()
+                && seal.protocol == Protocol::GenerateContent =>
+            {
+                Some(seal.value.as_str())
+            }
+            _ => None,
+        }
+    }
+    let signed_text = |extensions: &Extensions| {
+        extensions
+            .wire_field(Protocol::GenerateContent, SIGNATURE)
+            .is_some_and(Value::is_string)
+    };
+
+    // Clients across protocols can omit unsigned reasoning and empty text on replay.
+    // On Gemini, a text signature can also move from its own stream part onto the echoed text.
+    let mut normalized = Vec::with_capacity(blocks.len());
+    let mut blocks = blocks.iter().peekable();
+    while let Some(block) = blocks.next() {
+        let folded;
+        let block = match block {
+            ContentBlock::Text { text, extensions }
+                if extensions.is_empty()
+                    && let Some(ContentBlock::Text {
+                        text: suffix,
+                        extensions: suffix_ext,
+                    }) = blocks.peek()
+                    && suffix.is_empty()
+                    && signed_text(suffix_ext) =>
+            {
+                let _ = blocks.next();
+                folded = ContentBlock::Text {
+                    text: text.clone(),
+                    extensions: suffix_ext.clone(),
+                };
+                &folded
+            }
+            ContentBlock::Text { text, extensions }
+                if extensions.is_empty()
+                    && let Some(signature) = blocks.peek().copied().and_then(trailing_seal) =>
+            {
+                let _ = blocks.next();
+                folded = ContentBlock::Text {
+                    text: text.clone(),
+                    extensions: Extensions::from_wire_fields(
+                        Protocol::GenerateContent,
+                        [(SIGNATURE, signature)],
+                    ),
+                };
+                &folded
+            }
+            other => other,
+        };
+        let mut prepared = block.clone();
+        prepared.strip_replay_bookkeeping(protocol);
+        normalize_replay_reasoning(&mut prepared);
+        match &prepared {
+            ContentBlock::Reasoning {
+                seal: None,
+                extensions,
+                redacted: false,
+                ..
+            } if extensions.is_empty() => continue,
+            ContentBlock::Text { text, extensions }
+                if text.is_empty() && extensions.is_empty() =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+        normalized.push(comparable_prepared(&prepared, protocol, replay)?);
+    }
+    Ok(normalized)
+}
+
 /// The final assistant-origin segment is model output available for replay.
 fn replay_content(message: &Message) -> &[ContentBlock] {
-    let Some(role) = message.role.value() else {
+    let Some(&role) = message.role.value() else {
         return &message.content;
     };
     if !message
@@ -347,26 +460,40 @@ fn replay_message(message: &Message) -> bool {
 
 fn comparable_blocks(
     blocks: &[ContentBlock],
+    protocol: Option<Protocol>,
     replay: Option<(Builtin, &str)>,
 ) -> Result<Vec<Value>> {
     blocks
         .iter()
-        .map(|block| comparable(block, replay))
+        .map(|block| comparable(block, protocol, replay))
         .collect()
 }
 
-fn comparable(block: &ContentBlock, replay: Option<(Builtin, &str)>) -> Result<Value> {
+fn comparable(
+    block: &ContentBlock,
+    protocol: Option<Protocol>,
+    replay: Option<(Builtin, &str)>,
+) -> Result<Value> {
     let mut block = block.clone();
-    block.strip_replay_bookkeeping();
+    block.strip_replay_bookkeeping(protocol);
     normalize_replay_reasoning(&mut block);
-    let mut value = serde_json::to_value(&block)?;
+    comparable_prepared(&block, protocol, replay)
+}
+
+fn comparable_prepared(
+    block: &ContentBlock,
+    protocol: Option<Protocol>,
+    replay: Option<(Builtin, &str)>,
+) -> Result<Value> {
+    let mut value = serde_json::to_value(block)?;
     let fields = value
         .as_object_mut()
         .ok_or(Error::Invalid("content block shape"))?;
-    match &block {
+    match block {
         ContentBlock::ToolCall {
             name, arguments, ..
         } if !arguments.is_text() => {
+            // Compare the parsed arguments because replay can change JSON whitespace.
             if let Ok(mut parsed) = arguments.value() {
                 if let Some((format, context)) = replay
                     && let Some(candidate) = format.replay_candidate(name, &parsed, context)
@@ -379,7 +506,7 @@ fn comparable(block: &ContentBlock, replay: Option<(Builtin, &str)>) -> Result<V
         ContentBlock::ToolResult { content, .. } => {
             fields.insert(
                 "content".to_owned(),
-                Value::Array(comparable_blocks(content, None)?),
+                Value::Array(comparable_blocks(content, protocol, None)?),
             );
         }
         _ => {}
@@ -430,7 +557,7 @@ mod tests {
             content: vec![ContentBlock::text(text)],
             discovered_tools: None,
             is_error: false,
-            extra: None,
+            extensions: mpx_protocol::Extensions::new(),
         };
         let message = Message::builder()
             .role(Role::Assistant)

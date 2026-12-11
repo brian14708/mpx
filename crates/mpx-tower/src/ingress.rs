@@ -1,4 +1,4 @@
-use crate::transport::{Body, HttpTranslator as _, ResponsesSocket, forward_body};
+use crate::transport::{Body, ResponsesSocket, forward_body};
 use std::{
     fmt,
     future::{Future, poll_fn},
@@ -16,15 +16,15 @@ use tower_service::Service;
 #[cfg(feature = "store")]
 use mpx_protocol::ClientContext;
 use mpx_protocol::{
-    ApiError, ApiErrorKind, BoxError, Endpoint, Error as ProtocolError, ModelRequest,
-    RequestContext, ResponseScope, ResponsesStore, Translator, prelude::*,
+    ApiError, ApiErrorKind, Endpoint, Error as ProtocolError, RequestContext, Translator,
+    prelude::*,
 };
 
 use crate::{
-    ContinuationOrigin, ModelService, ServiceError,
+    BoxError, ModelService, ServiceError,
     transport::{
-        bytes_body, decode_request, encode_http_error, encode_native_response, json_bytes,
-        route_http_request,
+        bytes_body, decode_request, encode_gateway_response, encode_http_error,
+        encode_native_response, json_bytes, route_http_request,
     },
     upstream::NativeUpload,
 };
@@ -40,8 +40,6 @@ use crate::{
 pub struct IngressLayer {
     translator: Translator,
     stream_passthrough_requests: bool,
-    responses_store: Option<ResponsesStore>,
-    response_scope_resolver: Option<ResponseScopeResolver>,
     #[cfg(feature = "store")]
     capture: Option<crate::StoreCapture>,
     /// Custom mapper for inner-service errors; [`api_error`] when unset.
@@ -49,8 +47,6 @@ pub struct IngressLayer {
 }
 
 type ErrorMapper = Arc<dyn Fn(&BoxError) -> ApiError + Send + Sync>;
-type ResponseScopeResolver =
-    Arc<dyn Fn(&http::Request<ModelRequest>) -> Option<ResponseScope> + Send + Sync>;
 
 impl fmt::Debug for IngressLayer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -67,8 +63,6 @@ impl IngressLayer {
         Self {
             translator,
             stream_passthrough_requests: false,
-            responses_store: None,
-            response_scope_resolver: None,
             #[cfg(feature = "store")]
             capture: None,
             error_mapper: None,
@@ -79,28 +73,6 @@ impl IngressLayer {
     #[must_use]
     pub const fn stream_passthrough_requests(mut self) -> Self {
         self.stream_passthrough_requests = true;
-        self
-    }
-
-    /// Enables scoped retention and replay for Responses requests.
-    #[must_use]
-    pub fn with_responses_store(mut self, store: ResponsesStore) -> Self {
-        self.responses_store = Some(store);
-        self
-    }
-
-    /// Resolves a scope for normalized Responses generation after decoding.
-    ///
-    /// Install this resolver only behind authentication. It must check the caller's
-    /// access to the conversation before granting a scope. An explicit
-    /// [`ResponseScope`] extension on the request takes precedence. Resource
-    /// GET/DELETE requests require an explicit extension because they have no body.
-    #[must_use]
-    pub fn with_response_scope_resolver<F>(mut self, resolver: F) -> Self
-    where
-        F: Fn(&http::Request<ModelRequest>) -> Option<ResponseScope> + Send + Sync + 'static,
-    {
-        self.response_scope_resolver = Some(Arc::new(resolver));
         self
     }
 
@@ -244,8 +216,7 @@ where
             capture.endpoint(endpoint.as_ref());
         }
         if let Some(endpoint) = &endpoint
-            && let Some(result) =
-                endpoint.local_response(&parts, layer.responses_store.as_ref(), translator)
+            && let Some(result) = translator.local_response(endpoint, &parts)
         {
             #[cfg(feature = "store")]
             if let Some(capture) = capture
@@ -296,7 +267,7 @@ where
     B::Error: Into<BoxError>,
 {
     let translator = &layer.translator;
-    let native = endpoint.as_ref().is_none_or(Endpoint::is_native);
+    let native = endpoint.as_ref().is_none_or(Endpoint::is_passthrough);
     let bytes = if layer.stream_passthrough_requests && endpoint.is_none() {
         parts
             .extensions
@@ -331,24 +302,8 @@ where
         let state = capture.submitted(decoded.body(), client.as_ref().map(ClientContext::endpoint));
         decoded.extensions_mut().insert(state);
     }
-    let retention =
-        if let Some((store, client)) = layer.responses_store.as_ref().zip(client.as_ref()) {
-            if ResponsesStore::supports_turn(client.endpoint())
-                && decoded.extensions().get::<ResponseScope>().is_none()
-                && let Some(scope) = layer
-                    .response_scope_resolver
-                    .as_ref()
-                    .and_then(|resolve| resolve(&decoded))
-            {
-                decoded.extensions_mut().insert(scope);
-            }
-            let has_provider_origin = decoded.extensions().get::<ContinuationOrigin>().is_some();
-            store.prepare_turn(client, &mut decoded, has_provider_origin)?
-        } else {
-            None
-        };
     let response = if let Some(response) = ResponsesSocket::warmup_response(&decoded) {
-        response
+        response.map(crate::ResponseBody::Model)
     } else {
         poll_fn(|cx| inner.poll_ready(cx)).await.map_err(|error| {
             let error: BoxError = error.into();
@@ -358,10 +313,6 @@ where
             .call(decoded)
             .await
             .map_err(|error| layer.map_error(&error.into()))?
-    };
-    let response = match retention {
-        Some(retention) => retention.retain(response),
-        None => response,
     };
     #[cfg(feature = "store")]
     let response = if let Some(capture) = capture {
@@ -373,7 +324,7 @@ where
     parts.extensions.insert(diagnostics);
     let response = http::Response::from_parts(parts, body);
     match client {
-        Some(client) => translator.encode_response(response, &client).await,
+        Some(client) => encode_gateway_response(translator, response, &client).await,
         None => encode_native_response(translator, response, None),
     }
     .map_err(|error| error.to_api_error())

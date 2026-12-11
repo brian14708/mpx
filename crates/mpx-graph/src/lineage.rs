@@ -1,10 +1,12 @@
 use std::{borrow::Cow, collections::HashMap};
 
+use mpx_protocol::{Extensions, Message};
+use serde::{Deserialize, Serialize};
+
 use crate::{
-    CallKind, Locator, ThreadMetadata,
+    CallKind, Locator, Provenance, ThreadMetadata,
     agents::{Builtin, ThreadGraph},
 };
-use mpx_protocol::Message;
 
 /// An observed conversation turn.
 #[derive(Debug)]
@@ -32,7 +34,7 @@ pub(crate) struct ObservedCall<'a> {
     /// User-Agent observed at the gateway.
     pub user_agent: Option<&'a str>,
     /// Explicit thread metadata for the call, when available.
-    pub thread: Option<ThreadMetadata>,
+    pub thread: Option<Cow<'a, ThreadMetadata>>,
 }
 
 impl<'a> ObservedCall<'a> {
@@ -56,19 +58,42 @@ pub(crate) struct ObservedMessageNode<'a> {
     pub message: Cow<'a, Message>,
 }
 
-/// A call and its contribution to the thread's resolved history.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ThreadCall<'a> {
-    /// Call identifier.
-    pub id: &'a str,
-    /// Number of submitted messages already present in the resolved input history.
-    pub submitted_from: usize,
-    /// A replacement of the model-visible context at this call.
-    pub compaction: Option<&'a Compaction>,
+/// What triggered a context compaction event.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionTrigger {
+    /// Context window limit reached.
+    Limit,
+    /// User-initiated compaction.
+    Manual,
+    /// Agent-initiated compaction.
+    Agent,
+    /// Subagent handoff summary.
+    SubagentHandoff,
+    /// Selective history pruning.
+    Pruning,
+    /// Context injection without eviction.
+    Injection,
+}
+
+/// How a compaction step affects prior model-visible context.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionBoundary {
+    /// Replaces prior history with a summary.
+    Replace,
+    /// Drops prior history without a summary.
+    Truncate,
+    /// Appends summary/context without evicting prior steps.
+    Append,
 }
 
 /// Replacement context and its provenance, when available.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Compaction {
     /// Submitted message or block containing the summary or provider compaction item.
     pub summary: Locator,
@@ -76,6 +101,24 @@ pub struct Compaction {
     pub context_end: usize,
     /// Earlier reply that produced the summary, when known.
     pub source: Option<Locator>,
+    /// What triggered this compaction, when known.
+    #[serde(default)]
+    pub trigger: Option<CompactionTrigger>,
+    /// How this compaction alters prior context, when known.
+    #[serde(default)]
+    pub boundary: Option<CompactionBoundary>,
+    /// Token count before compaction, when supplied or measured.
+    #[serde(default)]
+    pub tokens_before: Option<u64>,
+    /// Token count after compaction, when supplied or measured.
+    #[serde(default)]
+    pub tokens_after: Option<u64>,
+    /// Provenance of this compaction record.
+    #[serde(default)]
+    pub provenance: Provenance,
+    /// Namespaced compaction metadata.
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
 }
 
 #[derive(Debug)]
@@ -87,16 +130,6 @@ pub(crate) struct Entry {
     pub(crate) parent: Option<usize>,
     pub(crate) previous_response_id: Option<String>,
     pub(crate) interrupted: bool,
-}
-
-impl Entry {
-    pub(crate) fn call(&self) -> ThreadCall<'_> {
-        ThreadCall {
-            id: &self.id,
-            submitted_from: self.submitted_from,
-            compaction: self.compaction.as_deref(),
-        }
-    }
 }
 
 /// Resolved call lineage within the message graph.
@@ -207,11 +240,11 @@ impl Resolved {
         &self.entries[self.roots[index]]
     }
 
-    pub(crate) fn calls(&self, mut index: usize) -> Vec<ThreadCall<'_>> {
+    pub(crate) fn calls(&self, mut index: usize) -> Vec<&Entry> {
         let mut calls = Vec::new();
         loop {
             let entry = &self.entries[index];
-            calls.push(entry.call());
+            calls.push(entry);
             let Some(parent) = entry.parent else {
                 break;
             };

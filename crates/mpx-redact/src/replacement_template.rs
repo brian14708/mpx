@@ -1,6 +1,6 @@
 use std::{fmt, mem, ops::Range};
 
-use crate::{Error, Slot, SlotGenerator};
+use crate::{Error, Slot};
 
 pub(crate) struct ReplacementTemplate {
     pattern: String,
@@ -22,9 +22,18 @@ struct TemplatePart {
     suffix: String,
 }
 
+fn invalid_template(message: impl Into<String>) -> Error {
+    Error::InvalidTemplate {
+        message: message.into(),
+    }
+}
+
 impl ReplacementTemplate {
     /// Compiles a positional Python-style template.
-    pub(crate) fn compile(template: &str, slots: &[Slot]) -> Result<Self, Error> {
+    pub(crate) fn compile(
+        template: &str,
+        slots: impl IntoIterator<Item = Slot>,
+    ) -> Result<Self, Error> {
         let (prefix, parts) = parse_template(template, slots)?;
         Self::from_parts(template.to_owned(), prefix, parts)
     }
@@ -35,7 +44,9 @@ impl ReplacementTemplate {
     /// Python form.
     pub(crate) fn marker(kind: &str) -> Result<Self, Error> {
         if !is_marker_kind(kind) {
-            return Err(Error::InvalidTemplate);
+            return Err(invalid_template(
+                "marker kind must be nonempty ASCII uppercase letters and underscores",
+            ));
         }
         Self::from_parts(
             format!("{{{{{kind}_{{}}}}}}"),
@@ -50,7 +61,7 @@ impl ReplacementTemplate {
     /// `id` names the template in errors.
     fn from_parts(id: String, prefix: String, parts: Vec<TemplatePart>) -> Result<Self, Error> {
         let Some(last) = parts.last() else {
-            return Err(Error::InvalidTemplate);
+            return Err(invalid_template("template must contain at least one slot"));
         };
         let framed = !prefix.chars().next().is_none_or(is_value_char)
             && !last.suffix.chars().last().is_none_or(is_value_char);
@@ -61,7 +72,9 @@ impl ReplacementTemplate {
                 sample.push_str(&part.suffix);
             }
             if !is_single_value(&sample) {
-                return Err(Error::InvalidTemplate);
+                return Err(invalid_template(
+                    "unframed template must render a single value",
+                ));
             }
         }
 
@@ -75,8 +88,7 @@ impl ReplacementTemplate {
 
     /// Renders the template from the matched value's base seed.
     ///
-    /// Each slot receives the base seed and its zero-based position. The slot
-    /// generator decides whether and how to mix the position into its output.
+    /// Each slot receives the base seed and its zero-based position.
     /// Each slot renders into the empty `slot` buffer, so a generator cannot
     /// rewrite template text or earlier slots.
     pub(crate) fn generate(&self, base: &[u8; 32], output: &mut String, slot: &mut String) -> bool {
@@ -92,16 +104,6 @@ impl ReplacementTemplate {
             output.push_str(&part.suffix);
         }
         self.framed || is_single_value(output)
-    }
-
-    /// Whether both templates always render the same replacement.
-    pub(crate) fn same_as(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-            || self.prefix == other.prefix
-                && self.parts.len() == other.parts.len()
-                && self.parts.iter().zip(&other.parts).all(|(left, right)| {
-                    left.suffix == right.suffix && left.slot.same_as(&right.slot)
-                })
     }
 
     pub(crate) fn pattern(&self) -> &str {
@@ -120,7 +122,11 @@ fn is_marker_kind(kind: &str) -> bool {
             .all(|byte| byte.is_ascii_uppercase() || byte == b'_')
 }
 
-fn parse_template(template: &str, slots: &[Slot]) -> Result<(String, Vec<TemplatePart>), Error> {
+fn parse_template(
+    template: &str,
+    slots: impl IntoIterator<Item = Slot>,
+) -> Result<(String, Vec<TemplatePart>), Error> {
+    let mut slots = slots.into_iter();
     let mut prefix = String::new();
     let mut literal = String::new();
     let mut parts: Vec<TemplatePart> = Vec::new();
@@ -143,20 +149,20 @@ fn parse_template(template: &str, slots: &[Slot]) -> Result<(String, Vec<Templat
                     prefix = mem::take(&mut literal);
                 }
                 let slot = slots
-                    .get(parts.len())
+                    .next()
                     .filter(|slot| !slot.is_empty())
-                    .ok_or(Error::InvalidTemplate)?;
+                    .ok_or_else(|| invalid_template("missing or empty slot"))?;
                 parts.push(TemplatePart {
-                    slot: slot.clone(),
+                    slot,
                     suffix: String::new(),
                 });
             }
-            '{' | '}' => return Err(Error::InvalidTemplate),
+            '{' | '}' => return Err(invalid_template("unmatched brace in template")),
             character => literal.push(character),
         }
     }
-    if slots.len() != parts.len() {
-        return Err(Error::InvalidTemplate);
+    if slots.next().is_some() {
+        return Err(invalid_template("too many slots supplied for template"));
     }
     if let Some(last) = parts.last_mut() {
         last.suffix = literal;

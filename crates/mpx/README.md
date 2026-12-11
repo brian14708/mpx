@@ -38,12 +38,14 @@ and tool content.
 ```sh
 mpx trace export all > sessions.atif.jsonl
 mpx trace export session-a,session-b -o trajectories
-mpx trace export all --format parquet -o trace-parquet
 ```
 
 Find session IDs with `mpx trace list`. Export `all` sessions or a
-comma-separated list of IDs. ATIF exports include the selected main branch and
-its linked subagent trajectories. Standard output uses JSONL. **Download session ATIF** uses JSON for one document and JSONL for multiple documents. Use `-o` with a new directory for individual ATIF JSON files or a [Parquet archive](../mpx-store/README.md#parquet-archive).
+comma-separated list of IDs. For sessions with an identified main thread, ATIF
+exports include one document per main branch with its linked subagent trajectories.
+Standard output uses JSONL. **Download session ATIF** uses JSON for one document
+and JSONL for multiple documents. Use `-o` with a new directory for individual
+ATIF JSON files.
 To export from a custom database, pass its path after the session selection.
 
 For exports with embedded media, disable Harbor's local media-file check.

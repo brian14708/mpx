@@ -83,7 +83,7 @@ pub(super) async fn transcript(cx: &Cx) -> Result<impl View> {
         .map(|snapshot| -> mpx_store::Result<_> {
             let thread = snapshot
                 .transcript
-                .thread(&selected)?
+                .thread(&selected)
                 .ok_or(Error::Invalid("missing transcript call"))?;
             Ok((snapshot.transcript.snapshot(), thread))
         })
@@ -140,13 +140,13 @@ pub(super) async fn conversation_page(cx: &Cx) -> Result<impl View> {
         ),
     )?;
     let trajectory = &snapshot.transcript;
-    let primary = selection::primary(trajectory)?.ok_or_else(not_found)?;
+    let primary = selection::primary(trajectory).ok_or_else(not_found)?;
     let thread = match branch {
-        Some(branch) => trajectory.thread(&branch)?.ok_or_else(not_found)?,
+        Some(branch) => trajectory.thread(&branch).ok_or_else(not_found)?,
         None => primary,
     };
     let selected = thread.tip();
-    let transcripts = subagents::entries(&key, trajectory, primary, thread)?;
+    let transcripts = subagents::entries(&key, trajectory, primary, thread);
     let title = subagents::active_label(&transcripts).to_owned();
     let selected_timing = timings
         .iter()
@@ -236,19 +236,18 @@ fn transcript_view(
             .call_path(selected)
             .ok_or(Error::Invalid("missing selected call"))?;
         let call = &path.envelope;
-        let messages = transcript_messages(snapshot, thread.calls(), call)?;
+        let messages = transcript_messages(thread.calls(), call)?;
         let tools = content::tools_view(cx, &call.request.tools)?;
         let timing = branch_timing(&messages, timings, selected_timing);
         let response = display_response(&call.outcome);
         let response_model = response
             .map(|response| response.model.as_str())
             .filter(|model| !model.is_empty());
-        let labels = thread.labels().map_or_else(Vec::new, |labels| {
-            labels
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect()
-        });
+        let labels = thread
+            .labels()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
         let pairs = tools::Pairs::new(
             messages
                 .iter()
@@ -297,15 +296,14 @@ fn transcript_view(
 }
 
 fn transcript_messages<'a>(
-    snapshot: &'a Snapshot,
     calls: Vec<ThreadCall<'a>>,
     selected: &CallRecord,
 ) -> mpx_store::Result<Vec<TranscriptMessage<'a>>> {
     let mut messages = Vec::new();
     for entry in calls {
         messages.extend(
-            snapshot
-                .submitted(entry.id, projection_offset(&entry))?
+            entry
+                .submitted(projection_offset(&entry))?
                 .into_iter()
                 .enumerate()
                 .map(|(index, node)| TranscriptMessage {
@@ -314,17 +312,14 @@ fn transcript_messages<'a>(
                     compaction: entry.compaction.filter(|_| index == 0),
                 }),
         );
-        if entry.id != selected.id {
-            let call = snapshot
-                .call_path(entry.id)
-                .ok_or(Error::Invalid("missing branch call"))?;
-            if let Some(message) = call.envelope.outcome.reply() {
-                messages.push(TranscriptMessage {
-                    message,
-                    reply_from: Some(entry.id),
-                    compaction: None,
-                });
-            }
+        if entry.id != selected.id
+            && let Some(message) = entry.record().outcome.reply()
+        {
+            messages.push(TranscriptMessage {
+                message,
+                reply_from: Some(entry.id),
+                compaction: None,
+            });
         }
     }
     Ok(messages)
@@ -459,7 +454,7 @@ fn conversation_layout(
     };
     let cx = cx.clone();
     view! {
-        if transcripts.len() > 1 {
+        if transcripts.len() > 1 || transcripts.first().is_some_and(subagents::Entry::has_children) {
             <div class="conversation-layout">
                 <aside class="conversation-sidebar" aria-label="Conversation navigation">
                     (subagents::navigation(cx, transcripts).boxed())

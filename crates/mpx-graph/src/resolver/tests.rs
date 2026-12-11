@@ -3,10 +3,12 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
 use crate::{
-    CallKind, Locator, ObservedCall, ObservedMessageNode, Result, ThreadCall, ThreadMetadata,
-    lineage::Resolved,
+    CallKind, Compaction, Locator, ObservedCall, ObservedMessageNode, Result, ThreadMetadata,
+    ThreadRole, lineage::Resolved,
 };
-use mpx_protocol::{ContentBlock, Extra, Message, Protocol, ReasoningSeal, Role, ToolArguments};
+use mpx_protocol::{
+    ContentBlock, Extensions, Message, Protocol, ReasoningSeal, Role, ToolArguments,
+};
 use proptest::prelude::*;
 
 fn resolve<'a>(
@@ -34,8 +36,15 @@ const fn call(id: &str, sequence: u64) -> ObservedCall<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BranchCall<'a> {
+    id: &'a str,
+    submitted_from: usize,
+    compaction: Option<&'a Compaction>,
+}
+
 struct History<'a> {
-    calls: Vec<ThreadCall<'a>>,
+    calls: Vec<BranchCall<'a>>,
     external_parent: Option<&'a str>,
 }
 
@@ -43,7 +52,15 @@ impl Resolved {
     fn branch(&self, id: &str) -> Option<History<'_>> {
         let index = self.index(id)?;
         Some(History {
-            calls: self.calls(index),
+            calls: self
+                .calls(index)
+                .into_iter()
+                .map(|entry| BranchCall {
+                    id: &entry.id,
+                    submitted_from: entry.submitted_from,
+                    compaction: entry.compaction.as_deref(),
+                })
+                .collect(),
             external_parent: self.root(index).previous_response_id.as_deref(),
         })
     }
@@ -68,74 +85,13 @@ fn detached_start<'a>(branch: &History<'a>) -> Option<&'a str> {
     root.compaction.map(|_| root.id)
 }
 
-#[test]
-fn inherited_worker_history_starts_at_the_child_boundary() {
-    let parent_reply = Message::text(Role::Assistant, "parent reply");
-    let nodes = BTreeMap::from([
-        ("base", node(None, Message::text(Role::System, "base"))),
-        (
-            "request",
-            node(Some("base"), Message::text(Role::User, "parent request")),
-        ),
-        ("reply", node(Some("request"), parent_reply.clone())),
-        (
-            "tail",
-            node(Some("reply"), Message::text(Role::User, "parent tail")),
-        ),
-        (
-            "child-instructions",
-            node(
-                Some("tail"),
-                Message::text(
-                    Role::System,
-                    "You are now a newly spawned child agent. The preceding conversation is inherited parent context.",
-                ),
-            ),
-        ),
-        (
-            "task",
-            node(
-                Some("child-instructions"),
-                Message::text(Role::User, "child task"),
-            ),
-        ),
-    ]);
-    let child = observation("codex:child", Some("codex:main"));
-    let calls = [
-        ObservedCall {
-            tip: Some("request"),
-            length: 2,
-            reply: Some(Cow::Borrowed(&parent_reply)),
-            thread: Some(observation("codex:main", None)),
-            ..call("spawn", 1)
-        },
-        ObservedCall {
-            tip: Some("task"),
-            length: 6,
-            thread: Some(child),
-            ..call("worker", 2)
-        },
-        ObservedCall {
-            tip: Some("tail"),
-            length: 4,
-            thread: Some(observation("codex:main", None)),
-            ..call("main-tail", 3)
-        },
-    ];
-
-    let graph = resolve("session", &calls, &nodes).unwrap();
-
-    assert_eq!(
-        submitted_offsets(graph.branch("worker").unwrap()),
-        [("worker", 4)]
-    );
-}
-
-fn observation(id: &str, parent: Option<&str>) -> ThreadMetadata {
-    ThreadMetadata {
-        parent_thread_id: parent.map(str::to_owned),
+fn observation(id: &str, parent: Option<&str>) -> Cow<'static, ThreadMetadata> {
+    Cow::Owned(ThreadMetadata {
+        role: parent.map_or(ThreadRole::Unspecified, |parent| ThreadRole::Delegated {
+            parent: parent.to_owned(),
+        }),
         ..ThreadMetadata::new(id)
-    }
+    })
 }
 
 fn compaction_item() -> ContentBlock {
@@ -162,25 +118,22 @@ fn agent_message() -> Message {
         .build()
 }
 
-fn responses_extra<const N: usize>(fields: [(&str, serde_json::Value); N]) -> Extra {
-    Extra::from_fields(Protocol::Responses, fields)
+fn responses_extra<const N: usize>(fields: [(&str, serde_json::Value); N]) -> Extensions {
+    Extensions::from_wire_fields(Protocol::Responses, fields)
 }
 
 fn responses_message(replayed: bool) -> Message {
     let metadata = serde_json::json!({"turn_id":"turn"});
     let reasoning = if replayed {
-        Some(responses_extra([(
-            "id",
-            serde_json::json!("reasoning-item"),
-        )]))
+        responses_extra([("id", serde_json::json!("reasoning-item"))])
     } else {
-        Some(responses_extra([
+        responses_extra([
             (
                 "internal_chat_message_metadata_passthrough",
                 metadata.clone(),
             ),
             ("metadata", metadata),
-        ]))
+        ])
     };
     let (reasoning_text, reasoning_summary, reasoning_seal) = if replayed {
         (
@@ -198,27 +151,27 @@ fn responses_message(replayed: bool) -> Message {
         ("thinking".to_owned(), vec![], None)
     };
     let text = if replayed {
-        Some(responses_extra([
+        responses_extra([
             ("annotations", serde_json::json!([])),
             ("logprobs", serde_json::json!([])),
-        ]))
+        ])
     } else {
-        Some(responses_extra([
+        responses_extra([
             (
                 "_mpx_message_part",
                 serde_json::json!({"id":"message","index":0}),
             ),
             ("annotations", serde_json::json!([])),
             ("logprobs", serde_json::json!([])),
-        ]))
+        ])
     };
     let tool_call = if replayed {
-        Some(responses_extra([
+        responses_extra([
             ("id", serde_json::json!("call-item")),
             ("status", serde_json::json!("completed")),
-        ]))
+        ])
     } else {
-        Some(responses_extra([
+        responses_extra([
             ("id", serde_json::json!("call-item")),
             (
                 "internal_chat_message_metadata_passthrough",
@@ -226,7 +179,7 @@ fn responses_message(replayed: bool) -> Message {
             ),
             ("metadata", serde_json::json!({"turn_id":"turn"})),
             ("status", serde_json::json!("in_progress")),
-        ]))
+        ])
     };
     Message::builder()
         .role(Role::Assistant)
@@ -234,23 +187,24 @@ fn responses_message(replayed: bool) -> Message {
             ContentBlock::Reasoning {
                 text: reasoning_text,
                 summary: reasoning_summary,
-                seal: reasoning_seal,
+                seal: reasoning_seal.map(Box::new),
                 redacted: false,
-                extra: reasoning,
+                extensions: reasoning,
             },
             ContentBlock::Text {
                 text: "answer".into(),
-                extra: text,
+                extensions: text,
             },
             ContentBlock::ToolCall {
                 id: "tool".into(),
                 name: "exec".into(),
-                arguments: ToolArguments::new(r#"{"cmd":"true"}"#),
+                arguments: ToolArguments::json(r#"{"cmd":"true"}"#),
                 executor: mpx_protocol::ToolExecutor::Client,
                 seal: None,
-                extra: tool_call,
+                extensions: tool_call,
             },
         ])
+        .protocol(Protocol::Responses)
         .build()
 }
 
@@ -280,6 +234,246 @@ fn responses_stream_bookkeeping_does_not_prevent_replay_links() {
     let graph = resolve("session", &calls, &nodes).unwrap();
     let branch = graph.branch("second").unwrap();
     assert_eq!(submitted_offsets(branch), [("first", 0), ("second", 2)]);
+}
+
+#[test]
+fn gemini_replay_links_signed_output_across_antigravity_rule_changes() {
+    let base = Message::text(Role::System, "\n</skills>\n<cli_overrides>\n");
+    let rules = Message::text(
+        Role::System,
+        "\n</skills>\n<user_rules>\nrules\n</user_rules>\n<cli_overrides>\n",
+    );
+    let question = Message::text(Role::User, "question");
+    let assistant = |content| {
+        Message::builder()
+            .role(Role::Assistant)
+            .protocol(Protocol::GenerateContent)
+            .content(content)
+            .build()
+    };
+    let tool = ContentBlock::ToolCall {
+        id: "call".into(),
+        name: "lookup".into(),
+        arguments: ToolArguments::json("{}"),
+        executor: mpx_protocol::ToolExecutor::Client,
+        seal: Some(Box::new(ReasoningSeal::new(
+            Protocol::GenerateContent,
+            "tool-signature",
+        ))),
+        extensions: Extensions::new(),
+    };
+    let reasoning = ContentBlock::Reasoning {
+        text: "thinking".into(),
+        summary: Vec::new(),
+        seal: None,
+        redacted: false,
+        extensions: Extensions::new(),
+    };
+    let signed_text = |text: &str, value| ContentBlock::Text {
+        text: text.into(),
+        extensions: Extensions::from_wire_fields(
+            Protocol::GenerateContent,
+            [("thoughtSignature", value)],
+        ),
+    };
+    let nodes = BTreeMap::from([
+        ("system", node(None, base)),
+        ("question", node(Some("system"), question.clone())),
+        ("rules", node(None, rules)),
+        ("same-question", node(Some("rules"), question)),
+        (
+            "tool",
+            node(Some("same-question"), assistant(vec![tool.clone()])),
+        ),
+        (
+            "text",
+            node(
+                Some("tool"),
+                assistant(vec![signed_text("answer", "signature")]),
+            ),
+        ),
+        (
+            "different",
+            node(
+                Some("tool"),
+                assistant(vec![signed_text("answer", "other")]),
+            ),
+        ),
+    ]);
+    let calls = [
+        ObservedCall {
+            tip: Some("question"),
+            length: 2,
+            reply: Some(Cow::Owned(assistant(vec![
+                reasoning,
+                tool,
+                ContentBlock::text(""),
+            ]))),
+            ..call("first", 1)
+        },
+        ObservedCall {
+            tip: Some("tool"),
+            length: 3,
+            reply: Some(Cow::Owned(assistant(vec![
+                ContentBlock::text("answer"),
+                signed_text("", "signature"),
+            ]))),
+            ..call("second", 2)
+        },
+        ObservedCall {
+            tip: Some("text"),
+            length: 4,
+            ..call("third", 3)
+        },
+        ObservedCall {
+            tip: Some("different"),
+            length: 4,
+            ..call("different", 4)
+        },
+    ];
+
+    let graph = resolve("session", &calls, &nodes).unwrap();
+    assert_eq!(
+        submitted_offsets(graph.branch("third").unwrap()),
+        [("first", 0), ("second", 3), ("third", 4)]
+    );
+    assert_eq!(graph.branch("different").unwrap().calls.len(), 2);
+}
+
+#[test]
+fn gemini_replay_links_trailing_reasoning_seal_moved_onto_text() {
+    let assistant = |content| {
+        Message::builder()
+            .role(Role::Assistant)
+            .protocol(Protocol::GenerateContent)
+            .content(content)
+            .build()
+    };
+    let reasoning = |text: &str, seal: Option<&str>| ContentBlock::Reasoning {
+        text: text.into(),
+        summary: Vec::new(),
+        seal: seal.map(|value| Box::new(ReasoningSeal::new(Protocol::GenerateContent, value))),
+        redacted: false,
+        extensions: Extensions::new(),
+    };
+    let signed_text = |text: &str, value| ContentBlock::Text {
+        text: text.into(),
+        extensions: Extensions::from_wire_fields(
+            Protocol::GenerateContent,
+            [("thoughtSignature", value)],
+        ),
+    };
+    let nodes = BTreeMap::from([
+        ("question", node(None, Message::text(Role::User, "question"))),
+        (
+            "echoed",
+            node(
+                Some("question"),
+                assistant(vec![
+                    reasoning("thinking", None),
+                    signed_text("answer", "sig-1"),
+                ]),
+            ),
+        ),
+        (
+            "followup",
+            node(Some("echoed"), Message::text(Role::User, "next")),
+        ),
+        (
+            "mismatched",
+            node(
+                Some("question"),
+                assistant(vec![signed_text("answer", "sig-other")]),
+            ),
+        ),
+        (
+            "mismatched-followup",
+            node(Some("mismatched"), Message::text(Role::User, "next")),
+        ),
+    ]);
+    let calls = [
+        ObservedCall {
+            tip: Some("question"),
+            length: 1,
+            reply: Some(Cow::Owned(assistant(vec![
+                reasoning("thinking", None),
+                ContentBlock::text("answer"),
+                reasoning("", Some("sig-1")),
+            ]))),
+            ..call("first", 1)
+        },
+        ObservedCall {
+            tip: Some("followup"),
+            length: 3,
+            ..call("second", 2)
+        },
+        ObservedCall {
+            tip: Some("mismatched-followup"),
+            length: 3,
+            ..call("other", 3)
+        },
+    ];
+
+    let graph = resolve("session", &calls, &nodes).unwrap();
+    assert_eq!(
+        submitted_offsets(graph.branch("second").unwrap()),
+        [("first", 0), ("second", 2)]
+    );
+    assert_eq!(graph.branch("other").unwrap().calls.len(), 1);
+}
+
+#[test]
+fn replay_links_when_client_drops_unsigned_reasoning_on_any_protocol() {
+    let reasoning = ContentBlock::Reasoning {
+        text: "private chain of thought".into(),
+        summary: Vec::new(),
+        seal: None,
+        redacted: false,
+        extensions: Extensions::new(),
+    };
+    let nodes = BTreeMap::from([
+        ("question", node(None, Message::text(Role::User, "question"))),
+        (
+            "answer",
+            node(
+                Some("question"),
+                Message::builder()
+                    .role(Role::Assistant)
+                    .protocol(Protocol::ChatCompletions)
+                    .content(vec![ContentBlock::text("final answer")])
+                    .build(),
+            ),
+        ),
+        (
+            "followup",
+            node(Some("answer"), Message::text(Role::User, "next")),
+        ),
+    ]);
+    let calls = [
+        ObservedCall {
+            tip: Some("question"),
+            length: 1,
+            reply: Some(Cow::Owned(
+                Message::builder()
+                    .role(Role::Assistant)
+                    .protocol(Protocol::ChatCompletions)
+                    .content(vec![reasoning, ContentBlock::text("final answer")])
+                    .build(),
+            )),
+            ..call("first", 1)
+        },
+        ObservedCall {
+            tip: Some("followup"),
+            length: 3,
+            ..call("second", 2)
+        },
+    ];
+
+    let graph = resolve("session", &calls, &nodes).unwrap();
+    assert_eq!(
+        submitted_offsets(graph.branch("second").unwrap()),
+        [("first", 0), ("second", 2)]
+    );
 }
 
 #[test]
@@ -481,10 +675,16 @@ fn native_compaction_links_by_item_id_and_keeps_an_explicit_parent() {
         assert_eq!(branch.calls[0].id, parent);
         assert_eq!(
             branch.calls[1].compaction,
-            Some(&crate::Compaction {
+            Some(&Compaction {
                 summary: summary_at(tip, 0),
                 context_end: 0,
                 source: Some(reply_at("producer", 1)),
+                trigger: None,
+                boundary: Some(crate::CompactionBoundary::Replace),
+                tokens_before: None,
+                tokens_after: None,
+                provenance: crate::Provenance::Inferred,
+                extensions: Extensions::new(),
             })
         );
     }
@@ -661,26 +861,26 @@ fn interrupted_tail_does_not_hide_the_last_completed_tip() {
 #[test]
 fn replay_matching_keeps_extension_fields_significant() {
     let question = Message::text(Role::User, "question");
-    let first_extra = Extra::from_fields(
+    let first_extra = Extensions::from_wire_fields(
         Protocol::Messages,
-        serde_json::Map::from_iter([("cache".into(), serde_json::json!("first"))]),
+        [("cache", serde_json::json!("first"))],
     );
-    let second_extra = Extra::from_fields(
+    let second_extra = Extensions::from_wire_fields(
         Protocol::Messages,
-        serde_json::Map::from_iter([("cache".into(), serde_json::json!("second"))]),
+        [("cache", serde_json::json!("second"))],
     );
     let first_reply = Message::builder()
         .role(Role::Assistant)
         .content(vec![ContentBlock::Text {
             text: "same visible reply".into(),
-            extra: Some(first_extra),
+            extensions: first_extra,
         }])
         .build();
     let echoed_reply = Message::builder()
         .role(Role::Assistant)
         .content(vec![ContentBlock::Text {
             text: "same visible reply".into(),
-            extra: Some(second_extra),
+            extensions: second_extra,
         }])
         .build();
     let nodes = BTreeMap::from([
@@ -1291,10 +1491,16 @@ fn claude_compaction_links_only_the_unique_summary_in_the_same_thread() {
             (
                 "resume",
                 0,
-                Some(&crate::Compaction {
+                Some(&Compaction {
                     summary: summary_at("resume", 0),
                     context_end: 1,
                     source: Some(reply_at("summarizer", 0)),
+                    trigger: None,
+                    boundary: Some(crate::CompactionBoundary::Replace),
+                    tokens_before: None,
+                    tokens_after: None,
+                    provenance: crate::Provenance::Inferred,
+                    extensions: Extensions::new(),
                 })
             )
         ]
@@ -1322,7 +1528,7 @@ fn bash(args: &str) -> Message {
         .content(vec![ContentBlock::tool_call(
             "fixture-tool",
             "Bash",
-            ToolArguments::new(args),
+            ToolArguments::json(args),
         )])
         .build()
 }

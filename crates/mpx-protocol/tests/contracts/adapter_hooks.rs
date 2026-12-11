@@ -5,19 +5,22 @@ use serde_json::value::RawValue;
 
 use std::sync::Arc;
 
-use ::http::{Request, Response, header};
+use ::http::{Request, Response, StatusCode, header};
 use bytes::Bytes;
 use http_body_util::Full;
 use mpx_protocol::adapter::{
-    AdapterContext, Capabilities, ProtocolAdapter, StreamDecoder, StreamEncoder,
+    AdapterCapabilities, AdapterContext, ProtocolAdapter, StreamDecoder, StreamEncoder,
 };
 use mpx_protocol::{
-    ApiError, ClientContext, Endpoint, Error, ModelResponseBody, Protocol, Result, Route,
-    TokenCount, Translator,
+    ApiError, ClientContext, ContentBlock, Diagnostic, DiagnosticKind, DiagnosticStage,
+    Diagnostics, Endpoint, Error, ModelCatalog, ModelRequest, ModelResponse, ModelResponseBody,
+    Operation, Protocol, Result, Route, TokenCount, TokenCountPolicy, Translator,
+    capability::{RouteCapabilities, Support},
+    prelude::*,
 };
 use serde_json::{Value, json};
 
-use super::{collect_body, collect_json, request};
+use super::{body, collect_body, collect_json, request};
 
 const MESSAGES_COUNT: &str = "/v1/messages/count_tokens";
 const GEMINI_COUNT: &str = "/v1beta/models/gemini-3-pro-preview:countTokens";
@@ -199,7 +202,7 @@ fn messages_count_rejects_fixed_thinking_budgets() {
     assert!(matches!(
         translator.decode_http_request(request(MESSAGES_COUNT, &input)),
         Err(Error::InvalidRequest {
-            protocol: Protocol::Messages,
+            protocol: Some(Protocol::Messages),
             ..
         })
     ));
@@ -231,8 +234,8 @@ fn count_requests_keep_session_context_across_protocols() {
 #[test]
 fn built_in_families_supply_hook_defaults() {
     const NONE: [&str; 0] = [];
-    let defaults = Capabilities::default();
-    assert_eq!(defaults, Capabilities::builder().build());
+    let defaults = AdapterCapabilities::default();
+    assert_eq!(defaults, AdapterCapabilities::builder().build());
     assert!(defaults.streaming && defaults.tool_calls);
     let translator = Translator::default();
     let adapter = |protocol: Protocol| translator.adapter(protocol).unwrap();
@@ -286,7 +289,7 @@ fn wrapping_chat_adapter_can_edit_the_generation_body() {
         })])
         .build();
     let request = Request::new(
-        mpx_protocol::ModelRequest::builder()
+        ModelRequest::builder()
             .model("gpt-5.6-sol".to_owned())
             .build(),
     );
@@ -309,7 +312,7 @@ impl ProtocolAdapter for CountingChat {
         Protocol::ChatCompletions
     }
 
-    fn capabilities(&self) -> Capabilities {
+    fn capabilities(&self) -> AdapterCapabilities {
         let mut capabilities = self.chat.capabilities();
         capabilities.count_tokens = true;
         capabilities
@@ -321,7 +324,7 @@ impl ProtocolAdapter for CountingChat {
         parts: &::http::request::Parts,
         body: &RawValue,
         cx: &AdapterContext,
-    ) -> Result<mpx_protocol::ModelRequest> {
+    ) -> Result<ModelRequest> {
         let mut body: Value = serde_json::from_str(body.get()).unwrap();
         let request = if self.wrapped {
             body["request"].take()
@@ -340,7 +343,7 @@ impl ProtocolAdapter for CountingChat {
     fn encode_count_tokens_request(
         &self,
         generation: Request<Box<RawValue>>,
-        request: &mpx_protocol::ModelRequest,
+        request: &ModelRequest,
         _cx: &AdapterContext,
     ) -> Result<Request<Box<RawValue>>> {
         let (mut parts, mut body) = generation.into_parts();
@@ -365,13 +368,13 @@ impl ProtocolAdapter for CountingChat {
         parts: &http::request::Parts,
         body: &RawValue,
         cx: &AdapterContext,
-    ) -> Result<mpx_protocol::ModelRequest> {
+    ) -> Result<ModelRequest> {
         self.chat.decode_request(endpoint, parts, body, cx)
     }
 
     fn encode_request(
         &self,
-        request: &mpx_protocol::ModelRequest,
+        request: &ModelRequest,
         _client: Option<&ClientContext>,
         cx: &AdapterContext,
     ) -> Result<Request<Box<RawValue>>> {
@@ -394,7 +397,7 @@ impl ProtocolAdapter for CountingChat {
         parts: &::http::response::Parts,
         body: &RawValue,
         cx: &AdapterContext,
-    ) -> Result<mpx_protocol::ModelResponse> {
+    ) -> Result<ModelResponse> {
         self.chat.decode_response(parts, body, cx)
     }
 
@@ -404,16 +407,16 @@ impl ProtocolAdapter for CountingChat {
 
     fn encode_response(
         &self,
-        response: &mpx_protocol::ModelResponse,
+        response: &ModelResponse,
         client: &ClientContext,
         cx: &AdapterContext,
-    ) -> Result<::http::Response<Box<RawValue>>> {
+    ) -> Result<Response<Box<RawValue>>> {
         let mut encoded = self.chat.encode_response(response, client, cx)?;
         encoded.extensions_mut().insert(AdapterResponse);
         Ok(encoded)
     }
 
-    fn encode_error(&self, error: &ApiError) -> ::http::Response<Box<RawValue>> {
+    fn encode_error(&self, error: &ApiError) -> Response<Box<RawValue>> {
         self.chat.encode_error(error)
     }
 
@@ -435,7 +438,7 @@ fn counting_chat(wrapped: bool) -> Translator {
         .routes(vec![Route::new(|parts| {
             (parts.uri.path() == "/v1/chat/count_tokens").then(|| {
                 Endpoint::from(Protocol::ChatCompletions)
-                    .with_operation(mpx_protocol::Operation::CountTokens)
+                    .with_operation(Operation::CountTokens)
                     .unwrap()
             })
         })])
@@ -495,19 +498,13 @@ async fn an_adapter_override_can_count_tokens_natively() {
         .unwrap();
     assert!(matches!(
         response.body(),
-        ModelResponseBody::TokenCount(TokenCount::Exact(4))
+        mpx_tower::ResponseBody::Model(ModelResponseBody::TokenCount(TokenCount::Exact(4)))
     ));
     let encoded = reply.encode(response).await.unwrap();
     assert_eq!(
         collect_body(encoded.into_body()).await,
         Bytes::from_static(br#"{"tokens":4}"#)
     );
-}
-
-#[test]
-fn protocol_names_only_parse_supported_families() {
-    assert_eq!("messages".parse::<Protocol>().unwrap(), Protocol::Messages);
-    assert!("unknown_protocol".parse::<Protocol>().is_err());
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -520,9 +517,7 @@ struct MiddlewareResponse;
 async fn preserves_extensions_from_response_middleware_and_adapter() {
     let translator = counting_chat(false);
     let client = ClientContext::new(Protocol::ChatCompletions);
-    let mut response = Response::new(ModelResponseBody::Complete(
-        mpx_protocol::ModelResponse::default(),
-    ));
+    let mut response = Response::new(ModelResponseBody::Complete(ModelResponse::default()));
     response.extensions_mut().insert(MiddlewareResponse);
     let encoded = translator.encode_response(response, &client).await.unwrap();
     assert_eq!(
@@ -533,4 +528,580 @@ async fn preserves_extensions_from_response_middleware_and_adapter() {
         encoded.extensions().get::<MiddlewareResponse>(),
         Some(&MiddlewareResponse)
     );
+}
+
+/// Wraps the Chat adapter and repairs every request while decoding it.
+#[derive(Debug)]
+struct RepairingChat(Arc<dyn ProtocolAdapter>);
+
+impl RepairingChat {
+    fn warning() -> Diagnostic {
+        Diagnostic::builder()
+            .stage(DiagnosticStage::ClientRequestDecode)
+            .kind(DiagnosticKind::Synthesized)
+            .protocol(Protocol::ChatCompletions)
+            .path("model")
+            .message("decoding repaired the request")
+            .build()
+    }
+}
+
+impl ProtocolAdapter for RepairingChat {
+    fn protocol(&self) -> Protocol {
+        Protocol::ChatCompletions
+    }
+
+    fn decode_request(
+        &self,
+        endpoint: &Endpoint,
+        parts: &http::request::Parts,
+        body: &RawValue,
+        cx: &AdapterContext,
+    ) -> Result<ModelRequest> {
+        let mut request = self.0.decode_request(endpoint, parts, body, cx)?;
+        "repaired-model".clone_into(&mut request.model);
+        cx.diagnostics.push(Self::warning());
+        Ok(request)
+    }
+
+    fn encode_request(
+        &self,
+        request: &ModelRequest,
+        _client: Option<&ClientContext>,
+        cx: &AdapterContext,
+    ) -> Result<Request<Box<RawValue>>> {
+        self.0.encode_request(request, None, cx)
+    }
+
+    fn decode_response(
+        &self,
+        parts: &http::response::Parts,
+        body: &RawValue,
+        cx: &AdapterContext,
+    ) -> Result<ModelResponse> {
+        self.0.decode_response(parts, body, cx)
+    }
+
+    fn decode_error(&self, parts: &http::response::Parts, body: &RawValue) -> ApiError {
+        self.0.decode_error(parts, body)
+    }
+
+    fn encode_response(
+        &self,
+        response: &ModelResponse,
+        client: &ClientContext,
+        cx: &AdapterContext,
+    ) -> Result<Response<Box<RawValue>>> {
+        self.0.encode_response(response, client, cx)
+    }
+
+    fn encode_error(&self, error: &ApiError) -> Response<Box<RawValue>> {
+        self.0.encode_error(error)
+    }
+
+    fn stream_decoder(&self) -> Box<dyn StreamDecoder> {
+        self.0.stream_decoder()
+    }
+
+    fn stream_encoder(&self, client: &ClientContext) -> Box<dyn StreamEncoder> {
+        self.0.stream_encoder(client)
+    }
+}
+
+#[test]
+fn repeat_decode_warnings_are_reported_after_reencoding() {
+    let chat = Translator::default()
+        .adapter(Protocol::ChatCompletions)
+        .expect("Chat is built in");
+    let translator = Translator::builder()
+        .adapters(vec![Arc::new(RepairingChat(chat))])
+        .build();
+    let mut input = request(
+        "/v1/chat/completions",
+        &json!({"model":"original","messages":[{"role":"user","content":"hi"}]}),
+    );
+    input
+        .context_mut()
+        .diagnostics()
+        .push(RepairingChat::warning());
+    let decoded = translator.decode_http_request(input).unwrap();
+    let encoded = translator
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
+        .unwrap();
+    let body: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
+    assert_eq!(body["model"], "repaired-model");
+    assert_eq!(body["messages"][0]["content"], "hi");
+    assert_eq!(
+        encoded.reply.diagnostics().entries(),
+        [RepairingChat::warning()]
+    );
+    // Untouched content blocks still decode as they came.
+    assert!(matches!(
+        decoded.body().messages[0].content[0],
+        ContentBlock::Text { .. }
+    ));
+}
+
+#[test]
+fn client_request_decode_diagnostics_record_the_decode_stage() {
+    let decoded = Translator::default()
+        .decode_http_request(request(
+            "/v1/chat/completions",
+            &json!({
+                "model":"m",
+                "messages":[{"role":"user","content":"hi"}],
+                "tools":[{"type":"vendor_tool","vendor":true}]
+            }),
+        ))
+        .unwrap();
+    assert!(
+        decoded
+            .context()
+            .unwrap()
+            .diagnostics()
+            .entries()
+            .iter()
+            .any(
+                |diagnostic| diagnostic.stage == DiagnosticStage::ClientRequestDecode
+                    && diagnostic.path == "tools[0]"
+            )
+    );
+}
+
+#[test]
+fn upstream_request_encode_diagnostics_record_the_encode_stage() {
+    let translator = Translator::default();
+    let decoded = translator
+        .decode_http_request(request(
+            "/v1beta/models/gemini:generateContent",
+            &json!({
+                "contents":[{"role":"user","parts":[{
+                    "inlineData":{"mimeType":"video/mp4","data":"AAAA"}
+                }]}]
+            }),
+        ))
+        .unwrap();
+    let encoded = translator
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
+        .unwrap();
+    assert!(
+        encoded
+            .reply
+            .diagnostics()
+            .entries()
+            .iter()
+            .any(
+                |diagnostic| diagnostic.stage == DiagnosticStage::UpstreamRequestEncode
+                    && diagnostic.message.contains("video/mp4")
+            )
+    );
+}
+
+#[tokio::test]
+async fn upstream_response_decode_diagnostics_record_the_decode_stage() {
+    let response = translator_response().await;
+    let diagnostics = response
+        .extensions()
+        .get::<Diagnostics>()
+        .expect("decode diagnostics");
+    assert!(diagnostics.entries().iter().any(|diagnostic| {
+        diagnostic.stage == DiagnosticStage::UpstreamResponseDecode
+            && diagnostic.path == "candidates"
+    }));
+}
+
+#[tokio::test]
+async fn client_response_encode_diagnostics_record_the_encode_stage() {
+    let response = translator_response().await;
+    let diagnostics = response
+        .extensions()
+        .get::<Diagnostics>()
+        .expect("decode diagnostics")
+        .clone();
+    Translator::default()
+        .encode_response(response, &ClientContext::new(Protocol::Messages))
+        .await
+        .unwrap();
+    assert!(diagnostics.entries().iter().any(|diagnostic| {
+        diagnostic.stage == DiagnosticStage::ClientResponseEncode
+            && diagnostic.path == "response.extra"
+    }));
+}
+
+async fn translator_response() -> Response<ModelResponseBody> {
+    Translator::default()
+        .decode_response(
+            Response::new(body(
+                json!({
+                    "vendor":true,
+                    "candidates":[
+                        {"content":{"role":"model","parts":[{"text":"first"}]}},
+                        {"content":{"role":"model","parts":[{"text":"second"}]}}
+                    ]
+                })
+                .to_string(),
+            )),
+            Protocol::GenerateContent,
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn standalone_replies_use_the_context_of_each_attempt() {
+    let translator = Translator::default();
+    let raw = request(
+        "/v1/responses",
+        &json!({
+            "model": "client-model", "input": "hi",
+            "tools": [{"type":"namespace","name":"weather","tools":[
+                {"type":"function","name":"lookup","parameters":{"type":"object"}}
+            ]}]
+        }),
+    );
+    let mut decoded = translator.decode_http_request(raw).unwrap();
+    decoded.body_mut().model = "upstream-model".into();
+    let PreparedHttpRequest { wire, reply: chat } = translator
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
+        .unwrap();
+    let outbound = wire.map(Full::new);
+    assert_eq!(outbound.uri(), "/v1/chat/completions");
+    let messages = translator
+        .encode_http_request(&decoded, Protocol::Messages)
+        .unwrap();
+    assert_eq!(messages.wire.uri(), "/v1/messages");
+    assert_eq!(
+        chat.client_context().unwrap().request_model(),
+        "client-model"
+    );
+    assert_eq!(
+        chat.upstream_endpoint().unwrap().protocol(),
+        Protocol::ChatCompletions
+    );
+    assert_eq!(
+        messages.reply.upstream_endpoint().unwrap().protocol(),
+        Protocol::Messages
+    );
+
+    let chat_response = || {
+        Response::new(Full::new(Bytes::from_static(
+            br#"{"id":"c","model":"upstream-model","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"weather__lookup","arguments":"{}"}}]}}]}"#,
+        )))
+    };
+    let response = chat.decode(chat_response()).await.unwrap();
+    let staged = collect_json(chat.encode(response).await.unwrap().into_body()).await;
+    let translated = collect_json(chat.translate(chat_response()).await.unwrap().into_body()).await;
+    assert_eq!(staged, translated);
+    assert_eq!(translated["output"][0]["name"], "lookup");
+    assert_eq!(translated["output"][0]["namespace"], "weather");
+
+    let mut response = messages
+        .reply
+        .decode(Response::new(Full::new(Bytes::from_static(
+            br#"{"id":"msg_1","model":"upstream-model","content":[{"type":"text","text":"before"}],"stop_reason":"end_turn"}"#,
+        ))))
+        .await
+        .unwrap();
+    let mpx_tower::ResponseBody::Model(ModelResponseBody::Complete(body)) = response.body_mut()
+    else {
+        panic!("expected a complete response");
+    };
+    body.content = vec![ContentBlock::text("edited")];
+    let outgoing = messages.reply.encode(response).await.unwrap();
+    assert_eq!(
+        collect_json(outgoing.into_body()).await["output"][0]["content"][0]["text"],
+        "edited"
+    );
+
+    let error = Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .body(Full::new(Bytes::from_static(
+            br#"{"error":{"type":"rate_limit_error","message":"wait"}}"#,
+        )))
+        .unwrap();
+    let error = messages.reply.decode(error).await.unwrap();
+    assert!(matches!(
+        error.body(),
+        mpx_tower::ResponseBody::Model(ModelResponseBody::Error(_))
+    ));
+    assert_eq!(
+        messages.reply.encode(error).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[test]
+fn endpoint_serde_and_validation() {
+    let translator = Translator::default();
+    let count = request(
+        "/v1/messages/count_tokens",
+        &json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
+    );
+    let (mut parts, body) = count.into_parts();
+    let detected = translator.detect(&parts).unwrap();
+    assert_eq!(detected.operation(), Some(&Operation::CountTokens));
+    assert!(detected.is_count_tokens());
+    assert!(!detected.is_passthrough());
+
+    // Valid endpoints round-trip through serde; passthrough omits `operation`.
+    for (endpoint, expects_operation) in [
+        (detected.clone(), true),
+        (Endpoint::from(Protocol::Messages), true),
+        (Endpoint::passthrough(Protocol::Messages), false),
+    ] {
+        let value = serde_json::to_value(&endpoint).unwrap();
+        assert_eq!(value.get("operation").is_some(), expects_operation);
+        assert_eq!(serde_json::from_value::<Endpoint>(value).unwrap(), endpoint);
+    }
+
+    parts.extensions.insert(detected);
+    let count = translator
+        .decode_http_request(Request::from_parts(parts, body))
+        .unwrap();
+    let prepared = translator
+        .encode_http_request(&count, Protocol::Messages)
+        .unwrap();
+    assert_eq!(prepared.wire.uri(), "/v1/messages/count_tokens");
+
+    // Local operations cannot be encoded as upstream requests.
+    let local = translator
+        .decode_http_request(Request::get("/v1/models").body(Bytes::new()).unwrap())
+        .unwrap();
+    let local_endpoint = local.context().unwrap().endpoint().unwrap();
+    assert_eq!(local_endpoint.operation(), Some(&Operation::ListModels));
+    assert!(local_endpoint.is_local());
+    assert!(matches!(
+        translator.encode_http_request(&local, Protocol::Messages),
+        Err(Error::InvalidRequest { .. })
+    ));
+
+    // Invalid passthrough operation shapes are rejected.
+    let mut serialized = serde_json::to_value(Endpoint::from(Protocol::Messages)).unwrap();
+    serialized["operation"] = json!({
+        "type": "passthrough",
+        "target": {"method": "PUT", "path": "/files/one?x=y"}
+    });
+    assert!(serde_json::from_value::<Endpoint>(serialized).is_err());
+}
+
+#[test]
+fn interaction_resource_validation_yields_to_configured_routes() {
+    let translator = Translator::default();
+    let cursor_path = "/v1beta/interactions/int1?last_event_id=e%2F1";
+    for request in [
+        Request::get(cursor_path).body(Bytes::new()).unwrap(),
+        Request::get("/v1beta/interactions/%2E%2E")
+            .body(Bytes::new())
+            .unwrap(),
+        Request::post("/v1/interactions/int1/cancel")
+            .body(Bytes::from_static(b"{}"))
+            .unwrap(),
+    ] {
+        assert!(matches!(
+            translator.decode_http_request(request),
+            Err(Error::InvalidRequest {
+                protocol: Some(Protocol::Interactions),
+                ..
+            })
+        ));
+    }
+
+    let translator = Translator::builder()
+        .routes(vec![Route::new(move |parts| {
+            (parts.uri.path_and_query()?.as_str() == cursor_path)
+                .then(|| Endpoint::passthrough(Protocol::Messages))
+        })])
+        .build();
+    let decoded = translator
+        .decode_http_request(
+            Request::get(cursor_path)
+                .body(Bytes::from_static(b"blob"))
+                .unwrap(),
+        )
+        .unwrap();
+    let encoded = translator
+        .encode_http_request(&decoded, Protocol::Messages)
+        .unwrap();
+    assert_eq!(encoded.wire.uri(), cursor_path);
+    assert_eq!(*encoded.wire.body(), "blob");
+}
+
+#[tokio::test]
+async fn token_counting_respects_route_policy_and_preserves_numeric_wire_shape() {
+    let exact_only = Translator::default();
+    let estimator = Translator::builder()
+        .token_count_policy(TokenCountPolicy::AllowEstimate)
+        .build();
+    let decoded = exact_only
+        .decode_http_request(request(
+            "/v1/messages/count_tokens",
+            &json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
+        ))
+        .unwrap();
+    assert!(
+        exact_only
+            .local_token_count(&decoded, Protocol::ChatCompletions)
+            .is_err()
+    );
+    assert!(
+        exact_only
+            .encode_http_request(&decoded, Protocol::ChatCompletions)
+            .is_err()
+    );
+    let exact = exact_only
+        .encode_http_request(&decoded, Protocol::Messages)
+        .unwrap()
+        .reply;
+    let response = exact
+        .decode(Response::new(Full::new(Bytes::from_static(
+            br#"{"input_tokens":7}"#,
+        ))))
+        .await
+        .unwrap();
+    assert!(matches!(
+        response.body(),
+        mpx_tower::ResponseBody::Model(ModelResponseBody::TokenCount(TokenCount::Exact(7)))
+    ));
+    assert_eq!(
+        collect_json(exact.encode(response).await.unwrap().into_body()).await,
+        json!({"input_tokens":7})
+    );
+
+    let response = estimator
+        .local_token_count(&decoded, Protocol::ChatCompletions)
+        .unwrap()
+        .unwrap();
+    let ModelResponseBody::TokenCount(TokenCount::Estimated(count)) = response.body() else {
+        panic!("expected an estimated token count");
+    };
+    let count = *count;
+    assert!(
+        decoded
+            .context()
+            .unwrap()
+            .diagnostics()
+            .entries()
+            .iter()
+            .any(|entry| entry.kind == DiagnosticKind::Approximated)
+    );
+    let encoded = estimator
+        .encode_response(
+            response,
+            decoded.context().unwrap().client_context().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_json(encoded.into_body()).await,
+        json!({"input_tokens": count})
+    );
+}
+
+#[test]
+fn route_manifest_selects_or_disables_token_counting() {
+    let estimator = Translator::builder()
+        .token_count_policy(TokenCountPolicy::AllowEstimate)
+        .build();
+    let mut decoded = estimator
+        .decode_http_request(request(
+            "/v1/messages/count_tokens",
+            &json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
+        ))
+        .unwrap();
+    decoded
+        .context_mut()
+        .set_route_capabilities(Some(RouteCapabilities::default()));
+    assert!(
+        estimator
+            .local_token_count(&decoded, Protocol::ChatCompletions)
+            .is_err()
+    );
+    assert!(
+        estimator
+            .encode_http_request(&decoded, Protocol::Messages)
+            .is_err()
+    );
+    decoded.context_mut().set_route_capabilities(Some(
+        RouteCapabilities::builder()
+            .token_count(Support::Native)
+            .build(),
+    ));
+    assert!(
+        estimator
+            .local_token_count(&decoded, Protocol::ChatCompletions)
+            .is_err()
+    );
+    assert!(
+        estimator
+            .encode_http_request(&decoded, Protocol::Messages)
+            .is_ok()
+    );
+    decoded.context_mut().set_route_capabilities(Some(
+        RouteCapabilities::builder()
+            .token_count(Support::Translated)
+            .build(),
+    ));
+    assert!(
+        estimator
+            .encode_http_request(&decoded, Protocol::Messages)
+            .is_err()
+    );
+    assert!(
+        estimator
+            .local_token_count(&decoded, Protocol::Messages)
+            .unwrap()
+            .is_some()
+    );
+}
+
+fn catalog_request(path: &str, headers: &[(&str, &str)]) -> Request<()> {
+    let mut builder = Request::get(path);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let mut request = builder.body(()).unwrap();
+    request.extensions_mut().insert(ModelCatalog(vec![
+        json!({"id":"alpha","object":"model","created":1_700_000_000,"owned_by":"x"}),
+        json!({"id":"beta","object":"model","created":0,"owned_by":"x"}),
+    ]));
+    request
+}
+
+#[test]
+fn model_discovery_uses_the_client_protocol_shape() {
+    let translator = Translator::default();
+    let catalog = |path, headers: &[(&str, &str)]| {
+        let (parts, ()) = catalog_request(path, headers).into_parts();
+        let endpoint = translator.detect(&parts).unwrap();
+        translator
+            .local_response(&endpoint, &parts)
+            .unwrap()
+            .unwrap()
+            .into_body()
+    };
+    let parse = |raw: Box<RawValue>| -> Value { serde_json::from_str(raw.get()).unwrap() };
+    let anthropic = parse(catalog(
+        "/v1/models",
+        &[("anthropic-version", "2023-06-01")],
+    ));
+    assert_eq!(
+        anthropic,
+        json!({"data":[
+            {"type":"model","id":"alpha","display_name":"alpha","created_at":"2023-11-14T22:13:20Z"},
+            {"type":"model","id":"beta","display_name":"beta","created_at":"1970-01-01T00:00:00Z"}],
+            "has_more":false,"first_id":"alpha","last_id":"beta"})
+    );
+    let single = parse(catalog("/v1/models/beta", &[("x-api-key", "k")]));
+    assert_eq!(single["type"], "model");
+    assert_eq!(single["id"], "beta");
+
+    let gemini = parse(catalog("/v1beta/models", &[]));
+    assert_eq!(gemini["models"][0]["name"], "models/alpha");
+    assert_eq!(gemini["models"][1]["name"], "models/beta");
+    let model = parse(catalog("/v1beta/models/alpha", &[]));
+    assert_eq!(model["name"], "models/alpha");
+
+    let openai = parse(catalog("/v1/models", &[]));
+    assert_eq!(openai["object"], "list");
+    assert_eq!(openai["data"][0]["id"], "alpha");
 }

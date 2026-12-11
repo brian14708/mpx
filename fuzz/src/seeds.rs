@@ -53,6 +53,18 @@ pub fn catalog() -> Vec<Seed> {
         } else {
             TranslatorFlags::REJECT_LOSS.bits()
         };
+        seeds.push(seed(
+            "protocol_request",
+            format!("{name}-native"),
+            &[native, native, 0],
+            fixture.request,
+        ));
+        seeds.push(seed(
+            "protocol_request",
+            format!("{name}-cross"),
+            &[native, selector(next, 0), translator_flags],
+            fixture.request,
+        ));
         for kind in CaseKind::ALL {
             let mode = kind as u8;
             // Fixture inputs ignore the payload; Generated inputs embed it.
@@ -257,34 +269,73 @@ pub fn catalog() -> Vec<Seed> {
         br#"{
             "model":"m",
             "extensions":{
-                "chat":{"include_usage":true},
-                "future":{"value":[null,true,42,"text"]}
-            },
-            "extra":{
-                "protocol":"responses",
-                "fields":{"vendor":{"value":1}},
-                "nested":{"message":{"id":"msg_1"}}
+                "mpx.wire.responses":{"vendor":{"value":1},"message":{"id":"msg_1"}},
+                "io.mpx.eval":{"score":1.0,"tags":["a","b"]}
             }
         }"#,
     ));
     seeds.push(seed(
         "protocol_serde",
-        "extra",
+        "response",
         &[1],
         br#"{
-            "protocol":"generate_content",
-            "fields":{"vendor":[1,true,null]},
-            "nested":{"candidate":{"safety":"unknown"}}
+            "id":"resp_1",
+            "model":"m",
+            "citations":[{"uri":"https://example.com","title":"Docs"}],
+            "prompt_token_ids":[1,2,3],
+            "completion_token_ids":[4,5],
+            "extensions":{
+                "mpx.wire.generate_content":{"vendor":[1,true,null],"candidate":{"safety":"unknown"}}
+            }
         }"#,
     ));
     seeds.push(seed(
         "protocol_serde",
         "extensions",
-        &[2],
+        &[5],
         br#"{
-            "chat":{"include_usage":true},
-            "future":{"number":1.5,"nested":{"value":false}}
+            "mpx.wire.chat_completions":{"include_usage":true},
+            "io.opentelemetry":{"trace_id":"abc","sampled":true}
         }"#,
+    ));
+    seeds.push(seed(
+        "protocol_serde",
+        "blob_reference",
+        &[7],
+        br#"{
+            "digest":"urn:sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "media_type":"image/png",
+            "size_bytes":42,
+            "filename":"screen.png"
+        }"#,
+    ));
+    seeds.push(seed(
+        "protocol_serde",
+        "truncation_info",
+        &[8],
+        br#"{
+            "original_bytes":65536,
+            "strategy":"head_tail",
+            "blob":{"digest":"urn:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","media_type":"text/plain"}
+        }"#,
+    ));
+    seeds.push(seed(
+        "protocol_serde",
+        "citation",
+        &[9],
+        br#"{"uri":"https://example.com/spec","title":"Spec","cited_text":"quote"}"#,
+    ));
+    seeds.push(seed(
+        "protocol_serde",
+        "error_info",
+        &[10],
+        br#"{"code":"exit_1","message":"command failed"}"#,
+    ));
+    seeds.push(seed(
+        "protocol_serde",
+        "tool_metadata",
+        &[11],
+        br#"{"title":"Shell","executor":"environment","mcp_server":"local","identifier":"urn:air:mpx:tools:bash"}"#,
     ));
     seeds
 }
@@ -309,7 +360,7 @@ mod tests {
                 .map(|(target, _)| *target)
                 .collect::<HashSet<_>>()
                 .len(),
-            10
+            11
         );
     }
 

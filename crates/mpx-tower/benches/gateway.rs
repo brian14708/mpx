@@ -8,14 +8,14 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use futures_util::{StreamExt, pin_mut};
 use http::{Request, Response, Uri, header};
 use http_body_util::{BodyExt, Full};
-use mpx_protocol::{BoxError, Protocol, Translator};
+use mpx_protocol::{Protocol, Translator};
 use mpx_redact::{Matcher, Replacement, Rules};
-use mpx_tower::{IngressLayer, RedactionLayer, Upstream, UpstreamService};
+use mpx_tower::{BoxError, IngressLayer, RedactionLayer, Upstream, UpstreamService};
 use serde_json::{Value, json};
 use tower::{ServiceBuilder, ServiceExt, service_fn};
 
 fn marker_replacement() -> Replacement {
-    Replacement::kind("SECRET").unwrap()
+    Replacement::marker("SECRET").unwrap()
 }
 
 fn gateway_cases(criterion: &mut Criterion) {

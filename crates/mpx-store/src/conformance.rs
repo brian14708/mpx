@@ -92,6 +92,7 @@ fn bundle(key: &ConversationKey, id: &str, sequence: u64, messages: Vec<Message>
                 cost: None,
                 trace: None,
                 attributes: std::collections::BTreeMap::new(),
+                extensions: mpx_protocol::Extensions::new(),
                 source: None,
             },
             diagnostics: Vec::new(),
@@ -113,5 +114,16 @@ fn bundle(key: &ConversationKey, id: &str, sequence: u64, messages: Vec<Message>
                 .outcome(CallOutcome::interrupted(None))
                 .build(),
         ),
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::check;
+    use crate::{Result, Sqlite};
+
+    #[tokio::test]
+    async fn sqlite_conforms_to_backend_contract() -> Result<()> {
+        check(&Sqlite::memory().await?).await
     }
 }

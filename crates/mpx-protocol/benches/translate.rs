@@ -1,7 +1,7 @@
 //! Translator throughput: request encode, whole replies, and streamed replies.
 //!
-//! Covers same-protocol and cross-protocol routes so passthrough shortcuts and
-//! per-token encoding costs show up separately.
+//! Covers same-protocol and cross-protocol routes so same-protocol normalization
+//! and cross-protocol per-token encoding costs show up separately.
 
 use mpx_tower::transport::{HttpReply as _, HttpTranslator as _, PreparedHttpRequest};
 use std::fmt::Write as _;

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use strum::{AsRefStr, Display, EnumString, IntoStaticStr};
 
-use crate::{EnumToken, Extra, Protocol};
+use crate::{EnumToken, Extensions, Protocol};
 
 /// Requested or reported processing tier.
 #[non_exhaustive]
@@ -147,6 +147,72 @@ impl CacheWrite {
     }
 }
 
+/// Media modality for granular token accounting.
+#[non_exhaustive]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    AsRefStr,
+    Display,
+    EnumString,
+    IntoStaticStr,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum Modality {
+    /// Text tokens.
+    Text,
+    /// Image tokens.
+    Image,
+    /// Audio tokens.
+    Audio,
+    /// Video tokens.
+    Video,
+    /// Document/PDF tokens.
+    Document,
+}
+
+impl From<String> for EnumToken<Modality> {
+    fn from(text: String) -> Self {
+        Self::parse_text(text)
+    }
+}
+
+impl From<&str> for EnumToken<Modality> {
+    fn from(text: &str) -> Self {
+        Self::parse_text(text.to_owned())
+    }
+}
+
+/// Per-model or per-modality token usage slice.
+#[non_exhaustive]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
+pub struct GranularTokenUsage {
+    /// Optional model identifier when a turn aggregates multiple models.
+    #[builder(into)]
+    pub model_name: Option<String>,
+    /// Media modality covered by this slice.
+    #[builder(into)]
+    pub modality: Option<EnumToken<Modality>>,
+    /// Uncached input tokens for this slice.
+    pub input_tokens: Option<u64>,
+    /// Output tokens for this slice.
+    pub output_tokens: Option<u64>,
+    /// Cache-read input tokens for this slice.
+    pub cache_read_tokens: Option<u64>,
+    /// Cache-write input tokens for this slice.
+    pub cache_write_tokens: Option<u64>,
+    /// Reasoning output tokens for this slice.
+    pub reasoning_tokens: Option<u64>,
+}
+
 /// Normalized token accounting.
 ///
 /// `input_tokens` excludes cached input tokens. Cache-read, cache-write, and
@@ -172,21 +238,27 @@ pub struct Usage {
     /// Output tokens attributed to reasoning, when reported.
     #[serde(default)]
     pub reasoning_tokens: Option<u64>,
-    /// Provider-specific accounting not modeled above.
-    pub extra: Option<Extra>,
+    /// Optional per-model or per-modality token breakdown.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub granular: Vec<GranularTokenUsage>,
+    /// Namespaced usage extensions (including `mpx.wire.<protocol>`).
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
 }
 
 impl Usage {
     /// Returns the generation speed when the provider reports it alongside usage.
     #[must_use]
     pub fn reported_speed(&self) -> Option<&str> {
-        Extra::field_for(self.extra.as_ref(), Protocol::Messages, "speed")?.as_str()
+        self.extensions.wire_field(Protocol::Messages, "speed")?.as_str()
     }
 
-    /// Applies a partial report, including any provider-specific accounting.
+    /// Applies a partial report, including any extensions.
     pub fn apply_update(&mut self, update: &Self) {
         self.apply_counters(update);
-        self.merge_extra(update);
+        self.merge_extensions(update);
     }
 
     /// Applies the normalized counters supplied by a partial report without changing `extra`.
@@ -197,6 +269,9 @@ impl Usage {
             }
         }
         merge_cache_writes(&mut self.cache_writes, &update.cache_writes);
+        if !update.granular.is_empty() {
+            self.granular.clone_from(&update.granular);
+        }
     }
 
     /// Copies the normalized counters without provider-specific accounting.
@@ -227,7 +302,8 @@ impl Usage {
                 self.cache_writes.push(*write);
             }
         }
-        self.merge_extra(other);
+        self.granular.extend(other.granular.iter().cloned());
+        self.merge_extensions(other);
     }
 
     const fn counters(&self) -> [Option<u64>; 4] {
@@ -259,7 +335,7 @@ impl Usage {
 
     /// Total input including cache reads and writes, if any bucket was reported.
     #[must_use]
-    pub fn reported_prompt_tokens(&self) -> Option<u128> {
+    pub fn reported_prompt_tokens(&self) -> Option<u64> {
         [
             self.input_tokens,
             self.cached_input_tokens,
@@ -267,19 +343,18 @@ impl Usage {
         ]
         .into_iter()
         .flatten()
-        .map(u128::from)
-        .reduce(u128::saturating_add)
+        .reduce(u64::saturating_add)
     }
 
     /// Input tokens written to cache, if reported.
     #[must_use]
     pub fn reported_cache_writes(&self) -> Option<u64> {
-        (!self.cache_writes.is_empty()).then(|| self.cache_creation_input())
+        (!self.cache_writes.is_empty()).then(|| self.cache_write_tokens())
     }
 
     /// Input tokens written to a provider cache, or zero when not reported.
     #[must_use]
-    pub fn cache_creation_input(&self) -> u64 {
+    pub fn cache_write_tokens(&self) -> u64 {
         cache_write_tokens(&self.cache_writes)
     }
 
@@ -292,9 +367,9 @@ impl Usage {
         }
     }
 
-    fn merge_extra(&mut self, other: &Self) {
-        if other.extra.is_some() {
-            self.extra.clone_from(&other.extra);
+    fn merge_extensions(&mut self, other: &Self) {
+        if !other.extensions.is_empty() {
+            self.extensions.merge_from(&other.extensions);
         }
     }
 
@@ -305,7 +380,7 @@ impl Usage {
         self.input_tokens
             .unwrap_or(0)
             .saturating_add(self.cached_input())
-            .saturating_add(self.cache_creation_input())
+            .saturating_add(self.cache_write_tokens())
     }
 
     /// Returns output tokens excluding reasoning (Gemini `candidatesTokenCount`).
@@ -344,7 +419,7 @@ impl Usage {
         self.input_tokens.unwrap_or(0) == 0
             && self.output_tokens.unwrap_or(0) == 0
             && self.cached_input() == 0
-            && self.cache_creation_input() == 0
+            && self.cache_write_tokens() == 0
             && self.reasoning() == 0
     }
 }

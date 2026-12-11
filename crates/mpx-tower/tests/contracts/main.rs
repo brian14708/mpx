@@ -1,21 +1,49 @@
 // Integration tests expose no library API.
 #![allow(missing_docs)]
 
-mod conformance;
+mod client;
+mod client_providers;
 mod gateway_operations;
-mod responses_retention;
+mod ingress;
+mod passthrough;
+mod upstream;
 
+#[allow(dead_code)]
 #[path = "../../../mpx-protocol/src/test_support.rs"]
 mod test_support;
 
 use bytes::Bytes;
-use http::Request;
+use http::{Request, Response};
 use http_body_util::Full;
-use mpx_tower::transport::Body;
-
+use mpx_protocol::{Protocol, Translator};
+use mpx_tower::{BoxError, Client, ClientLayer, Ingress, IngressLayer, Upstream, transport::Body};
 use serde_json::Value;
-use test_support::{body, collect_json, request, sse_frames, sse_json};
+use tower::Layer;
+
+use test_support::{body, collect_body, collect_json, request};
+
+const MESSAGES_SUCCESS: &[u8] = br#"{"id":"msg-done","type":"message","role":"assistant","model":"claude-sonnet-4-8","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":7,"service_tier":"standard","cache_creation_input_tokens":2,"cache_creation":{"ephemeral_5m_input_tokens":2}}}"#;
 
 fn post_json(path: &str, value: &Value) -> Request<Full<Bytes>> {
     request(path, value).map(Full::new)
+}
+
+fn model_ingress<T>(
+    translator: Translator,
+    transport: T,
+    protocol: Protocol,
+) -> Ingress<Client<T>> {
+    IngressLayer::new(translator.clone()).layer(
+        ClientLayer::new()
+            .with_translator(translator)
+            .default_upstream(Upstream::new(
+                protocol,
+                "https://example.test".parse().unwrap(),
+            ))
+            .layer(transport),
+    )
+}
+
+async fn unexpected_dispatch(_: Request<Body>) -> Result<Response<Full<Bytes>>, BoxError> {
+    panic!("unexpected upstream dispatch");
 }

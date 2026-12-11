@@ -19,17 +19,14 @@ impl AtifExporter<'_> {
         let mut agent = None;
         let snapshot = self.graph.snapshot();
         for entry in thread.calls() {
-            let record = &snapshot
-                .call_path(entry.id)
-                .ok_or(Error::Invalid("missing branch call"))?
-                .envelope;
+            let record = entry.record();
             if let Some((name, version)) =
                 record.user_agent.as_deref().and_then(agent_from_user_agent)
             {
                 agent = Some((name, version));
             }
             project.define_tools(&record.request.tools);
-            let submitted = snapshot.submitted(entry.id, projection_offset(&entry))?;
+            let submitted = entry.submitted(projection_offset(&entry))?;
             let timestamp = self
                 .timestamps
                 .and_then(|timestamps| timestamps.get(entry.id))
@@ -146,13 +143,7 @@ impl Projection {
     }
 
     fn define_tools(&mut self, tools: &[Tool]) {
-        let definitions = tools.iter().flat_map(|tool| {
-            tool_definition(tool).into_iter().chain(
-                tool.namespace_members()
-                    .filter_map(|member| tool_definition(&member)),
-            )
-        });
-        for definition in definitions {
+        for definition in tools.iter().filter_map(tool_definition) {
             if !self.tool_definitions.contains(&definition) {
                 self.tool_definitions.push(definition);
             }

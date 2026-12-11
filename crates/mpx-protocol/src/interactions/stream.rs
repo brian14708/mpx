@@ -6,8 +6,8 @@ use http::StatusCode;
 use serde_json::{Value, json};
 
 use crate::{
-    AdapterContext, BlockDelta, ContentBlock, DiagnosticKind, Extra, ReasoningSeal, Result,
-    SseEvent, StreamDecoder, StreamEncoder, StreamEvent, Usage,
+    AdapterContext, BlockDelta, ContentBlock, DiagnosticKind, Extensions, Protocol, ReasoningSeal,
+    Result, SseEvent, StreamDecoder, StreamEncoder, StreamEvent, Usage,
 };
 
 use super::{
@@ -143,10 +143,10 @@ impl Decoder {
                 BlockDelta::ReasoningSummary(delta_string(&value["content"], "text")?),
             ),
             Some(DeltaKind::ThoughtSignature) if value["signature"].is_string() => {
-                Some(BlockDelta::Seal(ReasoningSeal::new(
+                Some(BlockDelta::Seal(Box::new(ReasoningSeal::new(
                     PROTOCOL,
                     delta_string(&value, "signature")?,
-                )))
+                ))))
             }
             Some(DeltaKind::Image | DeltaKind::Audio | DeltaKind::Document | DeltaKind::Video)
                 if step.model_output =>
@@ -184,12 +184,13 @@ impl Decoder {
         if !self.started {
             events.push(message_start(interaction));
             self.started = true;
-        } else if let StreamEvent::MessageStart { id, extra, .. } = message_start(interaction) {
+        } else if let StreamEvent::MessageStart { id, extensions, .. } = message_start(interaction)
+        {
             if !id.is_empty() {
                 events.push(StreamEvent::ResponseId { id });
             }
-            if let Some(extra) = extra {
-                events.push(StreamEvent::ResponseMetadata { extra });
+            if !extensions.is_empty() {
+                events.push(StreamEvent::ResponseMetadata { extensions });
             }
         }
         if self.next_block == 0
@@ -216,7 +217,7 @@ impl Decoder {
         }
         if matches!(status.parse(), Ok(InteractionStatus::Other(_))) {
             events.push(StreamEvent::ResponseMetadata {
-                extra: Extra::from_fields(PROTOCOL, [("status".to_owned(), json!(status))]),
+                extensions: Extensions::from_wire_fields(PROTOCOL, [("status", json!(status))]),
             });
         }
         self.finished = true;
@@ -228,18 +229,24 @@ impl Decoder {
 }
 
 impl StreamDecoder for Decoder {
-    fn decode(&mut self, frame: SseEvent, cx: &AdapterContext) -> Result<Vec<StreamEvent>> {
+    fn decode(
+        &mut self,
+        frame: SseEvent,
+        cx: &AdapterContext,
+        out: &mut Vec<StreamEvent>,
+    ) -> Result<()> {
         if self.finished {
-            return Ok(Vec::new());
+            return Ok(());
         }
         if frame.data.is_empty()
             || crate::sse::event_name(&frame).and_then(|value| value.parse::<EventKind>().ok())
                 == Some(EventKind::Ping)
         {
-            return Ok(vec![StreamEvent::Ping]);
+            out.push(StreamEvent::Ping);
+            return Ok(());
         }
         if crate::sse::is_done(&frame) {
-            return self.finish(cx);
+            return self.finish(cx, out);
         }
         let mut value: Value = crate::json::from_str(PROTOCOL, &frame.data)?;
         match value["event_type"]
@@ -249,9 +256,9 @@ impl StreamDecoder for Decoder {
         {
             Some(EventKind::Created) => {
                 self.started = true;
-                Ok(vec![message_start(&value["interaction"])])
+                out.push(message_start(&value["interaction"]));
             }
-            Some(EventKind::Completed) => self.completed(&value["interaction"]),
+            Some(EventKind::Completed) => out.extend(self.completed(&value["interaction"])?),
             Some(EventKind::StatusUpdate)
                 if matches!(
                     value["status"]
@@ -262,44 +269,45 @@ impl StreamDecoder for Decoder {
                     .as_str()
                     .is_some_and(|token| !token.is_empty()) =>
             {
-                self.completed(&json!({
+                out.extend(self.completed(&json!({
                     "id": value["interaction_id"].take(),
                     "status": value["status"].take(),
                     CONTINUATION_TOKEN_FIELD: value[CONTINUATION_TOKEN_FIELD].take(),
                     "usage": value["usage"].take()
-                }))
+                }))?);
             }
             Some(EventKind::StepStart) => {
-                self.start_step(step_index(&value)?, value["step"].take())
+                out.extend(self.start_step(step_index(&value)?, value["step"].take())?);
             }
-            Some(EventKind::StepDelta) => self.delta(step_index(&value)?, value["delta"].take()),
+            Some(EventKind::StepDelta) => {
+                out.extend(self.delta(step_index(&value)?, value["delta"].take())?);
+            }
             Some(EventKind::StepStop) => {
                 let index = step_index(&value)?;
-                let mut events = Vec::new();
                 if let Some(block) = self.steps.remove(&index).and_then(|step| step.block) {
-                    events.push(StreamEvent::BlockStop { index: block });
+                    out.push(StreamEvent::BlockStop { index: block });
                 }
                 if let Some(usage) = value["usage"].as_object() {
-                    events.push(StreamEvent::Usage {
+                    out.push(StreamEvent::Usage {
                         usage: decode_usage(usage.clone()),
                     });
                 }
-                Ok(events)
             }
             Some(EventKind::Error) => {
                 self.finished = true;
-                Ok(vec![StreamEvent::Error {
-                    error: api_error(&value["error"], StatusCode::BAD_GATEWAY),
-                }])
+                out.push(StreamEvent::Error {
+                    error: Box::new(api_error(&value["error"], StatusCode::BAD_GATEWAY)),
+                });
             }
-            Some(EventKind::Ping) => Ok(vec![StreamEvent::Ping]),
-            _ => Ok(Vec::new()),
+            Some(EventKind::Ping) => out.push(StreamEvent::Ping),
+            _ => {}
         }
+        Ok(())
     }
 
-    fn finish(&mut self, _cx: &AdapterContext) -> Result<Vec<StreamEvent>> {
+    fn finish(&mut self, _cx: &AdapterContext, _out: &mut Vec<StreamEvent>) -> Result<()> {
         if self.finished {
-            return Ok(Vec::new());
+            return Ok(());
         }
         Err(crate::Error::Interrupted {
             message: "Interactions stream ended before interaction.completed".to_owned(),
@@ -324,7 +332,8 @@ fn message_start(value: &Value) -> StreamEvent {
     StreamEvent::MessageStart {
         id,
         model,
-        extra: Extra::from_unknown(PROTOCOL, fields),
+        protocol: Some(PROTOCOL),
+        extensions: Extensions::from_wire(PROTOCOL, fields),
     }
 }
 
@@ -346,10 +355,11 @@ fn step_index(value: &Value) -> Result<u32> {
 pub(super) struct Encoder {
     id: String,
     model: String,
-    metadata: Option<Extra>,
+    metadata: Extensions,
     blocks: BTreeMap<u32, u32>,
     next_step: u32,
     usage: Option<Usage>,
+    saw_tool_call: bool,
     started: bool,
     finished: bool,
 }
@@ -363,9 +373,9 @@ impl Encoder {
     }
 
     fn interaction(&self, status: InteractionStatus, cx: &AdapterContext) -> Result<Value> {
-        let mut fields =
-            Extra::response_header_for(self.metadata.as_ref(), PROTOCOL, cx, "interaction")?
-                .into_fields();
+        let mut fields = self
+            .metadata
+            .response_header_wire_for(PROTOCOL, cx, "interaction")?;
         fields.insert("id".to_owned(), json!(self.id));
         fields.insert("status".to_owned(), json!(status));
         if !self.model.is_empty() && !fields.contains_key("agent") {
@@ -397,6 +407,7 @@ impl Encoder {
                 return Ok(frames);
             };
             let delta = if let ContentBlock::ToolCall { arguments, .. } = block {
+                self.saw_tool_call = true;
                 step["arguments"] = json!({});
                 (!arguments.is_trivial())
                     .then(|| json!({"type": DeltaKind::Arguments, "arguments": arguments.as_str()}))
@@ -426,13 +437,21 @@ impl Encoder {
 }
 
 impl StreamEncoder for Encoder {
-    fn encode(&mut self, event: StreamEvent, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn encode(
+        &mut self,
+        event: StreamEvent,
+        cx: &AdapterContext,
+        out: &mut Vec<SseEvent>,
+    ) -> Result<()> {
         if self.finished {
-            return Ok(Vec::new());
+            return Ok(());
         }
         match event {
             StreamEvent::MessageStart {
-                id, model, extra, ..
+                id,
+                model,
+                protocol: _,
+                extensions,
             } => {
                 if !id.is_empty() {
                     self.id = id;
@@ -440,15 +459,17 @@ impl StreamEncoder for Encoder {
                 if !model.is_empty() {
                     self.model = model;
                 }
-                if extra.is_some() {
-                    self.metadata = extra;
+                if !extensions.is_empty() {
+                    self.metadata = extensions;
                 }
-                self.start(cx)
+                out.extend(self.start(cx)?);
             }
-            StreamEvent::BlockStart { index, block } => self.start_block(index, &block, cx),
+            StreamEvent::BlockStart { index, block } => {
+                out.extend(self.start_block(index, &block, cx)?);
+            }
             StreamEvent::BlockDelta { index, delta } => {
                 let Some(index) = self.blocks.get(&index).copied() else {
-                    return Ok(Vec::new());
+                    return Ok(());
                 };
                 let value = match delta {
                     BlockDelta::ScoredText { text, .. } => {
@@ -470,7 +491,7 @@ impl StreamEncoder for Encoder {
                         json!({"type": DeltaKind::Arguments, "arguments": arguments})
                     }
                     BlockDelta::Seal(seal)
-                        if matches!(seal.protocol, PROTOCOL | crate::Protocol::GenerateContent) =>
+                        if matches!(seal.protocol, PROTOCOL | Protocol::GenerateContent) =>
                     {
                         json!({"type": DeltaKind::ThoughtSignature, "signature": seal.value})
                     }
@@ -478,7 +499,7 @@ impl StreamEncoder for Encoder {
                         protocol: PROTOCOL,
                         json,
                     } => json,
-                    BlockDelta::Redacted => return Ok(Vec::new()),
+                    BlockDelta::Redacted => return Ok(()),
                     _ => {
                         cx.diagnose(
                             DiagnosticKind::Dropped,
@@ -486,83 +507,80 @@ impl StreamEncoder for Encoder {
                             "step.delta",
                             "delta belongs to another protocol",
                         )?;
-                        return Ok(Vec::new());
+                        return Ok(());
                     }
                 };
-                Ok(vec![delta_frame(index, value)])
+                out.push(delta_frame(index, value));
             }
-            StreamEvent::BlockStop { index } => Ok(self
-                .blocks
-                .remove(&index)
-                .map(|wire_index| frame(EventKind::StepStop, json!({"index": wire_index})))
-                .into_iter()
-                .collect()),
+            StreamEvent::BlockStop { index } => {
+                if let Some(wire_index) = self.blocks.remove(&index) {
+                    out.push(frame(EventKind::StepStop, json!({"index": wire_index})));
+                }
+            }
             StreamEvent::UsageUpdate { usage } => {
                 self.usage
                     .get_or_insert_with(Usage::default)
                     .apply_update(&usage);
-                Ok(Vec::new())
             }
             StreamEvent::Usage { usage } => {
                 self.usage = Some(usage);
-                Ok(Vec::new())
             }
             StreamEvent::ResponseId { id } => {
                 self.id = id;
-                Ok(Vec::new())
             }
-            StreamEvent::ServiceTier { .. } => Ok(Vec::new()),
-            StreamEvent::ResponseMetadata { extra } => {
-                if let Some(current) = self.metadata.as_mut()
-                    && current.protocol == extra.protocol
-                {
-                    current.extend_same_protocol(extra);
-                } else {
-                    self.metadata = Some(extra);
-                }
-                Ok(Vec::new())
+            StreamEvent::ServiceTier { .. } | StreamEvent::Ping => {}
+            StreamEvent::ResponseMetadata { extensions } => {
+                self.metadata.extend_from(extensions);
             }
             StreamEvent::MessageStop { stop_reason } => {
-                let mut frames = self.start(cx)?;
-                for index in core::mem::take(&mut self.blocks).into_values() {
-                    frames.push(frame(EventKind::StepStop, json!({"index": index})));
-                }
-                let status = status_from_stop(&stop_reason, self.metadata.as_ref(), cx)?;
-                let mut interaction = self.interaction(status, cx)?;
-                if let Some(usage) = &self.usage {
-                    interaction["usage"] = encode_usage(usage, cx)?;
-                }
-                frames.push(frame(
-                    EventKind::Completed,
-                    json!({"interaction": interaction}),
-                ));
-                frames.push(crate::sse::named("done", crate::sse::DONE));
-                self.finished = true;
-                Ok(frames)
+                out.extend(self.finish_stream(&stop_reason, cx)?);
             }
             StreamEvent::Error { error } => {
                 self.finished = true;
-                Ok(vec![frame(
+                out.push(frame(
                     EventKind::Error,
                     json!({"error": {
                         "code": error.code.as_deref().unwrap_or_else(|| error.kind.as_str()),
                         "message": error.message
                     }}),
-                )])
+                ));
             }
-            StreamEvent::Safety { ratings } => {
-                if !ratings.is_empty() {
-                    cx.diagnose(
-                        DiagnosticKind::Dropped,
-                        PROTOCOL,
-                        "response.safety",
-                        "interactions do not expose per-candidate safety ratings",
-                    )?;
-                }
-                Ok(Vec::new())
-            }
-            StreamEvent::Ping => Ok(Vec::new()),
         }
+        Ok(())
+    }
+
+    fn finish(&mut self, cx: &AdapterContext, out: &mut Vec<SseEvent>) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        let stop_reason = crate::response::inferred_stop_reason(self.saw_tool_call);
+        out.extend(self.finish_stream(&stop_reason, cx)?);
+        Ok(())
+    }
+}
+
+impl Encoder {
+    fn finish_stream(
+        &mut self,
+        stop_reason: &crate::EnumToken<crate::StopReason>,
+        cx: &AdapterContext,
+    ) -> Result<Vec<SseEvent>> {
+        let mut frames = self.start(cx)?;
+        for index in core::mem::take(&mut self.blocks).into_values() {
+            frames.push(frame(EventKind::StepStop, json!({"index": index})));
+        }
+        let status = status_from_stop(stop_reason, &self.metadata, cx)?;
+        let mut interaction = self.interaction(status, cx)?;
+        if let Some(usage) = &self.usage {
+            interaction["usage"] = encode_usage(usage, cx)?;
+        }
+        frames.push(frame(
+            EventKind::Completed,
+            json!({"interaction": interaction}),
+        ));
+        frames.push(crate::sse::named("done", crate::sse::DONE));
+        self.finished = true;
+        Ok(frames)
     }
 }
 

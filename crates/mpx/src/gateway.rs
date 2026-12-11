@@ -10,13 +10,13 @@ use hyper_util::{
     server::graceful::GracefulShutdown,
 };
 use mpx_protocol::{
-    ApiError, ApiErrorKind, BoxError, Endpoint, ModelCatalog, ModelRequest, ModelResponseBody,
-    Operation, Protocol, ResponseScope, ResponsesStore, TokenCountPolicy, Translator,
+    ApiError, ApiErrorKind, Endpoint, ModelCatalog, ModelRequest, Operation, Protocol,
+    TokenCountPolicy, Translator,
 };
 use mpx_store::Recorder;
 use mpx_tower::{
-    CapturePath, CaptureProtocol, CaptureProvider, CaptureScope, ClientLayer, IngressLayer,
-    Passthrough, StoreCapture,
+    BoxError, CapturePath, CaptureProtocol, CaptureProvider, CaptureScope, ClientLayer,
+    IngressLayer, Passthrough, ResponseBody, StoreCapture,
 };
 use serde_json::json;
 use subtle::ConstantTimeEq;
@@ -83,29 +83,17 @@ pub(crate) fn build(
         let session = Arc::clone(&redirect_session);
         async move {
             let mut response = response.await?;
-            if !translated && matches!(response.body(), ModelResponseBody::Passthrough(_)) {
+            if !translated && matches!(response.body(), ResponseBody::Passthrough(_)) {
                 rewrite_native_redirect(&mut response, &session);
             }
             Ok::<_, mpx_tower::ServiceError>(response)
         }
     });
     let capture = store_capture(&session, recorder, pricing);
-    let mut ingress = IngressLayer::new(translator.clone())
+    let ingress = IngressLayer::new(translator.clone())
         .stream_passthrough_requests()
-        .with_store_capture(capture);
-    if translated && protocol == Protocol::Responses {
-        ingress = ingress
-            .with_responses_store(ResponsesStore::new(256, usize::MAX))
-            .with_response_scope_resolver(|request| {
-                // `prepare` authenticates every request before it can reach ingress.
-                request
-                    .body()
-                    .session_id
-                    .as_deref()
-                    .map(|session| ResponseScope::new(OWNER, session))
-            });
-    }
-    let ingress = ingress.layer(model_service);
+        .with_store_capture(capture)
+        .layer(model_service);
     Ok(BoxCloneSyncService::new(service_fn(move |request| {
         let ingress = ingress.clone();
         let translator = translator.clone();
@@ -234,31 +222,19 @@ fn prepare<B>(
     if let Some(catalog) = catalog {
         let endpoint = translator.detect(&parts).ok_or_else(unsupported_route)?;
         let endpoint = match endpoint.operation() {
-            Operation::ListModels | Operation::GetModel { .. } => {
+            Some(operation @ (Operation::ListModels | Operation::GetModel { .. })) => {
                 parts.extensions.insert(catalog);
                 Endpoint::from(protocol)
-                    .with_operation(endpoint.operation().clone())
+                    .with_operation(operation.clone())
                     .map_err(|error| error.to_api_error())?
             }
-            Operation::Generate
-            | Operation::CountTokens
-            | Operation::GetResponse { .. }
-            | Operation::DeleteResponse { .. }
+            Some(Operation::Generate | Operation::CountTokens)
                 if endpoint.protocol() == protocol =>
             {
                 endpoint
             }
             _ => return Err(unsupported_route()),
         };
-        if matches!(
-            endpoint.operation(),
-            Operation::GetResponse { .. } | Operation::DeleteResponse { .. }
-        ) && let Some(session) = translator
-            .session_id_from_headers(protocol, &parts.headers)
-            .map_err(|error| error.to_api_error())?
-        {
-            parts.extensions.insert(ResponseScope::new(OWNER, session));
-        }
         parts.extensions.insert(endpoint);
     } else {
         parts.extensions.insert(CaptureProtocol(protocol));

@@ -1,6 +1,7 @@
 use std::error::Error as StdError;
 
-use mpx_protocol::{ApiError, ApiErrorKind, BoxError, Error};
+use crate::BoxError;
+use mpx_protocol::{ApiError, ApiErrorKind, Error};
 
 /// An error raised by a Tower model service.
 #[non_exhaustive]

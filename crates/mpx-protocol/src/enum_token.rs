@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::fmt;
 use std::str::FromStr;
 
 use serde::{
@@ -31,7 +32,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for EnumToken<T> {
         impl<'de, T: Deserialize<'de>> Visitor<'de> for TokenVisitor<T> {
             type Value = EnumToken<T>;
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("an object with value and text fields")
             }
 
@@ -46,6 +47,12 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for EnumToken<T> {
             &["value", "text"],
             TokenVisitor(std::marker::PhantomData),
         )
+    }
+}
+
+impl<T> fmt::Display for EnumToken<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
     }
 }
 
@@ -145,7 +152,10 @@ where
 mod tests {
     use serde_json::json;
 
-    use crate::{AudioFormat, EnumToken, PromptCacheRetention, ReasoningEffort, ReasoningParams};
+    use crate::{
+        AudioFormat, EnumToken, ReasoningEffort, ReasoningParams,
+        prompt_cache::PromptCacheRetention,
+    };
 
     #[test]
     fn parsing_keeps_wire_aliases_and_unrecognized_text() {

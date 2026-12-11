@@ -620,3 +620,113 @@ async fn gemini_restores_the_name_it_actually_received() {
         }));
     assert!(prepare(&input).unwrap_err().to_string().contains("collide"));
 }
+
+#[tokio::test]
+async fn free_form_tool_input_keeps_its_type_and_spelling_across_reply_modes() {
+    let translator = Translator::default();
+    let input = "{}\nline two";
+    let frames = sse_frames(&[
+        json!({"id":"c","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"custom-1","type":"custom","custom":{"name":"editor","input":"{}"}}]}}]}),
+        json!({"id":"c","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"custom":{"input":"\nline two"}}]},"finish_reason":"tool_calls"}]}),
+    ]) + "data: [DONE]\n\n";
+    for stream in [false, true] {
+        let result = transcode_sse(
+            &translator,
+            Protocol::ChatCompletions,
+            Protocol::Responses,
+            frames.clone(),
+            stream,
+        )
+        .await;
+        let response = if stream {
+            sse_json(&result).await.pop().unwrap()["response"].clone()
+        } else {
+            serde_json::from_slice::<Value>(&result).unwrap()
+        };
+        let call = &response["output"][0];
+        assert_eq!(call["type"], "custom_tool_call");
+        assert_eq!(call["call_id"], "custom-1");
+        assert_eq!(call["input"], input);
+        let next = translator.decode_http_request(request("/v1/responses", &json!({"model":"m","input":[call,{"type":"custom_tool_call_output","call_id":"custom-1","output":"ok"}]}))).unwrap();
+        assert!(
+            matches!(&next.body().messages[0].content[0], mpx_protocol::ContentBlock::ToolCall { arguments, .. } if arguments.is_text() && arguments.as_str() == input)
+        );
+    }
+}
+
+#[test]
+fn discovery_stays_with_the_result_that_introduced_the_tools() {
+    let translator = Translator::default();
+    let found = json!([
+        {"type":"function","name":"one","parameters":{},"strict":false},
+        {"type":"namespace","name":"clock","tools":[
+            {"type":"function","name":"two","parameters":{},"strict":true}
+        ]}
+    ]);
+    let decoded = translator.decode_http_request(request("/v1/responses", &json!({
+        "model":"m", "input":[
+            {"type":"tool_search_call","call_id":"search","execution":"client","arguments":{}},
+            {"type":"tool_search_output","call_id":"search","execution":"client","tools":found},
+            {"role":"user","content":"use it"}
+        ]
+    }))).unwrap();
+    assert!(matches!(&decoded.body().messages[1].content[0],
+            mpx_protocol::ContentBlock::ToolResult { discovered_tools: Some(tools), .. }
+            if matches!(&tools[..], [_, mpx_protocol::Tool::Function { name, .. }] if name == "two" && tools[1].namespace() == Some("clock"))));
+    let wire = translator
+        .encode_http_request(&decoded, Protocol::Responses)
+        .unwrap()
+        .wire;
+    let wire: Value = serde_json::from_slice(wire.body()).unwrap();
+    assert_eq!(wire["input"][1]["tools"], found);
+    assert_eq!(wire["input"][2]["role"], "user");
+}
+
+#[test]
+fn chat_custom_tool_results_follow_the_type_of_the_preceding_call() {
+    let translator = Translator::default();
+    let decoded = translator.decode_http_request(request("/v1/chat/completions", &json!({
+        "model":"m","messages":[
+            {"role":"user","content":"hello"},
+            {"role":"assistant","tool_calls":[
+                {"id":"editor-1","type":"custom","custom":{"name":"editor","input":"{}\nsecond line"}},
+                {"id":"lookup-1","type":"function","function":{"name":"lookup","arguments":"{ \"x\": 1 }"}}
+            ]},
+            {"role":"tool","tool_call_id":"lookup-1","content":"found"},
+            {"role":"tool","tool_call_id":"editor-1","content":"done"}
+        ]
+    }))).unwrap();
+    let encoded = translator
+        .encode_http_request(&decoded, Protocol::Responses)
+        .unwrap();
+    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    assert_eq!(wire["input"][1]["input"], "{}\nsecond line");
+    assert_eq!(wire["input"][2]["arguments"], "{ \"x\": 1 }");
+    assert_eq!(wire["input"][3]["type"], "function_call_output");
+    assert_eq!(wire["input"][4]["type"], "custom_tool_call_output");
+    assert_eq!(wire["input"][4]["call_id"], "editor-1");
+}
+
+#[test]
+fn tool_results_cannot_nest_tool_exchanges() {
+    let translator = Translator::default();
+    let mut decoded = translator
+        .decode_http_request(request(
+            "/v1/messages",
+            &json!({"model":"m","max_tokens":8,"messages":[
+                {"role":"assistant","content":[
+                    {"type":"tool_use","id":"t1","name":"f","input":{}}]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}),
+        ))
+        .expect("request decodes");
+    decoded.body_mut().visit_blocks_mut(|block| {
+        if let mpx_protocol::ContentBlock::ToolResult { content, .. } = block {
+            content.push(mpx_protocol::ContentBlock::tool_call("t2", "f", "{}"));
+        }
+    });
+    let error = translator
+        .encode_http_request(&decoded, Protocol::ChatCompletions)
+        .expect_err("nested tool call is rejected");
+    assert!(error.to_string().contains("nested tool_call"), "{error}");
+}

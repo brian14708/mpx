@@ -4,7 +4,9 @@ use serde_json::Value;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::{AsRefStr, Display, EnumString, IntoStaticStr};
 
-use crate::{AdapterContext, EnumToken, Error, Extra, Protocol, Result as ProtocolResult};
+use crate::{
+    AdapterContext, EnumToken, Error, Extensions, Protocol, Result as ProtocolResult, ToolExecutor,
+};
 
 pub(crate) fn synthesized_tool_call_id(index: impl std::fmt::Display) -> String {
     format!("call_{index}")
@@ -69,6 +71,18 @@ pub enum ReasoningEffort {
     Max,
 }
 
+impl From<String> for EnumToken<ReasoningEffort> {
+    fn from(text: String) -> Self {
+        Self::parse_text(text)
+    }
+}
+
+impl From<&str> for EnumToken<ReasoningEffort> {
+    fn from(text: &str) -> Self {
+        Self::parse_text(text.to_owned())
+    }
+}
+
 /// Requested presentation of model reasoning.
 #[non_exhaustive]
 #[derive(
@@ -100,6 +114,18 @@ pub enum ReasoningSummary {
     None,
 }
 
+impl From<String> for EnumToken<ReasoningSummary> {
+    fn from(text: String) -> Self {
+        Self::parse_text(text)
+    }
+}
+
+impl From<&str> for EnumToken<ReasoningSummary> {
+    fn from(text: &str) -> Self {
+        Self::parse_text(text.to_owned())
+    }
+}
+
 impl ReasoningSummary {
     /// Whether this setting asks to show reasoning.
     #[must_use]
@@ -113,6 +139,32 @@ impl ReasoningSummary {
 pub(crate) fn wants_visible_reasoning(reasoning: &ReasoningParams) -> bool {
     reasoning.effort() != Some(&ReasoningEffort::Off)
         && reasoning.summary().is_none_or(ReasoningSummary::is_visible)
+}
+
+/// Optional MCP-aligned metadata for a tool declaration.
+#[non_exhaustive]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
+pub struct ToolMetadata {
+    /// Human-readable display title (MCP `Tool.title`).
+    #[builder(into)]
+    pub title: Option<String>,
+    /// Optional JSON Schema describing structured tool output (MCP `Tool.outputSchema`).
+    pub output_schema: Option<Value>,
+    /// MCP tool behavior hints (such as `read_only_hint`, `destructive_hint`, `idempotent_hint`).
+    pub annotations: Option<Value>,
+    /// Default execution plane for calls to this tool.
+    pub executor: Option<ToolExecutor>,
+    /// Originating MCP server name when exposed through MCP.
+    #[builder(into)]
+    pub mcp_server: Option<String>,
+    /// Optional canonical resource identifier (for example an ARD URN `"urn:air:..."`).
+    #[builder(into)]
+    pub identifier: Option<String>,
+    /// Namespaced tool metadata extensions.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
 }
 
 /// A client- or provider-hosted tool declaration.
@@ -133,8 +185,11 @@ pub enum Tool {
         strict: Option<bool>,
         /// Whether a tool-search provider may defer loading this definition.
         defer_loading: Option<bool>,
-        /// Unmodeled tool fields.
-        extra: Option<Extra>,
+        /// Optional MCP-aligned metadata, default executor, and extensions.
+        metadata: Option<Box<ToolMetadata>>,
+        /// Namespaced tool extensions (including `mpx.wire.<protocol>`).
+        #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+        extensions: Extensions,
     },
     /// A free-form custom tool.
     Custom {
@@ -144,8 +199,9 @@ pub enum Tool {
         description: Option<String>,
         /// Origin-specific input format declaration.
         format: Option<Value>,
-        /// Unmodeled tool fields.
-        extra: Option<Extra>,
+        /// Namespaced tool extensions (including `mpx.wire.<protocol>`).
+        #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+        extensions: Extensions,
     },
     /// A provider-hosted tool preserved as opaque wire data.
     Hosted {
@@ -153,8 +209,9 @@ pub enum Tool {
         protocol: Protocol,
         /// Complete original tool declaration.
         json: Value,
-        /// Metadata about where the declaration appeared on the wire.
-        extra: Option<Extra>,
+        /// Namespaced tool extensions (including `mpx.wire.<protocol>`).
+        #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+        extensions: Extensions,
     },
 }
 
@@ -168,44 +225,41 @@ impl Tool {
         }
     }
 
-    /// Returns the namespace of a function or custom tool, when present.
+    /// Returns the stored description of a function or custom tool, when present.
     #[must_use]
-    pub fn namespace(&self) -> Option<&str> {
+    pub fn description(&self) -> Option<&str> {
         match self {
-            Self::Function { extra, .. } | Self::Custom { extra, .. } => {
-                crate::openai_responses::declaration_namespace(extra.as_ref())
+            Self::Function { description, .. } | Self::Custom { description, .. } => {
+                description.as_deref()
             }
             Self::Hosted { .. } => None,
         }
     }
 
-    /// Decodes namespaced tool definitions in older normalized records.
-    pub fn namespace_members(&self) -> impl Iterator<Item = Self> {
-        let json = match self {
-            Self::Hosted {
-                protocol: Protocol::Responses,
-                json,
-                ..
-            } => Some(json),
-            _ => None,
-        };
-        json.into_iter()
-            .flat_map(crate::openai_responses::legacy_namespace_members)
-    }
-
-    pub(crate) const fn extra(&self) -> Option<&Extra> {
+    /// Returns the namespace of a function or custom tool, when present.
+    #[must_use]
+    pub fn namespace(&self) -> Option<&str> {
         match self {
-            Self::Function { extra, .. }
-            | Self::Custom { extra, .. }
-            | Self::Hosted { extra, .. } => extra.as_ref(),
+            Self::Function { extensions, .. } | Self::Custom { extensions, .. } => {
+                crate::openai_responses::declaration_namespace(extensions)
+            }
+            Self::Hosted { .. } => None,
         }
     }
 
-    pub(crate) const fn extra_slot_mut(&mut self) -> &mut Option<Extra> {
+    pub(crate) const fn extensions(&self) -> &Extensions {
         match self {
-            Self::Function { extra, .. }
-            | Self::Custom { extra, .. }
-            | Self::Hosted { extra, .. } => extra,
+            Self::Function { extensions, .. }
+            | Self::Custom { extensions, .. }
+            | Self::Hosted { extensions, .. } => extensions,
+        }
+    }
+
+    pub(crate) const fn extensions_mut(&mut self) -> &mut Extensions {
+        match self {
+            Self::Function { extensions, .. }
+            | Self::Custom { extensions, .. }
+            | Self::Hosted { extensions, .. } => extensions,
         }
     }
 
@@ -221,7 +275,17 @@ impl Tool {
             parameters,
             strict: None,
             defer_loading: None,
-            extra: None,
+            metadata: None,
+            extensions: Extensions::new(),
+        }
+    }
+
+    /// Returns optional MCP-aligned metadata attached to a function tool.
+    #[must_use]
+    pub fn metadata(&self) -> Option<&ToolMetadata> {
+        match self {
+            Self::Function { metadata, .. } => metadata.as_deref(),
+            Self::Custom { .. } | Self::Hosted { .. } => None,
         }
     }
 
@@ -378,7 +442,7 @@ impl ToolChoice {
         };
         if !callable {
             return Err(Error::InvalidRequest {
-                protocol,
+                protocol: Some(protocol),
                 message: "required tool choice has no callable tools on the selected protocol"
                     .to_owned(),
             });
@@ -410,8 +474,10 @@ pub struct SamplingParams {
     pub presence_penalty: Option<f64>,
     /// `OpenAI` frequency penalty.
     pub frequency_penalty: Option<f64>,
-    /// Unmodeled sampling controls.
-    pub extra: Option<Extra>,
+    /// Namespaced sampling extensions (including `mpx.wire.<protocol>`).
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
 }
 
 /// Reasoning controls shared by the model APIs.
@@ -422,6 +488,8 @@ pub struct ReasoningParams {
     /// How much reasoning to request from the model.
     #[builder(into)]
     pub effort: Option<EnumToken<ReasoningEffort>>,
+    /// Numeric thinking token budget when explicitly configured.
+    pub budget: Option<u32>,
     /// Requested reasoning visibility, the portable display intent.
     ///
     /// Responses `reasoning.summary` (`auto`, `concise`, `detailed`),
@@ -430,8 +498,10 @@ pub struct ReasoningParams {
     /// `omitted` hide reasoning; other values show it.
     #[builder(into)]
     pub summary: Option<EnumToken<ReasoningSummary>>,
-    /// Unmodeled reasoning controls.
-    pub extra: Option<Extra>,
+    /// Namespaced reasoning extensions (including `mpx.wire.<protocol>`).
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
 }
 
 impl ReasoningParams {
@@ -462,77 +532,41 @@ pub enum OutputFormatKind {
     JsonSchema,
 }
 
+impl From<String> for EnumToken<OutputFormatKind> {
+    fn from(text: String) -> Self {
+        Self::parse_text(text)
+    }
+}
+
+impl From<&str> for EnumToken<OutputFormatKind> {
+    fn from(text: &str) -> Self {
+        Self::parse_text(text.to_owned())
+    }
+}
+
 /// Structured-output requirements.
 #[non_exhaustive]
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Builder, Serialize, Deserialize)]
-#[serde(from = "OutputFormatFields")]
 pub struct OutputFormat {
     /// Broad output shape.
     #[builder(into)]
     pub kind: EnumToken<OutputFormatKind>,
     /// Schema for [`OutputFormatKind::JsonSchema`].
+    #[serde(default, deserialize_with = "crate::json::present_value")]
     pub schema: Option<Value>,
     /// Schema name required by some `OpenAI` routes.
     #[builder(into)]
     pub name: Option<String>,
     /// Whether strict schema adherence was requested.
     pub strict: Option<bool>,
-    /// Unmodeled format fields.
-    pub extra: Option<Extra>,
+    /// Namespaced format extensions (including `mpx.wire.<protocol>`).
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
 }
 
-#[derive(Deserialize)]
-struct OutputFormatFields {
-    kind: EnumToken<OutputFormatKind>,
-    #[serde(default, deserialize_with = "crate::json::present_value")]
-    schema: Option<Value>,
-    name: Option<String>,
-    strict: Option<bool>,
-    extra: Option<Extra>,
-}
-
-impl From<OutputFormatFields> for OutputFormat {
-    fn from(fields: OutputFormatFields) -> Self {
-        let OutputFormatFields {
-            kind,
-            schema,
-            name,
-            strict,
-            mut extra,
-        } = fields;
-        // Older Chat records retained a second copy of the modeled schema fields.
-        if kind.is(OutputFormatKind::JsonSchema)
-            && let Some(bag) = extra.as_mut()
-            && bag.protocol() == Protocol::ChatCompletions
-            && let Some(Value::Object(object)) = bag.field_mut("json_schema")
-        {
-            object.retain(|key, value| match key.as_str() {
-                "schema" => schema.as_ref() != Some(value),
-                "name" => name
-                    .as_deref()
-                    .is_none_or(|name| value.as_str() != Some(name)),
-                "strict" => strict.is_none_or(|strict| value.as_bool() != Some(strict)),
-                _ => true,
-            });
-            if object.is_empty() {
-                bag.remove("json_schema");
-                if bag.fields().is_empty() && bag.nested().is_empty() {
-                    extra = None;
-                }
-            }
-        }
-        Self {
-            kind,
-            schema,
-            name,
-            strict,
-            extra,
-        }
-    }
-}
-
-pub(crate) fn decode_flat_output_format(value: Value, protocol: Protocol) -> Option<OutputFormat> {
+pub(crate) fn decode_flat_output_format(protocol: Protocol, value: Value) -> Option<OutputFormat> {
     let Value::Object(mut map) = value else {
         return None;
     };
@@ -543,6 +577,6 @@ pub(crate) fn decode_flat_output_format(value: Value, protocol: Protocol) -> Opt
         schema: map.remove("schema"),
         name: crate::json::take_string(&mut map, "name"),
         strict: crate::json::take_bool(&mut map, "strict"),
-        extra: Extra::from_unknown(protocol, map),
+        extensions: Extensions::from_wire(protocol, map),
     })
 }

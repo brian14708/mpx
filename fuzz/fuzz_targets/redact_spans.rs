@@ -1,17 +1,16 @@
-//! Checks span-level masking against a reference model: literal-mask rules,
-//! the free `mask` function, `RedactionSession::mask_spans`, and custom
-//! detectors that report invalid spans or fail.
+//! Checks compiled literal-mask rules (Aho-Corasick) and custom detectors
+//! against a reference model.
 #![no_main]
 
-use std::ops::Range;
+use std::{cmp::Reverse, ops::Range};
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use mpx_fuzz::redact::{
-    DetectorSpec, MAX_ITEMS, MAX_RULES, MAX_TOKENS, ReplacementSpec, SpanSpec, assert_mask_error,
-    assert_restores, assert_session_consistent, mappings, merge_tagged, pick,
+    DetectorSpec, MAX_RULES, MAX_TOKENS, assert_map_consistent, assert_mask_error,
+    assert_restores, map_mappings, merge_spans, pick,
 };
-use mpx_redact::{Error, Matcher, RedactionSession, Replacement, Rules};
+use mpx_redact::{Error, Matcher, Redactor, Replacement, Rules};
 
 #[derive(Debug, Arbitrary)]
 enum Piece {
@@ -24,21 +23,27 @@ struct Input {
     /// Literal needles and their permanent masks.
     needles: Vec<(String, String)>,
     text: Vec<Piece>,
-    spans: Vec<SpanSpec>,
-    mask: String,
-    replacement: ReplacementSpec,
-    permanent: bool,
     detectors: Vec<DetectorSpec>,
     cuts: Vec<u16>,
 }
 
-/// Replaces sorted matches, merging overlaps so the earliest-sorted match's
-/// mask covers the union. Adjacent matches stay separate.
-fn reference(text: &str, matches: Vec<(Range<usize>, &str)>) -> (String, Vec<(String, String)>) {
+/// Replaces sorted matches using leftmost-longest + rule-index tie-breaking.
+fn reference(
+    text: &str,
+    mut matches: Vec<(Range<usize>, usize, &str)>,
+) -> (String, Vec<(String, String)>) {
+    matches.sort_by_key(|(span, rule_idx, _)| (span.start, Reverse(span.end), *rule_idx));
+    let mut merged: Vec<(Range<usize>, &str)> = Vec::with_capacity(matches.len());
+    for (span, _, mask) in matches {
+        match merged.last_mut() {
+            Some((last, _)) if span.start < last.end => last.end = last.end.max(span.end),
+            _ => merged.push((span, mask)),
+        }
+    }
     let mut output = String::new();
     let mut cursor = 0;
     let mut recorded = Vec::new();
-    for (span, mask) in merge_tagged(matches) {
+    for (span, mask) in merged {
         output.push_str(&text[cursor..span.start]);
         output.push_str(mask);
         recorded.push((text[span.clone()].to_owned(), mask.to_owned()));
@@ -83,7 +88,7 @@ fuzz_target!(|input: Input| {
         }
     }
 
-    // Permanent literal masks never collide in a fresh session, so the output is exact.
+    // Permanent literal masks never collide in a fresh redactor, so the output is exact.
     let rules = Rules::new(
         needles
             .iter()
@@ -91,91 +96,34 @@ fuzz_target!(|input: Input| {
     );
     let matches: Vec<_> = needles
         .iter()
-        .flat_map(|(needle, mask)| {
+        .enumerate()
+        .flat_map(|(rule_idx, (needle, mask))| {
             occurrences(&text, needle)
                 .into_iter()
-                .map(|span| (span, *mask))
+                .map(move |span| (span, rule_idx, *mask))
         })
         .collect();
     let (expected, recorded) = reference(&text, matches);
-    let mut session = RedactionSession::new();
-    let masked = session
-        .mask(&text, &rules)
-        .expect("literal masks in a fresh session succeed");
+    let mut redactor = Redactor::new(&rules);
+    let masked = redactor
+        .mask(&text)
+        .expect("literal masks in a fresh redactor succeed")
+        .into_owned();
+    let map = redactor.finish();
     assert_eq!(masked, expected, "literal masks of {text:?}");
-    assert_eq!(mappings(&session), recorded);
+    assert_eq!(map_mappings(&map), recorded);
     assert_eq!(
-        session.restore(&masked),
+        map.restore(&masked),
         masked,
         "permanent masks are not restored"
     );
 
-    // Caller-supplied spans: the first invalid span is reported by input index.
-    let spans: Vec<Range<usize>> = input
-        .spans
-        .iter()
-        .take(MAX_ITEMS)
-        .filter_map(|span| span.resolve(&text))
-        .collect();
-    let invalid = spans.iter().position(|span| !valid(&text, span));
-    let free = mpx_redact::mask(&text, &spans, &input.mask);
-    let mut session = RedactionSession::new();
-    let mask = Replacement::mask(&input.mask);
-    let via_session = session.mask_spans(&text, &spans, &mask);
-    match invalid {
-        Some(index) => {
-            for result in [&free, &via_session] {
-                assert!(
-                    matches!(result, Err(Error::InvalidSpan { index: reported }) if *reported == index),
-                    "expected invalid span {index}: {result:?}"
-                );
-            }
-        }
-        None => {
-            let matches = spans
-                .iter()
-                .map(|span| (span.clone(), input.mask.as_str()))
-                .collect();
-            let (expected, _) = reference(&text, matches);
-            assert_eq!(free.expect("valid spans mask"), expected);
-            assert_eq!(via_session.expect("valid spans mask"), expected);
-        }
-    }
-
-    // Spans with a generated replacement.
-    if let Some(replacement) = input.replacement.build(input.permanent) {
-        let mut session = RedactionSession::new();
-        match session.mask_spans(&text, &spans, &replacement) {
-            Ok(masked) => {
-                assert!(invalid.is_none() && !(input.replacement.is_block() && !spans.is_empty()));
-                if !input.permanent {
-                    assert_restores(&session, &masked, &text, &input.cuts);
-                }
-                assert_session_consistent(&session);
-            }
-            Err(Error::InvalidSpan { index }) => assert_eq!(Some(index), invalid),
-            Err(error) => {
-                assert!(invalid.is_none());
-                assert_eq!(
-                    matches!(error, Error::Blocked),
-                    input.replacement.is_block() && !spans.is_empty(),
-                );
-                assert_mask_error(&error, false);
-                assert!(
-                    mappings(&session).is_empty(),
-                    "failed masking recorded mappings"
-                );
-            }
-        }
-    }
-
-    // Custom detectors: best-effort `find` skips failures and invalid spans;
-    // `try_find` and masking report them.
+    // Custom detectors: `find` and masking report invalid spans or failures.
     let detectors: Vec<_> = input.detectors.iter().take(4).collect();
     let rules = Rules::new(
         detectors
             .iter()
-            .map(|detector| (detector.matcher(), Replacement::kind("SECRET").unwrap())),
+            .map(|detector| (detector.matcher(), Replacement::marker("SECRET").unwrap())),
     );
     let mut found = Vec::new();
     let mut fails = false;
@@ -188,23 +136,25 @@ fuzz_target!(|input: Input| {
             None => fails = true,
         }
     }
-    found.sort_by_key(|span| (span.start, span.end));
-    assert_eq!(rules.find(&text), found);
-    match rules.try_find(&text) {
+    let expected_spans = merge_spans(found);
+    match rules.find(&text) {
         Ok(spans) => {
             assert!(!fails);
-            assert_eq!(spans, found);
+            assert_eq!(spans, expected_spans);
         }
         Err(error) => {
             assert!(fails);
             assert!(matches!(error, Error::DetectorFailed { .. }), "{error:?}");
         }
     }
-    let mut session = RedactionSession::new();
-    match session.mask(&text, &rules) {
+    let mut redactor = Redactor::new(&rules);
+    match redactor.mask(&text) {
         Ok(masked) => {
             assert!(!fails);
-            assert_restores(&session, &masked, &text, &input.cuts);
+            let masked = masked.into_owned();
+            let map = redactor.finish();
+            assert_restores(&map, &masked, &text, &input.cuts);
+            assert_map_consistent(&map);
         }
         Err(error) => {
             assert!(

@@ -54,8 +54,8 @@ const WIRE_FIXTURES: [WireFixture; 5] = [
     },
 ];
 
-#[tokio::test]
-async fn native_requests_round_trip_semantically() {
+#[test]
+fn native_requests_round_trip_semantically() {
     let translator = Translator::default();
     for fixture in WIRE_FIXTURES {
         let protocol = fixture.protocol;
@@ -228,86 +228,81 @@ fn assert_enum_request_round_trip(
 }
 
 #[test]
-fn chat_enum_tokens_round_trip() {
-    assert_enum_request_round_trip(
-        Protocol::ChatCompletions,
-        &json!({
-            "model":"m","reasoning_effort":"vendor_effort","service_tier":"vendor_tier",
-            "response_format":{"type":"vendor_format"},
-            "messages":[{"role":"user","content":[
-                {"type":"input_audio","input_audio":{"data":"YQ==","format":"mpeg"}},
-                {"type":"image_url","image_url":{"url":"https://example.test/image.png","detail":"vendor_detail"}}
-            ]}]
-        }),
-        &[
-            ("/reasoning/effort", None, "vendor_effort"),
-            ("/service_tier", None, "vendor_tier"),
-            ("/output_format/kind", None, "vendor_format"),
-            ("/messages/0/content/0/format", Some("mp3"), "mpeg"),
-            ("/messages/0/content/1/detail", None, "vendor_detail"),
-        ],
-        &[
-            ("/reasoning_effort", "vendor_effort"),
-            ("/service_tier", "vendor_tier"),
-            ("/messages/0/content/0/input_audio/format", "mp3"),
-            ("/messages/0/content/1/image_url/detail", "vendor_detail"),
-        ],
-    );
-}
-
-#[test]
-fn responses_enum_tokens_round_trip() {
-    for (summary, value, wire) in [
-        ("vendor_summary", None, "vendor_summary"),
-        ("hidden", Some("none"), "none"),
-    ] {
-        assert_enum_request_round_trip(
-            Protocol::Responses,
-            &json!({"model":"m","input":"hi","reasoning":{"effort":"ultra","summary":summary}}),
-            &[
-                ("/reasoning/effort", Some("max"), "ultra"),
-                ("/reasoning/summary", value, summary),
+#[allow(clippy::too_many_lines)]
+fn enum_tokens_round_trip() {
+    type Assertion<'a> = (&'a str, Option<&'a str>, &'a str);
+    type WireAssertion<'a> = (&'a str, &'a str);
+    let cases: Vec<(Protocol, Value, Vec<Assertion<'_>>, Vec<WireAssertion<'_>>)> = vec![
+        (
+            Protocol::ChatCompletions,
+            json!({
+                "model":"m","reasoning_effort":"vendor_effort","service_tier":"vendor_tier",
+                "response_format":{"type":"vendor_format"},
+                "messages":[{"role":"user","content":[
+                    {"type":"input_audio","input_audio":{"data":"YQ==","format":"mpeg"}},
+                    {"type":"image_url","image_url":{"url":"https://example.test/image.png","detail":"vendor_detail"}}
+                ]}]
+            }),
+            vec![
+                ("/reasoning/effort", None, "vendor_effort"),
+                ("/service_tier", None, "vendor_tier"),
+                ("/output_format/kind", None, "vendor_format"),
+                ("/messages/0/content/0/format", Some("mp3"), "mpeg"),
+                ("/messages/0/content/1/detail", None, "vendor_detail"),
             ],
-            &[("/reasoning/effort", "max"), ("/reasoning/summary", wire)],
-        );
-    }
-}
-
-#[test]
-fn messages_enum_tokens_round_trip() {
-    assert_enum_request_round_trip(
-        Protocol::Messages,
-        &json!({
-            "model":"m","max_tokens":128,"messages":[{"role":"user","content":"hi"}],
-            "thinking":{"type":"adaptive","display":"vendor_display"},
-            "output_config":{"effort":"vendor_effort"}
-        }),
-        &[
-            ("/reasoning/effort", None, "vendor_effort"),
-            ("/reasoning/summary", None, "vendor_display"),
-        ],
-        &[
-            ("/thinking/display", "vendor_display"),
-            ("/output_config/effort", "vendor_effort"),
-        ],
-    );
-}
-
-#[test]
-fn gemini_enum_tokens_round_trip() {
-    for (level, value, wire) in [
-        ("HIGH", Some("high"), "high"),
-        ("vendor_level", None, "vendor_level"),
-    ] {
-        assert_enum_request_round_trip(
+            vec![
+                ("/reasoning_effort", "vendor_effort"),
+                ("/service_tier", "vendor_tier"),
+                ("/messages/0/content/0/input_audio/format", "mp3"),
+                ("/messages/0/content/1/image_url/detail", "vendor_detail"),
+            ],
+        ),
+        (
+            Protocol::Responses,
+            json!({"model":"m","input":"hi","reasoning":{"effort":"ultra","summary":"vendor_summary"}}),
+            vec![
+                ("/reasoning/effort", Some("max"), "ultra"),
+                ("/reasoning/summary", None, "vendor_summary"),
+            ],
+            vec![
+                ("/reasoning/effort", "max"),
+                ("/reasoning/summary", "vendor_summary"),
+            ],
+        ),
+        (
+            Protocol::Responses,
+            json!({"model":"m","input":"hi","reasoning":{"effort":"ultra","summary":"hidden"}}),
+            vec![
+                ("/reasoning/effort", Some("max"), "ultra"),
+                ("/reasoning/summary", Some("none"), "hidden"),
+            ],
+            vec![("/reasoning/effort", "max"), ("/reasoning/summary", "none")],
+        ),
+        (
+            Protocol::Messages,
+            json!({
+                "model":"m","max_tokens":128,"messages":[{"role":"user","content":"hi"}],
+                "thinking":{"type":"adaptive","display":"vendor_display"},
+                "output_config":{"effort":"vendor_effort"}
+            }),
+            vec![
+                ("/reasoning/effort", None, "vendor_effort"),
+                ("/reasoning/summary", None, "vendor_display"),
+            ],
+            vec![
+                ("/thinking/display", "vendor_display"),
+                ("/output_config/effort", "vendor_effort"),
+            ],
+        ),
+        (
             Protocol::GenerateContent,
-            &json!({
+            json!({
                 "contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"text":"hello"}]}],
                 "tools":[{"functionDeclarations":[{"name":"lookup","parametersJsonSchema":{"type":"object"}}]}],
                 "toolConfig":{"functionCallingConfig":{"mode":"ANY"}},
-                "generationConfig":{"thinkingConfig":{"thinkingLevel":level},"responseMimeType":"application/json"}
+                "generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"},"responseMimeType":"application/json"}
             }),
-            &[
+            vec![
                 ("/messages/1/role", Some("assistant"), "model"),
                 ("/tool_choice", Some("required"), "ANY"),
                 (
@@ -315,34 +310,66 @@ fn gemini_enum_tokens_round_trip() {
                     Some("json_object"),
                     "application/json",
                 ),
-                ("/reasoning/effort", value, level),
-            ],
-            &[("/generationConfig/thinkingConfig/thinkingLevel", wire)],
-        );
-    }
-}
-
-#[test]
-fn interactions_enum_tokens_round_trip() {
-    for (summary, value, wire) in [
-        ("AUTO", Some("auto"), "auto"),
-        ("vendor_summary", None, "vendor_summary"),
-    ] {
-        assert_enum_request_round_trip(
-            Protocol::Interactions,
-            &json!({"model":"m","input":"hi","generation_config":{
-                "thinking_level":"HIGH","thinking_summaries":summary,"tool_choice":"vendor_choice"
-            }}),
-            &[
                 ("/reasoning/effort", Some("high"), "HIGH"),
-                ("/reasoning/summary", value, summary),
+            ],
+            vec![("/generationConfig/thinkingConfig/thinkingLevel", "high")],
+        ),
+        (
+            Protocol::GenerateContent,
+            json!({
+                "contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"text":"hello"}]}],
+                "tools":[{"functionDeclarations":[{"name":"lookup","parametersJsonSchema":{"type":"object"}}]}],
+                "toolConfig":{"functionCallingConfig":{"mode":"ANY"}},
+                "generationConfig":{"thinkingConfig":{"thinkingLevel":"vendor_level"},"responseMimeType":"application/json"}
+            }),
+            vec![
+                ("/messages/1/role", Some("assistant"), "model"),
+                ("/tool_choice", Some("required"), "ANY"),
+                (
+                    "/output_format/kind",
+                    Some("json_object"),
+                    "application/json",
+                ),
+                ("/reasoning/effort", None, "vendor_level"),
+            ],
+            vec![(
+                "/generationConfig/thinkingConfig/thinkingLevel",
+                "vendor_level",
+            )],
+        ),
+        (
+            Protocol::Interactions,
+            json!({"model":"m","input":"hi","generation_config":{
+                "thinking_level":"HIGH","thinking_summaries":"AUTO","tool_choice":"vendor_choice"
+            }}),
+            vec![
+                ("/reasoning/effort", Some("high"), "HIGH"),
+                ("/reasoning/summary", Some("auto"), "AUTO"),
                 ("/tool_choice", None, "vendor_choice"),
             ],
-            &[
+            vec![
                 ("/generation_config/thinking_level", "high"),
-                ("/generation_config/thinking_summaries", wire),
+                ("/generation_config/thinking_summaries", "auto"),
             ],
-        );
+        ),
+        (
+            Protocol::Interactions,
+            json!({"model":"m","input":"hi","generation_config":{
+                "thinking_level":"HIGH","thinking_summaries":"vendor_summary","tool_choice":"vendor_choice"
+            }}),
+            vec![
+                ("/reasoning/effort", Some("high"), "HIGH"),
+                ("/reasoning/summary", None, "vendor_summary"),
+                ("/tool_choice", None, "vendor_choice"),
+            ],
+            vec![
+                ("/generation_config/thinking_level", "high"),
+                ("/generation_config/thinking_summaries", "vendor_summary"),
+            ],
+        ),
+    ];
+    for (protocol, payload, model_tokens, wire_tokens) in cases {
+        assert_enum_request_round_trip(protocol, &payload, &model_tokens, &wire_tokens);
     }
 }
 
@@ -492,17 +519,8 @@ async fn gemini_safety_ratings_round_trip_with_recognized_values_and_wire_text()
     };
     let model = serde_json::to_value(response).unwrap();
     assert_eq!(
-        model["safety"],
-        json!([
-            {
-                "category":{"value":"hate_speech","text":"HARM_CATEGORY_HATE_SPEECH"},
-                "probability":{"value":"low","text":"LOW"}
-            },
-            {
-                "category":{"value":null,"text":"HARM_CATEGORY_VENDOR"},
-                "probability":{"value":null,"text":"VENDOR"}
-            }
-        ])
+        model["extensions"]["mpx.wire.generate_content"]["candidate"]["safetyRatings"],
+        ratings
     );
     assert_eq!(
         &serde_json::from_value::<ModelResponse>(model).unwrap(),
@@ -538,8 +556,8 @@ fn chat_image_detail_replay_checks_the_stored_meaning() {
     );
 }
 
-#[tokio::test]
-async fn reencoded_float_extensions_keep_their_value_bits() {
+#[test]
+fn reencoded_float_extensions_keep_their_value_bits() {
     let translator = Translator::default();
     let original = Bytes::from_static(
         br#"{"model":"m","input":"hi","vendor_float":9696E63,"vendor_precise":0.9993960348052411,"vendor_subnormal":4.9406564584124654e-324,"vendor_negative_zero":-0.0}"#,
@@ -713,8 +731,8 @@ async fn native_http_error_preserves_status_and_semantics() {
     assert_eq!(actual, &expected);
 }
 
-#[tokio::test]
-async fn edits_keep_unmodeled_native_fields_and_apply_the_ir_change() {
+#[test]
+fn edits_keep_unmodeled_native_fields_and_apply_the_ir_change() {
     let translator = Translator::default();
     let original = json!({
         "model":"old","input":[{"role":"user","content":"hello","vendor":{"a":false}}],
@@ -756,7 +774,8 @@ async fn editing_a_responses_text_part_retains_its_modeled_provider_fields() {
         .decode(HttpResponse::new(body(original.to_string())))
         .await
         .unwrap();
-    let ModelResponseBody::Complete(model) = response.body_mut() else {
+    let mpx_tower::ResponseBody::Model(ModelResponseBody::Complete(model)) = response.body_mut()
+    else {
         panic!("expected a complete model response")
     };
     let ContentBlock::Text { text, .. } = &mut model.content[0] else {
@@ -791,7 +810,8 @@ async fn reordering_response_parts_does_not_reassign_wire_item_metadata() {
         .decode(HttpResponse::new(body(original.to_string())))
         .await
         .unwrap();
-    let ModelResponseBody::Complete(model) = response.body_mut() else {
+    let mpx_tower::ResponseBody::Model(ModelResponseBody::Complete(model)) = response.body_mut()
+    else {
         panic!("expected a complete model response")
     };
     model.content.swap(0, 1);

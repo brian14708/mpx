@@ -1,7 +1,8 @@
 use std::{cmp::Ordering, collections::BTreeMap};
 
 use http::{StatusCode, Uri};
-use mpx_protocol::{BoxError, Operation, Protocol};
+use mpx_protocol::{Operation, Protocol};
+use mpx_tower::BoxError;
 use mpx_store::{AppliedRate, AttemptCost, AttemptLog, Bundle, CostSummary, Outcome};
 use sha2::{Digest as _, Sha256};
 
@@ -119,6 +120,7 @@ impl Pricing {
             attempt.estimate = None;
             return CostSummary {
                 units: Some(0),
+                source: Some(mpx_store::CostSource::Estimated),
                 complete: 1,
                 ..CostSummary::default()
             };
@@ -135,6 +137,7 @@ impl Pricing {
             && !estimate.partial;
         CostSummary {
             units: Some(u128::from(estimate.units)),
+            source: Some(mpx_store::CostSource::Estimated),
             complete: u64::from(complete),
             partial: u64::from(!complete),
             unavailable: 0,
@@ -161,7 +164,7 @@ impl Pricing {
         let model = event.response_model.as_deref().or(event.model.as_deref())?;
         let resolved = self.resolve(provider, model)?;
         let usage = &event.usage;
-        let prompt = usage.reported_prompt_tokens().unwrap_or(0);
+        let prompt = u128::from(usage.reported_prompt_tokens().unwrap_or(0));
         // Messages reports uncached input, reads and writes independently.
         // The other token protocols normalize a reported whole-prompt count.
         let prompt_complete = usage.input_tokens.is_some()
@@ -541,6 +544,7 @@ mod tests {
                 cost: None,
                 trace: None,
                 attributes: BTreeMap::new(),
+                extensions: mpx_protocol::Extensions::new(),
                 source: None,
             },
             sent_tier: None,
@@ -912,6 +916,7 @@ mod tests {
             bundle.request.event.cost,
             Some(CostSummary {
                 units: Some(10_000),
+                source: Some(mpx_store::CostSource::Estimated),
                 complete: 2,
                 partial: 1,
                 unavailable: 1,

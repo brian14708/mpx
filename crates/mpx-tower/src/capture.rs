@@ -190,7 +190,7 @@ impl StoreCapture {
             || parts
                 .extensions
                 .get::<Endpoint>()
-                .is_some_and(Endpoint::is_native))
+                .is_some_and(Endpoint::is_passthrough))
         .then(|| {
             let protocol = parts.extensions.get::<CaptureProtocol>().map(|hint| hint.0);
             NativeRequest::new(parts, translator.clone(), protocol)
@@ -493,7 +493,8 @@ impl RequestGuard {
             }
             event.operation = Some(
                 endpoint
-                    .map_or("passthrough", |endpoint| endpoint.operation().as_str())
+                    .and_then(Endpoint::operation)
+                    .map_or("passthrough", Operation::as_str)
                     .into(),
             );
         });
@@ -515,7 +516,7 @@ impl RequestGuard {
                         .or(self.capture.fallback_session.as_deref()),
                 );
             }
-            if !endpoint.is_some_and(|endpoint| matches!(endpoint.operation(), Operation::Generate))
+            if !endpoint.is_some_and(|endpoint| endpoint.operation() == Some(&Operation::Generate))
             {
                 return;
             }
@@ -557,28 +558,28 @@ impl RequestGuard {
 
     pub(crate) fn model(
         &self,
-        response: Response<ModelResponseBody>,
-    ) -> Response<ModelResponseBody> {
+        response: Response<crate::ResponseBody>,
+    ) -> Response<crate::ResponseBody> {
         response.map(|body| match body {
-            ModelResponseBody::Complete(response) => {
+            crate::ResponseBody::Model(ModelResponseBody::Complete(response)) => {
                 self.state.edit(|pending| {
                     record_buffered_response(&mut pending.log.event, &response);
                     capture_outcome(pending, &response, || {
                         CallOutcome::complete(response.clone())
                     });
                 });
-                ModelResponseBody::Complete(response)
+                crate::ResponseBody::Model(ModelResponseBody::Complete(response))
             }
-            ModelResponseBody::Error(error) => {
+            crate::ResponseBody::Model(ModelResponseBody::Error(error)) => {
                 self.state.edit(|pending| {
                     record_failure(&mut pending.log.event, error.kind);
                     capture_outcome(pending, &error, || CallOutcome::Error {
                         error: error.clone(),
                     });
                 });
-                ModelResponseBody::Error(error)
+                crate::ResponseBody::Model(ModelResponseBody::Error(error))
             }
-            ModelResponseBody::Stream(events) => {
+            crate::ResponseBody::Model(ModelResponseBody::Stream(events)) => {
                 let recording = self.state.edit(|pending| {
                     pending.awaiting_stream = true;
                     pending.log.event.streaming = true;
@@ -591,7 +592,9 @@ impl RequestGuard {
                     omission: None,
                     metadata: StreamMetadata::default(),
                 };
-                ModelResponseBody::Stream(events.observe(move |event| observer.observe(event)))
+                crate::ResponseBody::Model(ModelResponseBody::Stream(
+                    events.observe(move |event| observer.observe(event)),
+                ))
             }
             other => other,
         })
@@ -1074,7 +1077,7 @@ fn outcome_from_accumulator(
 
 fn record_buffered_response(event: &mut Event, response: &ModelResponse) {
     event.response_model = label(&response.model);
-    event.service_tier = response.usage.reported_speed().and_then(label).or_else(|| {
+    event.service_tier = response.reported_speed().and_then(label).or_else(|| {
         response
             .service_tier
             .as_ref()
@@ -1088,6 +1091,7 @@ fn record_buffered_response(event: &mut Event, response: &ModelResponse) {
 struct StreamMetadata {
     complete: bool,
     error: Option<ApiErrorKind>,
+    protocol: Option<Protocol>,
     model: Option<String>,
     service_tier: Option<String>,
     speed: Option<String>,
@@ -1105,7 +1109,7 @@ impl StreamMetadata {
                     .service_tier
                     .as_ref()
                     .map(|tier| tier.text().to_owned());
-                self.speed = response.usage.reported_speed().and_then(label);
+                self.speed = response.reported_speed().and_then(label);
                 self.usage = response.usage.counters_only();
                 self.complete = true;
                 StreamEnd::Complete
@@ -1129,7 +1133,14 @@ impl StreamMetadata {
                 Some(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
         }
         match event {
-            StreamEvent::MessageStart { model, .. } => self.model = label(model),
+            StreamEvent::MessageStart {
+                model, protocol, ..
+            } => {
+                if protocol.is_some() {
+                    self.protocol = *protocol;
+                }
+                self.model = label(model);
+            }
             StreamEvent::ServiceTier { service_tier } => {
                 self.service_tier = service_tier.as_ref().map(|tier| tier.text().to_owned());
             }
@@ -1278,52 +1289,42 @@ impl AttemptGuard {
 
     pub(crate) fn response(
         self,
-        response: Response<ModelResponseBody>,
+        response: Response<crate::ResponseBody>,
         translator: &Translator,
-    ) -> Response<ModelResponseBody> {
+    ) -> Response<crate::ResponseBody> {
         let (head, body) = response.into_parts();
         let body = match body {
-            ModelResponseBody::Complete(response) => {
+            crate::ResponseBody::Model(ModelResponseBody::Complete(response)) => {
                 self.edit(|event| record_buffered_response(event, &response));
-                ModelResponseBody::Complete(response)
+                crate::ResponseBody::Model(ModelResponseBody::Complete(response))
             }
-            ModelResponseBody::Error(error) => {
+            crate::ResponseBody::Model(ModelResponseBody::Error(error)) => {
                 self.error(&error);
-                ModelResponseBody::Error(error)
+                crate::ResponseBody::Model(ModelResponseBody::Error(error))
             }
-            ModelResponseBody::Stream(stream) => {
+            crate::ResponseBody::Model(ModelResponseBody::Stream(stream)) => {
                 self.edit(|event| event.streaming = true);
                 let mut observation = AttemptStream {
                     metadata: StreamMetadata::default(),
                     guard: self,
                 };
-                ModelResponseBody::Stream(stream.observe(move |event| {
+                crate::ResponseBody::Model(ModelResponseBody::Stream(stream.observe(move |event| {
                     observation
                         .metadata
                         .observe_result(event, observation.guard.started);
-                }))
+                })))
             }
-            ModelResponseBody::Passthrough(body) => match body.downcast::<Body>() {
-                Ok(body) if !body.is_end_stream() => {
-                    let native = self.native_capture(translator, &head);
-                    ModelResponseBody::Passthrough(Box::new(
-                        UpstreamBody {
-                            inner: *body,
-                            attempt: self,
-                            native,
-                        }
-                        .boxed(),
-                    ))
-                }
-                Ok(body) => {
-                    self.complete();
-                    ModelResponseBody::Passthrough(body)
-                }
-                Err(body) => {
-                    self.complete();
-                    ModelResponseBody::Passthrough(body)
-                }
-            },
+            crate::ResponseBody::Passthrough(body) if !body.is_end_stream() => {
+                let native = self.native_capture(translator, &head);
+                crate::ResponseBody::Passthrough(
+                    UpstreamBody {
+                        inner: body,
+                        attempt: self,
+                        native,
+                    }
+                    .boxed(),
+                )
+            }
             other => {
                 self.complete();
                 other
@@ -1548,6 +1549,7 @@ fn new_event(trace: Option<TraceContext>, source: Option<LogSource>, http: HttpM
         cost: None,
         trace,
         attributes: std::collections::BTreeMap::new(),
+        extensions: mpx_protocol::Extensions::new(),
         source,
     }
 }

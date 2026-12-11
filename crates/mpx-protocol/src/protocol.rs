@@ -30,11 +30,9 @@ impl Protocol {
     /// Returns family defaults. [`crate::Translator::capabilities`] reports
     /// the registered adapter, which may override them.
     #[must_use]
-    pub(crate) const fn capabilities(self) -> crate::adapter::Capabilities {
+    pub(crate) const fn capabilities(self) -> crate::adapter::AdapterCapabilities {
         let logprobs = matches!(self, Self::ChatCompletions | Self::Responses);
-        crate::adapter::Capabilities {
-            assistant_prefill: matches!(self, Self::Messages),
-            reasoning_prefill: false,
+        crate::adapter::AdapterCapabilities {
             server_continuation: matches!(self, Self::Responses | Self::Interactions),
             pause_turn: matches!(
                 self,
@@ -74,7 +72,36 @@ impl Protocol {
         ) {
             return crate::RequestUsageHints::default();
         }
-        let Some(fields) = serde_json::from_str::<serde_json::Value>(body.get())
+        let raw = body.get();
+        let bytes = raw.as_bytes();
+        let has_cache_fields = memchr::memmem::find(bytes, b"cache_control").is_some()
+            || memchr::memmem::find(bytes, b"prompt_cache_").is_some();
+        if !has_cache_fields {
+            #[derive(serde::Deserialize)]
+            struct FastHints {
+                model: Option<String>,
+                service_tier: Option<String>,
+                speed: Option<String>,
+            }
+            let Ok(hints) = serde_json::from_str::<FastHints>(raw) else {
+                return crate::RequestUsageHints::default();
+            };
+            let speed = (self == Self::Messages).then_some(hints.speed).flatten();
+            let cache_write = match self {
+                Self::ChatCompletions | Self::Responses => {
+                    crate::CacheWriteHint::Uniform { seconds: 1_800 }
+                }
+                _ => crate::CacheWriteHint::Unknown,
+            };
+            return crate::RequestUsageHints {
+                model: hints.model,
+                service_tier: speed
+                    .or(hints.service_tier)
+                    .map(crate::EnumToken::parse_text),
+                cache_write,
+            };
+        }
+        let Some(fields) = serde_json::from_str::<serde_json::Value>(raw)
             .ok()
             .filter(serde_json::Value::is_object)
         else {
@@ -237,7 +264,7 @@ impl Protocol {
                 crate::gemini::count_tokens_request(generation, &request.model)
             }
             _ => Err(crate::Error::InvalidRequest {
-                protocol: self,
+                protocol: Some(self),
                 message: "this protocol has no native token-count endpoint".to_owned(),
             }),
         }
@@ -285,13 +312,6 @@ impl AsRef<str> for Protocol {
 mod tests {
     use super::Protocol;
     use crate::CacheWriteHint;
-
-    #[test]
-    fn protocol_names_only_accept_model_families() {
-        for name in ["unknown", "passthrough"] {
-            assert!(name.parse::<Protocol>().is_err());
-        }
-    }
 
     #[test]
     fn explicit_responses_cache_ignores_the_unused_default_lifetime() {

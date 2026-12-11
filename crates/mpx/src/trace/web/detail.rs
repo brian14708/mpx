@@ -324,7 +324,7 @@ fn attempt_rates(cx: &Cx, estimate: mpx_store::AttemptCost) -> impl View + use<>
 }
 
 fn token_fields(usage: &mpx_protocol::Usage) -> [(&'static str, String); 7] {
-    let prompt = usage.reported_prompt_tokens();
+    let prompt = usage.reported_prompt_tokens().map(u128::from);
     [
         ("Input tokens", number(prompt)),
         ("Uncached input tokens", number(usage.input_tokens)),

@@ -12,11 +12,15 @@ use crate::{
     AdapterContext, ApiError, ApiErrorKind, ClientContext, ContentBlock, Diagnostic,
     DiagnosticKind, DiagnosticStage, Diagnostics, Endpoint, Error, GenerationBody, LossPolicy,
     ModelRequest, ModelResponseBody, Protocol, ProtocolAdapter, RequestContext,
-    ResponseStreamDecoder, Result, Route, RouteCapabilities, Support, TokenCount, UpstreamScope,
+    ResponseStreamDecoder, Result, Route, TokenCount, UpstreamScope,
     anthropic_messages::MessagesAdapter,
+    capability::{RouteCapabilities, Support},
     gemini::GenerateContentAdapter,
     generation::{decode_complete, decode_error},
-    http_headers::{forward_header, is_forbidden_request_header, request_headers},
+    headers::{
+        apply_response_headers, forward_header, is_forbidden_request_header, model_headers,
+        request_headers,
+    },
     interactions::InteractionsAdapter,
     json, native_content,
     openai_chat::ChatCompletionsAdapter,
@@ -91,19 +95,12 @@ impl ReplyTranslator {
         self.upstream.translator.adapter_options()
     }
 
-    /// The translator configured for this prepared request.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn translator(&self) -> &Translator {
-        &self.upstream.translator
-    }
-
     /// Creates an incremental decoder for the provider's already-framed SSE payloads.
     pub fn response_stream_decoder(&self) -> Result<ResponseStreamDecoder> {
         let endpoint = self.upstream_endpoint();
-        if !matches!(endpoint.operation(), Operation::Generate) {
+        if endpoint.operation() != Some(&Operation::Generate) {
             return Err(Error::InvalidRequest {
-                protocol: endpoint.protocol(),
+                protocol: Some(endpoint.protocol()),
                 message: "expected a generation response".to_owned(),
             });
         }
@@ -114,8 +111,26 @@ impl ReplyTranslator {
         )
     }
 
+    /// Buffers a streamed reply into a complete or error reply when the client
+    /// expects a non-streaming response.
+    pub async fn buffer_stream(
+        &self,
+        mut response: http::Response<ModelResponseBody>,
+    ) -> Result<http::Response<ModelResponseBody>> {
+        response
+            .extensions_mut()
+            .insert(self.upstream.diagnostics.clone());
+        self.upstream
+            .translator
+            .buffer_stream(response, &self.client)
+            .await
+    }
+
     /// Encodes a model reply as raw JSON or parsed SSE frames in the client's protocol.
-    pub async fn encode_generation(
+    ///
+    /// When encoding a streamed reply for a non-streaming client, call
+    /// [`Self::buffer_stream`] first.
+    pub fn encode_generation(
         &self,
         mut response: http::Response<ModelResponseBody>,
     ) -> Result<http::Response<GenerationBody>> {
@@ -125,20 +140,18 @@ impl ReplyTranslator {
         self.upstream
             .translator
             .encode_generation(response, &self.client)
-            .await
     }
 
-    /// Record a provider rejection of this attempt's cache controls.
-    ///
-    /// Returns true when the request can be re-encoded using the learned limits.
-    pub fn prepare_cache_retry(
+    /// Records a provider rejection of this attempt's cache controls or parameters
+    /// and prepares the request for redispatch when a repair is available.
+    pub fn prepare_retry(
         &self,
-        request: &http::Request<ModelRequest>,
+        request: &mut http::Request<ModelRequest>,
         scope: &UpstreamScope,
         status: StatusCode,
         error: &ApiError,
     ) -> bool {
-        status == StatusCode::BAD_REQUEST
+        if status == StatusCode::BAD_REQUEST
             && self
                 .upstream
                 .sent_cache_fields
@@ -148,6 +161,12 @@ impl ReplyTranslator {
                         .translator
                         .retry_cache_rejection(request, scope, sent, error)
                 })
+        {
+            return true;
+        }
+        self.upstream
+            .translator
+            .prepare_adapter_retry(request, scope, status, error)
     }
 }
 
@@ -211,10 +230,7 @@ fn request_session_id(
             match session.as_deref() {
                 Some(current) if current != value => {
                     let message = "conflicting session identifiers".to_owned();
-                    return Err(match protocol {
-                        Some(protocol) => Error::InvalidRequest { protocol, message },
-                        None => Error::Request { message },
-                    });
+                    return Err(Error::InvalidRequest { protocol, message });
                 }
                 None => *session = Some(value.to_owned()),
                 Some(_) => {}
@@ -299,7 +315,7 @@ impl Translator {
         let Some(endpoint) = self.detect(parts) else {
             return Protocol::hint(parts).map(|protocol| (protocol, None));
         };
-        let operation = (!endpoint.is_native()).then(|| endpoint.operation().clone());
+        let operation = endpoint.operation().cloned();
         Some((endpoint.protocol(), operation))
     }
 
@@ -330,7 +346,7 @@ impl Translator {
 
     fn require_endpoint(&self, parts: &http::request::Parts) -> Result<Endpoint> {
         self.detect(parts)
-            .filter(|endpoint| !endpoint.is_native())
+            .filter(|endpoint| !endpoint.is_passthrough())
             .ok_or_else(|| Error::NotFound {
                 path: parts.uri.path().to_owned(),
             })
@@ -340,23 +356,6 @@ impl Translator {
     #[must_use]
     pub fn adapter(&self, protocol: Protocol) -> Option<Arc<dyn ProtocolAdapter>> {
         self.find_adapter(protocol).cloned()
-    }
-
-    /// Prepares a corrected generation request after an upstream HTTP 400.
-    ///
-    /// Returns true when the upstream adapter repaired the request and the
-    /// caller can dispatch it again. Strict loss policy leaves the original
-    /// request and error to the caller.
-    pub fn prepare_retry(
-        &self,
-        request: &mut http::Request<ModelRequest>,
-        upstream: Protocol,
-        status: StatusCode,
-        error: &ApiError,
-    ) -> bool {
-        self.repair_request(request, upstream, |adapter, request| {
-            status == StatusCode::BAD_REQUEST && adapter.prepare_retry(request, error)
-        })
     }
 
     /// Applies learned capabilities before the first upstream dispatch.
@@ -373,12 +372,35 @@ impl Translator {
         })
     }
 
-    /// Prepares a corrected request after an upstream HTTP 400 and allows the
-    /// adapter to learn capabilities for the selected upstream and model.
+    /// Prepares a corrected request after an upstream HTTP 400 error response,
+    /// handling both learned prompt-cache rejections and adapter-specific parameter
+    /// repairs.
     ///
     /// Returns true if the request can be dispatched again. The caller
     /// controls the retry budget.
-    pub fn prepare_retry_for_upstream(
+    pub fn prepare_retry(
+        &self,
+        request: &mut http::Request<ModelRequest>,
+        upstream: &UpstreamScope,
+        status: StatusCode,
+        extensions: &http::Extensions,
+        error: &ApiError,
+    ) -> bool {
+        if status != StatusCode::BAD_REQUEST {
+            return false;
+        }
+        if extensions
+            .get::<SentCacheFields>()
+            .is_some_and(|sent| self.retry_cache_rejection(request, upstream, sent, error))
+        {
+            return true;
+        }
+        self.prepare_adapter_retry(request, upstream, status, error)
+    }
+
+    /// Prepares a corrected request from a status and API error without a
+    /// decoded response envelope (adapter-specific parameter repairs only).
+    pub fn prepare_adapter_retry(
         &self,
         request: &mut http::Request<ModelRequest>,
         upstream: &UpstreamScope,
@@ -386,8 +408,7 @@ impl Translator {
         error: &ApiError,
     ) -> bool {
         self.repair_request(request, upstream.protocol, |adapter, request| {
-            status == StatusCode::BAD_REQUEST
-                && adapter.prepare_retry_for_upstream(request, upstream, error)
+            status == StatusCode::BAD_REQUEST && adapter.prepare_retry(request, upstream, error)
         })
     }
 
@@ -401,9 +422,7 @@ impl Translator {
             || request
                 .context()
                 .and_then(RequestContext::endpoint)
-                .is_some_and(|endpoint| {
-                    endpoint.is_native() || *endpoint.operation() != Operation::Generate
-                })
+                .is_some_and(|endpoint| endpoint.operation() != Some(&Operation::Generate))
         {
             return false;
         }
@@ -414,7 +433,7 @@ impl Translator {
     /// Returns the capabilities of the registered adapter, including any overrides.
     /// Returns `None` when the protocol has no registered adapter.
     #[must_use]
-    pub fn capabilities(&self, protocol: Protocol) -> Option<crate::adapter::Capabilities> {
+    pub fn capabilities(&self, protocol: Protocol) -> Option<crate::adapter::AdapterCapabilities> {
         self.find_adapter(protocol)
             .map(|adapter| adapter.capabilities())
     }
@@ -433,7 +452,7 @@ impl Translator {
     fn registered_adapter(&self, protocol: Protocol) -> Result<&Arc<dyn ProtocolAdapter>> {
         self.find_adapter(protocol)
             .ok_or_else(|| Error::InvalidRequest {
-                protocol,
+                protocol: Some(protocol),
                 message: format!("no adapter is registered for {protocol}"),
             })
     }
@@ -462,7 +481,7 @@ impl Translator {
     ///
     /// Use this for native observation when the full request cannot be translated.
     /// Returns `None` when the adapter cannot extract a body session hint.
-    pub fn session_id_from_wire_hint(
+    pub fn session_id_from_wire(
         &self,
         protocol: Protocol,
         headers: &HeaderMap,
@@ -497,9 +516,9 @@ impl Translator {
     ) -> Result<http::Request<ModelRequest>> {
         let (parts, body) = request.into_parts();
         let endpoint = self.require_endpoint(&parts)?;
-        if endpoint.operation().is_local() {
+        if endpoint.is_local() {
             return Err(Error::InvalidRequest {
-                protocol: endpoint.protocol(),
+                protocol: Some(endpoint.protocol()),
                 message: "expected a JSON model endpoint".to_owned(),
             });
         }
@@ -512,9 +531,9 @@ impl Translator {
         parts: http::request::Parts,
     ) -> Result<http::Request<ModelRequest>> {
         let endpoint = self.require_endpoint(&parts)?;
-        if !endpoint.operation().is_local() {
+        if !endpoint.is_local() {
             return Err(Error::InvalidRequest {
-                protocol: endpoint.protocol(),
+                protocol: Some(endpoint.protocol()),
                 message: "expected a local endpoint".to_owned(),
             });
         }
@@ -536,7 +555,7 @@ impl Translator {
                 .clone(),
         )
         .with_stage(DiagnosticStage::ClientRequestDecode);
-        let adapter = if endpoint.operation().is_local() {
+        let adapter = if endpoint.is_local() {
             None
         } else {
             Some(self.protocol_adapter(endpoint.protocol())?)
@@ -555,13 +574,19 @@ impl Translator {
             }
             None => (ModelRequest::default(), DecodedCache::default()),
         };
+        if !endpoint.is_local() {
+            let protocol = endpoint.protocol();
+            decoded.protocol.get_or_insert(protocol);
+            for message in &mut decoded.messages {
+                message.stamp_protocol(protocol);
+            }
+        }
         if let Some(model) = endpoint.model_from_path() {
             model.clone_into(&mut decoded.model);
         }
         decoded.stream = !endpoint.is_count_tokens() && (decoded.stream || endpoint.stream());
         let endpoint = endpoint.with_stream(decoded.stream);
-        let body = body.map(Arc::new);
-        let client = ClientContext::from_request(endpoint, &decoded, body.as_ref(), &parts.headers);
+        let client = ClientContext::from_request(endpoint, &decoded, body.as_deref(), &parts.headers);
         decoded.session_id = request_session_id(
             Some(client.endpoint().protocol()),
             adapter,
@@ -614,26 +639,6 @@ impl Translator {
         self.encode_routed(request, scope.protocol, Some(scope), None)
     }
 
-    /// Learns a rejection of an emitted cache field. Returns true only if the
-    /// original model request can be re-encoded under the narrowed capability.
-    pub fn prepare_cache_retry(
-        &self,
-        request: &http::Request<ModelRequest>,
-        scope: &UpstreamScope,
-        response: &http::Response<ModelResponseBody>,
-    ) -> bool {
-        if response.status() != StatusCode::BAD_REQUEST {
-            return false;
-        }
-        let ModelResponseBody::Error(error) = response.body() else {
-            return false;
-        };
-        let Some(sent) = response.extensions().get::<SentCacheFields>() else {
-            return false;
-        };
-        self.retry_cache_rejection(request, scope, sent, error)
-    }
-
     fn retry_cache_rejection(
         &self,
         request: &http::Request<ModelRequest>,
@@ -670,16 +675,16 @@ impl Translator {
         let client = context.and_then(RequestContext::client_context);
         let source = context.and_then(RequestContext::endpoint);
         let capabilities = context.and_then(RequestContext::route_capabilities);
-        if source.is_some_and(Endpoint::is_native) {
+        if source.is_some_and(Endpoint::is_passthrough) {
             return Err(Error::InvalidRequest {
-                protocol,
+                protocol: Some(protocol),
                 message: "expected a model route; the caller handles passthrough".to_owned(),
             });
         }
         let mut endpoint = match source {
-            Some(source) if source.operation().is_local() => {
+            Some(source) if source.is_local() => {
                 return Err(Error::InvalidRequest {
-                    protocol: source.protocol(),
+                    protocol: Some(source.protocol()),
                     message: "the endpoint is served locally and has no outbound request"
                         .to_owned(),
                 });
@@ -742,14 +747,12 @@ impl Translator {
                 && (!adapter_capabilities.server_continuation || source_protocol != protocol)
             {
                 return Err(Error::InvalidRequest {
-                    protocol,
+                    protocol: Some(protocol),
                     message: "server-side continuation requires its origin provider and protocol"
                         .to_owned(),
                 });
             }
-            if prepared
-                .logprobs
-                .is_some_and(|scores| scores.enabled.unwrap_or_else(|| scores.top.is_some()))
+            if prepared.logprobs.is_some_and(crate::Logprobs::is_enabled)
                 && !adapter_capabilities.logprob_requests
             {
                 cx.diagnose(
@@ -758,16 +761,6 @@ impl Translator {
                     "request.logprobs",
                     "the selected adapter has no normalized logprob request controls",
                 )?;
-            }
-            if let Some(prefill) = prepared.assistant_prefill
-                && (!adapter_capabilities.assistant_prefill
-                    || (prefill == crate::AssistantPrefill::Reasoning
-                        && !adapter_capabilities.reasoning_prefill))
-            {
-                return Err(Error::InvalidRequest {
-                    protocol,
-                    message: "the adapter does not support this assistant prefill".to_owned(),
-                });
             }
             let wrap_custom_tools =
                 !matches!(protocol, Protocol::ChatCompletions | Protocol::Responses)
@@ -804,22 +797,19 @@ impl Translator {
                 manifest.validate(&prepared, protocol)?;
             }
             let mut cx = cx;
-            if let Some(profile) = request
-                .extensions()
-                .get::<crate::ModelCapabilities>()
+            if let Some(profile) = context
+                .and_then(RequestContext::model_capabilities)
                 .filter(|profile| profile.protocol() == protocol)
-                .copied()
             {
                 cx = cx.with_model_capabilities(profile);
             }
-            let mut encoded = if count_tokens {
+            let encoded = if count_tokens {
                 let count_cx = cx.clone().with_count_tokens(true);
                 let encoded = adapter.encode_request(&prepared, client, &count_cx)?;
                 adapter.encode_count_tokens_request(encoded, &prepared, &cx)?
             } else {
                 cx.preserve_cache_parts =
                     prompt_cache::requires_cache_sites(&prepared, decoded_cache);
-                let mut encoded = adapter.encode_request(&prepared, client, &cx)?;
                 let encode_context = CacheEncodeContext {
                     protocol,
                     decoded: decoded_cache,
@@ -828,6 +818,7 @@ impl Translator {
                     rejected_fields,
                 };
                 cx.check_unmarked_chat = encode_context.is_cache_free_chat(&prepared);
+                let mut encoded = adapter.encode_request(&prepared, client, &cx)?;
                 let project = |raw: &RawValue| {
                     let endpoint = Endpoint::from(protocol);
                     let (parts, ()) = http::Request::new(()).into_parts();
@@ -842,11 +833,6 @@ impl Translator {
                 )?;
                 encoded
             };
-            if !count_tokens
-                && let Some(sent) = SentCacheFields::from_encoded_request(protocol, encoded.body())
-            {
-                encoded.extensions_mut().insert(sent);
-            }
             endpoint = endpoint.with_stream(prepared.stream);
             encoded
         };
@@ -877,7 +863,6 @@ impl Translator {
     }
 
     /// Applies the registered model protocol's forwarding rules to a parsed request head.
-    #[doc(hidden)]
     pub fn forward_request_headers(
         &self,
         source: Protocol,
@@ -997,17 +982,8 @@ impl Translator {
         ))
     }
 
-    /// Decodes a generation response from raw JSON or already-framed SSE.
-    pub fn decode_generation(
-        &self,
-        response: http::Response<GenerationBody>,
-        protocol: Protocol,
-    ) -> Result<http::Response<ModelResponseBody>> {
-        self.decode_reply(response, protocol)
-    }
-
     /// Decodes a parsed reply for a generation or token-count endpoint.
-    pub fn decode_reply(
+    pub fn decode_generation(
         &self,
         response: http::Response<GenerationBody>,
         endpoint: impl Into<Endpoint>,
@@ -1022,9 +998,9 @@ impl Translator {
         tool_aliases: Option<Arc<ToolAliases>>,
     ) -> Result<http::Response<ModelResponseBody>> {
         let (mut parts, body) = response.into_parts();
-        if endpoint.is_native() || endpoint.operation().is_local() {
+        if endpoint.is_passthrough() || endpoint.is_local() {
             return Err(Error::InvalidRequest {
-                protocol: endpoint.protocol(),
+                protocol: Some(endpoint.protocol()),
                 message: "expected a generation or token-count endpoint".to_owned(),
             });
         }
@@ -1063,7 +1039,7 @@ impl Translator {
             }
             GenerationBody::Sse(_) => {
                 return Err(Error::InvalidRequest {
-                    protocol,
+                    protocol: Some(protocol),
                     message: "expected a JSON reply for errors and token counts".to_owned(),
                 });
             }
@@ -1071,40 +1047,89 @@ impl Translator {
         Ok(http::Response::from_parts(parts, body))
     }
 
+    /// Buffers a streamed reply into a complete or error reply when the client
+    /// expects a non-streaming response.
+    pub async fn buffer_stream(
+        &self,
+        response: http::Response<ModelResponseBody>,
+        client: &ClientContext,
+    ) -> Result<http::Response<ModelResponseBody>> {
+        if client.endpoint().stream() || !matches!(response.body(), ModelResponseBody::Stream(_)) {
+            return Ok(response);
+        }
+        let (mut parts, body) = response.into_parts();
+        let ModelResponseBody::Stream(mut events) = body else {
+            unreachable!();
+        };
+        let protocol = client.endpoint().protocol();
+        let diagnostics = parts
+            .extensions
+            .get_or_insert_default::<Diagnostics>()
+            .clone();
+        let cx = AdapterContext::new(Arc::clone(&self.inner.options), diagnostics)
+            .with_stage(DiagnosticStage::ClientResponseEncode);
+        let mut accumulator = crate::ResponseAccumulator::new();
+        let mut projection = native_content::StreamProjection::new(protocol);
+        let limit = self.inner.options.max_response_bytes;
+        let mut bytes = 0_usize;
+        while let Some(event) = events.try_next().await? {
+            bytes = bytes.saturating_add(event.estimated_bytes());
+            if bytes > limit {
+                return Err(Error::Body {
+                    message: format!("buffered upstream stream exceeds the {limit}-byte limit"),
+                });
+            }
+            accumulator.extend(projection.push(event, &cx)?);
+        }
+        let body = if let Some(error) = accumulator.error() {
+            ModelResponseBody::Error(error.clone())
+        } else if !accumulator.is_complete() {
+            return Err(Error::Interrupted {
+                message: "generation stream ended without a terminal event".to_owned(),
+            });
+        } else {
+            ModelResponseBody::Complete(accumulator.finish())
+        };
+        Ok(http::Response::from_parts(parts, body))
+    }
+
     /// Encodes a model reply for a caller that will handle HTTP or SSE framing.
-    pub async fn encode_generation(
+    ///
+    /// This method is synchronous. When encoding a [`ModelResponseBody::Stream`]
+    /// for a non-streaming client, call [`Self::buffer_stream`] first.
+    pub fn encode_generation(
         &self,
         response: http::Response<ModelResponseBody>,
         client: &ClientContext,
     ) -> Result<http::Response<GenerationBody>> {
-        if client.endpoint().is_native() || client.endpoint().operation().is_local() {
+        if client.endpoint().is_passthrough() || client.endpoint().is_local() {
             return Err(Error::InvalidRequest {
-                protocol: client.endpoint().protocol(),
+                protocol: Some(client.endpoint().protocol()),
                 message: "expected a generation or token-count endpoint".to_owned(),
             });
         }
         let (parts, body) = response.into_parts();
-        self.encode_model_response(parts, body, client).await
+        self.encode_model_response(parts, body, client)
     }
 
-    async fn encode_model_response(
+    fn encode_model_response(
         &self,
         mut parts: http::response::Parts,
         body: ModelResponseBody,
         client: &ClientContext,
     ) -> Result<http::Response<GenerationBody>> {
-        let forwarded = crate::response_headers::model_headers(&parts.headers);
+        let forwarded = model_headers(&parts.headers);
         let content_type = parts.headers.remove(header::CONTENT_TYPE);
         parts.headers.clear();
         if let Some(content_type) = content_type {
             parts.headers.insert(header::CONTENT_TYPE, content_type);
         }
-        let mut encoded = self.encode_model_payload(parts, body, client).await?;
-        crate::response_headers::apply(encoded.headers_mut(), &forwarded);
+        let mut encoded = self.encode_model_payload(parts, body, client)?;
+        apply_response_headers(encoded.headers_mut(), &forwarded);
         Ok(encoded)
     }
 
-    async fn encode_model_payload(
+    fn encode_model_payload(
         &self,
         mut parts: http::response::Parts,
         body: ModelResponseBody,
@@ -1119,14 +1144,10 @@ impl Translator {
         let cx = AdapterContext::new(Arc::clone(&self.inner.options), diagnostics)
             .with_stage(DiagnosticStage::ClientResponseEncode);
         match body {
-            ModelResponseBody::Passthrough(_) => Err(Error::InvalidRequest {
-                protocol,
-                message: "the caller handles passthrough responses".to_owned(),
-            }),
             ModelResponseBody::TokenCount(count) => {
                 if !client.endpoint().is_count_tokens() {
                     return Err(Error::InvalidRequest {
-                        protocol,
+                        protocol: Some(protocol),
                         message: "count returned for an endpoint that does not accept token counts"
                             .to_owned(),
                     });
@@ -1182,43 +1203,16 @@ impl Translator {
                     .encode_error(&error)
                     .map(GenerationBody::Json),
                 parts,
-                error.status(),
+                error.http_status(),
             )),
-            ModelResponseBody::Stream(mut events) => {
+            ModelResponseBody::Stream(events) => {
                 let adapter = client_adapter()?;
                 if !client.endpoint().stream() {
-                    let mut accumulator = crate::ResponseAccumulator::new();
-                    let mut projection = native_content::StreamProjection::new(protocol);
-                    let limit = self.inner.options.max_response_bytes;
-                    let mut bytes = 0_usize;
-                    while let Some(event) = events.try_next().await? {
-                        bytes = bytes.saturating_add(json::wire_size(&event)?);
-                        if bytes > limit {
-                            return Err(Error::Body {
-                                message: format!(
-                                    "buffered upstream stream exceeds the {limit}-byte limit"
-                                ),
-                            });
-                        }
-                        accumulator.extend(projection.push(event, &cx)?);
-                    }
-                    let encoded = if let Some(error) = accumulator.error() {
-                        encode_response_error(
-                            adapter.encode_error(error).map(GenerationBody::Json),
-                            parts,
-                            error.status(),
-                        )
-                    } else if !accumulator.is_complete() {
-                        return Err(Error::Interrupted {
-                            message: "generation stream ended without a terminal event".to_owned(),
-                        });
-                    } else {
-                        let mut encoded =
-                            adapter.encode_response(&accumulator.finish(), client, &cx)?;
-                        encoded.extensions_mut().extend(parts.extensions);
-                        encoded.map(GenerationBody::Json)
-                    };
-                    return Ok(encoded);
+                    return Err(Error::InvalidRequest {
+                        protocol: Some(protocol),
+                        message: "buffer the stream with `buffer_stream` before encoding a non-streaming reply"
+                            .to_owned(),
+                    });
                 }
                 let frames =
                     encode_event_stream(events, adapter.stream_encoder(client), protocol, cx);
@@ -1233,19 +1227,6 @@ impl Translator {
             || protocol.count_tokens_field(),
             |adapter| adapter.count_tokens_field(),
         )
-    }
-
-    pub(crate) fn responses_resource(
-        &self,
-        response: &crate::ModelResponse,
-    ) -> Result<Box<RawValue>> {
-        let cx = AdapterContext::new(Arc::clone(&self.inner.options), Diagnostics::new())
-            .with_stage(DiagnosticStage::ClientResponseEncode);
-        let client = ClientContext::new(Protocol::Responses);
-        let encoded = self
-            .protocol_adapter(Protocol::Responses)?
-            .encode_response(response, &client, &cx)?;
-        Ok(encoded.into_body())
     }
 
     /// Encodes an API error as JSON for the selected model protocol.
@@ -1498,7 +1479,7 @@ fn estimate_input_tokens(request: &ModelRequest) -> u64 {
     let mut media = 0_u64;
     let mut prompt = std::borrow::Cow::Borrowed(request);
     if any_media_source(request, |_| true) {
-        prompt.to_mut().visit_blocks_mut(&mut |block| {
+        prompt.to_mut().visit_blocks_mut(|block| {
             if let Some(source) = block.media_source_mut() {
                 media = media.saturating_add(MEDIA_TOKENS);
                 *source = crate::MediaSource::Url {
@@ -1557,7 +1538,7 @@ fn any_media_source(
 
 fn normalize_inline_media(request: &mut ModelRequest, target: Protocol, cx: &AdapterContext) {
     let mut changed = false;
-    request.visit_blocks_mut(&mut |block| {
+    request.visit_blocks_mut(|block| {
         if let Some(source) = block.media_source_mut() {
             changed |= source.normalize_base64();
         }

@@ -83,3 +83,40 @@ CREATE TABLE gc (
     scope BLOB NOT NULL REFERENCES conversations(scope) ON DELETE CASCADE,
     id TEXT NOT NULL, PRIMARY KEY (scope, id)
 ) WITHOUT ROWID, STRICT;
+
+CREATE TABLE blobs (
+    digest BLOB PRIMARY KEY NOT NULL,
+    media_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    filename TEXT,
+    codec INTEGER NOT NULL CHECK (codec IN (0, 1)),
+    payload BLOB NOT NULL
+) WITHOUT ROWID, STRICT;
+
+CREATE TABLE runtime_events (
+    scope BLOB NOT NULL REFERENCES conversations(scope) ON DELETE CASCADE,
+    event_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    timestamp_ns INTEGER NOT NULL,
+    call_id TEXT,
+    action_id TEXT,
+    kind TEXT NOT NULL,
+    payload BLOB NOT NULL,
+    bytes INTEGER NOT NULL CHECK (bytes >= 0),
+    PRIMARY KEY (scope, event_id)
+) WITHOUT ROWID, STRICT;
+CREATE INDEX runtime_events_scope_order ON runtime_events(scope, sequence, event_id);
+CREATE INDEX runtime_events_scope_call ON runtime_events(scope, call_id) WHERE call_id IS NOT NULL;
+CREATE INDEX runtime_events_scope_action ON runtime_events(scope, action_id) WHERE action_id IS NOT NULL;
+
+CREATE TABLE extensions (
+    scope BLOB NOT NULL REFERENCES conversations(scope) ON DELETE CASCADE,
+    target TEXT NOT NULL CHECK (target IN ('session', 'request', 'call', 'action')),
+    target_id TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    payload BLOB NOT NULL,
+    bytes INTEGER NOT NULL CHECK (bytes >= 0),
+    PRIMARY KEY (scope, target, target_id, namespace)
+) WITHOUT ROWID, STRICT;
+CREATE INDEX extensions_scope_namespace ON extensions(scope, namespace);

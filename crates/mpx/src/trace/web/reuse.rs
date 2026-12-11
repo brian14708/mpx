@@ -1,5 +1,6 @@
 use mpx_protocol::json::digest_counted;
-use mpx_protocol::{Operation, Protocol, WirePrompt, WirePromptSection as Section};
+use mpx_protocol::prompt_cache::{WirePrompt, WirePromptSection as Section};
+use mpx_protocol::{Operation, Protocol};
 use mpx_store::{Event, Outcome, RequestSummary, Sqlite};
 use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
@@ -187,7 +188,8 @@ fn parse_prompt(
         input_tokens: event
             .usage
             .reported_prompt_tokens()
-            .filter(|&count| count > 0),
+            .filter(|&count| count > 0)
+            .map(u128::from),
         has_uncached_count: event.usage.input_tokens.is_some(),
         cache_reads: event.usage.cached_input_tokens.map(u128::from),
     })
@@ -422,5 +424,60 @@ mod tests {
             encoding(Protocol::Responses, Section::Instructions, &annotated),
             encoding(Protocol::Responses, Section::Instructions, &plain),
         );
+    }
+
+    #[tokio::test]
+    async fn reuse_stops_at_the_first_difference_and_requires_a_completed_match_in_scope() {
+        use crate::trace::web::test_support::captured_prompt;
+        use mpx_store::{Outcome, RequestQuery, Sqlite, StoreBackend as _};
+
+        let store = Sqlite::memory().await.unwrap();
+        let mut overlapping = captured_prompt("overlapping", 1, "abcd", 101, Some(0));
+        overlapping.attempts[0].event.observed_at = 12;
+        let mut failed = captured_prompt("failed", 2, "abcd", 101, Some(0));
+        failed.attempts[0].event.outcome = Outcome::Error;
+        let mut other_endpoint = captured_prompt("other-endpoint", 4, "abcd", 101, Some(0));
+        other_endpoint.attempts[0].event.http.url =
+            Some("https://other.example/v1/responses".into());
+        store
+            .ingest(vec![
+                overlapping,
+                failed,
+                other_endpoint,
+                captured_prompt("first", 7, "axcd", 101, Some(0)),
+                captured_prompt("second", 9, "abcd", 101, Some(0)),
+            ])
+            .await
+            .unwrap();
+        let rows = store
+            .request_summaries(OWNER, RequestQuery::default())
+            .await
+            .unwrap();
+        let reuse = load(&store, "session", &rows).await.unwrap();
+        assert_eq!(reuse.reusable, 25);
+        store
+            .ingest(vec![captured_prompt("longer", 14, "abcde", 100, Some(0))])
+            .await
+            .unwrap();
+        let reuse = load(&store, "session", &rows).await.unwrap();
+        assert_eq!(reuse.reusable, 105);
+
+        let mut late = captured_prompt("late", 5, "abcd", 101, Some(0));
+        let raw = late.attempts[0]
+            .raw
+            .as_mut()
+            .unwrap()
+            .request
+            .as_mut()
+            .unwrap();
+        let body: Value = serde_json::from_slice(&raw.bytes).unwrap();
+        raw.bytes = serde_json::to_vec_pretty(&body).unwrap();
+        store.ingest(vec![late]).await.unwrap();
+        let reuse = load(&store, "session", &rows).await.unwrap();
+        assert_eq!(reuse.reusable, 206);
+
+        store.prune(OWNER, 7, 10).await.unwrap();
+        let reuse = load(&store, "session", &rows).await.unwrap();
+        assert_eq!(reuse.reusable, 105);
     }
 }

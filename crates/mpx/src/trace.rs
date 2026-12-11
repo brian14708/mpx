@@ -7,12 +7,12 @@ use std::{
 };
 
 use mpx_graph::ThreadCall;
-use mpx_protocol::BoxError;
 use mpx_store::{Conversation, ConversationKey, Cursor, RequestQuery, Sqlite, StoreBackend};
+use mpx_tower::BoxError;
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::{ExportFormat, OWNER, TraceAction, create_private_dir, hex_bytes, invalid};
+use crate::{OWNER, TraceAction, create_private_dir, hex_bytes, invalid};
 
 mod atif;
 mod web;
@@ -66,7 +66,6 @@ pub(crate) async fn inspect(action: TraceAction) -> Result<(), BoxError> {
         TraceAction::Export {
             scope,
             path,
-            format,
             output,
         } => {
             let mut sessions = Vec::new();
@@ -83,18 +82,10 @@ pub(crate) async fn inspect(action: TraceAction) -> Result<(), BoxError> {
                 }
             }
             let store = open(path).await?;
-            match (format, output) {
-                (ExportFormat::Atif, Some(output)) => {
-                    return export_atif_files(&store, &output, &sessions).await;
-                }
-                (ExportFormat::Atif, None) => {
-                    export_atif(&store, &mut writer, &sessions).await?;
-                }
-                (ExportFormat::Parquet, output) => {
-                    let output = output.unwrap_or_else(|| PathBuf::from("trace-parquet"));
-                    return export_parquet(&store, &output, &sessions).await;
-                }
+            if let Some(output) = output {
+                return export_atif_files(&store, &output, &sessions).await;
             }
+            export_atif(&store, &mut writer, &sessions).await?;
         }
         TraceAction::Serve { path, host, port } => {
             return web::serve(&path.map_or_else(default_path, Ok)?, (host, port).into()).await;
@@ -106,18 +97,6 @@ pub(crate) async fn inspect(action: TraceAction) -> Result<(), BoxError> {
 
 async fn open(path: Option<PathBuf>) -> Result<Sqlite, BoxError> {
     Ok(Sqlite::open_read_only(path.map_or_else(default_path, Ok)?).await?)
-}
-
-async fn export_parquet(store: &Sqlite, output: &Path, sessions: &[&str]) -> Result<(), BoxError> {
-    let staged = stage_directory(output, ".mpx-parquet-")?;
-    if sessions.is_empty() {
-        store.export_parquet(staged.path()).await?;
-    } else {
-        store
-            .export_sessions_parquet(staged.path(), OWNER, sessions)
-            .await?;
-    }
-    publish_directory(&staged, output)
 }
 
 async fn export_atif_files(
@@ -227,7 +206,7 @@ impl AtifSession {
             conversation: session_id.to_owned(),
         };
         let conversation = store.conversation(&key).await?;
-        if conversation.transcript.tips()?.len() == 0 {
+        if conversation.transcript.tips().len() == 0 {
             return Ok(None);
         }
         let timestamps = atif_timestamps(store, &conversation).await?;
@@ -401,4 +380,143 @@ async fn list_requests(
             request_id: last.request_id.clone(),
         });
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use mpx_protocol::Usage;
+    use mpx_store::{AttemptLog, Bundle, Event, HttpMetadata, Outcome, RequestLog, Sqlite};
+
+    use super::*;
+
+    fn sample_bundle(
+        session: &str,
+        request_id: &str,
+        started_at: u64,
+        model: Option<&str>,
+    ) -> Bundle {
+        let event = Event {
+            started_at,
+            observed_at: started_at + 10_000_000,
+            duration_ns: 42_000_000,
+            time_to_first_token_ns: None,
+            time_per_output_token_ns: None,
+            protocol: Some("responses".into()),
+            operation: Some("generate".into()),
+            provider: Some("openai".into()),
+            model: model.map(str::to_owned),
+            response_model: None,
+            service_tier: None,
+            http: HttpMetadata {
+                status: Some(200),
+                ..HttpMetadata::default()
+            },
+            outcome: Outcome::Complete,
+            error: None,
+            streaming: false,
+            stream_end: None,
+            usage: Usage::default(),
+            cost: None,
+            trace: None,
+            attributes: BTreeMap::new(),
+            extensions: mpx_protocol::Extensions::new(),
+            source: None,
+        };
+        Bundle {
+            request: RequestLog {
+                call_kind: None,
+                owner: OWNER.into(),
+                request_id: request_id.into(),
+                conversation: ConversationKey::from_session(OWNER, session),
+                event: event.clone(),
+                diagnostics: Vec::new(),
+                transcript_omission: None,
+                raw: None,
+                raw_omission: None,
+            },
+            attempts: vec![AttemptLog {
+                ordinal: 0,
+                estimate: None,
+                event,
+                sent_tier: None,
+                cache_write_hint: mpx_protocol::CacheWriteHint::default(),
+                usage_incomplete: false,
+                raw: None,
+                raw_omission: None,
+            }],
+            call: None,
+        }
+    }
+
+    #[test]
+    fn format_timestamp_renders_rfc3339_utc() {
+        assert_eq!(format_timestamp(0).unwrap(), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_timestamp(1_700_000_000_123_456_789).unwrap(),
+            "2023-11-14T22:13:20.123456789Z"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_sessions_and_list_requests_render_tsv_and_terminal_tables() {
+        let store = Sqlite::memory().await.unwrap();
+        store
+            .ingest(vec![
+                sample_bundle("sess-a", "req-1", 100, Some("gpt-5")),
+                sample_bundle("sess-b", "req-2", 200, None),
+            ])
+            .await
+            .unwrap();
+
+        let mut tsv = Vec::new();
+        list_sessions(&store, &mut tsv, false).await.unwrap();
+        let tsv = String::from_utf8(tsv).unwrap();
+        let lines: Vec<_> = tsv.lines().collect();
+        assert_eq!(lines[0], "SESSION ID\tMODEL");
+        assert_eq!(lines[1], "sess-b\t-");
+        assert_eq!(lines[2], "sess-a\tgpt-5");
+
+        let mut tty = Vec::new();
+        list_sessions(&store, &mut tty, true).await.unwrap();
+        let tty = String::from_utf8(tty).unwrap();
+        assert!(tty.contains("SESSION ID"));
+        assert!(tty.contains("sess-a"));
+        assert!(tty.contains("gpt-5"));
+
+        let mut req_tsv = Vec::new();
+        list_requests(&store, &mut req_tsv, false).await.unwrap();
+        let req_tsv = String::from_utf8(req_tsv).unwrap();
+        let req_lines: Vec<_> = req_tsv.lines().collect();
+        assert_eq!(
+            req_lines[0],
+            "SESSION ID\tREQUEST ID\tPROTOCOL\tOPERATION\tMODEL\tSTATUS\tOUTCOME\tDURATION (ms)"
+        );
+        assert_eq!(
+            req_lines[1],
+            "sess-b\treq-2\tresponses\tgenerate\t-\t200\tcomplete\t42"
+        );
+        assert_eq!(
+            req_lines[2],
+            "sess-a\treq-1\tresponses\tgenerate\tgpt-5\t200\tcomplete\t42"
+        );
+
+        let mut req_tty = Vec::new();
+        list_requests(&store, &mut req_tty, true).await.unwrap();
+        let req_tty = String::from_utf8(req_tty).unwrap();
+        assert_eq!(req_tty.lines().count(), 4);
+        assert!(req_tty.lines().nth(1).unwrap().contains("----------"));
+    }
+
+    #[test]
+    fn stage_and_publish_directory_publishes_atomically_and_rejects_existing_target() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("export");
+        let staged = stage_directory(&destination, ".mpx-test-").unwrap();
+        fs::write(staged.path().join("data.txt"), b"hello").unwrap();
+        publish_directory(&staged, &destination).unwrap();
+        assert_eq!(fs::read(destination.join("data.txt")).unwrap(), b"hello");
+
+        assert!(stage_directory(&destination, ".mpx-test-").is_err());
+    }
+
 }

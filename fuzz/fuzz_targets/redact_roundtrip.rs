@@ -1,20 +1,20 @@
 //! Masks token-built fields with generated reversible rules, then checks that
-//! every match was replaced, masking is deterministic, and restoration (whole or
-//! chunked) recovers the originals and treats model-style output consistently.
+//! every match was replaced, masking is deterministic, and restoration (whole,
+//! chunked, and JSON-streamed) recovers the originals and treats model-style
+//! output consistently.
 #![no_main]
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use mpx_fuzz::redact::{
     BuiltRules, MAX_FIELDS, NoiseToken, RuleSpec, SessionSpec, Token, assert_all_masked,
-    assert_restore_consistent, assert_restores, assert_session_consistent, mappings,
-    mask_atomically, render_field, render_noise,
+    assert_map_consistent, assert_mask_error, assert_restore_consistent, assert_restores,
+    map_mappings, render_field, render_noise,
 };
-use mpx_redact::RedactionSession;
+use mpx_redact::Redactor;
 
 #[derive(Debug, Arbitrary)]
 struct Input {
-    // Rules are reversible; redact_mixed models permanent replacements.
     rules: Vec<RuleSpec>,
     session: SessionSpec,
     fields: Vec<Vec<Token>>,
@@ -24,17 +24,20 @@ struct Input {
 
 type Outcome = Vec<Result<String, String>>;
 
-fn mask_fields(session: &mut RedactionSession, built: &BuiltRules, fields: &[String]) -> Outcome {
+fn mask_fields(redactor: &mut Redactor<'_>, built: &BuiltRules, fields: &[String]) -> Outcome {
     for field in fields {
-        session.reserve_replacements_in(field, &built.rules);
+        redactor.reserve(field);
     }
     fields
         .iter()
         .map(|field| {
-            mask_atomically(session, built.can_fail, |session| {
-                session.mask_reserved(field, &built.rules)
-            })
-            .map_err(|error| format!("{error:?}"))
+            redactor
+                .mask(field)
+                .map(std::borrow::Cow::into_owned)
+                .map_err(|error| {
+                    assert_mask_error(&error, built.can_fail);
+                    format!("{error:?}")
+                })
         })
         .collect()
 }
@@ -48,26 +51,28 @@ fuzz_target!(|input: Input| {
         .map(|tokens| render_field(tokens, &built.samples))
         .collect();
 
-    let mut session = input.session.build(false);
-    let outcome = mask_fields(&mut session, &built, &fields);
+    let mut redactor = input.session.build(&built.rules, false);
+    let outcome = mask_fields(&mut redactor, &built, &fields);
+    let map = redactor.finish();
 
-    let mut again = input.session.build(false);
+    let mut again = input.session.build(&built.rules, false);
     assert_eq!(
         mask_fields(&mut again, &built, &fields),
         outcome,
         "masking must be deterministic for a key and scope"
     );
-    assert_eq!(mappings(&again), mappings(&session));
+    let again_map = again.finish();
+    assert_eq!(map_mappings(&again_map), map_mappings(&map));
 
     for (original, masked) in fields.iter().zip(&outcome) {
         if let Ok(masked) = masked {
-            assert_all_masked(&session, original, &built.rules);
-            assert_restores(&session, masked, original, &input.cuts);
+            assert_all_masked(&map, original, &built.rules);
+            assert_restores(&map, masked, original, &input.cuts);
         }
     }
-    assert_session_consistent(&session);
+    assert_map_consistent(&map);
 
     // Model output echoes, truncates, and damages replacements next to arbitrary text.
-    let noise = render_noise(&input.noise, &session);
-    assert_restore_consistent(&session, &noise, &input.cuts);
+    let noise = render_noise(&input.noise, &map);
+    assert_restore_consistent(&map, &noise, &input.cuts);
 });

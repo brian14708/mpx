@@ -14,11 +14,11 @@ use tower_layer::Layer;
 use tower_service::Service;
 
 use mpx_protocol::{
-    ApiError, ApiErrorKind, BoxError, EventStream, ModelRequest, ModelResponse, ModelResponseBody,
+    ApiError, ApiErrorKind, EventStream, ModelRequest, ModelResponse, ModelResponseBody,
     ResponseAccumulator, StreamEvent, Translator, Usage, adapter::ProtocolAdapter,
 };
 
-use crate::{ServiceError, Upstream, UpstreamService, upstream::ResponseFuture};
+use crate::{BoxError, ResponseBody, ServiceError, Upstream, UpstreamService, upstream::ResponseFuture};
 
 const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
@@ -160,7 +160,7 @@ where
     C::Error: Into<BoxError>,
     B: UpstreamBody,
 {
-    type Response = HttpResponse<ModelResponseBody>;
+    type Response = HttpResponse<ResponseBody>;
     type Error = ServiceError;
     type Future = ResponseFuture;
 
@@ -206,19 +206,22 @@ where
             }
             let (parts, body) = response.into_parts();
             match body {
-                ModelResponseBody::Complete(_) => {
+                ResponseBody::Model(ModelResponseBody::Complete(complete)) => {
                     exchange
-                        .continue_buffered(HttpResponse::from_parts(parts, body))
+                        .continue_buffered(HttpResponse::from_parts(
+                            parts,
+                            ResponseBody::Model(ModelResponseBody::Complete(complete)),
+                        ))
                         .await
                 }
-                ModelResponseBody::Stream(events) => {
+                ResponseBody::Model(ModelResponseBody::Stream(events)) => {
                     let events = exchange.continue_stream(events);
                     Ok(HttpResponse::from_parts(
                         parts,
-                        ModelResponseBody::Stream(events),
+                        ResponseBody::Model(ModelResponseBody::Stream(events)),
                     ))
                 }
-                _ => Ok(HttpResponse::from_parts(parts, body)),
+                body => Ok(HttpResponse::from_parts(parts, body)),
             }
         })
     }
@@ -251,7 +254,7 @@ where
     async fn receive(
         &mut self,
         mut attempt: ResponseFuture,
-    ) -> Result<HttpResponse<ModelResponseBody>, ServiceError> {
+    ) -> Result<HttpResponse<ResponseBody>, ServiceError> {
         loop {
             let mut response = match attempt.await {
                 // A body cut while it was collected reached no one.
@@ -279,7 +282,7 @@ where
                 continue;
             }
             let retry = match response.body_mut() {
-                ModelResponseBody::Error(error) => ((status.is_server_error()
+                ResponseBody::Model(ModelResponseBody::Error(error)) => ((status.is_server_error()
                     || matches!(
                         status,
                         StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
@@ -288,7 +291,7 @@ where
                 .then_some(Retry {
                     provider_delay: error.retry_after,
                 }),
-                ModelResponseBody::Stream(events) => {
+                ResponseBody::Model(ModelResponseBody::Stream(events)) => {
                     retryable_before_content(
                         events,
                         self.first_event_timeout,
@@ -296,7 +299,7 @@ where
                     )
                     .await
                 }
-                ModelResponseBody::Complete(reply) => {
+                ResponseBody::Model(ModelResponseBody::Complete(reply)) => {
                     (self.retry_empty_replies && reply.is_empty_reply()).then(Retry::default)
                 }
                 _ => None,
@@ -331,15 +334,15 @@ where
         false
     }
 
-    async fn resume(&mut self) -> Result<HttpResponse<ModelResponseBody>, ServiceError> {
+    async fn resume(&mut self) -> Result<HttpResponse<ResponseBody>, ServiceError> {
         let attempt = self.dispatch().await?;
         self.receive(attempt).await
     }
 
     async fn continue_buffered(
         mut self,
-        mut response: HttpResponse<ModelResponseBody>,
-    ) -> Result<HttpResponse<ModelResponseBody>, ServiceError> {
+        mut response: HttpResponse<ResponseBody>,
+    ) -> Result<HttpResponse<ResponseBody>, ServiceError> {
         let mut merged: Option<ModelResponse> = None;
         let use_final_id = self
             .continuation_adapter
@@ -348,8 +351,8 @@ where
         loop {
             let (parts, body) = response.into_parts();
             let current = match body {
-                ModelResponseBody::Complete(response) => response,
-                ModelResponseBody::Stream(mut events) => {
+                ResponseBody::Model(ModelResponseBody::Complete(response)) => response,
+                ResponseBody::Model(ModelResponseBody::Stream(mut events)) => {
                     let mut segment = ResponseAccumulator::new();
                     while let Some(event) = events
                         .try_next()
@@ -359,9 +362,11 @@ where
                         segment.push(event);
                     }
                     if let Some(error) = segment.error().cloned() {
-                        let status = error.status();
-                        let mut response =
-                            HttpResponse::from_parts(parts, ModelResponseBody::Error(error));
+                        let status = error.http_status();
+                        let mut response = HttpResponse::from_parts(
+                            parts,
+                            ResponseBody::Model(ModelResponseBody::Error(error)),
+                        );
                         *response.status_mut() = status;
                         return Ok(response);
                     }
@@ -389,9 +394,8 @@ where
                     combined.content.extend(current.content);
                     combined.usage.add_segment(&current.usage);
                     combined.service_tier = current.service_tier;
-                    combined.safety.extend(current.safety);
                     combined.stop_reason = current.stop_reason;
-                    combined.extra = current.extra;
+                    combined.extensions = current.extensions;
                     combined
                 }
                 None => current,
@@ -400,8 +404,10 @@ where
                 merged = Some(combined);
                 response = next;
             } else {
-                let response =
-                    HttpResponse::from_parts(parts, ModelResponseBody::Complete(combined));
+                let response = HttpResponse::from_parts(
+                    parts,
+                    ResponseBody::Model(ModelResponseBody::Complete(combined)),
+                );
                 return Ok(response);
             }
         }
@@ -410,11 +416,11 @@ where
     async fn resume_stream(&mut self) -> Result<EventStream, ApiError> {
         let response = self.resume().await.map_err(|error| error.to_api_error())?;
         match response.into_body() {
-            ModelResponseBody::Stream(events) => Ok(events),
-            ModelResponseBody::Complete(response) => {
+            ResponseBody::Model(ModelResponseBody::Stream(events)) => Ok(events),
+            ResponseBody::Model(ModelResponseBody::Complete(response)) => {
                 Ok(EventStream::from_events(response.into_stream_events()))
             }
-            ModelResponseBody::Error(error) => Err(error),
+            ResponseBody::Model(ModelResponseBody::Error(error)) => Err(error),
             _ => Err(ApiError::new(
                 ApiErrorKind::BadResponse,
                 "expected a continuation response",
@@ -422,6 +428,7 @@ where
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn continue_stream(mut self, mut events: EventStream) -> EventStream {
         EventStream::from_stream(async_stream! {
             let mut next_index = 0;
@@ -465,13 +472,18 @@ where
                             }
                             continue;
                         }
-                        StreamEvent::MessageStart { id, extra, .. } => {
+                        StreamEvent::MessageStart {
+                            id,
+                            protocol,
+                            extensions,
+                            ..
+                        } => {
                             started = true;
                             response_id.clone_from(id);
                             if let Some(field) = token_field
-                                && let Some(extra) = extra
+                                && let Some(protocol) = *protocol
                             {
-                                extra.remove(field);
+                                extensions.remove_wire_field(protocol, field);
                             }
                         }
                         StreamEvent::ServiceTier { service_tier } => {
@@ -517,7 +529,9 @@ where
                 match self.resume_stream().await {
                     Ok(next) => events = next,
                     Err(error) => {
-                        yield Ok(StreamEvent::Error { error });
+                        yield Ok(StreamEvent::Error {
+                            error: Box::new(error),
+                        });
                         return;
                     }
                 }
@@ -553,10 +567,9 @@ fn final_segment_metadata(
 ) -> impl Iterator<Item = StreamEvent> {
     let id = (use_final_id && !response.id.is_empty() && response.id != initial_id)
         .then_some(StreamEvent::ResponseId { id: response.id });
-    let metadata = response
-        .extra
-        .filter(|extra| !extra.is_empty())
-        .map(|extra| StreamEvent::ResponseMetadata { extra });
+    let metadata = (!response.extensions.is_empty()).then_some(StreamEvent::ResponseMetadata {
+        extensions: response.extensions,
+    });
     id.into_iter().chain(metadata)
 }
 

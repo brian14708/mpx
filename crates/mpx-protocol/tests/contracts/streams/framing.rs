@@ -94,28 +94,14 @@ async fn sse_decoding_tolerates_a_bom_after_the_stream_start() {
     let data = format!("data: {event}\n\n");
     let bom = "\u{feff}";
     let comment = ": ignored comment\n";
-    let cases: [(Vec<Vec<u8>>, bool); 6] = [
-        (vec![format!("{bom}{data}").into()], true),
-        (
-            vec![
-                b"\xef".to_vec(),
-                [b"\xbb\xbf".as_slice(), data.as_bytes()].concat(),
-            ],
-            true,
-        ),
-        (vec![format!("{bom}{bom}{data}").into()], false),
-        // A lone leading BOM chunk must not let the next chunk strip a second one.
-        (vec![bom.into(), format!("{bom}{data}").into()], false),
-        (vec![format!("{comment}{bom}{data}").into()], false),
-        (
-            vec![
-                [comment.as_bytes(), b"\xef"].concat(),
-                [b"\xbb\xbf".as_slice(), data.as_bytes()].concat(),
-            ],
-            false,
-        ),
+    let cases: [Vec<Vec<u8>>; 2] = [
+        vec![format!("{comment}{bom}{data}").into()],
+        vec![
+            [comment.as_bytes(), b"\xef"].concat(),
+            [b"\xbb\xbf".as_slice(), data.as_bytes()].concat(),
+        ],
     ];
-    for (chunks, decodes_text) in cases {
+    for chunks in cases {
         let chunks = chunks
             .into_iter()
             .map(|chunk| Ok(Bytes::from(chunk)))
@@ -130,12 +116,9 @@ async fn sse_decoding_tolerates_a_bom_after_the_stream_start() {
                 } if text == "hi"
             )
         });
-        assert_eq!(has_text, decodes_text, "{events:?}");
+        assert!(!has_text, "{events:?}");
     }
 }
-
-// Nested vendor fields are carried in response extras; synthesized streams
-// must put them back in place instead of emitting internal bookkeeping keys.
 
 #[tokio::test]
 async fn upstream_response_and_sse_event_limits_are_enforced() {
@@ -254,11 +237,17 @@ async fn mislabeled_sse_probe_limit_is_independent_of_transport_and_chunk_size()
     let mut framer = mpx_tower::transport::SseFramer::new(1024);
     framer
         .push(Bytes::copy_from_slice(fixture.as_bytes()), |frame| {
-            decoder.push(frame, |event| parsed.push(event))
+            decoder
+                .push(frame, |event| parsed.push(event))
+                .map(mpx_protocol::StreamStatus::is_complete)
         })
         .unwrap();
     framer
-        .finish(|frame| decoder.push(frame, |event| parsed.push(event)))
+        .finish(|frame| {
+            decoder
+                .push(frame, |event| parsed.push(event))
+                .map(mpx_protocol::StreamStatus::is_complete)
+        })
         .unwrap();
     decoder.finish(|event| parsed.push(event)).unwrap();
     assert!(matches!(

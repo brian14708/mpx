@@ -40,10 +40,10 @@ impl Replacement {
         Self(ReplacementKind::Block)
     }
 
-    /// Creates a permanent replacement for matched text.
+    /// Creates a permanent literal replacement for matched text.
     ///
-    /// The session rejects collisions with issued reversible replacements by default.
-    /// A fallback configured with [`crate::RedactionSession::with_fallback`] remains permanent.
+    /// The redactor rejects collisions with issued reversible replacements by default.
+    /// A fallback configured with [`crate::Redactor::with_fallback`] remains permanent.
     #[must_use]
     pub fn mask(replacement: impl Into<String>) -> Self {
         Self(ReplacementKind::Literal(replacement.into()))
@@ -51,27 +51,42 @@ impl Replacement {
 
     /// Creates a reversible replacement with a positional Python-style template.
     ///
-    /// Each `{}` consumes one slot in order. Literal braces use
-    /// doubled braces, as in Python format strings.
+    /// Each `{}` consumes one slot in order. Literal braces use doubled braces,
+    /// as in Python format strings. Call [`Self::permanent`] to record the
+    /// generated replacement as non-restorable.
     ///
     /// # Errors
     /// Returns an error for malformed templates or invalid slots.
-    pub fn template(pattern: &str, slots: &[Slot]) -> Result<Self, Error> {
+    pub fn template(
+        pattern: &str,
+        slots: impl IntoIterator<Item = Slot>,
+    ) -> Result<Self, Error> {
         ReplacementTemplate::compile(pattern, slots)
             .map(|template| Self::from_template(template, true))
     }
 
-    /// Creates a permanent replacement using the same slot syntax as [`Self::template`].
+    /// Creates a reversible marker replacement for one detector kind.
     ///
-    /// The session only records the original-to-mask entry.
-    /// The session rejects collisions with issued reversible replacements by default.
-    /// A fallback configured with [`crate::RedactionSession::with_fallback`] remains permanent.
+    /// The emitted form is `{{KIND_abcdefgh}}` with eight lowercase Base32
+    /// characters derived from the matched value. Call [`Self::permanent`] to
+    /// make the marker non-restorable.
     ///
     /// # Errors
-    /// Returns an error for malformed templates or invalid slots.
-    pub fn permanent_template(pattern: &str, slots: &[Slot]) -> Result<Self, Error> {
-        ReplacementTemplate::compile(pattern, slots)
-            .map(|template| Self::from_template(template, false))
+    /// Returns an error if `kind` is empty or contains characters other than
+    /// ASCII uppercase letters and underscores.
+    pub fn marker(kind: &str) -> Result<Self, Error> {
+        ReplacementTemplate::marker(kind).map(|template| Self::from_template(template, true))
+    }
+
+    /// Marks a template or marker replacement as permanent (non-restorable).
+    ///
+    /// Has no effect on [`Self::mask`] or [`Self::block`].
+    #[must_use]
+    pub const fn permanent(mut self) -> Self {
+        if let ReplacementKind::Template { reversible, .. } = &mut self.0 {
+            *reversible = false;
+        }
+        self
     }
 
     fn from_template(template: ReplacementTemplate, reversible: bool) -> Self {
@@ -79,18 +94,6 @@ impl Replacement {
             template: Arc::new(template),
             reversible,
         })
-    }
-
-    /// Creates a Magpie-compatible marker replacement for one detector kind.
-    ///
-    /// The emitted form is `{{KIND_abcdefgh}}` with eight lowercase Base32
-    /// characters derived from the matched value.
-    ///
-    /// # Errors
-    /// Returns an error if `kind` is empty or contains characters other than
-    /// ASCII uppercase letters and underscores.
-    pub fn kind(kind: &str) -> Result<Self, Error> {
-        ReplacementTemplate::marker(kind).map(|template| Self::from_template(template, true))
     }
 
     pub(crate) const fn is_block(&self) -> bool {
@@ -111,24 +114,6 @@ impl Replacement {
         match &self.0 {
             ReplacementKind::Literal(replacement) => Some(replacement),
             _ => None,
-        }
-    }
-
-    pub(crate) fn merge<'a>(&'a self, other: &'a Self) -> Result<&'a Self, Error> {
-        match (&self.0, &other.0) {
-            (ReplacementKind::Literal(_), _) => Ok(self),
-            (_, ReplacementKind::Literal(_)) => Ok(other),
-            (
-                ReplacementKind::Template {
-                    template: left,
-                    reversible: left_reversible,
-                },
-                ReplacementKind::Template {
-                    template: right,
-                    reversible: right_reversible,
-                },
-            ) if left_reversible == right_reversible && left.same_as(right) => Ok(self),
-            _ => Err(Error::OverlappingReplacements),
         }
     }
 }

@@ -1,7 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 
-use crate::{Error, Extra, Protocol, ReasoningSeal, Result};
+use crate::{Error, Extensions, Protocol, ReasoningSeal, Result};
 
 // Base64 of `mpx-rs-1:`. The marker is three-byte aligned so the whole
 // signature remains valid base64.
@@ -18,10 +18,12 @@ pub(super) fn is_foreign_seal(seal: &ReasoningSeal) -> bool {
     seal.protocol != Protocol::Messages && !seal.value.is_empty()
 }
 
-pub(super) fn wrap_foreign_seal(seal: &ReasoningSeal, extra: Option<&Extra>) -> String {
+pub(super) fn wrap_foreign_seal(seal: &ReasoningSeal, extensions: &Extensions) -> String {
     let item_id = if seal.protocol == Protocol::Responses {
         seal.item_id.as_deref().or_else(|| {
-            Extra::field_for(extra, Protocol::Responses, "id").and_then(serde_json::Value::as_str)
+            extensions
+                .wire_field(Protocol::Responses, "id")
+                .and_then(serde_json::Value::as_str)
         })
     } else {
         None

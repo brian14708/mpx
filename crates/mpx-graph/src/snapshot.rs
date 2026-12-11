@@ -12,11 +12,26 @@ use serde::Serialize;
 use crate::{CallRecord, Error, ObservedCall, ObservedMessageNode, Result};
 
 /// One session's captured calls and their shared, exact submitted message paths.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Snapshot {
     session: String,
-    pub(crate) nodes: BTreeMap<String, MessageNode>,
+    pub(crate) nodes: Vec<MessageNode>,
+    pub(crate) node_index: BTreeMap<String, usize>,
     pub(crate) calls: BTreeMap<String, CallPath>,
+}
+
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.session == other.session
+            && self.calls == other.calls
+            && self.node_index.len() == other.node_index.len()
+            && self.node_index.iter().all(|(id, &idx)| {
+                other
+                    .node_index
+                    .get(id)
+                    .is_some_and(|&other_idx| self.nodes[idx] == other.nodes[other_idx])
+            })
+    }
 }
 
 impl Snapshot {
@@ -25,7 +40,8 @@ impl Snapshot {
     pub fn empty(session_id: impl Into<String>) -> Self {
         Self {
             session: session_id.into(),
-            nodes: BTreeMap::new(),
+            nodes: Vec::new(),
+            node_index: BTreeMap::new(),
             calls: BTreeMap::new(),
         }
     }
@@ -41,9 +57,11 @@ impl Snapshot {
     ) -> Result<Self> {
         let mut snapshot = Self::empty(session_id);
         for node in nodes {
-            if snapshot.nodes.insert(node.id.clone(), node).is_some() {
+            let idx = snapshot.nodes.len();
+            if snapshot.node_index.insert(node.id.clone(), idx).is_some() {
                 return Err(Error::Invalid("duplicate message node"));
             }
+            snapshot.nodes.push(node);
         }
         for call in calls {
             if snapshot
@@ -75,7 +93,12 @@ impl Snapshot {
             })?;
             snapshot.calls.insert(call.envelope.id.clone(), call);
         }
-        snapshot.nodes = nodes.into_iter().collect();
+        snapshot.nodes.reserve(nodes.len());
+        for (id, node) in nodes {
+            let idx = snapshot.nodes.len();
+            snapshot.nodes.push(node);
+            snapshot.node_index.insert(id, idx);
+        }
         Ok(snapshot)
     }
 
@@ -88,7 +111,13 @@ impl Snapshot {
         let mut nodes = Vec::with_capacity(record.request.messages.len());
         let call = CallPath::split(record, |node| nodes.push(node))?;
         for node in nodes {
-            self.nodes.entry(node.id.clone()).or_insert(node);
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                self.node_index.entry(node.id.clone())
+            {
+                let idx = self.nodes.len();
+                self.nodes.push(node);
+                entry.insert(idx);
+            }
         }
         self.calls.insert(call.envelope.id.clone(), call);
         Ok(())
@@ -109,7 +138,7 @@ impl Snapshot {
 
     /// Distinct submitted message nodes, ordered by ID.
     pub fn nodes(&self) -> impl ExactSizeIterator<Item = &MessageNode> {
-        self.nodes.values()
+        self.node_index.values().map(|&idx| &self.nodes[idx])
     }
 
     /// Captured calls with compact submitted paths.
@@ -124,14 +153,11 @@ impl Snapshot {
     }
 
     /// Reconstruct a captured call, including the original submitted messages.
-    ///
-    /// # Errors
-    /// Returns an error for an invalid submitted path.
-    pub fn call(&self, id: &str) -> Result<Option<CallRecord>> {
+    #[must_use]
+    pub fn call(&self, id: &str) -> Option<CallRecord> {
         self.call_path(id)
             .cloned()
-            .map(|call| call.into_record(&self.nodes))
-            .transpose()
+            .map(|call| call.into_record(self))
     }
 
     /// Read a suffix of a call's original submitted path in submission order.
@@ -142,7 +168,37 @@ impl Snapshot {
         let call = self
             .call_path(id)
             .ok_or(Error::Invalid("unknown call ID"))?;
-        message_path(&self.nodes, call.tip.as_deref(), call.length, from)
+        self.message_path(call.tip.as_deref(), call.length, from)
+    }
+
+    pub(crate) fn node(&self, id: &str) -> Option<&MessageNode> {
+        self.node_index.get(id).map(|&idx| &self.nodes[idx])
+    }
+
+    pub(crate) fn message_path(
+        &self,
+        next: Option<&str>,
+        length: usize,
+        prefix: usize,
+    ) -> Result<Vec<&MessageNode>> {
+        let length = length
+            .checked_sub(prefix)
+            .ok_or(Error::Invalid("message path prefix length"))?;
+        let mut path = Vec::with_capacity(length);
+        let mut next = next;
+        while path.len() < length {
+            let id = next.ok_or(Error::Invalid("message path length"))?;
+            let node = self
+                .node(id)
+                .ok_or(Error::Invalid("missing message node"))?;
+            path.push(node);
+            next = node.parent.as_deref();
+        }
+        if next.is_some() != (prefix != 0) {
+            return Err(Error::Invalid("message path length or cycle"));
+        }
+        path.reverse();
+        Ok(path)
     }
 
     /// Validate a compact snapshot before restoring it.
@@ -150,8 +206,8 @@ impl Snapshot {
     /// # Errors
     /// Returns an error for invalid references, mismatched keys, or invalid calls.
     fn validate(&self) -> Result<()> {
-        for (id, node) in &self.nodes {
-            node.validate_key(id)?;
+        for (id, &idx) in &self.node_index {
+            self.nodes[idx].validate_key(id)?;
         }
         // None marks a node on the current walk; Some stores its validated depth.
         let mut depths = HashMap::<&str, Option<usize>>::new();
@@ -179,8 +235,7 @@ impl Snapshot {
                 }
                 path.push(node);
                 next = self
-                    .nodes
-                    .get(node)
+                    .node(node)
                     .ok_or(Error::Invalid("missing message node"))?
                     .parent
                     .as_deref();
@@ -248,36 +303,6 @@ impl MessageNode {
     }
 }
 
-/// Read the submitted suffix from a compact, shared message path.
-///
-/// # Errors
-/// Returns an error for an invalid prefix, missing node, or inconsistent path length.
-pub(crate) fn message_path<'a>(
-    nodes: &'a BTreeMap<String, MessageNode>,
-    next: Option<&str>,
-    length: usize,
-    prefix: usize,
-) -> Result<Vec<&'a MessageNode>> {
-    let length = length
-        .checked_sub(prefix)
-        .ok_or(Error::Invalid("message path prefix length"))?;
-    let mut path = Vec::new();
-    let mut next = next;
-    while path.len() < length {
-        let id = next.ok_or(Error::Invalid("message path length"))?;
-        let node = nodes
-            .get(id)
-            .ok_or(Error::Invalid("missing message node"))?;
-        path.push(node);
-        next = node.parent.as_deref();
-    }
-    if next.is_some() != (prefix != 0) {
-        return Err(Error::Invalid("message path length or cycle"));
-    }
-    path.reverse();
-    Ok(path)
-}
-
 /// A call whose messages are stored in a shared path.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, Serialize)]
 pub struct CallPath {
@@ -309,23 +334,19 @@ impl CallPath {
                 crate::CallOutcome::Interrupted { .. }
             ),
             user_agent: self.envelope.user_agent.as_deref(),
-            thread: self.envelope.thread.clone(),
+            thread: self.envelope.thread.as_ref().map(Cow::Borrowed),
         }
     }
 
     /// Reconstruct the originally submitted call using its shared message path.
-    ///
-    /// # Errors
-    /// Returns an error for a missing node or an invalid path.
-    pub(crate) fn into_record(
-        mut self,
-        nodes: &BTreeMap<String, MessageNode>,
-    ) -> Result<CallRecord> {
-        self.envelope.request.messages = message_path(nodes, self.tip.as_deref(), self.length, 0)?
+    pub(crate) fn into_record(mut self, snapshot: &Snapshot) -> CallRecord {
+        self.envelope.request.messages = snapshot
+            .message_path(self.tip.as_deref(), self.length, 0)
+            .expect("validated snapshot call path")
             .into_iter()
             .map(|node| node.message.clone())
             .collect();
-        Ok(self.envelope)
+        self.envelope
     }
 
     /// Build the compact envelope and submitted nodes of one call.

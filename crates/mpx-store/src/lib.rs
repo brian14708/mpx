@@ -6,13 +6,18 @@
 
 #[cfg(feature = "conformance")]
 pub mod conformance;
-#[cfg(feature = "parquet")]
-mod parquet;
+#[cfg(all(test, feature = "sqlite", not(feature = "conformance")))]
+#[allow(unreachable_pub)]
+mod conformance;
+mod cooperative;
 mod recorder;
 
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
+pub use cooperative::{
+    ExtensionRecord, ExtensionTarget, RuntimeEvent, RuntimeEventKind, StoredBlob,
+};
 pub use recorder::{Recorder, RecorderConfig, RecorderStats};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
@@ -26,8 +31,8 @@ use mpx_protocol::json::{digest_counted, encoded_size};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Current SQLite and Parquet schema revision.
-pub const SCHEMA_VERSION: i32 = 2_026_121_102;
+/// Current SQLite schema revision.
+pub const SCHEMA_VERSION: i32 = 2_026_121_201;
 
 const MAX_INGEST_BUNDLES: usize = 1024;
 // A full-size gateway request can appear at both HTTP boundaries and in the
@@ -438,6 +443,9 @@ pub struct Event {
     /// Additional trusted metadata supplied during programmatic ingestion.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, Value>,
+    /// Reverse-DNS/URI-namespaced extensions attached to this event.
+    #[serde(default, skip_serializing_if = "mpx_protocol::Extensions::is_empty")]
+    pub extensions: mpx_protocol::Extensions,
     /// Optional resource and instrumentation scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<LogSource>,
@@ -531,11 +539,25 @@ mod body_base64 {
     }
 }
 
+/// Provenance of a reported or estimated cost value.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostSource {
+    /// Cost reported directly by the upstream provider or gateway.
+    Reported,
+    /// Cost estimated locally from token counts and a pricing catalog.
+    Estimated,
+}
+
 /// Estimated token cost and coverage across generation attempts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostSummary {
     /// Sum of available estimates in the caller's cost unit.
     pub units: Option<u128>,
+    /// Uniform cost source across included attempts (`None` when mixed or unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<CostSource>,
     /// Generation attempts whose reported usage could be priced in full.
     pub complete: u64,
     /// Generation attempts with an estimate for observed, incomplete usage.
@@ -547,9 +569,17 @@ pub struct CostSummary {
 impl CostSummary {
     /// Add another set of non-overlapping generation attempts.
     pub fn add(&mut self, other: &Self) {
+        let had_units = self.units.is_some();
         if let Some(amount) = other.units {
             let total = self.units.get_or_insert(0);
             *total = total.saturating_add(amount);
+            self.source = if !had_units {
+                other.source
+            } else if self.source == other.source {
+                self.source
+            } else {
+                None
+            };
         }
         self.complete = self.complete.saturating_add(other.complete);
         self.partial = self.partial.saturating_add(other.partial);
@@ -846,4 +876,47 @@ pub trait StoreBackend: Send + Sync {
         before: u64,
         limit: usize,
     ) -> impl Future<Output = Result<usize>> + Send;
+    /// Store a content-addressed blob and return its canonical reference.
+    fn put_blob(
+        &self,
+        bytes: &[u8],
+        media_type: &str,
+        filename: Option<&str>,
+    ) -> impl Future<Output = Result<mpx_protocol::BlobReference>> + Send;
+    /// Read a content-addressed blob by its `"urn:sha256:<hex>"` digest or raw hex.
+    fn get_blob(&self, digest: &str) -> impl Future<Output = Result<Option<StoredBlob>>> + Send;
+    /// Check whether a content-addressed blob exists without loading its payload.
+    fn has_blob(&self, digest: &str) -> impl Future<Output = Result<bool>> + Send;
+    /// Append cooperative runtime events to a conversation scope.
+    fn append_runtime_events(
+        &self,
+        key: &ConversationKey,
+        events: &[RuntimeEvent],
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// Read cooperative runtime events for a conversation in `(sequence, event_id)` order.
+    fn runtime_events(
+        &self,
+        key: &ConversationKey,
+    ) -> impl Future<Output = Result<Vec<RuntimeEvent>>> + Send;
+    /// Insert or replace an out-of-band namespaced extension record.
+    fn put_extension(
+        &self,
+        key: &ConversationKey,
+        record: &ExtensionRecord,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// List out-of-band extension records in a conversation scope.
+    fn extensions(
+        &self,
+        key: &ConversationKey,
+        target: Option<ExtensionTarget>,
+        target_id: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<ExtensionRecord>>> + Send;
+    /// Delete a specific out-of-band extension record, returning whether it existed.
+    fn delete_extension(
+        &self,
+        key: &ConversationKey,
+        target: ExtensionTarget,
+        target_id: &str,
+        namespace: &str,
+    ) -> impl Future<Output = Result<bool>> + Send;
 }

@@ -1,7 +1,6 @@
 mod codec;
+mod ext;
 mod graph;
-#[cfg(feature = "parquet")]
-mod parquet;
 mod raw;
 
 use std::{
@@ -1184,6 +1183,62 @@ impl StoreBackend for Sqlite {
         let limit = i64::try_from(limit.min(1024)).expect("bounded limit");
         let mut db = self.writer().await?;
         prune(&mut db, owner, before, limit).await
+    }
+
+    async fn put_blob(
+        &self,
+        bytes: &[u8],
+        media_type: &str,
+        filename: Option<&str>,
+    ) -> Result<mpx_protocol::BlobReference> {
+        Self::put_blob(self, bytes, media_type, filename.map(str::to_owned)).await
+    }
+
+    async fn get_blob(&self, digest: &str) -> Result<Option<crate::StoredBlob>> {
+        Self::get_blob(self, digest).await
+    }
+
+    async fn has_blob(&self, digest: &str) -> Result<bool> {
+        Self::has_blob(self, digest).await
+    }
+
+    async fn append_runtime_events(
+        &self,
+        key: &ConversationKey,
+        events: &[crate::RuntimeEvent],
+    ) -> Result<()> {
+        Self::append_runtime_events(self, key, events).await
+    }
+
+    async fn runtime_events(&self, key: &ConversationKey) -> Result<Vec<crate::RuntimeEvent>> {
+        Self::runtime_events(self, key).await
+    }
+
+    async fn put_extension(
+        &self,
+        key: &ConversationKey,
+        record: &crate::ExtensionRecord,
+    ) -> Result<()> {
+        Self::put_extension(self, key, record).await
+    }
+
+    async fn extensions(
+        &self,
+        key: &ConversationKey,
+        target: Option<crate::ExtensionTarget>,
+        target_id: Option<&str>,
+    ) -> Result<Vec<crate::ExtensionRecord>> {
+        Self::extensions(self, key, target, target_id).await
+    }
+
+    async fn delete_extension(
+        &self,
+        key: &ConversationKey,
+        target: crate::ExtensionTarget,
+        target_id: &str,
+        namespace: &str,
+    ) -> Result<bool> {
+        Self::delete_extension(self, key, target, target_id, namespace).await
     }
 }
 

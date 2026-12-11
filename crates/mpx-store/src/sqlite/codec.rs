@@ -1,5 +1,5 @@
 use mpx_graph::{CallOutcome, snapshot::CallPath};
-use mpx_protocol::{ContentBlock, EnumToken, Extra, Message, Role};
+use mpx_protocol::{ContentBlock, EnumToken, Extensions, Message, Protocol, Role};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
@@ -14,7 +14,9 @@ struct CompactMessage<'a> {
     #[serde(skip_serializing_if = "Blocks::is_empty")]
     content: Blocks<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    extra: Option<&'a Extra>,
+    protocol: Option<Protocol>,
+    #[serde(skip_serializing_if = "Extensions::is_empty")]
+    extensions: &'a Extensions,
 }
 
 #[derive(Serialize)]
@@ -65,7 +67,7 @@ impl Serialize for Blocks<'_> {
 
 fn plain_text(block: &ContentBlock) -> Option<&str> {
     match block {
-        ContentBlock::Text { text, extra: None } => Some(text),
+        ContentBlock::Text { text, extensions } if extensions.is_empty() => Some(text),
         _ => None,
     }
 }
@@ -88,7 +90,8 @@ pub(super) fn encode_message(message: &Message) -> Result<Vec<u8>> {
         v: MESSAGE_VERSION,
         role: role.map_or(RoleRef::Exact(&message.role), RoleRef::Canonical),
         content: Blocks(&message.content),
-        extra: message.extra.as_ref(),
+        protocol: message.protocol,
+        extensions: &message.extensions,
     })?)
 }
 
@@ -98,7 +101,10 @@ struct StoredMessage {
     role: StoredRole,
     #[serde(default)]
     content: Vec<StoredBlock>,
-    extra: Option<Extra>,
+    #[serde(default)]
+    protocol: Option<Protocol>,
+    #[serde(default)]
+    extensions: Extensions,
 }
 
 pub(super) fn decode_message(payload: &[u8]) -> Result<Message> {
@@ -118,7 +124,8 @@ pub(super) fn decode_message(payload: &[u8]) -> Result<Message> {
                     })
                     .collect(),
             )
-            .maybe_extra(wire.extra)
+            .maybe_protocol(wire.protocol)
+            .extensions(wire.extensions)
             .build()),
         Some(_) => Err(Error::Invalid("stored message encoding version")),
     }

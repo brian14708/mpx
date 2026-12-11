@@ -5,8 +5,8 @@ use strum::{AsRefStr, Display, EnumString};
 use serde_json::{Value, json};
 
 use crate::{
-    AdapterContext, ApiError, BlockDelta, ClientContext, ContentBlock, Protocol, Result, SseEvent,
-    StopReason, StreamDecoder, StreamEncoder, StreamEvent, ToolExecutor, Usage,
+    AdapterContext, ApiError, BlockDelta, ClientContext, ContentBlock, Extensions, Protocol,
+    Result, SseEvent, StopReason, StreamDecoder, StreamEncoder, StreamEvent, ToolExecutor, Usage,
     anthropic_messages::{
         adapter, policy, signature,
         wire::{self, MessagesResponse, WireUsage},
@@ -110,9 +110,14 @@ fn take_text(value: &mut Value, key: &str) -> String {
 }
 
 impl StreamDecoder for MessagesStreamDecoder {
-    fn decode(&mut self, frame: SseEvent, cx: &AdapterContext) -> Result<Vec<StreamEvent>> {
+    fn decode(
+        &mut self,
+        frame: SseEvent,
+        cx: &AdapterContext,
+        out: &mut Vec<StreamEvent>,
+    ) -> Result<()> {
         if crate::sse::is_done(&frame) {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let mut value: Value =
             serde_json::from_str(&frame.data).map_err(|error| crate::Error::Protocol {
@@ -123,24 +128,24 @@ impl StreamDecoder for MessagesStreamDecoder {
             .or_else(|| value.get("type").and_then(Value::as_str))
             .and_then(|value| value.parse::<EventKind>().ok())
         else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         match kind {
             EventKind::MessageStart => {
                 let message = take_field(&mut value, "message");
                 let response: MessagesResponse =
                     serde_json::from_value(message).map_err(wire::json_error)?;
-                let mut events = vec![StreamEvent::MessageStart {
+                out.push(StreamEvent::MessageStart {
                     id: response.id,
                     model: response.model,
-                    extra: wire::extra_fields(response.extra),
-                }];
+                    protocol: Some(Protocol::Messages),
+                    extensions: wire::extra_fields(response.extra),
+                });
                 // Input usage is known from the start; report it so encoders
                 // can carry it in their own opening event.
                 if let Some(usage) = response.usage {
-                    push_usage(&mut events, usage);
+                    push_usage(out, usage);
                 }
-                Ok(events)
             }
             EventKind::ContentBlockStart => {
                 let index = event_index(&value)?;
@@ -151,7 +156,7 @@ impl StreamDecoder for MessagesStreamDecoder {
                 {
                     self.complete_arguments.insert(index);
                 }
-                Ok(vec![StreamEvent::BlockStart { index, block }])
+                out.push(StreamEvent::BlockStart { index, block });
             }
             EventKind::ContentBlockDelta => {
                 let index = event_index(&value)?;
@@ -170,10 +175,10 @@ impl StreamDecoder for MessagesStreamDecoder {
                             .entry(index)
                             .or_default()
                             .push_str(&take_text(&mut delta, "signature"));
-                        return Ok(Vec::new());
+                        return Ok(());
                     }
                     Some(DeltaKind::InputJson) if self.complete_arguments.contains(&index) => {
-                        return Ok(Vec::new());
+                        return Ok(());
                     }
                     Some(DeltaKind::InputJson) => {
                         BlockDelta::ToolArguments(take_text(&mut delta, "partial_json"))
@@ -183,21 +188,19 @@ impl StreamDecoder for MessagesStreamDecoder {
                         json: delta,
                     },
                 };
-                Ok(vec![StreamEvent::BlockDelta { index, delta }])
+                out.push(StreamEvent::BlockDelta { index, delta });
             }
             EventKind::ContentBlockStop => {
                 let index = event_index(&value)?;
-                let mut events = Vec::new();
                 if let Some(signature) = self.signatures.remove(&index)
                     && !signature.is_empty()
                 {
-                    events.push(StreamEvent::BlockDelta {
+                    out.push(StreamEvent::BlockDelta {
                         index,
-                        delta: BlockDelta::Seal(signature::decode_signature(signature)?),
+                        delta: BlockDelta::Seal(Box::new(signature::decode_signature(signature)?)),
                     });
                 }
-                events.push(StreamEvent::BlockStop { index });
-                Ok(events)
+                out.push(StreamEvent::BlockStop { index });
             }
             EventKind::MessageDelta => {
                 if let Some(wire_reason) = value
@@ -207,26 +210,25 @@ impl StreamDecoder for MessagesStreamDecoder {
                 {
                     self.stop_reason = Some((&wire_reason).into());
                 }
-                let mut events = Vec::new();
                 if let Some(usage) = value.get_mut("usage").map(Value::take) {
                     push_usage(
-                        &mut events,
+                        out,
                         serde_json::from_value(usage).map_err(wire::json_error)?,
                     );
                 }
                 if let Value::Object(mut fields) = take_field(&mut value, "delta") {
                     fields.remove("stop_reason");
                     if !fields.is_empty() {
-                        events.push(StreamEvent::ResponseMetadata {
-                            extra: crate::Extra::from_fields(Protocol::Messages, fields),
+                        out.push(StreamEvent::ResponseMetadata {
+                            extensions: wire::extra_fields(fields),
                         });
                     }
                 }
-                Ok(events)
             }
-            EventKind::MessageStop => Ok(self.terminal_events()),
-            EventKind::Ping => Ok(vec![StreamEvent::Ping]),
+            EventKind::MessageStop => out.extend(self.terminal_events()),
+            EventKind::Ping => out.push(StreamEvent::Ping),
             EventKind::Error => {
+                self.stopped = true;
                 let error = value.get("error").unwrap_or(&value);
                 let code = error.get("type").and_then(Value::as_str);
                 let message = error
@@ -235,18 +237,21 @@ impl StreamDecoder for MessagesStreamDecoder {
                     .unwrap_or("upstream stream error")
                     .to_owned();
                 let kind = crate::ApiErrorKind::classify(&value, crate::ApiErrorKind::Upstream);
-                Ok(vec![StreamEvent::Error {
-                    error: ApiError::new(kind, message)
-                        .with_code(code)
-                        .with_details(&value),
-                }])
+                out.push(StreamEvent::Error {
+                    error: Box::new(
+                        ApiError::new(kind, message)
+                            .with_code(code)
+                            .with_details(&value),
+                    ),
+                });
             }
         }
+        Ok(())
     }
 
-    fn finish(&mut self, _cx: &AdapterContext) -> Result<Vec<StreamEvent>> {
+    fn finish(&mut self, _cx: &AdapterContext, _out: &mut Vec<StreamEvent>) -> Result<()> {
         if self.stopped {
-            Ok(Vec::new())
+            Ok(())
         } else {
             Err(crate::Error::Interrupted {
                 message: "Messages stream ended before message_stop".to_owned(),
@@ -294,7 +299,7 @@ pub(crate) struct MessagesStreamEncoder {
     started: bool,
     service_tier: Option<crate::EnumToken<crate::ServiceTier>>,
     /// A received start held until its input usage is known.
-    pending_start: Option<(String, String, Option<crate::Extra>)>,
+    pending_start: Option<(String, String, Extensions)>,
     /// The client's requested model, for a synthesized `message_start`.
     model: String,
 }
@@ -328,10 +333,10 @@ impl MessagesStreamEncoder {
             return Vec::new();
         }
         self.started = true;
-        let (id, model, extra) = self
+        let (id, model, extensions) = self
             .pending_start
             .take()
-            .unwrap_or_else(|| (String::new(), self.model.clone(), None));
+            .unwrap_or_else(|| (String::new(), self.model.clone(), Extensions::new()));
         let mut usage = adapter::encode_usage(&self.usage, self.service_tier.as_ref());
         // Messages clients require both opening counters. These placeholders
         // are only for the wire shape, not authoritative usage in message_delta.
@@ -340,12 +345,10 @@ impl MessagesStreamEncoder {
             fields.entry("output_tokens").or_insert(json!(0));
         }
         let mut message = json!({"id":policy::message_id(&id),"type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":usage});
-        if let Some(extra) = extra
-            .as_ref()
-            .filter(|extra| extra.protocol == Protocol::Messages)
+        if let Some(fields) = extensions.wire(Protocol::Messages)
             && let Value::Object(map) = &mut message
         {
-            for (key, value) in extra.fields() {
+            for (key, value) in fields {
                 if matches!(key.as_str(), "stop_sequence" | "stop_details") {
                     self.final_delta.insert(key.clone(), value.clone());
                 } else {
@@ -378,12 +381,17 @@ impl MessagesStreamEncoder {
 
     fn encode_now(&mut self, event: &StreamEvent, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
         match event {
-            StreamEvent::MessageStart { id, model, extra } => {
+            StreamEvent::MessageStart {
+                id,
+                model,
+                extensions,
+                ..
+            } => {
                 if !self.started {
                     self.final_delta.clear();
                     // Held until the next event so input usage reported right
                     // after the start can be carried in it.
-                    self.pending_start = Some((id.clone(), model.clone(), extra.clone()));
+                    self.pending_start = Some((id.clone(), model.clone(), extensions.clone()));
                 }
                 Ok(Vec::new())
             }
@@ -393,9 +401,9 @@ impl MessagesStreamEncoder {
                     ContentBlock::WebSearchResult {
                         query,
                         results,
-                        extra,
+                        extensions,
                     },
-            } if adapter::native_search_call_id(extra.as_ref()).is_none() => {
+            } if adapter::native_search_call_id(extensions).is_none() => {
                 // Anthropic pairs every search result with the call it answers.
                 let call_index = self.next_index;
                 self.next_index = self.next_index.saturating_add(1);
@@ -428,7 +436,7 @@ impl MessagesStreamEncoder {
                         name,
                         arguments,
                         seal,
-                        extra,
+                        extensions,
                         ..
                     } => {
                         let executor = block.tool_executor().unwrap_or_default();
@@ -438,8 +446,8 @@ impl MessagesStreamEncoder {
                                 id,
                                 name,
                                 json!({}),
-                                seal.as_ref(),
-                                extra.as_ref(),
+                                seal.as_deref(),
+                                extensions,
                                 executor,
                                 cx,
                             )?)
@@ -506,7 +514,7 @@ impl MessagesStreamEncoder {
                     BlockDelta::Seal(seal) if self.active_thinking => {
                         self.active_has_responses_seal = adapter::carries_reasoning(seal);
                         self.foreign_signature = signature::is_foreign_seal(seal)
-                            .then(|| signature::wrap_foreign_seal(seal, None));
+                            .then(|| signature::wrap_foreign_seal(seal, &Extensions::new()));
                         return Ok(Vec::new());
                     }
                     BlockDelta::Seal(_) => {
@@ -572,26 +580,29 @@ impl MessagesStreamEncoder {
                 Ok(Vec::new())
             }
             StreamEvent::MessageStop { stop_reason } => {
+                let mut frames = self.close_open_and_pending(cx)?;
                 let reason = normalize_tool_stop_reason(stop_reason.clone(), self.saw_tool_call);
                 self.stopped = true;
-                Ok(vec![
+                frames.extend([
                     frame(
                         EventKind::MessageDelta,
                         json!({"delta":self.final_delta(&reason),"usage":adapter::encode_usage(&self.usage, self.service_tier.as_ref())}),
                     ),
                     frame(EventKind::MessageStop, json!({})),
-                ])
+                ]);
+                Ok(frames)
             }
             StreamEvent::Error { error } => {
                 self.stopped = true;
                 Ok(vec![frame(EventKind::Error, policy::error_body(error))])
             }
-            StreamEvent::Safety { .. } => Ok(Vec::new()),
-            StreamEvent::ResponseMetadata { extra } if extra.protocol == Protocol::Messages => {
-                self.final_delta.extend(extra.fields().clone());
+            StreamEvent::ResponseMetadata { extensions } => {
+                if let Some(fields) = extensions.wire(Protocol::Messages) {
+                    self.final_delta.extend(fields.clone());
+                }
                 Ok(Vec::new())
             }
-            StreamEvent::ResponseMetadata { .. } | StreamEvent::ResponseId { .. } => Ok(Vec::new()),
+            StreamEvent::ResponseId { .. } => Ok(Vec::new()),
             // SDKs reject any event before message_start, so a keepalive
             // before it is an SSE comment.
             StreamEvent::Ping if !self.started => Ok(vec![crate::sse::comment("ping")]),
@@ -620,6 +631,22 @@ impl MessagesStreamEncoder {
         })
     }
 
+    fn close_open_and_pending(&mut self, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+        let mut frames = Vec::new();
+        loop {
+            if let Some(active) = self.active {
+                frames.extend(self.encode_now(&StreamEvent::BlockStop { index: active }, cx)?);
+            }
+            let drained = self.drain_pending(cx)?;
+            let progressed = !drained.is_empty();
+            frames.extend(drained);
+            if self.active.is_none() && (self.pending.is_empty() || !progressed) {
+                break;
+            }
+        }
+        Ok(frames)
+    }
+
     fn drain_pending(&mut self, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
         let mut frames = Vec::new();
         while self.active.is_none()
@@ -646,9 +673,14 @@ impl MessagesStreamEncoder {
 }
 
 impl StreamEncoder for MessagesStreamEncoder {
-    fn encode(&mut self, mut event: StreamEvent, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn encode(
+        &mut self,
+        mut event: StreamEvent,
+        cx: &AdapterContext,
+        out: &mut Vec<SseEvent>,
+    ) -> Result<()> {
         if self.stopped {
-            return Ok(Vec::new());
+            return Ok(());
         }
         if let StreamEvent::BlockStart { block, .. } = &mut event {
             crate::openai_responses::strip_block_bookkeeping(block);
@@ -659,31 +691,27 @@ impl StreamEncoder for MessagesStreamEncoder {
             | StreamEvent::Usage { .. }
             | StreamEvent::UsageUpdate { .. }
             | StreamEvent::ResponseId { .. }
-            | StreamEvent::ResponseMetadata { .. }
-            | StreamEvent::Safety { .. } => false,
+            | StreamEvent::ResponseMetadata { .. } => false,
             StreamEvent::Ping | StreamEvent::Error { .. } => self.pending_start.is_some(),
             _ => true,
         };
-        let mut frames = if needs_start {
-            self.ensure_started()
-        } else {
-            Vec::new()
-        };
-        frames.extend(self.process(event, cx)?);
-        if self.active.is_none() {
-            frames.extend(self.drain_pending(cx)?);
+        if needs_start {
+            out.extend(self.ensure_started());
         }
-        Ok(frames)
+        out.extend(self.process(event, cx)?);
+        if self.active.is_none() {
+            out.extend(self.drain_pending(cx)?);
+        }
+        Ok(())
     }
 
-    fn finish(&mut self, _cx: &AdapterContext) -> Result<Vec<SseEvent>> {
-        if self.stopped {
-            Ok(Vec::new())
-        } else {
-            let mut frames = self.ensure_started();
-            frames.extend(self.terminal_frames());
-            Ok(frames)
+    fn finish(&mut self, cx: &AdapterContext, out: &mut Vec<SseEvent>) -> Result<()> {
+        if !self.stopped {
+            out.extend(self.ensure_started());
+            out.extend(self.close_open_and_pending(cx)?);
+            out.extend(self.terminal_frames());
         }
+        Ok(())
     }
 }
 

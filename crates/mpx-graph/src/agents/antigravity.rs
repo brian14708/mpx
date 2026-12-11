@@ -16,12 +16,24 @@ pub(super) fn is_summary_prompt(prompt: &str) -> bool {
         && prompt.contains("Wrap your response in <summary></summary> tags.")
 }
 
+pub(super) fn is_auxiliary_instructions(instructions: &str) -> bool {
+    instructions.starts_with("You are a conversation title generator.")
+        && instructions.contains("Respond with ONLY a short conversation title")
+}
+
 pub(super) fn produced_summary(reply: &str) -> Option<&str> {
     unwrapped(reply, "<summary>", "</summary>")
 }
 
 pub(super) fn main_thread_hint(text: &str) -> bool {
     text.trim_start().starts_with("<USER_REQUEST>")
+}
+
+pub(super) fn replay_instructions(text: &str) -> Option<String> {
+    // The client can add or remove workspace rules while replaying a history.
+    let (before, rules) = text.split_once("\n</skills>\n<user_rules>\n")?;
+    let (_, after) = rules.split_once("\n</user_rules>\n<cli_overrides>\n")?;
+    Some(format!("{before}\n</skills>\n<cli_overrides>\n{after}"))
 }
 
 pub(super) fn wrapped_prompt(text: &str) -> Option<&str> {
@@ -44,4 +56,50 @@ pub(super) fn launch_prompt<'a>(tool: &str, arguments: &'a serde_json::Value) ->
         .get("prompt")
         .or_else(|| arguments.get("Prompt"))?
         .as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn launch_prompt_extracts_invoke_subagent_prompts() {
+        assert_eq!(
+            launch_prompt("invoke_subagent", &json!({"prompt": "inspect code"})),
+            Some("inspect code")
+        );
+        assert_eq!(
+            launch_prompt("invoke_subagent", &json!({"Prompt": "refactor tests"})),
+            Some("refactor tests")
+        );
+        assert_eq!(
+            launch_prompt(
+                "invoke_subagent",
+                &json!({"prompt": "lower", "Prompt": "upper"})
+            ),
+            Some("lower")
+        );
+        assert_eq!(
+            launch_prompt("other_tool", &json!({"prompt": "ignored"})),
+            None
+        );
+        assert_eq!(
+            launch_prompt("invoke_subagent", &json!({"prompt": 42})),
+            None
+        );
+        assert_eq!(launch_prompt("invoke_subagent", &json!({})), None);
+    }
+
+    #[test]
+    fn wrapped_prompt_unwraps_system_message_content() {
+        let message = "prefix\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-01-01 sender=abc content=do the task\n</SYSTEM_MESSAGE>";
+        assert_eq!(wrapped_prompt(message), Some("do the task"));
+        assert_eq!(
+            wrapped_prompt("<SYSTEM_MESSAGE>[Message] sender=abc content=   </SYSTEM_MESSAGE>"),
+            None
+        );
+        assert_eq!(wrapped_prompt("plain user prompt"), None);
+    }
 }

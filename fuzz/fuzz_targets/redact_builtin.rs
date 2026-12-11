@@ -1,14 +1,13 @@
 //! Masks text with the built-in detectors: known positives for every detector
-//! kind must be found and restored, and arbitrary text must restore and agree
-//! between best-effort and strict detection.
+//! kind must be found and restored, and arbitrary text must restore cleanly.
 #![no_main]
 
 use std::sync::LazyLock;
 
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
-use mpx_fuzz::redact::{assert_restores, assert_session_consistent, mask_atomically};
-use mpx_redact::{RedactionSession, Rules};
+use mpx_fuzz::redact::{assert_map_consistent, assert_mask_error, assert_restores};
+use mpx_redact::{Redactor, Rules};
 
 static RULES: LazyLock<Rules> = LazyLock::new(Rules::builtin);
 
@@ -126,7 +125,6 @@ fn positive(input: &Input) -> (String, String) {
             4 => format!("hf_{}", alnum(24)),
             _ => format!("xoxb-{}", alnum(16)),
         }),
-        // The header and claims must decode to JSON; the signature is free.
         Positive::Jwt => same(format!(
             "eyJhbGciOiJIUzI1NiJ9.e30.{}",
             body(&input.body, 43, |ch| ch.is_ascii_alphanumeric()
@@ -135,11 +133,11 @@ fn positive(input: &Input) -> (String, String) {
     }
 }
 
-fn session(key: Option<&[u8]>) -> RedactionSession {
-    let session = RedactionSession::new();
+fn redactor(key: Option<&[u8]>) -> Redactor<'static> {
+    let redactor = Redactor::new(&RULES);
     match key {
-        Some(key) => session.with_hmac_key(key),
-        None => session,
+        Some(key) => redactor.with_hmac_key(key),
+        None => redactor,
     }
 }
 
@@ -156,45 +154,47 @@ fuzz_target!(|input: Input| {
     let prefix = format!("prefix-{surrounding}\n{left}");
     let suffix = format!("{right}\nsuffix-{surrounding}");
     let text = format!("{prefix}{positive}{suffix}");
-    // The surrounding text may contain the secret too, joined to its neighbors.
     let start = prefix.len() + positive.find(&secret).unwrap();
     assert!(
         RULES
-            .try_find(&text)
+            .find(&text)
             .expect("built-in detectors succeed")
             .iter()
             .any(|span| span.start <= start && span.end >= start + secret.len()),
         "known secret was not detected: {text:?}"
     );
-    let mut known = session(input.key.as_deref());
+    let mut known = redactor(input.key.as_deref());
     let masked = known
-        .mask(&text, &RULES)
-        .expect("known-positive input has no replacement collisions");
+        .mask(&text)
+        .expect("known-positive input has no replacement collisions")
+        .into_owned();
+    let known_map = known.finish();
     assert!(masked.starts_with(&prefix));
     assert!(masked.ends_with(&suffix));
     assert!(
         !masked[prefix.len()..masked.len() - suffix.len()].contains(&secret),
         "known secret remained visible"
     );
-    assert_restores(&known, &masked, &text, &input.cuts);
-    assert_session_consistent(&known);
+    assert_restores(&known_map, &masked, &text, &input.cuts);
+    assert_map_consistent(&known_map);
 
     // Arbitrary neighbors may legitimately suppress detection, but never break restoration.
     let (before, after) = input.neighbors;
     let glued = format!("{before}{positive}{after}");
     for text in [&glued, &input.text] {
-        let spans = RULES.try_find(text).expect("built-in detectors succeed");
-        assert_eq!(
-            RULES.find(text),
-            spans,
-            "best-effort and strict detection differ"
-        );
-        let mut session = session(input.key.as_deref());
-        if let Ok(masked) =
-            mask_atomically(&mut session, false, |session| session.mask(text, &RULES))
-        {
-            assert_restores(&session, &masked, text, &input.cuts);
+        let _ = RULES.find(text).expect("built-in detectors succeed");
+        let mut r = redactor(input.key.as_deref());
+        match r.mask(text) {
+            Ok(masked) => {
+                let masked = masked.into_owned();
+                let map = r.finish();
+                assert_restores(&map, &masked, text, &input.cuts);
+                assert_map_consistent(&map);
+            }
+            Err(error) => {
+                assert_mask_error(&error, false);
+                assert!(r.finish().is_empty());
+            }
         }
-        assert_session_consistent(&session);
     }
 });

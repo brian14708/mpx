@@ -2,7 +2,7 @@ use serde_json::{Map, Value};
 
 use crate::json::nonempty;
 use crate::{
-    AdapterContext, BlockDelta, ContentBlock, DiagnosticKind, Error, Extra, Protocol, Result,
+    AdapterContext, BlockDelta, ContentBlock, DiagnosticKind, Error, Extensions, Protocol, Result,
     SseEvent, StopReason, StreamDecoder, StreamEncoder, StreamEvent, ToolArguments, Usage,
 };
 
@@ -10,11 +10,11 @@ use super::{
     CONTINUATION_TOKEN_FIELD,
     conversion::{
         GROUNDING_METADATA, Origin, PROMPT_FEEDBACK, Target, decode_blocks,
-        decode_error_from_value, decode_safety, decode_usage, encode_error_value,
-        encode_finish_reason, encode_part, encode_safety, encode_seal, encode_usage,
-        grounding_block, grounding_metadata, mark_finish_reason, normalized_stop_reason,
-        prompt_feedback, prompt_feedback_fields, response_chunk, response_extras, response_fields,
-        take_candidate_extra, take_continuation_token,
+        decode_error_from_value, decode_usage, encode_error_value, encode_finish_reason,
+        encode_part, encode_seal, encode_usage, grounding_block, grounding_metadata,
+        mark_finish_reason, normalized_stop_reason, prompt_feedback, prompt_feedback_fields,
+        response_chunk, response_extras, response_fields, take_candidate_extra,
+        take_continuation_token, take_continuation_token_from_extensions,
     },
     wire::{GenerateContentResponse, Part, PromptFeedback},
 };
@@ -45,15 +45,22 @@ enum StreamingKind {
 }
 
 impl StreamDecoder for GeminiStreamDecoder {
-    fn decode(&mut self, frame: SseEvent, cx: &AdapterContext) -> Result<Vec<StreamEvent>> {
+    fn decode(
+        &mut self,
+        frame: SseEvent,
+        cx: &AdapterContext,
+        out: &mut Vec<StreamEvent>,
+    ) -> Result<()> {
         if self.stopped {
-            return Ok(Vec::new());
+            return Ok(());
         }
         if frame.data.trim().is_empty() {
-            return Ok(vec![StreamEvent::Ping]);
+            out.push(StreamEvent::Ping);
+            return Ok(());
         }
         if crate::sse::is_done(&frame) {
-            return Ok(self.terminal_events());
+            out.extend(self.terminal_events());
+            return Ok(());
         }
         let mut value: Value = crate::json::from_str(PROTOCOL, &frame.data)?;
         if let Some(wrapped) = value
@@ -66,16 +73,19 @@ impl StreamDecoder for GeminiStreamDecoder {
             .as_object()
             .is_some_and(|object| object.contains_key("error"))
         {
-            return Ok(vec![decode_error_from_value(value)?]);
+            self.stopped = true;
+            out.push(decode_error_from_value(value)?);
+            return Ok(());
         }
         let wire: GenerateContentResponse =
             serde_json::from_value(value).map_err(|error| Error::json(PROTOCOL, error))?;
-        self.decode_response(wire, cx)
+        out.extend(self.decode_response(wire, cx)?);
+        Ok(())
     }
 
-    fn finish(&mut self, _cx: &AdapterContext) -> Result<Vec<StreamEvent>> {
+    fn finish(&mut self, _cx: &AdapterContext, _out: &mut Vec<StreamEvent>) -> Result<()> {
         if self.stopped {
-            Ok(Vec::new())
+            Ok(())
         } else {
             Err(Error::Interrupted {
                 message: "Gemini stream ended before its finish reason".to_owned(),
@@ -117,7 +127,8 @@ impl GeminiStreamDecoder {
             events.push(StreamEvent::MessageStart {
                 id: wire.response_id.clone().unwrap_or_default(),
                 model: wire.model_version.clone().unwrap_or_default(),
-                extra: response_extras(std::mem::take(&mut wire.extra), Map::new(), Map::new()),
+                protocol: Some(PROTOCOL),
+                extensions: response_extras(std::mem::take(&mut wire.extra), Map::new(), Map::new()),
             });
             self.started = true;
         }
@@ -158,13 +169,9 @@ impl GeminiStreamDecoder {
             if let Some(token) = take_continuation_token(&mut candidate.extra) {
                 fields.insert(CONTINUATION_TOKEN_FIELD.to_owned(), token);
             }
-            if let Some(extra) = response_extras(fields, candidate.extra, feedback) {
-                events.push(StreamEvent::ResponseMetadata { extra });
-            }
-            if !candidate.safety_ratings.is_empty() {
-                events.push(StreamEvent::Safety {
-                    ratings: decode_safety(candidate.safety_ratings),
-                });
+            let extensions = response_extras(fields, candidate.extra, feedback);
+            if !extensions.is_empty() {
+                events.push(StreamEvent::ResponseMetadata { extensions });
             }
             if let Some(content) = candidate.content {
                 let blocks = decode_blocks(
@@ -180,8 +187,11 @@ impl GeminiStreamDecoder {
             if let Some(search) = search {
                 self.emit_block(search, &mut events);
             }
-        } else if let Some(extra) = response_extras(Map::new(), Map::new(), feedback) {
-            events.push(StreamEvent::ResponseMetadata { extra });
+        } else {
+            let extensions = response_extras(Map::new(), Map::new(), feedback);
+            if !extensions.is_empty() {
+                events.push(StreamEvent::ResponseMetadata { extensions });
+            }
         }
 
         let usage = wire.usage_metadata.map(|usage| decode_usage(Some(usage)));
@@ -205,18 +215,18 @@ impl GeminiStreamDecoder {
 
     fn emit_block(&mut self, block: ContentBlock, events: &mut Vec<StreamEvent>) {
         match block {
-            ContentBlock::Text { text, extra } => {
-                let code = extra.as_ref().is_some_and(|extra| {
+            ContentBlock::Text { text, extensions } => {
+                let code = extensions.wire(PROTOCOL).is_some_and(|wire| {
                     ["executableCode", "codeExecutionResult"]
                         .iter()
-                        .any(|key| extra.fields().contains_key(*key))
+                        .any(|key| wire.contains_key(*key))
                 });
-                if extra.is_some() {
+                if !extensions.is_empty() {
                     // A signed (or otherwise annotated) text part keeps its
                     // own fields, so it opens a block of its own.
                     close_open(&mut self.open, events);
                 }
-                self.emit_streaming_text(StreamingKind::Text, text, extra, None, events);
+                self.emit_streaming_text(StreamingKind::Text, text, extensions, None, events);
                 if code {
                     // Rendered code execution is one whole part.
                     close_open(&mut self.open, events);
@@ -227,7 +237,7 @@ impl GeminiStreamDecoder {
                 summary,
                 seal,
                 redacted,
-                extra,
+                extensions,
             } => {
                 let mut text = text;
                 if !summary.is_empty() {
@@ -236,7 +246,7 @@ impl GeminiStreamDecoder {
                     }
                     text.push_str(&summary.join("\n"));
                 }
-                self.emit_streaming_text(StreamingKind::Reasoning, text, extra, seal, events);
+                self.emit_streaming_text(StreamingKind::Reasoning, text, extensions, seal, events);
                 if redacted && let Some(open) = self.open {
                     events.push(StreamEvent::BlockDelta {
                         index: open.index,
@@ -244,8 +254,8 @@ impl GeminiStreamDecoder {
                     });
                 }
             }
-            ContentBlock::Refusal { text, extra } => {
-                self.emit_streaming_text(StreamingKind::Refusal, text, extra, None, events);
+            ContentBlock::Refusal { text, extensions } => {
+                self.emit_streaming_text(StreamingKind::Refusal, text, extensions, None, events);
             }
             ContentBlock::ToolCall {
                 executor,
@@ -253,7 +263,7 @@ impl GeminiStreamDecoder {
                 name,
                 arguments,
                 seal,
-                extra,
+                extensions,
             } => {
                 close_open(&mut self.open, events);
                 let index = self.take_index();
@@ -269,9 +279,9 @@ impl GeminiStreamDecoder {
                         executor,
                         id: id.into(),
                         name,
-                        arguments: ToolArguments::new(""),
+                        arguments: ToolArguments::json(""),
                         seal,
-                        extra,
+                        extensions,
                     },
                 });
                 if !arguments.as_str().is_empty() {
@@ -298,8 +308,8 @@ impl GeminiStreamDecoder {
         &mut self,
         kind: StreamingKind,
         text: String,
-        extra: Option<Extra>,
-        seal: Option<crate::ReasoningSeal>,
+        extensions: Extensions,
+        seal: Option<Box<crate::ReasoningSeal>>,
         events: &mut Vec<StreamEvent>,
     ) {
         let index = match self.open {
@@ -318,18 +328,18 @@ impl GeminiStreamDecoder {
                 let block = match kind {
                     StreamingKind::Text => ContentBlock::Text {
                         text: String::new(),
-                        extra,
+                        extensions,
                     },
                     StreamingKind::Reasoning => ContentBlock::Reasoning {
                         text: String::new(),
                         summary: Vec::new(),
                         seal: seal.clone(),
                         redacted: false,
-                        extra,
+                        extensions,
                     },
                     StreamingKind::Refusal => ContentBlock::Refusal {
                         text: String::new(),
-                        extra,
+                        extensions,
                     },
                 };
                 events.push(StreamEvent::BlockStart { index, block });
@@ -364,13 +374,12 @@ fn close_open(open: &mut Option<OpenKind>, events: &mut Vec<StreamEvent>) {
 pub(super) struct GeminiStreamEncoder {
     id: String,
     model: String,
-    extra: Option<Extra>,
+    extensions: Extensions,
     continuation_token: Option<Value>,
     candidate_fields: Map<String, Value>,
     feedback_fields: Map<String, Value>,
-    safety: Vec<crate::SafetyRating>,
     searches: Vec<ContentBlock>,
-    open: Option<EncoderBlock>,
+    open: std::collections::BTreeMap<u32, EncoderBlock>,
     usage: Option<Usage>,
     stop_reason: Option<crate::EnumToken<StopReason>>,
     finished: bool,
@@ -379,42 +388,44 @@ pub(super) struct GeminiStreamEncoder {
 
 #[derive(Debug)]
 struct EncoderBlock {
-    index: u32,
     block: ContentBlock,
     emitted: bool,
 }
 
 impl StreamEncoder for GeminiStreamEncoder {
-    fn encode(&mut self, event: StreamEvent, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn encode(
+        &mut self,
+        event: StreamEvent,
+        cx: &AdapterContext,
+        out: &mut Vec<SseEvent>,
+    ) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
         match event {
             StreamEvent::MessageStart {
                 id,
                 model,
-                mut extra,
-                ..
+                protocol: _,
+                mut extensions,
             } => {
-                let frames = self.flush_open(cx)?;
+                out.extend(self.flush_all(cx)?);
                 self.id = id;
                 self.model = model;
-                self.continuation_token = None;
-                self.candidate_fields.clear();
-                self.feedback_fields.clear();
-                self.safety.clear();
+                self.continuation_token = take_continuation_token_from_extensions(&mut extensions);
+                self.candidate_fields = take_candidate_extra(&mut extensions);
+                self.feedback_fields = extensions
+                    .remove_wire_object(PROTOCOL, PROMPT_FEEDBACK)
+                    .unwrap_or_default();
                 self.searches.clear();
-                if let Some(extra) = extra.as_mut().filter(|extra| extra.protocol == PROTOCOL) {
-                    self.continuation_token = take_continuation_token(extra.fields_mut());
-                    self.candidate_fields = take_candidate_extra(extra);
-                    self.feedback_fields = extra.take_sub_object(PROMPT_FEEDBACK);
-                }
-                self.extra = extra;
-                Ok(frames)
+                self.extensions = extensions;
             }
             StreamEvent::BlockStart { index, mut block } => {
-                let frames = self.flush_open(cx)?;
+                out.extend(self.flush_block(index, cx)?);
                 if matches!(block, ContentBlock::WebSearchResult { .. }) {
                     // Gemini reports searches as the candidate's groundingMetadata.
                     self.searches.push(block);
-                    return Ok(frames);
+                    return Ok(());
                 }
                 crate::openai_responses::strip_block_bookkeeping(&mut block);
                 if let ContentBlock::ToolCall { arguments, .. } = &mut block
@@ -422,79 +433,69 @@ impl StreamEncoder for GeminiStreamEncoder {
                 {
                     arguments.as_mut_string().clear();
                 }
-                self.open = Some(EncoderBlock {
+                self.open.insert(
                     index,
-                    block,
-                    emitted: false,
-                });
-                Ok(frames)
+                    EncoderBlock {
+                        block,
+                        emitted: false,
+                    },
+                );
             }
-            StreamEvent::BlockDelta { index, delta } => self.encode_delta(index, &delta, cx),
-            StreamEvent::BlockStop { index } => {
-                if self.open.as_ref().is_some_and(|open| open.index == index) {
-                    self.flush_open(cx)
-                } else {
-                    Ok(Vec::new())
-                }
+            StreamEvent::BlockDelta { index, delta } => {
+                out.extend(self.encode_delta(index, &delta, cx)?);
             }
+            StreamEvent::BlockStop { index } => out.extend(self.flush_block(index, cx)?),
             StreamEvent::UsageUpdate { usage } => {
                 self.usage
                     .get_or_insert_with(Usage::default)
                     .apply_update(&usage);
-                Ok(Vec::new())
             }
             StreamEvent::Usage { usage } => {
                 self.usage = Some(usage);
-                Ok(Vec::new())
             }
             StreamEvent::MessageStop { stop_reason } => {
-                let mut frames = self.flush_open(cx)?;
+                out.extend(self.flush_all(cx)?);
                 self.stop_reason = Some(stop_reason);
                 if !self.finished && !self.errored {
-                    frames.push(self.final_frame(cx)?);
+                    out.push(self.final_frame(cx)?);
                 }
-                Ok(frames)
             }
             StreamEvent::Error { error } => {
                 self.errored = true;
                 self.finished = true;
-                Ok(vec![crate::sse::json_data(
+                out.push(crate::sse::json_data(
                     PROTOCOL,
                     &encode_error_value(&error),
-                )?])
+                )?);
             }
-            StreamEvent::ResponseMetadata { mut extra } if extra.protocol == PROTOCOL => {
-                if let Some(token) = extra.remove(CONTINUATION_TOKEN_FIELD) {
+            StreamEvent::ResponseMetadata { mut extensions } => {
+                if let Some(token) = take_continuation_token_from_extensions(&mut extensions) {
                     self.continuation_token = Some(token);
                 }
                 self.candidate_fields
-                    .extend(take_candidate_extra(&mut extra));
-                self.feedback_fields
-                    .extend(extra.take_sub_object(PROMPT_FEEDBACK));
-                Ok(Vec::new())
+                    .extend(take_candidate_extra(&mut extensions));
+                if let Some(feedback) = extensions.remove_wire_object(PROTOCOL, PROMPT_FEEDBACK) {
+                    self.feedback_fields.extend(feedback);
+                }
             }
-            StreamEvent::Safety { ratings } => {
-                self.safety = ratings;
-                Ok(Vec::new())
-            }
-            StreamEvent::ResponseMetadata { .. }
-            | StreamEvent::ResponseId { .. }
-            | StreamEvent::ServiceTier { .. } => Ok(Vec::new()),
+            StreamEvent::ResponseId { .. }
+            | StreamEvent::ServiceTier { .. }
             // Gemini streams have no keepalive event, and an empty `data:`
             // frame breaks clients that parse every event as JSON.
-            StreamEvent::Ping => Ok(Vec::new()),
+            | StreamEvent::Ping => {}
         }
+        Ok(())
     }
 
-    fn finish(&mut self, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn finish(&mut self, cx: &AdapterContext, out: &mut Vec<SseEvent>) -> Result<()> {
         if self.finished {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let mut frames = self.flush_open(cx)?;
+        out.extend(self.flush_all(cx)?);
         if !self.errored {
-            frames.push(self.final_frame(cx)?);
+            out.push(self.final_frame(cx)?);
         }
-        Ok(frames)
+        Ok(())
     }
 }
 
@@ -505,9 +506,20 @@ impl GeminiStreamEncoder {
         delta: &BlockDelta,
         cx: &AdapterContext,
     ) -> Result<Vec<SseEvent>> {
-        if self.open.as_ref().is_none_or(|open| open.index != index) {
+        if !self.open.contains_key(&index) {
+            if let BlockDelta::ScoredText { text, .. } = delta
+                && text.is_empty()
+            {
+                cx.diagnose(
+                    DiagnosticKind::Dropped,
+                    PROTOCOL,
+                    "stream.logprobs",
+                    "token scores are unavailable in this Gemini encoding",
+                )?;
+                return Ok(Vec::new());
+            }
             return Err(Error::InvalidRequest {
-                protocol: PROTOCOL,
+                protocol: Some(PROTOCOL),
                 message: format!("stream delta references unopened block {index}"),
             });
         }
@@ -545,7 +557,7 @@ impl GeminiStreamEncoder {
                 self.emit_text_delta(index, text.clone(), StreamingKind::Refusal, cx)
             }
             BlockDelta::ToolArguments(arguments) => {
-                if let Some(open) = &mut self.open
+                if let Some(open) = self.open.get_mut(&index)
                     && let ContentBlock::ToolCall {
                         arguments: target, ..
                     } = &mut open.block
@@ -558,7 +570,7 @@ impl GeminiStreamEncoder {
             BlockDelta::Seal(seal) => {
                 let open = self
                     .open
-                    .as_mut()
+                    .get_mut(&index)
                     .ok_or_else(|| mismatched_delta(index, "seal"))?;
                 let should_emit =
                     open.emitted && matches!(open.block, ContentBlock::Reasoning { .. });
@@ -585,7 +597,7 @@ impl GeminiStreamEncoder {
                 }
             }
             BlockDelta::Redacted => {
-                if let Some(open) = &mut self.open
+                if let Some(open) = self.open.get_mut(&index)
                     && let ContentBlock::Reasoning { redacted, .. } = &mut open.block
                 {
                     *redacted = true;
@@ -623,7 +635,7 @@ impl GeminiStreamEncoder {
         let block = {
             let open = self
                 .open
-                .as_mut()
+                .get_mut(&index)
                 .ok_or_else(|| mismatched_delta(index, "text"))?;
             let matches = matches!(
                 (&open.block, kind),
@@ -639,13 +651,17 @@ impl GeminiStreamEncoder {
             match &mut open.block {
                 ContentBlock::Text {
                     text: target,
-                    extra,
+                    extensions,
                 } => {
                     target.push_str(&text);
                     ContentBlock::Text {
                         text: if first_emission { target.clone() } else { text },
                         // Part fields such as a signature go out once.
-                        extra: if first_emission { extra.clone() } else { None },
+                        extensions: if first_emission {
+                            extensions.clone()
+                        } else {
+                            Extensions::new()
+                        },
                     }
                 }
                 ContentBlock::Reasoning {
@@ -653,7 +669,7 @@ impl GeminiStreamEncoder {
                     summary,
                     seal,
                     redacted,
-                    extra,
+                    extensions,
                 } => {
                     target.push_str(&text);
                     ContentBlock::Reasoning {
@@ -665,37 +681,57 @@ impl GeminiStreamEncoder {
                         },
                         seal: if first_emission { seal.clone() } else { None },
                         redacted: *redacted,
-                        extra: if first_emission { extra.clone() } else { None },
+                        extensions: if first_emission {
+                            extensions.clone()
+                        } else {
+                            Extensions::new()
+                        },
                     }
                 }
                 ContentBlock::Refusal {
                     text: target,
-                    extra,
+                    extensions,
                 } => {
                     target.push_str(&text);
                     ContentBlock::Refusal {
                         text: if first_emission { target.clone() } else { text },
                         // Part fields such as a signature go out once.
-                        extra: if first_emission { extra.clone() } else { None },
+                        extensions: if first_emission {
+                            extensions.clone()
+                        } else {
+                            Extensions::new()
+                        },
                     }
                 }
                 _ => return Err(mismatched_delta(index, "text kind")),
             }
         };
-        let part =
-            encode_part(&block, "stream.content", Target::Response, cx)?.ok_or_else(|| {
-                Error::InvalidRequest {
-                    protocol: PROTOCOL,
-                    message: "text stream delta was unexpectedly omitted".to_owned(),
-                }
-            })?;
+        let part = encode_part(&block, "stream.content", Target::Response, cx)?.ok_or_else(
+            || Error::InvalidRequest {
+                protocol: Some(PROTOCOL),
+                message: "text stream delta was unexpectedly omitted".to_owned(),
+            },
+        )?;
         self.part_frame(part, cx).map(|frame| vec![frame])
     }
 
-    fn flush_open(&mut self, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
-        let Some(open) = self.open.take() else {
+    fn flush_block(&mut self, index: u32, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+        let Some(open) = self.open.remove(&index) else {
             return Ok(Vec::new());
         };
+        self.flush_entry(open, cx)
+    }
+
+    fn flush_all(&mut self, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+        let entries = std::mem::take(&mut self.open);
+        let mut frames = Vec::new();
+        for (_, open) in entries {
+            frames.extend(self.flush_entry(open, cx)?);
+        }
+        Ok(frames)
+    }
+
+    fn flush_entry(&mut self, open: EncoderBlock, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
         if open.emitted {
             return Ok(Vec::new());
         }
@@ -750,7 +786,6 @@ impl GeminiStreamEncoder {
         response.prompt_feedback = prompt_feedback(std::mem::take(&mut self.feedback_fields));
         if let Some(candidate) = response.candidates.first_mut() {
             candidate.extra = std::mem::take(&mut self.candidate_fields);
-            candidate.safety_ratings = encode_safety(&self.safety, cx)?;
             if !candidate.extra.contains_key(GROUNDING_METADATA)
                 && let Some(grounding) = grounding_metadata(&self.searches)
             {
@@ -768,14 +803,15 @@ impl GeminiStreamEncoder {
     }
 
     fn take_response_extra(&mut self, cx: &AdapterContext) -> Result<Map<String, Value>> {
-        Extra::response_header_for(self.extra.take().as_ref(), PROTOCOL, cx, "stream.extra")
-            .map(|extra| response_fields(extra.into_fields()))
+        std::mem::take(&mut self.extensions)
+            .response_header_wire_for(PROTOCOL, cx, "stream.extra")
+            .map(response_fields)
     }
 }
 
 fn mismatched_delta(index: u32, kind: &str) -> Error {
     Error::InvalidRequest {
-        protocol: PROTOCOL,
+        protocol: Some(PROTOCOL),
         message: format!("{kind} delta does not match open block {index}"),
     }
 }

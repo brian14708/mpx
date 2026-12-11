@@ -5,13 +5,27 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::Protocol;
+use crate::{Extensions, Protocol};
 
 /// The result type used by protocol operations.
 pub type Result<T> = core::result::Result<T, Error>;
 
-/// An owned, thread-safe error used at asynchronous body boundaries.
-pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+/// Structured error payload for steps, actions, or trajectories.
+#[non_exhaustive]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
+pub struct ErrorInfo {
+    /// Machine-readable error code.
+    #[builder(into)]
+    pub code: Option<String>,
+    /// Human-readable error message.
+    #[builder(into)]
+    pub message: Option<String>,
+    /// Namespaced provider or runtime error details.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
+}
 
 /// Broad API error categories shared by all supported providers.
 #[non_exhaustive]
@@ -148,7 +162,7 @@ impl ApiErrorKind {
     /// (an `OpenAI` 404 typed `invalid_request_error`) takes the status, and a
     /// context-window overflow is reported as [`Self::ContextLengthExceeded`].
     #[must_use]
-    pub fn classify(body: &Value, fallback: Self) -> Self {
+    pub(crate) fn classify(body: &Value, fallback: Self) -> Self {
         let error = error_object(body);
         let names =
             ["code", "type", "status"].map(|field| error.get(field).and_then(Value::as_str));
@@ -354,7 +368,7 @@ impl ApiError {
     /// `resets_in_seconds`, `resets_at` (Unix seconds), or a Google `RetryInfo`
     /// detail's `retryDelay`.
     #[must_use]
-    pub fn with_details(mut self, body: &Value) -> Self {
+    pub(crate) fn with_details(mut self, body: &Value) -> Self {
         let error = error_object(body);
         if self.status.is_none() {
             self.status = error.as_object().and_then(numeric_status);
@@ -378,10 +392,13 @@ impl ApiError {
         self
     }
 
-    /// Returns the status used when no upstream status must be preserved.
+    /// Returns the HTTP status for this error, preferring any reported upstream
+    /// status over the default status for [`Self::kind`].
     #[must_use]
-    pub const fn status(&self) -> StatusCode {
-        self.kind.status()
+    pub fn http_status(&self) -> StatusCode {
+        self.status
+            .and_then(|code| StatusCode::from_u16(code).ok())
+            .unwrap_or_else(|| self.kind.status())
     }
 }
 
@@ -397,17 +414,12 @@ pub enum Error {
         /// Validation or serde detail.
         message: String,
     },
-    /// A model value cannot be represented by the requested protocol.
-    #[error("invalid request for {protocol}: {message}")]
+    /// A model value cannot be represented by the requested protocol, or the
+    /// request is invalid before selecting a protocol.
+    #[error("{}", format_invalid_request(*protocol, message))]
     InvalidRequest {
-        /// Target protocol.
-        protocol: Protocol,
-        /// Validation detail.
-        message: String,
-    },
-    /// The request is invalid before selecting a model protocol.
-    #[error("invalid request: {message}")]
-    Request {
+        /// Target protocol, when known.
+        protocol: Option<Protocol>,
         /// Validation detail.
         message: String,
     },
@@ -460,7 +472,7 @@ impl Error {
     #[must_use]
     pub fn to_api_error(&self) -> ApiError {
         let (kind, code) = match self {
-            Self::Protocol { .. } | Self::InvalidRequest { .. } | Self::Request { .. } => {
+            Self::Protocol { .. } | Self::InvalidRequest { .. } => {
                 (ApiErrorKind::InvalidRequest, "invalid_request")
             }
             Self::NotFound { .. } => (ApiErrorKind::NotFound, "not_found"),
@@ -471,6 +483,18 @@ impl Error {
             Self::Http { .. } | Self::Internal { .. } => (ApiErrorKind::Internal, "internal"),
         };
         ApiError::new(kind, self.to_string()).with_code(Some(code))
+    }
+
+    /// Constructs an [`Error::InvalidRequest`] error.
+    #[must_use]
+    pub fn invalid_request(
+        protocol: impl Into<Option<Protocol>>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::InvalidRequest {
+            protocol: protocol.into(),
+            message: message.into(),
+        }
     }
 
     pub(crate) fn json(protocol: Protocol, error: serde_json::Error) -> Self {
@@ -484,6 +508,13 @@ impl Error {
         Self::Http {
             message: error.to_string(),
         }
+    }
+}
+
+fn format_invalid_request(protocol: Option<Protocol>, message: &str) -> String {
+    match protocol {
+        Some(protocol) => format!("invalid request for {protocol}: {message}"),
+        None => format!("invalid request: {message}"),
     }
 }
 

@@ -7,7 +7,7 @@ use futures_util::{Stream, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, iter::FromIterator};
 
-use crate::{ApiError, ContentBlock, Extra, ReasoningSeal, ServiceTier, StopReason, Usage};
+use crate::{ApiError, ContentBlock, Extensions, ReasoningSeal, ServiceTier, StopReason, Usage};
 
 use crate::Result;
 
@@ -82,7 +82,7 @@ pub enum BlockDelta {
     /// Append exact function arguments or free-form tool input.
     ToolArguments(String),
     /// Replace or attach a reasoning seal.
-    Seal(ReasoningSeal),
+    Seal(Box<ReasoningSeal>),
     /// Mark reasoning as redacted.
     Redacted,
     /// Append refusal text.
@@ -137,8 +137,12 @@ pub enum StreamEvent {
         id: String,
         /// Upstream model identifier.
         model: String,
-        /// Unmodeled initial response fields.
-        extra: Option<Extra>,
+        /// Origin wire protocol, when decoded from wire.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<crate::Protocol>,
+        /// Namespaced initial response extensions (including `mpx.wire.<protocol>`).
+        #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+        extensions: Extensions,
     },
     /// Opens a content block at a segment-local index.
     BlockStart {
@@ -181,13 +185,8 @@ pub enum StreamEvent {
     },
     /// Supplements response metadata learned after the stream began.
     ResponseMetadata {
-        /// Provider-specific response fields.
-        extra: Extra,
-    },
-    /// Provider safety ratings associated with the response.
-    Safety {
-        /// Ratings as reported by the provider.
-        ratings: Vec<crate::SafetyRating>,
+        /// Namespaced response extensions (including `mpx.wire.<protocol>`).
+        extensions: Extensions,
     },
     /// Ends the response after all blocks and usage.
     MessageStop {
@@ -197,7 +196,7 @@ pub enum StreamEvent {
     /// A provider or transport error represented in the stream.
     Error {
         /// Normalized error data.
-        error: ApiError,
+        error: Box<ApiError>,
     },
     /// A provider keep-alive with no model semantics.
     Ping,
@@ -237,10 +236,40 @@ impl StreamEvent {
             | Self::ServiceTier { .. }
             | Self::ResponseId { .. }
             | Self::ResponseMetadata { .. }
-            | Self::Safety { .. }
             | Self::MessageStop { .. }
             | Self::Error { .. }
             | Self::Ping => false,
+        }
+    }
+
+    /// Cheap upper-bound byte estimate for stream buffering budgets, avoiding
+    /// per-token JSON serialization.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        match self {
+            Self::BlockDelta { delta, .. } => match delta {
+                BlockDelta::Text(text)
+                | BlockDelta::Reasoning(text)
+                | BlockDelta::ReasoningSummary(text)
+                | BlockDelta::ToolArguments(text)
+                | BlockDelta::Refusal(text) => text.len().saturating_add(32),
+                BlockDelta::ScoredText { text, logprobs, .. } => text
+                    .len()
+                    .saturating_add(logprobs.len().saturating_mul(64))
+                    .saturating_add(48),
+                BlockDelta::Seal(seal) => seal.value.len().saturating_add(48),
+                BlockDelta::Redacted => 32,
+                BlockDelta::Annotation(_) | BlockDelta::Native { .. } => {
+                    crate::json::wire_size(self).unwrap_or(64)
+                }
+            },
+            Self::Ping => 16,
+            Self::BlockStop { .. } | Self::MessageStop { .. } => 32,
+            Self::Usage { .. } | Self::UsageUpdate { .. } => 96,
+            Self::ServiceTier { .. } | Self::ResponseId { .. } => 48,
+            Self::MessageStart { .. }
+            | Self::BlockStart { .. }
+            | Self::ResponseMetadata { .. }
+            | Self::Error { .. } => crate::json::wire_size(self).unwrap_or(64),
         }
     }
 }
@@ -335,7 +364,9 @@ impl EventStream {
         &mut self,
         inspect: impl FnOnce(&[Result<StreamEvent>]) -> T,
     ) -> T {
+        const MAX_INSPECT_HELD: usize = 1024;
         while !self.ended
+            && self.held.len() < MAX_INSPECT_HELD
             && !self.held.back().is_some_and(|item| {
                 item.as_ref()
                     .map_or(true, |event| event.is_content() || event.is_terminal())
@@ -353,7 +384,16 @@ impl EventStream {
             return;
         }
         match self.inner.next().await {
-            Some(item) => self.held.push_back(item),
+            Some(item) => {
+                // Coalesce consecutive keepalive pings so an idle upstream
+                // cannot grow the read-ahead buffer without bound.
+                if matches!(item, Ok(StreamEvent::Ping))
+                    && matches!(self.held.back(), Some(Ok(StreamEvent::Ping)))
+                {
+                    return;
+                }
+                self.held.push_back(item);
+            }
             None => self.ended = true,
         }
     }
@@ -388,5 +428,24 @@ impl Stream for EventStream {
 impl core::fmt::Debug for EventStream {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("EventStream").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enum_sizes_stay_compact() {
+        assert!(
+            size_of::<ContentBlock>() <= 128,
+            "ContentBlock grew to {} bytes",
+            size_of::<ContentBlock>()
+        );
+        assert!(
+            size_of::<StreamEvent>() <= 136,
+            "StreamEvent grew to {} bytes",
+            size_of::<StreamEvent>()
+        );
     }
 }

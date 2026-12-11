@@ -8,11 +8,11 @@ use std::{
 
 use hashlink::LinkedHashMap;
 use http::{HeaderValue, header};
-use mpx_protocol::BoxError;
 use mpx_store::{
     Conversation, ConversationKey, CostSummary, Outcome, Sqlite, SqliteChangeReader,
     StoreBackend as _,
 };
+use mpx_tower::BoxError;
 use serde::de::DeserializeOwned;
 use tokio::{net::TcpListener, signal};
 use topcoat::{
@@ -30,6 +30,8 @@ mod browse;
 mod detail;
 mod payload;
 mod reuse;
+#[cfg(test)]
+mod test_support;
 mod transcript;
 
 use assets::{ASSET_CACHE, asset_route};
@@ -377,9 +379,10 @@ fn outcome_badge(cx: &Cx, outcome: Outcome) -> impl View {
 
 #[cfg(test)]
 mod tests {
-    use super::{Snapshots, compact_number};
+    use super::{Snapshots, Viewer, compact_number, test_support::call_bundle};
     use mpx_graph::{MessageGraph, snapshot::Snapshot};
-    use mpx_store::{Conversation, ConversationKey};
+    use mpx_protocol::{Message, Role};
+    use mpx_store::{Conversation, ConversationKey, Sqlite, StoreBackend as _};
     use std::sync::Arc;
 
     fn conversation(name: &str) -> Arc<Conversation> {
@@ -432,5 +435,28 @@ mod tests {
         ] {
             assert_eq!(compact_number(Some(count)), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn conversation_snapshot_cache_reloads_after_a_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("trace.db");
+        let with_call =
+            |id, sequence| call_bundle(id, sequence, vec![Message::text(Role::User, "hello")]);
+        {
+            let store = Sqlite::open(&path).await.unwrap();
+            store.ingest(vec![with_call("first", 1)]).await.unwrap();
+        }
+        let viewer = Viewer::new(Sqlite::open_read_only(&path).await.unwrap()).await;
+        let key = ConversationKey::from_session(crate::OWNER, "session").unwrap();
+        let first = viewer.conversation(&key).await.unwrap();
+        assert_eq!(first.transcript.snapshot().calls().len(), 1);
+        let cached = viewer.conversation(&key).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &cached));
+
+        let store = Sqlite::open(&path).await.unwrap();
+        store.ingest(vec![with_call("second", 2)]).await.unwrap();
+        let refreshed = viewer.conversation(&key).await.unwrap();
+        assert_eq!(refreshed.transcript.snapshot().calls().len(), 2);
     }
 }

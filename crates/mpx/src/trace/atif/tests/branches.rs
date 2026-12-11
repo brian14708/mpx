@@ -23,7 +23,7 @@ fn branch_export_leaves_a_future_response_reference_external() -> Result<()> {
         snapshot.push(record)?;
     }
     let graph = MessageGraph::from_snapshot(snapshot);
-    let selected = graph.thread("tail")?.unwrap();
+    let selected = graph.thread("tail").unwrap();
     assert_eq!(selected.external_parent(), Some("duplicate"));
     let atif = crate::trace::atif::at_tip(&graph, "tail")?;
     assert_eq!(trajectory_reply_texts(&atif), ["first", "tail"]);
@@ -51,14 +51,11 @@ fn side_request_class_excludes_housekeeping_from_trajectory_links() -> Result<()
     );
     title.kind = CallKind::Auxiliary;
     transcript.push(title.clone())?;
-    assert_eq!(transcript.call("title")?, Some(title));
+    assert_eq!(transcript.call("title"), Some(title));
 
     let graph = MessageGraph::from_snapshot(transcript);
     assert_eq!(
-        graph
-            .tips()?
-            .map(mpx_graph::Thread::tip)
-            .collect::<Vec<_>>(),
+        graph.tips().map(mpx_graph::Thread::tip).collect::<Vec<_>>(),
         ["main"]
     );
     let documents = atif_branches(&graph)?;
@@ -72,7 +69,7 @@ fn side_request_class_excludes_housekeeping_from_trajectory_links() -> Result<()
 }
 
 #[test]
-fn session_export_uses_one_main_trajectory_with_its_workers() -> Result<()> {
+fn session_export_includes_both_main_branches_and_their_workers() -> Result<()> {
     let mut snapshot = Snapshot::empty("conversation");
     let main = codex_observation("conversation", None);
     snapshot.push(with_thread(
@@ -113,11 +110,14 @@ fn session_export_uses_one_main_trajectory_with_its_workers() -> Result<()> {
             .collect::<Vec<_>>(),
         ["right", "left"]
     );
-    let document = atif_session(&graph)?;
-    assert_eq!(document["trajectory_id"], "right");
+    let documents = atif_session(&graph)?;
+    assert_eq!(documents.len(), 2);
+    assert_eq!(documents[0]["trajectory_id"], "right");
     assert_eq!(
-        document["subagent_trajectories"][0]["trajectory_id"],
+        documents[0]["subagent_trajectories"][0]["trajectory_id"],
         "worker"
     );
+    assert_eq!(documents[1]["trajectory_id"], "left");
+    assert!(documents[1].get("subagent_trajectories").is_none());
     Ok(())
 }

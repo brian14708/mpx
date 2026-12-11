@@ -2,13 +2,84 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     num::NonZeroU64,
+    str::FromStr,
 };
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::ModelRequest;
+use crate::{EnumToken, ModelRequest};
+
+/// A client's prompt-cache retention preference.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCacheRetention {
+    /// Use the provider's short-lived in-memory cache.
+    InMemory,
+    /// Request a specific lifetime in seconds.
+    Seconds(u64),
+}
+
+impl FromStr for PromptCacheRetention {
+    type Err = strum::ParseError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == "in_memory" {
+            return Ok(Self::InMemory);
+        }
+        [("h", 3600), ("m", 60), ("s", 1)]
+            .into_iter()
+            .find_map(|(unit, seconds)| {
+                text.strip_suffix(unit)?
+                    .parse::<u64>()
+                    .ok()?
+                    .checked_mul(seconds)
+            })
+            .map(Self::Seconds)
+            .ok_or(strum::ParseError::VariantNotFound)
+    }
+}
+
+impl From<String> for EnumToken<PromptCacheRetention> {
+    fn from(text: String) -> Self {
+        Self::parse_text(text)
+    }
+}
+
+impl From<&str> for EnumToken<PromptCacheRetention> {
+    fn from(text: &str) -> Self {
+        Self::parse_text(text.to_owned())
+    }
+}
+
+impl From<PromptCacheRetention> for EnumToken<PromptCacheRetention> {
+    fn from(value: PromptCacheRetention) -> Self {
+        match value {
+            PromptCacheRetention::InMemory => Self::with_text(value, "in_memory"),
+            PromptCacheRetention::Seconds(_) => Self::with_text(value, value.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for PromptCacheRetention {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InMemory => f.write_str("in_memory"),
+            Self::Seconds(seconds) => {
+                if *seconds > 0 && seconds.is_multiple_of(3600) {
+                    write!(f, "{}h", seconds / 3600)
+                } else if *seconds > 0 && seconds.is_multiple_of(60) {
+                    write!(f, "{}m", seconds / 60)
+                } else {
+                    write!(f, "{seconds}s")
+                }
+            }
+        }
+    }
+}
 
 /// Request policy for selecting reusable prompt prefixes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +90,24 @@ pub struct PromptCache {
     /// Explicit cache declarations in source order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breakpoints: Vec<Breakpoint>,
+    /// Key grouping requests that share a prompt cache (`prompt_cache_key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// How long a provider keeps the prompt cache, such as `in_memory` or
+    /// `24h` (`prompt_cache_retention`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<EnumToken<PromptCacheRetention>>,
+}
+
+impl PromptCache {
+    /// Returns whether no prompt-cache controls, key, or retention are set.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.automatic.is_none()
+            && self.breakpoints.is_empty()
+            && self.key.is_none()
+            && self.retention.is_none()
+    }
 }
 
 /// How the route should select implicit cache boundaries.
@@ -248,8 +337,7 @@ impl PromptBoundary {
                 &request.continuation,
                 &request.reasoning,
                 request.parallel_tool_calls,
-                &request.assistant_prefill,
-                request.extra.as_ref().and_then(prompt_extra),
+                prompt_extensions(&request.extensions),
             ))
             .expect("serializable model request"),
         );
@@ -282,7 +370,7 @@ impl PromptBoundary {
                 "message",
                 &(
                     &message.role,
-                    message.extra.as_ref().filter(|extra| !extra.is_empty()),
+                    (!message.extensions.is_empty()).then_some(&message.extensions),
                 ),
             );
             for (part, block) in message.content.iter().enumerate() {
@@ -292,14 +380,14 @@ impl PromptBoundary {
                     content,
                     discovered_tools,
                     is_error,
-                    extra,
+                    extensions,
                 } = block
                 {
                     hash_element(
                         &mut hash,
                         &mut buffer,
                         "tool_result",
-                        &(call_id, name, discovered_tools, is_error, extra),
+                        &(call_id, name, discovered_tools, is_error, extensions),
                     );
                     for (result_part, nested) in content.iter().enumerate() {
                         hash_element(&mut hash, &mut buffer, "result_part", nested);
@@ -335,20 +423,28 @@ impl PromptBoundary {
     }
 }
 
-fn prompt_extra(extra: &crate::Extra) -> Option<serde_json::Value> {
-    let fields: serde_json::Map<_, _> = extra
-        .fields()
-        .iter()
-        .filter(|(key, _)| {
-            !matches!(
-                key.as_str(),
-                "store" | "include" | "client_metadata" | "speed" | "session_id"
-            )
-        })
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    (!fields.is_empty() || extra.nested().values().any(|fields| !fields.is_empty()))
-        .then(|| serde_json::json!([extra.protocol, fields, extra.nested()]))
+fn prompt_extensions(extensions: &crate::Extensions) -> Option<serde_json::Value> {
+    let mut filtered = serde_json::Map::new();
+    for (namespace, fields) in extensions.as_map() {
+        let Some(origin) = namespace.strip_prefix(crate::WIRE_NAMESPACE_PREFIX) else {
+            continue;
+        };
+        let kept: serde_json::Map<_, _> = fields
+            .iter()
+            .filter(|(key, value)| {
+                !value.as_object().is_some_and(serde_json::Map::is_empty)
+                    && !matches!(
+                        key.as_str(),
+                        "store" | "include" | "client_metadata" | "speed" | "session_id"
+                    )
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if !kept.is_empty() {
+            filtered.insert(origin.to_owned(), serde_json::Value::Object(kept));
+        }
+    }
+    (!filtered.is_empty()).then_some(serde_json::Value::Object(filtered))
 }
 
 fn hash_element(hash: &mut Sha256, buffer: &mut Vec<u8>, kind: &str, value: &impl Serialize) {
