@@ -5,11 +5,15 @@ use mpx_graph::{
     CallRecord, MessageGraph,
     snapshot::{CallPath, MessageNode, Snapshot},
 };
-use mpx_protocol::Message;
-use sqlx::{Connection as _, sqlite::SqliteConnection as Connection};
+use mpx_protocol::{Message, Tool};
+use sha2::{Digest as _, Sha256};
+use sqlx::{
+    Connection as _, Row as _,
+    sqlite::{SqliteConnection as Connection, SqliteRow},
+};
 use zstd::DEFAULT_COMPRESSION_LEVEL;
 
-use super::{decoded_size, digest_key, ordered, sql_size};
+use super::{codec, decoded_size, digest_key, ordered, sql_size};
 use crate::{Conversation, ConversationKey, Error, Result};
 
 const GC_BATCH_SIZE: usize = 1024;
@@ -50,46 +54,64 @@ pub(super) async fn write_transcript(
 }
 
 async fn write_call(db: &mut Connection, scope: &[u8], call: &CallPath) -> Result<()> {
-    let payload = serde_json::to_vec(call)?;
-    let frame = zstd::bulk::compress(&payload, DEFAULT_COMPRESSION_LEVEL)?;
     let id = &call.envelope.id;
+    if let Some(row) = call_row(db, scope, id).await? {
+        let stored = decode_call(&row, &mut TranscriptDecoder::default())?;
+        if serde_json::to_vec(&stored)? != serde_json::to_vec(call)? {
+            return Err(Error::Conflict(id.clone()));
+        }
+        return Ok(());
+    }
+
+    let tools = write_tools(db, scope, &call.envelope.request.tools).await?;
+    let payload = codec::encode_call(call)?;
+    let frame = zstd::bulk::compress(&payload, DEFAULT_COMPRESSION_LEVEL)?;
     let bytes = sql_size(payload.len());
-    let inserted = sqlx::query!(
-        "INSERT INTO calls (scope, id, tip, payload, bytes)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (scope, id) DO NOTHING",
+    sqlx::query!(
+        "INSERT INTO calls (scope, id, tip, payload, bytes, tools_id)
+         VALUES (?, ?, ?, ?, ?, ?)",
         scope,
         id,
         call.tip,
         frame,
         bytes,
+        tools,
     )
-    .execute(&mut *db)
+    .execute(db)
     .await?;
-    if inserted.rows_affected() != 0 {
-        return Ok(());
-    }
-
-    let row = sqlx::query!(
-        r#"SELECT bytes AS "bytes!: i64", payload FROM calls WHERE scope = ? AND id = ?"#,
-        scope,
-        id,
-    )
-    .fetch_optional(db)
-    .await?
-    .ok_or_else(|| Error::Conflict(id.clone()))?;
-    let size = decoded_size(row.bytes)?;
-    if size != payload.len() || row.payload != frame {
-        let mut decoder = TranscriptDecoder::default();
-        let stored = decoder.payload(&row.payload, size)?;
-        // Earlier captures include IR defaults that compact serialization omits.
-        if stored != payload
-            && serde_json::to_vec(&serde_json::from_slice::<CallPath>(stored)?)? != payload
-        {
-            return Err(Error::Conflict(id.clone()));
-        }
-    }
     Ok(())
+}
+
+async fn write_tools(db: &mut Connection, scope: &[u8], tools: &[Tool]) -> Result<Option<i64>> {
+    if tools.is_empty() {
+        return Ok(None);
+    }
+    let payload = serde_json::to_vec(tools)?;
+    let digest = Sha256::digest(&payload);
+    let digest = digest.as_slice();
+    if let Some(id) = sqlx::query_scalar!(
+        r#"SELECT id AS "id!: i64" FROM request_parts WHERE scope = ? AND digest = ?"#,
+        scope,
+        digest,
+    )
+    .fetch_optional(&mut *db)
+    .await?
+    {
+        return Ok(Some(id));
+    }
+    let bytes = sql_size(payload.len());
+    let frame = zstd::bulk::compress(&payload, DEFAULT_COMPRESSION_LEVEL)?;
+    let id = sqlx::query_scalar!(
+        r#"INSERT INTO request_parts (scope, digest, payload, bytes)
+           VALUES (?, ?, ?, ?) RETURNING id AS "id!: i64""#,
+        scope,
+        digest,
+        frame,
+        bytes,
+    )
+    .fetch_one(db)
+    .await?;
+    Ok(Some(id))
 }
 
 async fn write_node(
@@ -108,7 +130,7 @@ async fn write_node(
     .fetch_one(&mut *db)
     .await?;
     if !exists {
-        let payload = serde_json::to_vec(message)?;
+        let payload = codec::encode_message(message)?;
         sqlx::query!(
             "INSERT INTO nodes (scope, id, parent, payload, bytes) VALUES (?, ?, ?, ?, ?)",
             scope,
@@ -130,7 +152,7 @@ pub(super) struct TranscriptDecoder {
 }
 
 impl TranscriptDecoder {
-    pub(super) fn payload(&mut self, frame: &[u8], bytes: usize) -> Result<&[u8]> {
+    fn payload(&mut self, frame: &[u8], bytes: usize) -> Result<&[u8]> {
         if zstd::decompressed_size(frame).and_then(|size| usize::try_from(size).ok()) != Some(bytes)
         {
             return Err(Error::Invalid("stored transcript payload size"));
@@ -144,12 +166,12 @@ impl TranscriptDecoder {
         Ok(&self.buffer)
     }
 
-    pub(super) fn decode<T: serde::de::DeserializeOwned>(
-        &mut self,
-        frame: &[u8],
-        bytes: usize,
-    ) -> Result<T> {
+    fn decode<T: serde::de::DeserializeOwned>(&mut self, frame: &[u8], bytes: usize) -> Result<T> {
         Ok(serde_json::from_slice(self.payload(frame, bytes)?)?)
+    }
+
+    pub(super) fn message(&mut self, frame: &[u8], bytes: usize) -> Result<Message> {
+        codec::decode_message(self.payload(frame, bytes)?)
     }
 }
 
@@ -166,11 +188,14 @@ pub(super) async fn restore(db: &mut Connection, conversation: &Conversation) ->
     Ok(())
 }
 
-struct StoredCall {
-    bytes: i64,
-    payload: Vec<u8>,
-    id: String,
-    tip: Option<String>,
+async fn call_row(db: &mut Connection, scope: &[u8], id: &str) -> Result<Option<SqliteRow>> {
+    Ok(
+        sqlx::query("SELECT * FROM transcript_calls WHERE scope = ? AND id = ?")
+            .bind(scope)
+            .bind(id)
+            .fetch_optional(db)
+            .await?,
+    )
 }
 
 pub(super) async fn read_conversation(
@@ -181,14 +206,11 @@ pub(super) async fn read_conversation(
     let mut calls = Vec::new();
     let mut decoder = TranscriptDecoder::default();
     {
-        let mut rows = sqlx::query_as!(
-            StoredCall,
-            r#"SELECT bytes AS "bytes!: i64", payload, id, tip FROM calls WHERE scope = ?"#,
-            scope,
-        )
-        .fetch(&mut *db);
+        let mut rows = sqlx::query("SELECT * FROM transcript_calls WHERE scope = ?")
+            .bind(&scope)
+            .fetch(&mut *db);
         while let Some(row) = rows.try_next().await? {
-            calls.push(read_call(&row, &mut decoder)?);
+            calls.push(decode_call(&row, &mut decoder)?);
         }
     }
     let nodes = read_conversation_nodes(db, &scope, &mut decoder).await?;
@@ -223,7 +245,7 @@ async fn read_conversation_nodes(
         nodes.push(MessageNode {
             id: row.id,
             parent: row.parent,
-            message: decoder.decode(&frame, decoded_size(bytes)?)?,
+            message: decoder.message(&frame, decoded_size(bytes)?)?,
         });
     }
     Ok(nodes)
@@ -235,19 +257,11 @@ pub(super) async fn exact_call(
     id: &str,
 ) -> Result<Option<CallRecord>> {
     let scope = digest_key(key)?;
-    let Some(row) = sqlx::query_as!(
-        StoredCall,
-        r#"SELECT bytes AS "bytes!: i64", payload, id, tip FROM calls WHERE scope = ? AND id = ?"#,
-        scope,
-        id,
-    )
-    .fetch_optional(&mut *db)
-    .await?
-    else {
+    let Some(row) = call_row(db, &scope, id).await? else {
         return Ok(None);
     };
     let mut decoder = TranscriptDecoder::default();
-    let mut call = read_call(&row, &mut decoder)?;
+    let mut call = decode_call(&row, &mut decoder)?;
     if !call.envelope.request.messages.is_empty() {
         return Err(Error::Invalid("call envelope mismatch"));
     }
@@ -256,10 +270,26 @@ pub(super) async fn exact_call(
     Ok(Some(call.envelope))
 }
 
-fn read_call(row: &StoredCall, decoder: &mut TranscriptDecoder) -> Result<CallPath> {
-    let call: CallPath = decoder.decode(&row.payload, decoded_size(row.bytes)?)?;
-    if row.id != call.envelope.id || row.tip != call.tip {
+pub(super) fn decode_call(row: &SqliteRow, decoder: &mut TranscriptDecoder) -> Result<CallPath> {
+    let frame: &[u8] = row.try_get("payload")?;
+    let mut call: CallPath = decoder.decode(frame, decoded_size(row.try_get("bytes")?)?)?;
+    let id: &str = row.try_get("id")?;
+    let tip: Option<&str> = row.try_get("tip")?;
+    if id != call.envelope.id || tip != call.tip.as_deref() {
         return Err(Error::Invalid("call key or tip mismatch"));
+    }
+    let request = &mut call.envelope.request;
+    if row.try_get::<Option<i64>, _>("tools_id")?.is_some() {
+        if !request.tools.is_empty() {
+            return Err(Error::Invalid("duplicate call tools"));
+        }
+        let frame = row
+            .try_get::<Option<&[u8]>, _>("tools_payload")?
+            .ok_or(Error::Invalid("missing call tools"))?;
+        let bytes = row
+            .try_get::<Option<i64>, _>("tools_bytes")?
+            .ok_or(Error::Invalid("missing call tools size"))?;
+        request.tools = decoder.decode(frame, decoded_size(bytes)?)?;
     }
     Ok(call)
 }
@@ -283,7 +313,7 @@ async fn read_path(
         ).fetch_optional(&mut *db).await?.ok_or(Error::Invalid("missing message node"))?;
         seen.insert(id);
         next = row.parent;
-        messages.push(decoder.decode(&row.payload, decoded_size(row.bytes)?)?);
+        messages.push(decoder.message(&row.payload, decoded_size(row.bytes)?)?);
     }
     if messages.len() != length {
         return Err(Error::Invalid("message path length"));

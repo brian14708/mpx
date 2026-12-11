@@ -131,23 +131,20 @@ pub(super) enum ResponseMimeType {
     Unknown(String),
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct GenerateContentRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) contents: Vec<Content>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "system_instruction")]
     pub(super) system_instruction: Option<Content>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) tools: Vec<Tool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "tool_config")]
     pub(super) tool_config: Option<ToolConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "generation_config")]
     pub(super) generation_config: Option<GenerationConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) model: Option<String>,
     #[serde(default, flatten)]
     pub(super) extra: Map<String, Value>,
@@ -156,7 +153,7 @@ pub(super) struct GenerateContentRequest {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Content {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) role: Option<WireRole>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) parts: Vec<Part>,
@@ -164,26 +161,20 @@ pub(super) struct Content {
     pub(super) extra: Map<String, Value>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Part {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "inline_data")]
     pub(super) inline_data: Option<Blob>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "file_data")]
     pub(super) file_data: Option<FileData>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "function_call")]
     pub(super) function_call: Option<FunctionCall>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "function_response")]
     pub(super) function_response: Option<FunctionResponse>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) thought: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "thought_signature")]
     pub(super) thought_signature: Option<String>,
     #[serde(default, flatten)]
@@ -218,7 +209,7 @@ pub(super) struct FileData {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct FunctionCall {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) id: Option<String>,
     pub(super) name: String,
     #[serde(default = "empty_object")]
@@ -230,7 +221,7 @@ pub(super) struct FunctionCall {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct FunctionResponse {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) id: Option<String>,
     pub(super) name: Option<String>,
     #[serde(default = "empty_object")]
@@ -251,13 +242,12 @@ pub(super) struct Tool {
     pub(super) extra: Map<String, Value>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct FunctionDeclaration {
     pub(super) name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "parameters_json_schema")]
     pub(super) parameters_json_schema: Option<Value>,
     #[serde(default, flatten)]
@@ -267,7 +257,7 @@ pub(super) struct FunctionDeclaration {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ToolConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(alias = "function_calling_config")]
     pub(super) function_calling_config: Option<FunctionCallingConfig>,
     #[serde(default, flatten)]
@@ -277,7 +267,7 @@ pub(super) struct ToolConfig {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct FunctionCallingConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) mode: Option<FunctionCallingMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[serde(alias = "allowed_function_names")]
@@ -286,49 +276,33 @@ pub(super) struct FunctionCallingConfig {
     pub(super) extra: Map<String, Value>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct GenerationConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "max_output_tokens")]
     pub(super) max_output_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) temperature: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "top_p")]
     pub(super) top_p: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "top_k")]
     pub(super) top_k: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[serde(alias = "stop_sequences")]
     pub(super) stop_sequences: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) seed: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "presence_penalty")]
     pub(super) presence_penalty: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "frequency_penalty")]
     pub(super) frequency_penalty: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "response_mime_type")]
     pub(super) response_mime_type: Option<ResponseMimeType>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "response_json_schema")]
     pub(super) response_json_schema: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "thinking_config")]
     pub(super) thinking_config: Option<ThinkingConfig>,
     #[serde(default, flatten)]
     pub(super) extra: Map<String, Value>,
-}
-
-// Serde normally treats both an absent Option field and a present null as None.
-fn present_value<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(
@@ -363,55 +337,52 @@ impl ThinkingLevel {
     }
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ThinkingConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "thinking_level")]
     pub(super) thinking_level: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(alias = "thinking_budget", deserialize_with = "present_value")]
+    #[serde(
+        default,
+        alias = "thinking_budget",
+        deserialize_with = "crate::json::present_value"
+    )]
     pub(super) thinking_budget: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "include_thoughts")]
     pub(super) include_thoughts: Option<bool>,
     #[serde(default, flatten)]
     pub(super) extra: Map<String, Value>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct GenerateContentResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) candidates: Vec<Candidate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "prompt_feedback")]
     pub(super) prompt_feedback: Option<PromptFeedback>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "usage_metadata")]
     pub(super) usage_metadata: Option<UsageMetadata>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "model_version")]
     pub(super) model_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "response_id")]
     pub(super) response_id: Option<String>,
     #[serde(default, flatten)]
     pub(super) extra: Map<String, Value>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Candidate {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) content: Option<Content>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "finish_reason")]
     pub(super) finish_reason: Option<FinishReason>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[serde(alias = "safety_ratings")]
     pub(super) safety_ratings: Vec<SafetyRating>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) index: Option<u32>,
     #[serde(default, flatten)]
     pub(super) extra: Map<String, Value>,
@@ -438,7 +409,7 @@ pub(super) enum BlockReason {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PromptFeedback {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(alias = "block_reason")]
     pub(super) block_reason: Option<BlockReason>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -457,32 +428,27 @@ impl PromptFeedback {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SafetyRating {
-    #[serde(default)]
     pub(super) category: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) probability: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) blocked: Option<bool>,
     #[serde(default, flatten)]
     pub(super) extra: Map<String, Value>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct UsageMetadata {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "prompt_token_count")]
     pub(super) prompt_token_count: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "candidates_token_count")]
     pub(super) candidates_token_count: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "cached_content_token_count")]
     pub(super) cached_content_token_count: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "thoughts_token_count")]
     pub(super) thoughts_token_count: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(alias = "total_token_count")]
     pub(super) total_token_count: Option<u64>,
     #[serde(default, flatten)]
@@ -519,13 +485,12 @@ pub(super) enum RpcStatus {
     Other(String),
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct ProviderError {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) code: Option<u16>,
     #[serde(default)]
     pub(super) message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) status: Option<RpcStatus>,
     #[serde(default, flatten)]
     pub(super) extra: Map<String, Value>,

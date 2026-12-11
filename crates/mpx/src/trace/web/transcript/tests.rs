@@ -190,6 +190,7 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
     );
     let replacement = format!("{CODEX_SUMMARY_PREFIX}Captured work.");
     let context = vec![
+        Message::text(Role::System, "Persistent instructions"),
         Message::text(Role::System, "Retained context prefix"),
         Message::text(Role::User, &replacement),
         Message::text(Role::Assistant, "Retained reply"),
@@ -199,7 +200,6 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
     let mut resume = codex_call("resume", 4, "session", "user", "Main", None);
     let call = resume.call.as_mut().unwrap();
     call.request.messages.clone_from(&context);
-    call.request.instructions = vec![ContentBlock::text("Persistent instructions")];
     call.outcome = reply_with_id("resumed", "First resumed reply");
     store.ingest(vec![first, worker, resume]).await.unwrap();
     let router = viewer_router(&store).await;
@@ -481,9 +481,59 @@ async fn latest_main_tip_is_selected_without_linked_workers() {
 }
 
 #[tokio::test]
+async fn transcript_lists_independent_histories_with_multiple_calls() {
+    let store = Sqlite::memory().await.unwrap();
+    let main = codex_call("main", 1, "session", "user", "Main", None);
+    let prompt = Message::text(Role::User, "Check the configuration");
+    let mut start = bundle("worker-start", 2, vec![prompt.clone()]);
+    start.call.as_mut().unwrap().outcome = reply_with_id("worker-response", "Configuration read");
+    let follow_up = |id, sequence, text| {
+        bundle(
+            id,
+            sequence,
+            vec![
+                prompt.clone(),
+                Message::text(Role::Assistant, "Configuration read"),
+                Message::text(Role::User, text),
+            ],
+        )
+    };
+    let one_off = bundle(
+        "one-off",
+        5,
+        vec![Message::text(Role::User, "Previously submitted conversation"); 6],
+    );
+    store
+        .ingest(vec![
+            main,
+            start,
+            follow_up("worker-other-tip", 3, "Check the defaults"),
+            follow_up("worker-tip", 4, "Check the overrides"),
+            one_off,
+        ])
+        .await
+        .unwrap();
+    let router = viewer_router(&store).await;
+
+    let html = page(&router, "/conversation?id=session").await;
+    assert!(html.contains(">Main conversation</h1>"));
+    assert!(html.contains("amp;branch=worker-tip\""));
+    assert!(html.contains(">Agent thread</span>"));
+    assert!(!html.contains("amp;branch=worker-other-tip"));
+    assert!(!html.contains("amp;branch=one-off"));
+
+    let pinned = page(&router, "/conversation?id=session&branch=worker-start").await;
+    assert!(pinned.contains(">Agent thread</h1>"));
+    assert!(pinned.contains("Check the configuration"));
+    assert!(!pinned.contains("amp;branch=worker-tip"));
+    assert!(!pinned.contains("Check the overrides"));
+}
+
+#[tokio::test]
 async fn antigravity_main_stays_selected_as_subagents_advance() {
     let store = Sqlite::memory().await.unwrap();
-    let (calls, child) = antigravity_calls();
+    let instructions = Message::text(Role::System, "Antigravity system instructions");
+    let (calls, child) = antigravity_calls(&instructions);
     store.ingest(calls.into()).await.unwrap();
     let router = viewer_router(&store).await;
 
@@ -503,7 +553,11 @@ async fn antigravity_main_stays_selected_as_subagents_advance() {
         .ingest(vec![bundle(
             "child-later",
             5,
-            vec![child, Message::text(Role::User, "Later worker request")],
+            vec![
+                instructions,
+                child,
+                Message::text(Role::User, "Later worker request"),
+            ],
         )])
         .await
         .unwrap();
@@ -530,7 +584,7 @@ async fn antigravity_main_stays_selected_as_subagents_advance() {
     assert!(!session.contains("amp;branch="));
 }
 
-fn antigravity_calls() -> ([Bundle; 4], Message) {
+fn antigravity_calls(instructions: &Message) -> ([Bundle; 4], Message) {
     let launch = ContentBlock::tool_call(
         "launch",
         "invoke_subagent",
@@ -556,6 +610,7 @@ fn antigravity_calls() -> ([Bundle; 4], Message) {
         "launch-parent",
         1,
         vec![
+            instructions.clone(),
             Message::text(Role::User, "<USER_REQUEST>Review</USER_REQUEST>"),
             Message::builder()
                 .role(Role::Assistant)
@@ -570,25 +625,28 @@ fn antigravity_calls() -> ([Bundle; 4], Message) {
     let main = bundle(
         "latest-main",
         2,
-        vec![Message::text(
-            Role::User,
-            "<USER_REQUEST>Summarize the findings</USER_REQUEST>",
-        )],
+        vec![
+            instructions.clone(),
+            Message::text(
+                Role::User,
+                "<USER_REQUEST>Summarize the findings</USER_REQUEST>",
+            ),
+        ],
     );
     let helper = bundle(
         "helper",
         3,
-        vec![Message::text(
-            Role::User,
-            "Review the code.\nCheck edge cases.",
-        )],
+        vec![
+            instructions.clone(),
+            Message::text(Role::User, "Review the code.\nCheck edge cases."),
+        ],
     );
     (
         [
             initial,
             main,
             helper,
-            bundle("child", 4, vec![child.clone()]),
+            bundle("child", 4, vec![instructions.clone(), child.clone()]),
         ],
         child,
     )

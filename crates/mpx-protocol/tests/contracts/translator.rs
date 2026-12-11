@@ -1,4 +1,4 @@
-use ::http::{Method, Request, Response, StatusCode, header};
+use ::http::{Request, Response, StatusCode, header};
 use bytes::Bytes;
 use http_body_util::Full;
 use mpx_protocol::{
@@ -90,8 +90,8 @@ async fn standalone_replies_use_the_context_of_each_attempt() {
     );
 }
 
-#[tokio::test]
-async fn endpoints_round_trip_the_operation_and_native_target() {
+#[test]
+fn endpoints_round_trip_model_operations() {
     let translator = Translator::default();
     let count = request(
         "/v1/messages/count_tokens",
@@ -113,34 +113,6 @@ async fn endpoints_round_trip_the_operation_and_native_target() {
         .encode_http_request(&count, Protocol::Messages)
         .unwrap();
     assert_eq!(prepared.wire.uri(), "/v1/messages/count_tokens");
-
-    let target = Endpoint::passthrough(
-        Protocol::Messages,
-        Method::PUT,
-        "/files/one?x=y".parse().unwrap(),
-    )
-    .unwrap();
-    let restored: Endpoint =
-        serde_json::from_value(serde_json::to_value(&target).unwrap()).unwrap();
-    assert_eq!(target, restored);
-    assert!(restored.is_native());
-    let raw = Request::post("/alias")
-        .extension(restored)
-        .body(Bytes::from_static(b"blob"))
-        .unwrap();
-    let decoded = translator.decode_http_request(raw).unwrap();
-    let prepared = translator
-        .encode_http_request(&decoded, Protocol::Messages)
-        .unwrap();
-    assert_eq!(prepared.wire.method(), Method::PUT);
-    assert_eq!(prepared.wire.uri(), "/files/one?x=y");
-    assert_eq!(*prepared.wire.body(), "blob");
-    let wire = prepared
-        .reply
-        .translate(Response::new(Full::new(Bytes::from_static(b"native"))))
-        .await
-        .unwrap();
-    assert_eq!(collect_body(wire.into_body()).await, "native");
 
     let default = Endpoint::from(Protocol::Messages);
     let mut legacy = serde_json::to_value(&default).unwrap();
@@ -187,14 +159,8 @@ fn interaction_resource_validation_yields_to_configured_routes() {
 
     let translator = Translator::builder()
         .routes(vec![mpx_protocol::Route::new(move |parts| {
-            (parts.uri.path_and_query()?.as_str() == cursor_path).then(|| {
-                Endpoint::passthrough(
-                    Protocol::Messages,
-                    parts.method.clone(),
-                    parts.uri.path_and_query().unwrap().clone(),
-                )
-                .unwrap()
-            })
+            (parts.uri.path_and_query()?.as_str() == cursor_path)
+                .then(|| Endpoint::passthrough(Protocol::Messages))
         })])
         .build();
     let decoded = translator
@@ -212,29 +178,24 @@ fn interaction_resource_validation_yields_to_configured_routes() {
 }
 
 #[test]
-fn endpoints_reject_invalid_operations_and_native_paths() {
-    for (protocol, operation) in [
-        (
-            Protocol::ChatCompletions,
-            Operation::GetResponse {
-                id: "resp".to_owned(),
-            },
-        ),
-        (
-            Protocol::Messages,
-            Operation::Passthrough {
-                target: Some(mpx_protocol::NativeRoute {
-                    method: Method::POST,
-                    path: http::uri::PathAndQuery::from_static("*"),
-                }),
-            },
-        ),
-    ] {
-        let mut serialized = serde_json::to_value(Endpoint::from(protocol)).unwrap();
-        serialized["operation"] = serde_json::to_value(&operation).unwrap();
-        assert!(Endpoint::from(protocol).with_operation(operation).is_err());
-        assert!(serde_json::from_value::<Endpoint>(serialized).is_err());
-    }
+fn endpoints_reject_operations_for_another_protocol() {
+    let endpoint = Endpoint::from(Protocol::ChatCompletions);
+    let operation = Operation::GetResponse { id: "resp".into() };
+    let mut serialized = serde_json::to_value(&endpoint).unwrap();
+    serialized["operation"] = serde_json::to_value(&operation).unwrap();
+    assert!(endpoint.with_operation(operation).is_err());
+    assert!(serde_json::from_value::<Endpoint>(serialized).is_err());
+}
+
+#[test]
+fn passthrough_endpoints_require_live_http_routing() {
+    assert!(serde_json::to_value(Endpoint::passthrough(Protocol::Messages)).is_err());
+    let mut serialized = serde_json::to_value(Endpoint::from(Protocol::Messages)).unwrap();
+    serialized["operation"] = json!({
+        "type": "passthrough",
+        "target": {"method": "PUT", "path": "/files/one?x=y"}
+    });
+    assert!(serde_json::from_value::<Endpoint>(serialized).is_err());
 }
 
 #[tokio::test]

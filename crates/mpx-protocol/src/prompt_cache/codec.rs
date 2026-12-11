@@ -270,49 +270,10 @@ fn probe_key(body: &Value) -> String {
     format!("{BASE}{}", "_".repeat(suffix))
 }
 
-/// Returns whether every retained field of `extra` is the injected cache probe.
-///
-/// A message whose only extra fields are the probe can be folded away without
-/// losing anything but the probe, which [`merge_message_probe`] relocates.
-pub(crate) fn carries_only_probe(extra: Option<&Extra>, key: Option<&str>) -> bool {
-    extra.is_none_or(|extra| extra.fields.keys().all(|field| Some(field.as_str()) == key))
-}
-
-pub(crate) fn merge_message_probe(message: &mut crate::Message, key: Option<&str>) {
-    let Some(key) = key else { return };
-    let Some(source) = &mut message.extra else {
-        return;
-    };
-    let protocol = source.protocol;
-    let Some(ids) = source.fields.remove(key) else {
-        return;
-    };
-    if let Some(
-        ContentBlock::Text { extra, .. }
-        | ContentBlock::Image { extra, .. }
-        | ContentBlock::File { extra, .. }
-        | ContentBlock::Audio { extra, .. },
-    ) = message.content.last_mut()
-    {
-        let Some(extra) = Extra::get_or_insert_for(extra, protocol) else {
-            source.insert(key.to_owned(), ids);
-            return;
-        };
-        let fields = &mut extra.fields;
-        let ids = ids.as_array().expect("cache probe list");
-        fields
-            .entry(key)
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .expect("cache probe list")
-            .extend(ids.iter().cloned());
-    }
-}
-
 fn take_probe(extra: &mut Option<Extra>, key: &str) -> Option<Value> {
     let extra_value = extra.as_mut()?;
-    let ids = extra_value.fields.remove(key);
-    if ids.is_some() && extra_value.fields.is_empty() && extra_value.nested.is_empty() {
+    let ids = extra_value.remove(key);
+    if ids.is_some() && extra_value.fields().is_empty() && extra_value.nested().is_empty() {
         *extra = None;
     }
     ids
@@ -341,9 +302,6 @@ fn take_probes(request: &mut ModelRequest, key: &str) -> BTreeMap<usize, PromptG
             Tool::Hosted { json, .. } => json.as_object_mut().and_then(|fields| fields.remove(key)),
         };
         record(ids, PromptGap::Tool(index));
-    }
-    for (index, block) in request.instructions.iter_mut().enumerate() {
-        record(take_block_probe(block, key), PromptGap::Instruction(index));
     }
     for (index, message) in request.messages.iter_mut().enumerate() {
         record(
@@ -378,14 +336,14 @@ fn take_probes(request: &mut ModelRequest, key: &str) -> BTreeMap<usize, PromptG
 pub(crate) fn decode_request_cache(
     protocol: Protocol,
     body: &RawValue,
-    run: impl FnOnce(&RawValue, Option<&str>) -> Result<ModelRequest>,
+    run: impl FnOnce(&RawValue) -> Result<ModelRequest>,
 ) -> Result<(ModelRequest, DecodedCache)> {
     let Some(mut value) = (supports_cache_controls(protocol)
         && has_cache_field(body.get().as_bytes()))
     .then(|| serde_json::from_str::<Value>(body.get()).ok())
     .flatten()
     .filter(Value::is_object) else {
-        return run(body, None).map(|request| (request, DecodedCache::default()));
+        return run(body).map(|request| (request, DecodedCache::default()));
     };
     let dialect = CacheDialect::from_protocol(protocol);
     let mut decoded = DecodedCache {
@@ -442,7 +400,7 @@ pub(crate) fn decode_request_cache(
         }
     }
     if known.is_none() && seen.is_empty() && decoded.options.is_empty() {
-        return run(body, None).map(|request| (request, DecodedCache::default()));
+        return run(body).map(|request| (request, DecodedCache::default()));
     }
     let ttl = known.as_ref().and_then(|options| options.get("ttl"));
     let inherited = dialect.automatic_ttl(ttl);
@@ -453,7 +411,7 @@ pub(crate) fn decode_request_cache(
         .is_some()
         || inherited.is_none();
     let inherited = inherited.flatten();
-    let mut request = run(&crate::json::to_raw(protocol, &value)?, probe.as_deref())?;
+    let mut request = run(&crate::json::to_raw(protocol, &value)?)?;
     let gaps = probe.map_or_else(BTreeMap::new, |key| take_probes(&mut request, &key));
     let prefixes = prefixes(&request, &gaps);
     let layouts = layouts(
@@ -772,7 +730,7 @@ pub(crate) fn encode_request_cache(
     request: &ModelRequest,
     wire: &mut http::Request<Box<RawValue>>,
     cx: &AdapterContext,
-    run: impl FnOnce(&RawValue, &str) -> Result<ModelRequest>,
+    run: impl FnOnce(&RawValue) -> Result<ModelRequest>,
 ) -> Result<()> {
     let CacheEncodeContext {
         protocol, decoded, ..
@@ -861,7 +819,7 @@ fn encode_value(
     wire_body: &mut Value,
     extensions: &mut http::Extensions,
     cx: &AdapterContext,
-    run: impl FnOnce(&RawValue, &str) -> Result<ModelRequest>,
+    run: impl FnOnce(&RawValue) -> Result<ModelRequest>,
 ) -> Result<bool> {
     let CacheEncodeContext {
         protocol,
@@ -1126,7 +1084,7 @@ fn project_candidates(
     protocol: Protocol,
     dialect: CacheDialect,
     include_opaque: bool,
-    run: impl FnOnce(&RawValue, &str) -> Result<ModelRequest>,
+    run: impl FnOnce(&RawValue) -> Result<ModelRequest>,
 ) -> Candidates {
     let list = list_key(protocol);
     let candidates: Vec<_> = sites(body, list)
@@ -1149,7 +1107,7 @@ fn project_candidates(
             fields.remove(&probe);
         }
     }
-    let Ok(mut projected) = run(&raw, &probe) else {
+    let Ok(mut projected) = run(&raw) else {
         return by_prefix;
     };
     let gaps = take_probes(&mut projected, &probe);

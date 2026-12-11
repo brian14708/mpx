@@ -94,37 +94,32 @@ fn atif_reports_only_known_token_counts_and_totals() -> Result<()> {
 
 #[test]
 fn atif_reemits_instructions_after_an_empty_instruction_request() -> Result<()> {
-    let instructions = vec![ContentBlock::text("stable instructions")];
+    let instruction = Message::text(Role::System, "stable instructions");
     let mut transcript = Snapshot::empty("conversation");
-    for (sequence, id, previous, messages, instructions) in [
+    for (sequence, id, previous, messages) in [
         (
             1,
             "first",
             None,
-            vec![Message::text(Role::User, "first")],
-            instructions.clone(),
+            vec![instruction.clone(), Message::text(Role::User, "first")],
         ),
         (
             2,
             "empty",
             Some("r1"),
             vec![Message::text(Role::User, "empty")],
-            vec![],
         ),
         (
             3,
             "restored",
             Some("r2"),
-            vec![Message::text(Role::User, "restored")],
-            instructions,
+            vec![instruction, Message::text(Role::User, "restored")],
         ),
     ] {
-        let mut input = request(messages, previous);
-        input.instructions = instructions;
         transcript.push(record(
             id,
             sequence,
-            input,
+            request(messages, previous),
             CallOutcome::complete(response(&format!("r{sequence}"), "reply")),
         ))?;
     }

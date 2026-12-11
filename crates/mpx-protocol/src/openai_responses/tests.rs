@@ -162,7 +162,7 @@ async fn responses_accepts_string_and_array_message_content() {
         .expect("Responses request encodes");
     let wire: Value =
         serde_json::from_slice(&encoded.wire.into_body()).expect("encoded request is JSON");
-    assert_eq!(decoded.body().instructions, Vec::<ContentBlock>::new());
+    assert!(wire.get("instructions").is_none());
     assert_eq!(
         decoded.body().messages,
         [
@@ -317,9 +317,10 @@ fn leading_additional_tools_are_normalized_and_reencoded_as_the_first_input_item
         ))
         .unwrap();
     let body = decoded.body();
-    assert_eq!(body.messages[0], Message::text(Role::User, "hello"));
+    assert_eq!(body.messages[0].content, [ContentBlock::text("policy")]);
+    assert_eq!(body.messages[1], Message::text(Role::User, "hello"));
     assert!(
-        matches!(&body.messages[1].content[..], [ContentBlock::Native { json, .. }] if json == &later)
+        matches!(&body.messages[2].content[..], [ContentBlock::Native { json, .. }] if json == &later)
     );
     let [
         Tool::Function { name: lookup, .. },
@@ -336,14 +337,14 @@ fn leading_additional_tools_are_normalized_and_reencoded_as_the_first_input_item
     );
     assert!(body.tools[0].extra().is_none());
     assert_eq!(
-        body.tools[1].extra().unwrap().nested["additional_tools"]["namespace"],
+        body.tools[1].extra().unwrap().nested()["additional_tools"]["namespace"],
         "clock"
     );
     assert!(
         body.tools[3]
             .extra()
             .unwrap()
-            .nested
+            .nested()
             .contains_key("additional_tools")
     );
 
@@ -975,9 +976,9 @@ mod conformance {
             .collect();
         assert!(blocks.iter().any(|block| matches!(block,
             ContentBlock::Reasoning { seal: Some(seal), extra: Some(extra), .. }
-                if seal.value == "sealed" && extra.fields["id"] == "rs_1")));
+                if seal.value == "sealed" && extra.fields()["id"] == "rs_1")));
         assert!(blocks.iter().any(|block| matches!(block,
-            ContentBlock::ToolCall { extra: Some(extra), .. } if extra.fields["id"] == "fc_1")));
+            ContentBlock::ToolCall { extra: Some(extra), .. } if extra.fields()["id"] == "fc_1")));
         assert!(blocks.iter().any(|block| matches!(block,
             ContentBlock::Native { json, .. } if json["type"] == "compaction")));
     }
@@ -1821,8 +1822,8 @@ mod conformance {
         else {
             panic!("text kept");
         };
-        assert!(!extra.fields.contains_key("_mpx_message_part"));
-        assert!(extra.fields.contains_key("phase"));
+        assert!(!extra.fields().contains_key("_mpx_message_part"));
+        assert!(extra.fields().contains_key("phase"));
         let _ = Endpoint::from(Protocol::Responses);
     }
 

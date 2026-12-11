@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -24,8 +25,6 @@ use super::wire::{
 };
 
 const PROTOCOL: Protocol = Protocol::GenerateContent;
-/// Instruction added for `application/json` output without a schema.
-const JSON_INSTRUCTION: &str = "Respond with a single JSON value.";
 /// Schema name given to Gemini structured output, which has none.
 const OUTPUT_FORMAT_NAME: &str = "response";
 const THOUGHT_SIGNATURE: &str = "thoughtSignature";
@@ -65,10 +64,8 @@ pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelR
     let Some(extra) = Extra::get_or_insert_for(&mut request.extra, PROTOCOL) else {
         return false;
     };
-    extra.fields.remove("continuation_token");
-    extra
-        .fields
-        .insert(CONTINUATION_TOKEN_FIELD.to_owned(), json!(token));
+    extra.remove("continuation_token");
+    extra.insert(CONTINUATION_TOKEN_FIELD.to_owned(), json!(token));
     // A fixed cumulative maximum must increase on every continuation.
     request.sampling.max_output_tokens = None;
     true
@@ -89,16 +86,26 @@ pub(super) fn decode_request(
             cx,
         )?);
     }
-    let messages = normalize_tool_history(messages, cx)?;
-    let mut instructions = match wire.system_instruction {
-        Some(content) => decode_blocks(
+    let mut messages = normalize_tool_history(messages, cx)?;
+    if let Some(content) = wire.system_instruction {
+        let parts = decode_blocks(
             content.parts,
             "systemInstruction.parts",
             Origin::Request(0),
             cx,
-        )?,
-        None => Vec::new(),
-    };
+        )?;
+        let extra = make_extra(content.extra);
+        if !parts.is_empty() || extra.is_some() {
+            messages.insert(
+                0,
+                Message {
+                    role: Role::System.into(),
+                    content: parts,
+                    extra,
+                },
+            );
+        }
+    }
     let tools = decode_tools(wire.tools)?;
     let tool_choice = match wire.tool_config {
         Some(config) => Some(decode_tool_config(config)?),
@@ -117,14 +124,6 @@ pub(super) fn decode_request(
         .map(|config| decode_generation_config(config, &model, cx))
         .transpose()?
         .unwrap_or_default();
-    if output_format
-        .as_ref()
-        .is_some_and(|format| format.kind.is(OutputFormatKind::JsonObject))
-    {
-        // Gemini clients do not know OpenAI's rule that a json_object prompt
-        // must mention JSON, so the requirement is stated in words as well.
-        instructions.push(ContentBlock::text(JSON_INSTRUCTION));
-    }
     let mut extra = wire.extra;
     let session_id = extra
         .get_mut("labels")
@@ -136,7 +135,6 @@ pub(super) fn decode_request(
     let request = ModelRequest {
         model,
         session_id,
-        instructions,
         messages,
         assistant_prefill: None,
         tools,
@@ -351,31 +349,13 @@ pub(super) fn encode_request(
 
     let (leading, history) = Message::split_instruction_prefix(&req.messages);
     let contents = encode_contents(history, leading.len(), cx)?;
-    let mut instructions = req.instructions.as_slice();
-    if req
-        .output_format
-        .as_ref()
-        .is_some_and(|format| format.kind.is(OutputFormatKind::JsonObject))
-        && let [rest @ .., ContentBlock::Text { text, extra: None }] = instructions
-        && text == JSON_INSTRUCTION
-    {
-        // The JSON instruction decode added is implied by responseMimeType.
-        instructions = rest;
-    }
-    let mut parts = encode_blocks(instructions, "systemInstruction.parts", Target::Request, cx)?;
+    let mut parts = Vec::new();
+    let mut instruction_extra = Map::new();
     for message in leading {
-        if message
-            .extra
-            .as_ref()
-            .is_some_and(|extra| !extra.is_empty())
-        {
-            cx.diagnose(
-                DiagnosticKind::Dropped,
-                PROTOCOL,
-                "systemInstruction",
-                "system instructions do not support message metadata",
-            )?;
-        }
+        merge_missing(
+            &mut instruction_extra,
+            take_extra(message.extra.as_ref(), cx, "systemInstruction")?,
+        );
         parts.extend(encode_blocks(
             &message.content,
             "systemInstruction.parts",
@@ -383,11 +363,12 @@ pub(super) fn encode_request(
             cx,
         )?);
     }
-    let system_instruction = (!parts.is_empty()).then_some(Content {
-        role: None,
-        parts,
-        extra: Map::new(),
-    });
+    let system_instruction =
+        (!parts.is_empty() || !instruction_extra.is_empty()).then_some(Content {
+            role: None,
+            parts,
+            extra: instruction_extra,
+        });
     let generation_config = encode_generation_config(req, translated, cx)?;
     if let Some(config) = &generation_config {
         validate_candidate_count(config)?;
@@ -724,7 +705,7 @@ pub(super) fn encode_response(
     let mut candidate_extra = take_candidate_extra(&mut extra);
     let stop_reason = encode_finish_reason(&response.stop_reason, &mut candidate_extra);
     let feedback_extra = extra.take_sub_object(PROMPT_FEEDBACK);
-    let mut extra = extra.fields;
+    let mut extra = extra.into_fields();
     if let Some(token) = take_continuation_token(&mut extra) {
         candidate_extra.insert(CONTINUATION_TOKEN_FIELD.to_owned(), token);
     }
@@ -1454,7 +1435,7 @@ pub(super) fn encode_part(
             if let Some(file) = &mut part.file_data {
                 file.extra = extra.take_sub_object(FILE_DATA);
             }
-            part.extra = extra.fields;
+            part.extra = extra.into_fields();
             if matches!(
                 block,
                 ContentBlock::File {
@@ -1500,7 +1481,7 @@ pub(super) fn encode_part(
                 args,
                 extra: extra.take_sub_object(FUNCTION_CALL),
             });
-            part.extra = extra.fields;
+            part.extra = extra.into_fields();
         }
         ContentBlock::ToolResult {
             call_id,
@@ -1529,7 +1510,7 @@ pub(super) fn encode_part(
                 parts,
                 extra: extra.take_sub_object(FUNCTION_RESPONSE),
             });
-            part.extra = extra.fields;
+            part.extra = extra.into_fields();
         }
         ContentBlock::Refusal { text, extra } => {
             cx.diagnose(
@@ -1546,8 +1527,7 @@ pub(super) fn encode_part(
             json,
             ..
         } => {
-            let native: Part = serde_json::from_value(json.clone())
-                .map_err(|error| Error::json(PROTOCOL, error))?;
+            let native = Part::deserialize(json).map_err(|error| Error::json(PROTOCOL, error))?;
             return Ok(Some(native));
         }
         ContentBlock::Native { .. } | ContentBlock::WebSearchResult { .. } => {
@@ -1751,8 +1731,8 @@ fn encode_tools<'a>(
                 ..
             } => {
                 flush(&mut wire, &mut declarations);
-                let hosted: WireTool = serde_json::from_value(json.clone())
-                    .map_err(|error| Error::json(PROTOCOL, error))?;
+                let hosted =
+                    WireTool::deserialize(json).map_err(|error| Error::json(PROTOCOL, error))?;
                 wire.push(hosted);
             }
             Tool::Hosted { json, .. } if is_foreign_web_search(json) => {
@@ -1897,8 +1877,7 @@ fn encode_tool_choice<'a>(
             protocol: PROTOCOL,
             json,
         } => {
-            return serde_json::from_value(json.clone())
-                .map_err(|error| Error::json(PROTOCOL, error));
+            return ToolConfig::deserialize(json).map_err(|error| Error::json(PROTOCOL, error));
         }
         ToolChoice::Native { .. } => {
             cx.diagnose(
@@ -2407,7 +2386,7 @@ pub(super) fn take_response_metadata(
             return Ok(Map::new());
         }
         if extra
-            .fields
+            .fields()
             .get("annotations")
             .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
         {
@@ -2419,13 +2398,16 @@ pub(super) fn take_response_metadata(
             )?;
             return Ok(Map::new());
         }
-        let only_bookkeeping = extra.nested.values().all(Map::is_empty)
-            && extra.fields.iter().all(|(key, value)| match key.as_str() {
-                "annotations" | "logprobs" => value.as_array().is_some_and(Vec::is_empty),
-                "id" => value.is_string(), // Responses item ID; not part of the answer.
-                "total_tokens" if path == "usage.extra" => value.is_u64(),
-                _ => false,
-            });
+        let only_bookkeeping = extra.nested().values().all(Map::is_empty)
+            && extra
+                .fields()
+                .iter()
+                .all(|(key, value)| match key.as_str() {
+                    "annotations" | "logprobs" => value.as_array().is_some_and(Vec::is_empty),
+                    "id" => value.is_string(), // Responses item ID; not part of the answer.
+                    "total_tokens" if path == "usage.extra" => value.is_u64(),
+                    _ => false,
+                });
         if !only_bookkeeping {
             return take_extra(Some(extra), cx, path);
         }

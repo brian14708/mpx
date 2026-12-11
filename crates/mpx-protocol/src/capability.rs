@@ -199,11 +199,7 @@ impl RouteCapabilities {
                 check("tools", true, self.function_tools)?;
             }
         }
-        for block in request
-            .instructions
-            .iter()
-            .chain(request.messages.iter().flat_map(|message| &message.content))
-        {
+        for block in request.messages.iter().flat_map(|message| &message.content) {
             self.validate_block(block, &check)?;
         }
         Ok(())

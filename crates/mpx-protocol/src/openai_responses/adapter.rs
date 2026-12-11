@@ -1,9 +1,6 @@
 use serde::Deserialize;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
-use std::{
-    fmt::Write as _,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use strum::{AsRefStr, Display, EnumString};
 
 use http::StatusCode;
@@ -14,11 +11,11 @@ use crate::json::{insert_option, take_array, take_object, take_str};
 use crate::{
     AdapterContext, ApiError, ApiErrorKind, CacheWrite, ClientContext, ContentBlock, Continuation,
     Diagnostic, DiagnosticKind, DiagnosticStage, Endpoint, Error, Extra, MediaSource, Message,
-    ModelRequest, ModelResponse, OutputFormat, PromptBoundary, Protocol,
-    ProtocolAdapter, ReasoningEffort, ReasoningParams, ReasoningSeal, ReasoningSummary,
-    RefusalCause, RequestContext, RequestExt, ResponseId, Result, Role, SamplingParams,
-    SearchResult, StopReason, StreamDecoder, StreamEncoder, Tool, ToolArguments, ToolCallId,
-    ToolChoice, UpstreamScope, Usage,
+    ModelRequest, ModelResponse, OutputFormat, PromptBoundary, Protocol, ProtocolAdapter,
+    ReasoningEffort, ReasoningParams, ReasoningSeal, ReasoningSummary, RefusalCause,
+    RequestContext, RequestExt, ResponseId, Result, Role, SamplingParams, SearchResult, StopReason,
+    StreamDecoder, StreamEncoder, Tool, ToolArguments, ToolCallId, ToolChoice, UpstreamScope,
+    Usage,
     openai_responses::{
         ResponseEcho, additional_tools,
         stream::{ResponsesStreamDecoder, ResponsesStreamEncoder},
@@ -42,12 +39,12 @@ pub(crate) fn body_session_ids(request: &ModelRequest) -> Vec<String> {
         return Vec::new();
     };
     let top_level = extra
-        .fields
+        .fields()
         .get("session_id")
         .and_then(Value::as_str)
         .map(str::to_owned);
     let client_metadata = extra
-        .fields
+        .fields()
         .get("client_metadata")
         .and_then(Value::as_object)
         .and_then(session_id_field);
@@ -118,10 +115,6 @@ impl ProtocolAdapter for ResponsesAdapter {
                 message: "Responses uses safety_identifier for end-user identification".to_owned(),
             });
         }
-        let instructions = match wire.instructions {
-            Some(value) => decode_instruction_content(value),
-            None => Vec::new(),
-        };
         let reasoning = wire.reasoning.and_then(decode_reasoning);
         let (output_format, text_extra) = wire.text.map_or_else(|| (None, Map::new()), decode_text);
         let mut extra = wire.extra;
@@ -158,7 +151,7 @@ impl ProtocolAdapter for ResponsesAdapter {
         let mut extra = wire::extra_fields(extra);
         let mut tools = additional_tools::decode_tools(wire.tools.unwrap_or_default(), &mut extra);
         let tool_choice = wire.tool_choice.map(decode_tool_choice);
-        let messages = match wire.input {
+        let mut messages = match wire.input {
             Value::String(text) => vec![Message::text(Role::User, text)],
             Value::Array(mut items) => {
                 additional_tools::lift(&mut items, &mut tools, &mut extra);
@@ -171,10 +164,24 @@ impl ProtocolAdapter for ResponsesAdapter {
                 extra: None,
             }],
         };
+        if let Some(value) = wire.instructions {
+            let content = decode_instruction_content(value);
+            if !content.is_empty() {
+                let mut extra = Extra::new(Protocol::Responses);
+                extra.sub_object_or_insert("instructions");
+                messages.insert(
+                    0,
+                    Message {
+                        role: Role::System.into(),
+                        content,
+                        extra: Some(extra),
+                    },
+                );
+            }
+        }
         Ok(ModelRequest {
             model: wire.model,
             session_id,
-            instructions,
             messages,
             assistant_prefill: None,
             tools,
@@ -348,9 +355,9 @@ pub(super) fn take_logprobs(block: &mut ContentBlock) -> Vec<crate::TokenLogprob
     else {
         return Vec::new();
     };
-    let tokens = crate::logprobs::scores(extra.fields.get("logprobs"));
+    let tokens = crate::logprobs::scores(extra.fields().get("logprobs"));
     if !tokens.is_empty() {
-        extra.fields.remove("logprobs");
+        extra.remove("logprobs");
     }
     tokens
 }
@@ -390,8 +397,7 @@ fn encode_responses_request(
     object.insert("stream".to_owned(), Value::Bool(req.stream));
     let source = client.map(|client| client.endpoint().protocol());
     let translated = source.is_some_and(|protocol| protocol != Protocol::Responses);
-    let mut input = encode_instructions(&req.instructions, &mut object, cx)?;
-    input.extend(encode_input(&req.messages, cx)?);
+    let mut input = encode_request_input(req, source, &mut object, cx)?;
     let (tools, additional_tools) = additional_tools::encode(req, cx)?;
     let declared = tools
         .iter()
@@ -958,8 +964,7 @@ pub(crate) fn encode_message_items(
     encode_message_items_with_scores(message, cx, target, None)
 }
 
-fn encode_input(messages: &[Message], cx: &AdapterContext) -> Result<Vec<Value>> {
-    let mut input = Vec::new();
+fn encode_input(messages: &[Message], input: &mut Vec<Value>, cx: &AdapterContext) -> Result<()> {
     let mut custom_calls = std::collections::HashSet::new();
     for message in messages {
         for mut item in encode_message_items(message, cx, ItemTarget::Request)? {
@@ -980,7 +985,7 @@ fn encode_input(messages: &[Message], cx: &AdapterContext) -> Result<Vec<Value>>
             input.push(item);
         }
     }
-    Ok(input)
+    Ok(())
 }
 
 fn encode_message_items_with_scores(
@@ -1360,7 +1365,7 @@ fn encode_reasoning_item(
         // A Responses API reads back only its own sealed reasoning: text it
         // did not seal, or another provider's seal, would be refused.
         let has_id = extra.as_ref().is_some_and(|extra| {
-            extra.protocol == Protocol::Responses && extra.fields.contains_key("id")
+            extra.protocol == Protocol::Responses && extra.fields().contains_key("id")
         });
         if own_seal.is_none() && !has_id {
             cx.diagnose(
@@ -1396,7 +1401,7 @@ fn encode_reasoning_item(
         }
         let mut extra = extra.clone();
         if let Some(extra) = &mut extra {
-            extra.fields.remove("content");
+            extra.remove("content");
         }
         return Ok(Some(with_extra(
             value,
@@ -1725,9 +1730,9 @@ fn encode_reasoning(
     cx: &AdapterContext,
 ) -> Result<Value> {
     let mut map = match reasoning.extra.as_ref() {
-        Some(extra) if extra.protocol == Protocol::Responses => extra.fields.clone(),
+        Some(extra) if extra.protocol == Protocol::Responses => extra.fields().clone(),
         Some(extra)
-            if extra.fields.iter().any(|(key, value)| {
+            if extra.fields().iter().any(|(key, value)| {
                 extra.protocol != Protocol::Messages
                     || !crate::anthropic_messages::is_translated_thinking_field(key, value)
             }) =>
@@ -2265,10 +2270,12 @@ pub(crate) fn with_extra(
     path: &str,
 ) -> Result<Value> {
     if let Some(extra) =
-        extra.filter(|extra| extra.fields.keys().any(|key| key.starts_with(INTERNAL)))
+        extra.filter(|extra| extra.fields().keys().any(|key| key.starts_with(INTERNAL)))
     {
         let mut extra = extra.clone();
-        extra.fields.retain(|key, _| !key.starts_with(INTERNAL));
+        extra
+            .fields_mut()
+            .retain(|key, _| !key.starts_with(INTERNAL));
         return Extra::merge_into(value, Some(&extra), Protocol::Responses, cx, path);
     }
     Extra::merge_into(value, extra, Protocol::Responses, cx, path)
@@ -2349,60 +2356,71 @@ pub(crate) fn unphased(item: &Value) -> bool {
             .is_none_or(str::is_empty)
 }
 
-/// Whether an instruction block reads as `instructions` text.
-const fn is_instruction_text(block: &ContentBlock) -> bool {
-    matches!(
-        block,
-        ContentBlock::Text { .. } | ContentBlock::Refusal { .. } | ContentBlock::Reasoning { .. }
-    )
+// Responses applies the wire instructions field to the current request only.
+pub(crate) fn is_request_instruction(message: &Message) -> bool {
+    message.role.is(Role::System)
+        && message.extra.as_ref().is_some_and(|extra| {
+            extra.protocol == Protocol::Responses && extra.sub_object("instructions").is_some()
+        })
 }
 
-fn blocks_text(blocks: &[ContentBlock]) -> String {
-    let mut output = String::new();
-    for (index, block) in blocks.iter().enumerate() {
-        if index != 0 {
-            output.push('\n');
-        }
-        match block {
-            ContentBlock::Text { text, .. }
-            | ContentBlock::Refusal { text, .. }
-            | ContentBlock::Reasoning { text, .. } => output.push_str(text),
-            other => write!(output, "[{} content]", other.kind()).expect("writing to String"),
-        }
-    }
-    output
-}
-
-fn encode_instructions(
-    instructions: &[ContentBlock],
+fn encode_request_input(
+    req: &ModelRequest,
+    source: Option<Protocol>,
     body: &mut Map<String, Value>,
     cx: &AdapterContext,
 ) -> Result<Vec<Value>> {
-    if instructions.is_empty() {
-        return Ok(Vec::new());
+    let mut history = req.messages.as_slice();
+    let mut instructions = None;
+    let mut input = Vec::new();
+    if let [first, rest @ ..] = history {
+        let native = is_request_instruction(first);
+        // Responses inputs and directly authored messages can have in-band cache marks.
+        let can_promote = source.is_some_and(|protocol| protocol != Protocol::Responses)
+            && req.continuation.is_none()
+            && first.role.is(Role::System)
+            && first.role.text() == "system"
+            && first.extra.as_ref().is_none_or(Extra::is_empty);
+        if (native || can_promote) && !first.content.is_empty() {
+            instructions = first
+                .content
+                .iter()
+                .map(|block| match block {
+                    ContentBlock::Text { text, extra }
+                        if extra.as_ref().is_none_or(Extra::is_empty) =>
+                    {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|parts| parts.join("\n"));
+            if instructions.is_some() {
+                history = rest;
+            } else if native || source == Some(Protocol::ChatCompletions) {
+                cx.note(
+                    DiagnosticKind::Approximated,
+                    Protocol::Responses,
+                    "instructions",
+                    "instructions that cannot be represented as plain text were sent as a developer message",
+                )?;
+                let mut message = first.clone();
+                message.role = crate::EnumToken::with_text(Role::System, "developer");
+                input = encode_message_items(&message, cx, ItemTarget::Request)?;
+                history = rest;
+            }
+        }
     }
-    if !instructions.iter().all(is_instruction_text) {
-        cx.note(
-            DiagnosticKind::Approximated,
-            Protocol::Responses,
-            "instructions",
-            "instructions with non-text content were sent as a developer message",
-        )?;
-        return encode_message_items(
-            &Message {
-                role: crate::EnumToken::with_text(Role::System, "developer"),
-                content: instructions.to_vec(),
-                extra: None,
-            },
-            cx,
-            ItemTarget::Request,
-        );
+    if source == Some(Protocol::GenerateContent) && req.needs_json_hint() {
+        let text = instructions.get_or_insert_with(String::new);
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(crate::request::JSON_MODE_HINT);
     }
-    body.insert(
-        "instructions".to_owned(),
-        Value::String(blocks_text(instructions)),
-    );
-    Ok(Vec::new())
+    insert_option(body, "instructions", instructions.map(Value::String));
+    encode_input(history, &mut input, cx)?;
+    Ok(input)
 }
 
 fn diagnose_unsupported_sampling(req: &ModelRequest, cx: &AdapterContext) -> Result<()> {

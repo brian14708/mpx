@@ -8,6 +8,13 @@ use sha2::{Digest, Sha256};
 
 use crate::{Error, Protocol, Result};
 
+// A present JSON null is a value. Only a missing field takes Serde's default.
+pub(crate) fn present_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
 /// Deserializes provider JSON text, attributing failures to `protocol`.
 pub(crate) fn from_str<'de, T: serde::Deserialize<'de>>(
     protocol: Protocol,

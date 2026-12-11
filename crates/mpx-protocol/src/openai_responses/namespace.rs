@@ -207,7 +207,7 @@ impl ToolAliases {
                         .as_mut()
                         .filter(|extra| extra.protocol == Protocol::Responses)
                     {
-                        if extra.fields.remove("type").as_ref().and_then(Value::as_str)
+                        if extra.remove("type").as_ref().and_then(Value::as_str)
                             == Some("tool_search_call")
                         {
                             TOOL_SEARCH.clone_into(name);
@@ -219,7 +219,7 @@ impl ToolAliases {
                             "execution",
                             "encrypted_function_args",
                         ] {
-                            extra.fields.remove(field);
+                            extra.remove(field);
                         }
                     }
                     if arguments.is_text() {
@@ -231,7 +231,7 @@ impl ToolAliases {
                     extra: Some(extra), ..
                 } if extra.protocol == Protocol::Responses
                     && extra
-                        .fields
+                        .fields()
                         .get("type")
                         .and_then(Value::as_str)
                         .is_some_and(|kind| {
@@ -239,9 +239,9 @@ impl ToolAliases {
                         }) =>
                 {
                     for field in ["type", "tools", "status", "execution", "id"] {
-                        extra.fields.remove(field);
+                        extra.remove(field);
                     }
-                    extra.nested.remove(TOOL_NAMESPACES);
+                    extra.remove_sub_object(TOOL_NAMESPACES);
                 }
                 ContentBlock::Native {
                     protocol, fallback, ..

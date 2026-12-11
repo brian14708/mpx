@@ -70,33 +70,22 @@ impl From<&StopReason> for crate::EnumToken<crate::StopReason> {
     }
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct MessagesRequest {
     pub(crate) model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_tokens: Option<u32>,
     pub(crate) messages: Vec<WireMessage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) system: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stream: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) temperature: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) top_p: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) top_k: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stop_sequences: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tools: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tool_choice: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) metadata: Option<Map<String, Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) thinking: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) output_config: Option<Value>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -118,9 +107,7 @@ pub(crate) struct MessagesResponse {
     pub(crate) model: String,
     #[serde(default)]
     pub(crate) content: Vec<Value>,
-    #[serde(default)]
     pub(crate) stop_reason: Option<StopReason>,
-    #[serde(default)]
     pub(crate) usage: Option<WireUsage>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -128,13 +115,9 @@ pub(crate) struct MessagesResponse {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct WireUsage {
-    #[serde(default)]
     pub(crate) input_tokens: Option<u64>,
-    #[serde(default)]
     pub(crate) output_tokens: Option<u64>,
-    #[serde(default)]
     pub(crate) cache_read_input_tokens: Option<u64>,
-    #[serde(default)]
     pub(crate) cache_creation_input_tokens: Option<u64>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,

@@ -12,11 +12,6 @@ pub(crate) fn project_request(
     cx: &AdapterContext,
 ) -> Result<()> {
     let projection = Projection { target, cx };
-    if projection.has_foreign(&request.instructions) {
-        projection.content(&mut request.to_mut().instructions, || {
-            "instructions".to_owned()
-        })?;
-    }
     if !request
         .messages
         .iter()

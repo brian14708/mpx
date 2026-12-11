@@ -1,13 +1,16 @@
 use std::path::{Path, PathBuf};
 
 use futures_util::TryStreamExt as _;
-use mpx_graph::snapshot::CallPath;
 use sqlx::{
     Connection as _, QueryBuilder, Row as _, Sqlite as Database,
     sqlite::{SqliteConnection as Connection, SqliteRow},
 };
 
-use super::{READ_BATCH_SIZE, Sqlite, graph::TranscriptDecoder, read_logs, read_size, time};
+use super::{
+    READ_BATCH_SIZE, Sqlite,
+    graph::{TranscriptDecoder, decode_call},
+    read_logs, read_size, time,
+};
 use crate::{ConversationKey, Error, Result, key_part, parquet::ArchiveWriter};
 
 struct Selection {
@@ -204,8 +207,8 @@ async fn export_transcripts(
     selection: Option<&Selection>,
 ) -> Result<()> {
     let mut query = QueryBuilder::new(
-        "SELECT c.owner, c.conversation, a.payload, a.bytes
-         FROM calls a JOIN conversations c ON c.scope = a.scope WHERE 1",
+        "SELECT c.owner, c.conversation, a.*
+         FROM transcript_calls a JOIN conversations c ON c.scope = a.scope WHERE 1",
     );
     filter_scope(&mut query, selection, "a.scope");
     query.push(" ORDER BY a.scope, a.id");
@@ -213,7 +216,7 @@ async fn export_transcripts(
     {
         let mut rows = query.build().fetch(&mut *db);
         while let Some(row) = rows.try_next().await? {
-            let call: CallPath = decoder.decode(transcript_frame(&row, 2)?, read_size(&row, 3)?)?;
+            let call = decode_call(&row, &mut decoder)?;
             archive.write_call(
                 &key(&row)?,
                 &call.envelope,
@@ -241,7 +244,7 @@ async fn export_transcripts(
     while let Some(row) = rows.try_next().await? {
         let id: &str = row.try_get(2)?;
         let parent: Option<&str> = row.try_get(3)?;
-        let message = decoder.decode(transcript_frame(&row, 4)?, read_size(&row, 5)?)?;
+        let message = decoder.message(transcript_frame(&row, 4)?, read_size(&row, 5)?)?;
         archive.write_message(&key(&row)?, id, parent, &message)?;
     }
     Ok(())

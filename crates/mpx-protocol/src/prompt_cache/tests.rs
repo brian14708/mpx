@@ -118,7 +118,7 @@ fn responses_applies_inheritance_and_preserves_historical_declarations() {
     assert_eq!(
         marks[0].after.gap(),
         PromptGap::Part {
-            message: 0,
+            message: 1,
             part: 0
         }
     );
@@ -190,7 +190,13 @@ fn claude_round_trips_tool_instruction_and_moving_marks() {
     let mut decoded = decoded(&translator, MESSAGES, &body);
     let cache = decoded.body().prompt_cache.as_ref().unwrap();
     assert_eq!(cache.breakpoints[0].after.gap(), PromptGap::Tool(0));
-    assert_eq!(cache.breakpoints[1].after.gap(), PromptGap::Instruction(0));
+    assert_eq!(
+        cache.breakpoints[1].after.gap(),
+        PromptGap::Part {
+            message: 0,
+            part: 0
+        }
+    );
     assert!(matches!(
         cache.automatic,
         Some(AutomaticCache::LastEligible { .. })
@@ -283,7 +289,7 @@ fn claude_automatic_checkpoint_shares_its_declaration_budget() {
         wire(&translator, &decoded, Protocol::Messages)["cache_control"],
         mark
     );
-    decoded.body_mut().messages[0]
+    decoded.body_mut().messages[1]
         .content
         .push(ContentBlock::text("new last block"));
     let encoded = wire(&translator, &decoded, Protocol::Messages);

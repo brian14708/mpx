@@ -59,5 +59,5 @@ pub use ingress::{Ingress, IngressLayer};
 pub use redaction::{Redaction, RedactionLayer};
 pub use service::ModelService;
 pub use service_error::ServiceError;
-pub use transport::{Body, Passthrough, UpstreamBody};
+pub use transport::{Body, NativeRoute, Passthrough, UpstreamBody};
 pub use upstream::{ContinuationOrigin, Upstream, UpstreamIdentity, UpstreamService};

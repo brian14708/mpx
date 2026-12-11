@@ -1,7 +1,7 @@
-use std::{fmt, str::FromStr, sync::Arc};
+use std::{fmt, sync::Arc};
 
-use http::{Method, request::Parts, uri::PathAndQuery};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use http::{Method, request::Parts};
+use serde::{Deserialize, Serialize};
 
 use crate::{Error, Operation, Protocol, Result};
 
@@ -88,37 +88,29 @@ impl Endpoint {
 
     /// Selects an operation supported by this endpoint's protocol.
     pub fn with_operation(mut self, operation: Operation) -> Result<Self> {
-        let invalid = match &operation {
-            Operation::Passthrough {
-                target: Some(target),
-            } if !target.path.path().starts_with('/') => {
-                Some("passthrough requires an origin-relative path")
-            }
+        if matches!(
+            operation,
             Operation::GetResponse { .. } | Operation::DeleteResponse { .. }
-                if self.protocol != Protocol::Responses =>
-            {
-                Some("this operation requires the Responses protocol")
-            }
-            _ => None,
-        };
-        if let Some(message) = invalid {
+        ) && self.protocol != Protocol::Responses
+        {
             return Err(Error::InvalidRequest {
                 protocol: self.protocol,
-                message: message.to_owned(),
+                message: "this operation requires the Responses protocol".to_owned(),
             });
         }
         self.operation = operation;
         Ok(self)
     }
 
-    /// Creates a native route to an origin-relative upstream path and query.
+    /// Identifies the protocol of a request that the caller handles as opaque HTTP.
     ///
-    /// The translator reports the protocol with no action. The caller can use
-    /// this route metadata to choose an upstream and forward the body.
-    pub fn passthrough(protocol: Protocol, method: Method, path: PathAndQuery) -> Result<Self> {
-        Self::from(protocol).with_operation(Operation::Passthrough {
-            target: Some(NativeRoute { method, path }),
-        })
+    /// The translator reports the protocol without an operation to translate.
+    #[must_use]
+    pub fn passthrough(protocol: Protocol) -> Self {
+        Self {
+            operation: Operation::Passthrough,
+            ..Self::from(protocol)
+        }
     }
 
     /// Returns whether the route is a token-count operation.
@@ -132,48 +124,6 @@ impl Endpoint {
     pub const fn is_native(&self) -> bool {
         self.operation.is_native()
     }
-
-    /// Returns the explicit upstream route for caller-owned passthrough.
-    #[must_use]
-    pub const fn native_target(&self) -> Option<&NativeRoute> {
-        match &self.operation {
-            Operation::Passthrough { target } => target.as_ref(),
-            _ => None,
-        }
-    }
-}
-
-/// HTTP method and origin-relative path used for a native request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NativeRoute {
-    /// Outbound method.
-    #[serde(
-        serialize_with = "serialize_http_value",
-        deserialize_with = "parse_http_value"
-    )]
-    pub method: Method,
-    /// Outbound path and optional query.
-    #[serde(
-        serialize_with = "serialize_http_value",
-        deserialize_with = "parse_http_value"
-    )]
-    pub path: PathAndQuery,
-}
-
-fn serialize_http_value<T: fmt::Display, S: Serializer>(
-    value: &T,
-    s: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    s.collect_str(value)
-}
-
-fn parse_http_value<'de, T: FromStr, D: Deserializer<'de>>(d: D) -> std::result::Result<T, D::Error>
-where
-    T::Err: fmt::Display,
-{
-    String::deserialize(d)?
-        .parse()
-        .map_err(serde::de::Error::custom)
 }
 
 type Matcher = dyn Fn(&Parts) -> Option<Endpoint> + Send + Sync;

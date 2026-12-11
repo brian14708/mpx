@@ -1,35 +1,42 @@
 use http::{HeaderMap, Method, Uri, header, request::Parts, uri::PathAndQuery};
 
-use mpx_protocol::{
-    Endpoint, Error, NativeRoute, Operation, Protocol, Result, filtered_request_headers,
-};
+use mpx_protocol::{Endpoint, Error, Protocol, Result, filtered_request_headers};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
 const PROTOCOL: Protocol = Protocol::Interactions;
 
-pub(super) fn resolve_endpoint(endpoint: Endpoint, method: &Method, uri: &Uri) -> Result<Endpoint> {
-    if matches!(
-        endpoint.operation(),
-        Operation::Passthrough { target: None }
-    ) {
-        return endpoint.with_operation(Operation::Passthrough {
-            target: Some(origin_route(method, uri)?),
-        });
+/// Request extension overriding the upstream method and path for native HTTP.
+///
+/// Insert this before ingress on a passthrough request. To select passthrough
+/// explicitly, attach [`crate::Passthrough`] or a passthrough [`Endpoint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeRoute {
+    method: Method,
+    path: PathAndQuery,
+}
+
+impl NativeRoute {
+    /// Sets the outbound HTTP method and origin-relative path and query.
+    ///
+    /// # Errors
+    /// Returns an error if the path does not start with a slash.
+    pub fn new(method: Method, path: PathAndQuery) -> Result<Self> {
+        if !path.path().starts_with('/') {
+            return Err(invalid_target());
+        }
+        Ok(Self { method, path })
     }
-    Ok(endpoint)
 }
 
 pub(super) fn origin_route(method: &Method, uri: &Uri) -> Result<NativeRoute> {
-    let path = uri
-        .path_and_query()
-        .filter(|path| path.path().starts_with('/'))
-        .ok_or_else(|| Error::Request {
-            message: "a passthrough target must use an origin-relative path".to_owned(),
-        })?;
-    Ok(NativeRoute {
-        method: method.clone(),
-        path: path.clone(),
-    })
+    let path = uri.path_and_query().ok_or_else(invalid_target)?;
+    NativeRoute::new(method.clone(), path.clone())
+}
+
+fn invalid_target() -> Error {
+    Error::Request {
+        message: "a passthrough target must use an origin-relative path".to_owned(),
+    }
 }
 
 pub(super) fn encode_request<B>(
@@ -136,7 +143,7 @@ fn resource_id<'a>(method: &Method, path: &'a str) -> Option<(&'a str, bool)> {
     .then_some((id, cancel))
 }
 
-pub(super) fn detect_resource(parts: &Parts) -> Result<Option<Endpoint>> {
+pub(super) fn detect_resource(parts: &Parts) -> Result<Option<(Endpoint, NativeRoute)>> {
     let Some((id, cancel)) = resource_id(&parts.method, parts.uri.path()) else {
         return Ok(None);
     };
@@ -177,16 +184,20 @@ pub(super) fn detect_resource(parts: &Parts) -> Result<Option<Endpoint>> {
     }
     let target = PathAndQuery::try_from(path)
         .map_err(|_| invalid_resource("invalid interaction resource path"))?;
-    Endpoint::passthrough(PROTOCOL, parts.method.clone(), target)
-        .map(|endpoint| Some(endpoint.with_stream(stream)))
+    Ok(Some((
+        Endpoint::passthrough(PROTOCOL).with_stream(stream),
+        NativeRoute::new(parts.method.clone(), target)?,
+    )))
 }
 
-pub(super) fn validate_resource_body(endpoint: &Endpoint, has_body: bool) -> Result<()> {
+pub(super) fn validate_resource_body(
+    endpoint: &Endpoint,
+    route: &NativeRoute,
+    has_body: bool,
+) -> Result<()> {
     if has_body
         && endpoint.protocol() == PROTOCOL
-        && endpoint
-            .native_target()
-            .is_some_and(|route| resource_id(&route.method, route.path.path()).is_some())
+        && resource_id(&route.method, route.path.path()).is_some()
     {
         return Err(invalid_resource(
             "interaction resource requests do not accept a body",

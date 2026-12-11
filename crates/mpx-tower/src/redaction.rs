@@ -506,7 +506,7 @@ impl FieldWalker for RequestFieldVisitor<'_> {
 
 impl RequestFieldVisitor<'_> {
     fn request(&mut self, request: &mut ModelRequest) -> Result<bool, BoxError> {
-        let mut changed = self.blocks(&mut request.instructions)?;
+        let mut changed = false;
         for message in &mut request.messages {
             changed |= self.blocks(&mut message.content)?;
             changed |= self.extra(message.extra.as_mut())?;

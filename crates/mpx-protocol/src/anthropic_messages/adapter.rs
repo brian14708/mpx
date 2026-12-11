@@ -116,11 +116,20 @@ impl ProtocolAdapter for MessagesAdapter {
         cx: &AdapterContext,
     ) -> Result<ModelRequest> {
         let wire: MessagesRequest = crate::json::from_raw(Protocol::Messages, body)?;
-        let instructions = match wire.system {
-            Some(value) => decode_content(value, cx)?,
-            None => Vec::new(),
-        };
-        let mut messages = Vec::new();
+        let mut messages =
+            Vec::with_capacity(wire.messages.len() + usize::from(wire.system.is_some()));
+        if let Some(value) = wire.system {
+            let content = decode_content(value, cx)?;
+            if !content.is_empty() {
+                let mut extra = Extra::new(Protocol::Messages);
+                extra.sub_object_or_insert("system");
+                messages.push(Message {
+                    role: Role::System.into(),
+                    content,
+                    extra: Some(extra),
+                });
+            }
+        }
         for message in wire.messages {
             let role = crate::EnumToken::<Role>::from(AsRef::<str>::as_ref(&message.role));
             Message {
@@ -155,9 +164,7 @@ impl ProtocolAdapter for MessagesAdapter {
                     if let Some(extra) =
                         Extra::get_or_insert_for(&mut reasoning.extra, Protocol::Messages)
                     {
-                        extra
-                            .fields
-                            .insert(TURN_EFFORT.to_owned(), Value::Bool(true));
+                        extra.insert(TURN_EFFORT.to_owned(), Value::Bool(true));
                     }
                 }
             }
@@ -182,7 +189,6 @@ impl ProtocolAdapter for MessagesAdapter {
         Ok(ModelRequest {
             model: wire.model,
             session_id,
-            instructions,
             messages,
             assistant_prefill,
             tools,
@@ -508,32 +514,25 @@ fn encode_messages_request(
     }
 
     let mut system = Vec::new();
-    for block in &req.instructions {
-        system.extend(encode_blocks(block, Target::Request, cx)?);
-    }
     let translated = source.is_some_and(|source| source != Protocol::Messages);
-    let mut messages = req.messages.as_slice();
-    if translated {
-        // Keep later instruction updates in the conversation so they don't
-        // rewrite the system prompt and invalidate earlier cached turns.
-        let (prefix, _) = Message::split_instruction_prefix(messages);
-        let leading = prefix
-            .iter()
-            .take_while(|message| {
-                message
+    // Keep later updates in the conversation to preserve earlier cached turns.
+    let (prefix, _) = Message::split_instruction_prefix(&req.messages);
+    let leading = prefix
+        .iter()
+        .take_while(|message| {
+            message.extra.as_ref().is_some_and(|extra| {
+                extra.protocol == Protocol::Messages && extra.sub_object("system").is_some()
+            }) || (source != Some(Protocol::Messages)
+                && message.extra.as_ref().is_none_or(Extra::is_empty)
+                && message
                     .content
                     .iter()
-                    .all(|block| matches!(block, ContentBlock::Text { .. }))
-                    && !message.extra.as_ref().is_some_and(|extra| {
-                        extra.protocol == Protocol::Messages && !extra.is_empty()
-                    })
-            })
-            .count();
-        let (instructions, remaining) = messages.split_at(leading);
-        for block in instructions.iter().flat_map(|message| &message.content) {
-            system.extend(encode_blocks(block, Target::Request, cx)?);
-        }
-        messages = remaining;
+                    .all(|block| matches!(block, ContentBlock::Text { .. })))
+        })
+        .count();
+    let (instructions, messages) = req.messages.split_at(leading);
+    for block in instructions.iter().flat_map(|message| &message.content) {
+        system.extend(encode_blocks(block, Target::Request, cx)?);
     }
     if let Some(text) = format_instruction {
         system.push(json!({"type":"text","text":text}));
@@ -673,7 +672,7 @@ fn turn_effort(messages: &[Message]) -> Option<crate::EnumToken<ReasoningEffort>
         .rev()
         .filter_map(|message| message.extra.as_ref())
         .filter(|extra| extra.protocol == Protocol::Messages)
-        .filter_map(|extra| extra.fields.get("output_config"))
+        .filter_map(|extra| extra.fields().get("output_config"))
         .filter_map(|config| config.get("effort").and_then(Value::as_str))
         .map(parse_provider_effort)
         .find(|effort| effort.value().is_some())
@@ -992,9 +991,9 @@ fn document_text(map: &Map<String, Value>) -> Option<String> {
 
 /// Re-encodes a text block that came from a native non-text Messages block.
 fn native_text_block(text: &str, extra: Option<&Extra>) -> Option<Value> {
-    let fields = &extra
+    let fields = extra
         .filter(|extra| extra.protocol == Protocol::Messages)?
-        .fields;
+        .fields();
     let mut block = fields.clone();
     match fields.get("type").and_then(Value::as_str)? {
         "tool_reference" => {}
@@ -1305,7 +1304,7 @@ pub(crate) fn encode_block_for(
                         if let (Value::Object(encoded), Some(extra)) = (encoded, &result.extra)
                             && extra.protocol == Protocol::Messages
                         {
-                            for (key, field) in &extra.fields {
+                            for (key, field) in extra.fields() {
                                 encoded.insert(key.clone(), field.clone());
                             }
                         }
@@ -1318,7 +1317,7 @@ pub(crate) fn encode_block_for(
                     .as_ref()
                     .filter(|extra| extra.protocol == Protocol::Messages)
             {
-                for (key, field) in &extra.fields {
+                for (key, field) in extra.fields() {
                     if key != "content" {
                         map.entry(key.clone()).or_insert_with(|| field.clone());
                     }
@@ -1601,8 +1600,8 @@ fn encode_messages(
             }
         }
         let extra = match &message.extra {
-            Some(extra) if extra.protocol == Protocol::Messages => extra.fields.clone(),
-            Some(_) => {
+            Some(extra) if extra.protocol == Protocol::Messages => extra.fields().clone(),
+            Some(extra) if !extra.is_empty() => {
                 cx.diagnose(
                     DiagnosticKind::Dropped,
                     Protocol::Messages,
@@ -1611,7 +1610,7 @@ fn encode_messages(
                 )?;
                 Map::new()
             }
-            None => Map::new(),
+            _ => Map::new(),
         };
         // Anthropic rejects messages without content. Empty system turns
         // remain available for provider-native message metadata.
@@ -1982,7 +1981,7 @@ fn encode_reasoning(
         .extra
         .as_ref()
         .filter(|extra| extra.protocol != Protocol::Messages)
-        && !extra.fields.is_empty()
+        && !extra.fields().is_empty()
     {
         cx.diagnose(
             DiagnosticKind::Dropped,
@@ -2209,7 +2208,7 @@ fn request_extra(extra: Option<&Extra>, cx: &AdapterContext) -> Result<Map<Strin
 
 fn response_extra(extra: Option<&Extra>, cx: &AdapterContext) -> Result<Map<String, Value>> {
     Extra::response_header_for(extra, Protocol::Messages, cx, "response.extra")
-        .map(|extra| extra.fields)
+        .map(Extra::into_fields)
 }
 
 fn extra_map(extra: Option<&Extra>, cx: &AdapterContext, path: &str) -> Result<Map<String, Value>> {

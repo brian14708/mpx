@@ -1,3 +1,4 @@
+mod codec;
 mod graph;
 #[cfg(feature = "parquet")]
 mod parquet;

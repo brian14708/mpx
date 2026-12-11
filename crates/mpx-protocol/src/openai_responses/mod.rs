@@ -9,7 +9,7 @@ mod additional_tools;
 mod stream;
 mod wire;
 
-pub(crate) use adapter::{ResponsesAdapter, body_session_ids};
+pub(crate) use adapter::{ResponsesAdapter, body_session_ids, is_request_instruction};
 pub(crate) use additional_tools::{declaration_namespace, legacy_namespace_members};
 pub(crate) use stream::strip_block_bookkeeping;
 

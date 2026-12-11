@@ -287,8 +287,8 @@ pub(super) fn take_label(extra: &mut Option<Extra>, key: &str) -> Option<Map<Str
     let source = extra
         .as_mut()
         .filter(|extra| extra.protocol == Protocol::Responses)?;
-    let label = source.nested.remove(key)?;
-    if source.fields.is_empty() && source.nested.is_empty() {
+    let label = source.remove_sub_object(key)?;
+    if source.fields().is_empty() && source.nested().is_empty() {
         *extra = None;
     }
     Some(label)

@@ -17,23 +17,17 @@ use super::{
     invalid,
 };
 
+#[serde_with::skip_serializing_none]
 #[derive(Default, Deserialize, Serialize)]
 struct GenerationConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     stop_sequences: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     top_p: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     thinking_level: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     thinking_summaries: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_choice: Option<Value>,
     #[serde(flatten)]
     extra: Map<String, Value>,
@@ -56,16 +50,14 @@ pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelR
     let Some(extra) = Extra::get_or_insert_for(&mut request.extra, PROTOCOL) else {
         return false;
     };
-    extra
-        .fields
-        .insert(CONTINUATION_TOKEN_FIELD.to_owned(), json!(token));
+    extra.insert(CONTINUATION_TOKEN_FIELD.to_owned(), json!(token));
     request.messages.clear();
     if let Some(store) = request
         .continuation
         .take()
         .and_then(|continuation| continuation.store)
     {
-        extra.fields.insert("store".to_owned(), Value::Bool(store));
+        extra.insert("store".to_owned(), Value::Bool(store));
     }
     true
 }
@@ -85,11 +77,10 @@ pub(super) fn decode(
         })
         .filter(|model| !model.is_empty())
         .ok_or_else(|| invalid("expected a model or agent"))?;
-    let messages = decode_input(fields.remove("input").unwrap_or_default())?;
-    let instructions = string(&mut fields, "system_instruction")
-        .map(ContentBlock::text)
-        .into_iter()
-        .collect();
+    let mut messages = decode_input(fields.remove("input").unwrap_or_default())?;
+    if let Some(text) = string(&mut fields, "system_instruction") {
+        messages.insert(0, Message::text(Role::System, text));
+    }
     let tools = items(fields.remove("tools").unwrap_or_default())
         .into_iter()
         .map(decode_tool)
@@ -138,7 +129,6 @@ pub(super) fn decode(
     Ok(ModelRequest {
         model,
         session_id,
-        instructions,
         messages,
         tools,
         tool_choice: config.tool_choice.map(decode_choice),
@@ -346,7 +336,6 @@ pub(super) fn encode(
         metadata.insert("session_id".to_owned(), Value::String(session_id.clone()));
     }
     let mut instructions = Vec::new();
-    append_instructions(&req.instructions, &mut instructions, cx)?;
     let (leading, history) = Message::split_instruction_prefix(&req.messages);
     for message in leading {
         if message

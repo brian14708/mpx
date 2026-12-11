@@ -37,7 +37,6 @@ impl AtifExporter<'_> {
             project.submitted(
                 submitted.into_iter().map(|node| &node.message),
                 entry.compaction.map(|context| context.context_end),
-                &record.request.instructions,
                 timestamp,
             )?;
             if let Some(index) = project.outcome(record)
@@ -116,7 +115,6 @@ struct Projection {
     launches: HashMap<LaunchPrompt, Option<ObservationIndex>>,
     tool_call_ids: HashSet<String>,
     tool_definitions: Vec<Value>,
-    instructions: Vec<ContentBlock>,
     omitted_calls: bool,
 }
 
@@ -165,7 +163,6 @@ impl Projection {
         &mut self,
         mut submitted: impl ExactSizeIterator<Item = &'a Message>,
         context_end: Option<usize>,
-        instructions: &[ContentBlock],
         timestamp: Option<&str>,
     ) -> Result<()> {
         if let Some(end) = context_end {
@@ -173,9 +170,7 @@ impl Projection {
                 .checked_add(1)
                 .filter(|&count| count <= submitted.len())
                 .ok_or(Error::Invalid("ATIF compaction positions"))?;
-            self.compaction(instructions, submitted.by_ref().take(count), timestamp);
-        } else {
-            self.update_instructions(instructions);
+            self.compaction(submitted.by_ref().take(count), timestamp);
         }
         for message in submitted {
             let role = message.role.value().copied().unwrap_or(Role::User);
@@ -192,17 +187,13 @@ impl Projection {
 
     fn compaction<'a>(
         &mut self,
-        instructions: &[ContentBlock],
         replacement: impl Iterator<Item = &'a Message>,
         timestamp: Option<&str>,
     ) {
-        instructions.clone_into(&mut self.instructions);
         self.outstanding.clear();
         let mut results = Vec::new();
-        let messages = std::iter::once(instructions)
-            .chain(replacement.map(|message| message.content.as_slice()));
-        for blocks in messages {
-            let parts = blocks.iter().filter_map(|block| {
+        for message in replacement {
+            let parts = message.content.iter().filter_map(|block| {
                 block.native_compaction().map_or_else(
                     || content_part(block),
                     |item| {
@@ -229,15 +220,6 @@ impl Projection {
             step["timestamp"] = json!(timestamp);
         }
         self.steps.push(step);
-    }
-
-    fn update_instructions(&mut self, blocks: &[ContentBlock]) {
-        if !blocks.is_empty() && self.instructions != blocks {
-            blocks.clone_into(&mut self.instructions);
-            let _ = self.message(Role::System, blocks);
-        } else if blocks.is_empty() {
-            blocks.clone_into(&mut self.instructions);
-        }
     }
 
     fn message(&mut self, role: Role, blocks: &[ContentBlock]) -> Option<usize> {

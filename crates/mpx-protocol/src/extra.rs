@@ -1,4 +1,7 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+};
 
 use bon::Builder;
 use serde::{Deserialize, Serialize};
@@ -36,18 +39,45 @@ use crate::{AdapterContext, DiagnosticKind, Protocol, Result, json};
 /// assert_eq!(extra.sub_object("message").unwrap()["id"], "msg_1");
 /// ```
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "ExtraWire")]
 pub struct Extra {
     /// Protocol whose wire object owns these fields.
     pub(crate) protocol: Protocol,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    data: Option<Arc<ExtraFields>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ExtraFields {
     /// Original fields outside the model types.
-    #[serde(default)]
-    #[serde(skip_serializing_if = "Map::is_empty")]
-    pub(crate) fields: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    fields: Map<String, Value>,
     /// Original unknown fields of wire sub-objects, keyed by wire name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) nested: BTreeMap<String, Map<String, Value>>,
+    nested: BTreeMap<String, Map<String, Value>>,
 }
+
+#[derive(Deserialize)]
+struct ExtraWire {
+    protocol: Protocol,
+    #[serde(flatten)]
+    data: ExtraFields,
+}
+
+impl From<ExtraWire> for Extra {
+    fn from(wire: ExtraWire) -> Self {
+        Self::from_data(wire.protocol, wire.data)
+    }
+}
+
+impl PartialEq for Extra {
+    fn eq(&self, other: &Self) -> bool {
+        self.protocol == other.protocol && self.data() == other.data()
+    }
+}
+
+impl Eq for Extra {}
 
 /// Two unknown-field sets with different wire owners were merged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -68,11 +98,10 @@ impl Extra {
 
     /// Creates an empty unknown-field set for `protocol`.
     #[must_use]
-    pub fn new(protocol: Protocol) -> Self {
+    pub const fn new(protocol: Protocol) -> Self {
         Self {
             protocol,
-            fields: Map::new(),
-            nested: BTreeMap::new(),
+            data: None,
         }
     }
 
@@ -84,14 +113,48 @@ impl Extra {
         K: Into<String>,
         V: Into<Value>,
     {
-        Self {
+        Self::from_data(
             protocol,
-            fields: fields
-                .into_iter()
-                .map(|(key, value)| (key.into(), value.into()))
-                .collect(),
-            nested: BTreeMap::new(),
-        }
+            ExtraFields {
+                fields: fields
+                    .into_iter()
+                    .map(|(key, value)| (key.into(), value.into()))
+                    .collect(),
+                nested: BTreeMap::new(),
+            },
+        )
+    }
+
+    fn from_data(protocol: Protocol, data: ExtraFields) -> Self {
+        let data = (!data.fields.is_empty() || !data.nested.is_empty()).then(|| Arc::new(data));
+        Self { protocol, data }
+    }
+
+    fn data(&self) -> &ExtraFields {
+        static EMPTY: LazyLock<ExtraFields> = LazyLock::new(ExtraFields::default);
+        self.data.as_deref().unwrap_or_else(|| &EMPTY)
+    }
+
+    fn data_mut(&mut self) -> &mut ExtraFields {
+        Arc::make_mut(self.data.get_or_insert_with(Arc::default))
+    }
+
+    pub(crate) fn fields_mut(&mut self) -> &mut Map<String, Value> {
+        &mut self.data_mut().fields
+    }
+
+    pub(crate) fn into_fields(self) -> Map<String, Value> {
+        self.data
+            .map_or_else(Map::new, |data| Arc::unwrap_or_clone(data).fields)
+    }
+
+    pub(crate) fn nested(&self) -> &BTreeMap<String, Map<String, Value>> {
+        &self.data().nested
+    }
+
+    /// Removes the retained sub-object, keeping the distinction between missing and empty.
+    pub(crate) fn remove_sub_object(&mut self, key: &str) -> Option<Map<String, Value>> {
+        Arc::make_mut(self.data.as_mut()?).nested.remove(key)
     }
 
     /// Adds top-level fields, replacing any with the same keys.
@@ -133,39 +196,41 @@ impl Extra {
 
     /// Returns the original top-level fields.
     #[must_use]
-    pub const fn fields(&self) -> &Map<String, Value> {
-        &self.fields
+    pub fn fields(&self) -> &Map<String, Value> {
+        &self.data().fields
     }
 
     /// Iterates over the original top-level fields.
     pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
-        self.fields.iter()
+        self.fields().iter()
     }
 
     /// Iterates mutably over the original top-level fields.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&String, &mut Value)> {
-        self.fields.iter_mut()
+        self.data
+            .iter_mut()
+            .flat_map(|data| Arc::make_mut(data).fields.iter_mut())
     }
 
     /// Returns one original top-level field.
     #[must_use]
     pub fn field(&self, key: &str) -> Option<&Value> {
-        self.fields.get(key)
+        self.fields().get(key)
     }
 
     /// Returns mutable access to one original top-level field.
     pub fn field_mut(&mut self, key: &str) -> Option<&mut Value> {
-        self.fields.get_mut(key)
+        Arc::make_mut(self.data.as_mut()?).fields.get_mut(key)
     }
 
     /// Inserts an original top-level field, replacing an existing value.
     pub fn insert(&mut self, key: impl Into<String>, value: impl Into<Value>) -> Option<Value> {
-        self.fields.insert(key.into(), value.into())
+        self.fields_mut().insert(key.into(), value.into())
     }
 
     /// Removes and returns an original top-level field.
     pub fn remove(&mut self, key: &str) -> Option<Value> {
-        self.fields.remove(key)
+        Arc::make_mut(self.data.as_mut()?).fields.remove(key)
     }
 
     /// Returns whether no unknown fields are present.
@@ -173,30 +238,33 @@ impl Extra {
     /// Empty sub-objects carry no fields and do not count.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty() && self.nested.values().all(Map::is_empty)
+        self.fields().is_empty() && self.nested().values().all(Map::is_empty)
     }
 
     /// Iterates over the values of every retained field, nested ones included.
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
-        self.fields
-            .values_mut()
-            .chain(self.nested.values_mut().flat_map(Map::values_mut))
+        self.data.iter_mut().flat_map(|data| {
+            let data = Arc::make_mut(data);
+            data.fields
+                .values_mut()
+                .chain(data.nested.values_mut().flat_map(Map::values_mut))
+        })
     }
 
     /// Returns the unknown fields retained for the wire sub-object `key`.
     #[must_use]
     pub fn sub_object(&self, key: &str) -> Option<&Map<String, Value>> {
-        self.nested.get(key)
+        self.nested().get(key)
     }
 
     /// Returns mutable access to the unknown fields of wire sub-object `key`.
     pub fn sub_object_mut(&mut self, key: &str) -> Option<&mut Map<String, Value>> {
-        self.nested.get_mut(key)
+        Arc::make_mut(self.data.as_mut()?).nested.get_mut(key)
     }
 
     /// Returns the wire sub-object's fields, inserting an empty map if absent.
     pub fn sub_object_or_insert(&mut self, key: impl Into<String>) -> &mut Map<String, Value> {
-        self.nested.entry(key.into()).or_default()
+        self.data_mut().nested.entry(key.into()).or_default()
     }
 
     /// Records the unknown fields of the wire sub-object `key`.
@@ -208,7 +276,7 @@ impl Extra {
         K: Into<String>,
         V: Into<Value>,
     {
-        self.nested.insert(
+        self.data_mut().nested.insert(
             key.into(),
             fields
                 .into_iter()
@@ -219,7 +287,7 @@ impl Extra {
 
     /// Removes and returns the retained fields of the wire sub-object `key`.
     pub fn take_sub_object(&mut self, key: &str) -> Map<String, Value> {
-        self.nested.remove(key).unwrap_or_default()
+        self.remove_sub_object(key).unwrap_or_default()
     }
 
     /// Merges fields from the same protocol into this bag; `other`'s fields win.
@@ -240,15 +308,32 @@ impl Extra {
 
     /// Merges a bag whose protocol the caller has already verified.
     pub(crate) fn extend_same_protocol(&mut self, other: Self) {
-        self.fields.extend(other.fields);
-        for (key, fields) in other.nested {
-            self.nested.entry(key).or_default().extend(fields);
+        let Some(other) = other.data else {
+            return;
+        };
+        if self.data.is_none() {
+            self.data = Some(other);
+            return;
+        }
+        let ExtraFields { fields, nested } = Arc::unwrap_or_clone(other);
+        let data = self.data_mut();
+        data.fields.extend(fields);
+        for (key, fields) in nested {
+            data.nested.entry(key).or_default().extend(fields);
         }
     }
 
     /// Wraps unknown wire fields, or returns `None` when there are none.
     pub(crate) fn from_unknown(protocol: Protocol, fields: Map<String, Value>) -> Option<Self> {
-        (!fields.is_empty()).then(|| Self::from_fields(protocol, fields))
+        (!fields.is_empty()).then(|| {
+            Self::from_data(
+                protocol,
+                ExtraFields {
+                    fields,
+                    nested: BTreeMap::new(),
+                },
+            )
+        })
     }
 
     /// Returns the bag for `protocol`, creating one only when the slot is empty.
@@ -273,7 +358,7 @@ impl Extra {
     ) -> Option<&'a Value> {
         extra
             .filter(|extra| extra.protocol == protocol)
-            .and_then(|extra| extra.fields.get(key))
+            .and_then(|extra| extra.field(key))
     }
 
     /// Returns a copy of `extra`'s fields when `protocol` owns the bag, or an
@@ -281,7 +366,7 @@ impl Extra {
     pub(crate) fn owned_fields(extra: Option<&Self>, protocol: Protocol) -> Map<String, Value> {
         extra
             .filter(|extra| extra.protocol == protocol)
-            .map_or_else(Map::new, |extra| extra.fields.clone())
+            .map_or_else(Map::new, |extra| extra.fields().clone())
     }
 
     /// Returns a copy of what `extra` may emit into `target`'s wire objects.
@@ -298,8 +383,8 @@ impl Extra {
             Some(extra) if extra.protocol == target => Ok(extra.clone()),
             Some(extra) if !extra.is_empty() => {
                 let source = extra.protocol;
-                let fields = extra.fields.keys().map(|key| format!("{key:?}"));
-                let nested = extra.nested.iter().flat_map(|(object, fields)| {
+                let fields = extra.fields().keys().map(|key| format!("{key:?}"));
+                let nested = extra.nested().iter().flat_map(|(object, fields)| {
                     fields.keys().map(move |key| format!("{object:?}[{key:?}]"))
                 });
                 let names = fields.chain(nested).collect::<Vec<_>>().join(", ");
@@ -327,9 +412,9 @@ impl Extra {
         if extra.is_some_and(|extra| {
             extra.protocol == Protocol::Responses
                 && target != extra.protocol
-                && !extra.fields.is_empty()
-                && extra.nested.values().all(Map::is_empty)
-                && extra.fields.iter().all(|(key, value)| {
+                && !extra.fields().is_empty()
+                && extra.nested().values().all(Map::is_empty)
+                && extra.iter().all(|(key, value)| {
                     crate::openai_responses::ResponseEcho::is_metadata_field(key, value)
                 })
         }) {
@@ -356,8 +441,8 @@ impl Extra {
         path: &str,
     ) -> Result<Map<String, Value>> {
         match extra {
-            Some(extra) if extra.protocol == target => Ok(extra.fields.clone()),
-            _ => Self::cloned_for(extra, target, cx, path).map(|extra| extra.fields),
+            Some(extra) if extra.protocol == target => Ok(extra.fields().clone()),
+            _ => Self::cloned_for(extra, target, cx, path).map(Self::into_fields),
         }
     }
 
@@ -384,11 +469,12 @@ where
     V: Into<Value>,
 {
     fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, fields: I) {
-        self.fields.extend(
-            fields
-                .into_iter()
-                .map(|(key, value)| (key.into(), value.into())),
-        );
+        let mut fields = fields.into_iter();
+        if let Some((key, value)) = fields.next() {
+            self.insert(key, value);
+            self.fields_mut()
+                .extend(fields.map(|(key, value)| (key.into(), value.into())));
+        }
     }
 }
 
@@ -423,6 +509,32 @@ impl ReasoningSeal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_storage_is_lazy_and_clones_detach_when_edited() {
+        let mut extra = Extra::new(Protocol::Messages);
+        assert!(extra.data.is_none());
+        assert_eq!(extra.remove("missing"), None);
+        assert!(extra.data.is_none());
+        extra.insert("vendor", 1);
+        let mut edited = extra.clone();
+        assert!(Arc::ptr_eq(
+            extra.data.as_ref().unwrap(),
+            edited.data.as_ref().unwrap()
+        ));
+        edited.insert("vendor", 2);
+        assert_eq!(
+            serde_json::to_value(&extra).unwrap(),
+            serde_json::json!({
+                "protocol": "messages", "fields": {"vendor": 1}
+            })
+        );
+        assert_eq!(edited.field("vendor"), Some(&Value::from(2)));
+        assert_eq!(
+            serde_json::from_value::<Extra>(serde_json::to_value(&extra).unwrap()).unwrap(),
+            extra
+        );
+    }
 
     #[test]
     fn dropped_nested_fields_list_names_and_skip_markers() {

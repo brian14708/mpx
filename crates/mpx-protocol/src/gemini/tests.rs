@@ -1184,7 +1184,10 @@ async fn gemini_accepts_snake_case_request_fields() {
         ))
         .expect("snake_case request decodes");
     let request = decoded.body();
-    assert_eq!(request.instructions, vec![ContentBlock::text("be brief")]);
+    assert_eq!(
+        request.messages[0],
+        crate::Message::text(crate::Role::System, "be brief")
+    );
     assert_eq!(request.tools.len(), 3);
     assert_eq!(
         request.tool_choice(),

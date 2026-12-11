@@ -595,7 +595,7 @@ impl ContentBlock {
             && let Some(fields) = self
                 .extra_mut()
                 .filter(|extra| extra.protocol == Protocol::Responses)
-                .map(|extra| &mut extra.fields)
+                .map(Extra::fields_mut)
         {
             fields.retain(|key, value| key != "id" || !value.is_string());
         }
@@ -773,7 +773,10 @@ impl ContentBlock {
         if *executor == ToolExecutor::Client
             && extra.as_ref().is_some_and(|extra| {
                 extra.protocol == Protocol::Messages
-                    && extra.fields.get("type").and_then(serde_json::Value::as_str)
+                    && extra
+                        .fields()
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
                         == Some("server_tool_use")
             })
         {
@@ -829,7 +832,7 @@ pub struct Message {
 }
 
 impl Message {
-    /// Separates the instruction prefix from the ordered conversation.
+    /// Splits off consecutive leading system and developer messages.
     pub(crate) fn split_instruction_prefix(messages: &[Self]) -> (&[Self], &[Self]) {
         let end = messages
             .iter()

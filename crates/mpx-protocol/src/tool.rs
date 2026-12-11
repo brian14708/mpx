@@ -466,6 +466,7 @@ pub enum OutputFormatKind {
 #[non_exhaustive]
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Builder, Serialize, Deserialize)]
+#[serde(from = "OutputFormatFields")]
 pub struct OutputFormat {
     /// Broad output shape.
     #[builder(into)]
@@ -479,6 +480,56 @@ pub struct OutputFormat {
     pub strict: Option<bool>,
     /// Unmodeled format fields.
     pub extra: Option<Extra>,
+}
+
+#[derive(Deserialize)]
+struct OutputFormatFields {
+    kind: EnumToken<OutputFormatKind>,
+    #[serde(default, deserialize_with = "crate::json::present_value")]
+    schema: Option<Value>,
+    name: Option<String>,
+    strict: Option<bool>,
+    extra: Option<Extra>,
+}
+
+impl From<OutputFormatFields> for OutputFormat {
+    fn from(fields: OutputFormatFields) -> Self {
+        let OutputFormatFields {
+            kind,
+            schema,
+            name,
+            strict,
+            mut extra,
+        } = fields;
+        // Older Chat records retained a second copy of the modeled schema fields.
+        if kind.is(OutputFormatKind::JsonSchema)
+            && let Some(bag) = extra.as_mut()
+            && bag.protocol() == Protocol::ChatCompletions
+            && let Some(Value::Object(object)) = bag.field_mut("json_schema")
+        {
+            object.retain(|key, value| match key.as_str() {
+                "schema" => schema.as_ref() != Some(value),
+                "name" => name
+                    .as_deref()
+                    .is_none_or(|name| value.as_str() != Some(name)),
+                "strict" => strict.is_none_or(|strict| value.as_bool() != Some(strict)),
+                _ => true,
+            });
+            if object.is_empty() {
+                bag.remove("json_schema");
+                if bag.fields().is_empty() && bag.nested().is_empty() {
+                    extra = None;
+                }
+            }
+        }
+        Self {
+            kind,
+            schema,
+            name,
+            strict,
+            extra,
+        }
+    }
 }
 
 pub(crate) fn decode_flat_output_format(value: Value, protocol: Protocol) -> Option<OutputFormat> {

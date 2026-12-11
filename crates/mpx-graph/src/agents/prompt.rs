@@ -157,7 +157,7 @@ fn observe_named_launches(
         let Some(&root) = roots.get(id) else {
             continue;
         };
-        let Some(parent) = groups[root].as_deref() else {
+        let Some(parent) = groups.get(root).and_then(Option::as_deref) else {
             continue;
         };
         let known = latest[root].client_namespace(Some(parent));
@@ -244,7 +244,7 @@ fn observe_launches(
         else {
             continue;
         };
-        let Some(parent) = groups[root].as_deref() else {
+        let Some(parent) = groups.get(root).and_then(Option::as_deref) else {
             continue;
         };
         let Ok(arguments) = arguments.value() else {
@@ -381,7 +381,7 @@ fn root_for<'a>(
 ) -> Option<&'a str> {
     let mut cursor = id;
     let mut path = Vec::new();
-    let root = loop {
+    let mut root = loop {
         if let Some(&root) = roots.get(cursor) {
             break root;
         }
@@ -394,7 +394,15 @@ fn root_for<'a>(
         };
         cursor = parent;
     };
-    roots.extend(path.into_iter().map(|node| (node, root)));
+    // Histories can share leading system messages and diverge at their first turn.
+    let mut leading_system = nodes[root].message.role.is(Role::System);
+    for node in path.into_iter().rev() {
+        if leading_system && !nodes[node].message.role.is(Role::System) {
+            root = node;
+            leading_system = false;
+        }
+        roots.insert(node, root);
+    }
     Some(root)
 }
 

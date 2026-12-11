@@ -192,11 +192,7 @@ pub struct ModelRequest {
     /// Recognized nonempty values must agree across headers and body fields.
     #[builder(into)]
     pub session_id: Option<String>,
-    /// Leading system/developer content in canonical order.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub instructions: Vec<ContentBlock>,
-    /// Conversation history and current input.
+    /// Ordered conversation history and current input, including system instructions.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<Message>,
@@ -255,6 +251,20 @@ pub struct ModelRequest {
 }
 
 impl ModelRequest {
+    /// Whether `OpenAI` JSON mode needs the adapter to add a mention of JSON.
+    pub(crate) fn needs_json_hint(&self) -> bool {
+        self.output_format
+            .as_ref()
+            .is_some_and(|format| format.kind.is(crate::OutputFormatKind::JsonObject))
+            && !self
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(|block| {
+                    matches!(block, ContentBlock::Text { text, .. } if text.to_ascii_lowercase().contains("json"))
+                })
+    }
+
     /// Returns the recognized tool choice, if any.
     #[must_use]
     pub fn tool_choice(&self) -> Option<&ToolChoice> {
@@ -327,12 +337,13 @@ impl ModelRequest {
 
     /// Visits every content block, including nested tool-result content.
     pub fn visit_blocks_mut(&mut self, visitor: &mut impl FnMut(&mut ContentBlock)) {
-        visit_slice(&mut self.instructions, visitor);
         for message in &mut self.messages {
             visit_slice(&mut message.content, visitor);
         }
     }
 }
+
+pub(crate) const JSON_MODE_HINT: &str = "Respond with a single JSON value.";
 
 pub(crate) fn visit_slice(
     blocks: &mut [ContentBlock],

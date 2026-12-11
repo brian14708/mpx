@@ -220,7 +220,7 @@ where
 async fn serve_http<S, B>(
     layer: &IngressLayer,
     inner: S,
-    parts: http::request::Parts,
+    mut parts: http::request::Parts,
     body: B,
     #[cfg(feature = "store")] capture: Option<&crate::capture::RequestGuard>,
 ) -> http::Response<Body>
@@ -236,8 +236,8 @@ where
     #[cfg(feature = "store")]
     let body = crate::capture::RequestGuard::observe_request(capture, body);
     let result = async {
-        let endpoint =
-            route_http_request(translator, &parts).map_err(|error| (None, error.to_api_error()))?;
+        let endpoint = route_http_request(translator, &mut parts)
+            .map_err(|error| (None, error.to_api_error()))?;
         let protocol = endpoint.as_ref().map(Endpoint::protocol);
         #[cfg(feature = "store")]
         if let Some(capture) = capture {

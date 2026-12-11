@@ -258,7 +258,6 @@ pub(crate) fn portable_files(
 ) -> Result<Option<ModelRequest>> {
     let mut found = false;
     let mut probe = |block: &ContentBlock| found |= foreign_owner(block, target).is_some();
-    req.instructions.iter().for_each(&mut probe);
     for message in &req.messages {
         for block in &message.content {
             probe(block);
@@ -308,14 +307,7 @@ pub(crate) fn portable_files(
             "[{noun} omitted: it is stored by another provider and cannot be read here.]"
         ));
     };
-    for block in &mut req.instructions {
-        replace(block);
-    }
-    for message in &mut req.messages {
-        for block in &mut message.content {
-            block.visit_mut(&mut replace);
-        }
-    }
+    req.visit_blocks_mut(&mut replace);
     result?;
     Ok(Some(req))
 }

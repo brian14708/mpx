@@ -60,8 +60,11 @@ fn native_request_fallbacks_keep_message_roles_and_nested_content() {
         let source = foreign(target);
         let request = ModelRequest::builder()
             .model("test")
-            .instructions(vec![native(source, &["fallback instructions"])])
             .messages(vec![
+                Message::builder()
+                    .role(Role::System)
+                    .content(vec![native(source, &["fallback instructions"])])
+                    .build(),
                 Message::builder()
                     .role(Role::User)
                     .content(vec![
@@ -115,21 +118,21 @@ fn native_request_fallbacks_keep_message_roles_and_nested_content() {
             target,
             stage,
             DiagnosticKind::Fallback,
-            "instructions[0]",
+            "messages[0].content[0]",
         );
         assert_diagnostic(
             diagnostics,
             target,
             stage,
             DiagnosticKind::Dropped,
-            "messages[0].content[2]",
+            "messages[1].content[2]",
         );
         assert_diagnostic(
             diagnostics,
             target,
             stage,
             DiagnosticKind::Fallback,
-            "messages[2].content[0].content[1]",
+            "messages[3].content[0].content[1]",
         );
         let decoded = translator.decode_request(sent.wire).unwrap();
         let prompt = decoded.body().messages.iter().find(|message| {

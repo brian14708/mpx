@@ -19,7 +19,9 @@ use http_body_util::{BodyExt, Full, StreamBody};
 use tower::{Layer, ServiceExt, service_fn};
 
 use mpx_protocol::{BoxError, Endpoint, Protocol, Route, Translator};
-use mpx_tower::{Client, ClientLayer, IngressLayer, Passthrough, Upstream, UpstreamService};
+use mpx_tower::{
+    Client, ClientLayer, IngressLayer, NativeRoute, Passthrough, Upstream, UpstreamService,
+};
 
 #[tokio::test]
 async fn unmatched_routes_forward_raw_http_to_the_selected_upstream() {
@@ -206,14 +208,8 @@ async fn passthrough_only_upstream_requires_an_opaque_request() {
 async fn custom_route_forwards_native_http_through_ingress_and_client() {
     let translator = Translator::builder()
         .routes(vec![Route::new(|parts| {
-            (parts.method == Method::PUT && parts.uri.path() == "/files").then(|| {
-                Endpoint::passthrough(
-                    Protocol::Messages,
-                    Method::POST,
-                    http::uri::PathAndQuery::from_static("/v1/files?purpose=attachment"),
-                )
-                .unwrap()
-            })
+            (parts.method == Method::PUT && parts.uri.path() == "/files")
+                .then(|| Endpoint::passthrough(Protocol::Messages))
         })])
         .build();
     let transport = service_fn(|request: HttpRequest<Body>| async move {
@@ -251,6 +247,13 @@ async fn custom_route_forwards_native_http_through_ingress_and_client() {
         ));
     let service = IngressLayer::new(translator).layer(client);
     let request = HttpRequest::put("/files?key=hidden")
+        .extension(
+            NativeRoute::new(
+                Method::POST,
+                http::uri::PathAndQuery::from_static("/v1/files?purpose=attachment"),
+            )
+            .unwrap(),
+        )
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::AUTHORIZATION, "Bearer hidden")
         .body(Full::new(Bytes::from_static(&[0, 255])))
@@ -267,4 +270,9 @@ async fn custom_route_forwards_native_http_through_ingress_and_client() {
             .to_bytes(),
         "native response"
     );
+}
+
+#[test]
+fn native_route_requires_an_origin_relative_path() {
+    assert!(NativeRoute::new(Method::OPTIONS, http::uri::PathAndQuery::from_static("*")).is_err());
 }

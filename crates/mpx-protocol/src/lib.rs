@@ -179,7 +179,7 @@ pub use response_headers::passthrough_response_headers;
 pub use sse::{ResponseStreamDecoder, SseEvent, SseEvents};
 
 pub use retention::{ResponseRetention, ResponseScope, ResponsesStore};
-pub use route::{Endpoint, NativeRoute, Route};
+pub use route::{Endpoint, Route};
 pub use stream::EventStream;
 pub use stream::{BlockDelta, StreamEvent, TextAnnotation};
 pub use tool::{

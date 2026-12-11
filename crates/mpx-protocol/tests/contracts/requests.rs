@@ -113,14 +113,7 @@ fn requests_without_an_action_are_left_to_the_caller() {
     }
 
     let request = http::Request::post("/v1/messages")
-        .extension(
-            Endpoint::passthrough(
-                Protocol::Messages,
-                http::Method::POST,
-                "/v1/files".parse().unwrap(),
-            )
-            .unwrap(),
-        )
+        .extension(Endpoint::passthrough(Protocol::Messages))
         .body(())
         .unwrap();
     let (parts, ()) = request.into_parts();
@@ -258,9 +251,13 @@ async fn supported_request_fields_survive_every_protocol_pair() {
             .expect("fixture decodes");
         let canonical = decoded.body();
         assert_eq!(canonical.model, "m");
-        assert_eq!(canonical.instructions, [ContentBlock::text("Be concise")]);
+        assert!(canonical.messages[0].role.is(Role::System));
         assert_eq!(
-            canonical.messages,
+            canonical.messages[0].content,
+            [ContentBlock::text("Be concise")]
+        );
+        assert_eq!(
+            canonical.messages[1..],
             [
                 Message::text(Role::User, "First question"),
                 Message::text(
@@ -617,12 +614,12 @@ fn late_instructions_keep_the_prefix_stable_across_targets() {
                 .iter()
                 .any(|diagnostic| {
                     diagnostic.kind == DiagnosticKind::Approximated
-                        && diagnostic.path == "messages[2].role"
+                        && diagnostic.path == "messages[3].role"
                 })
         );
         let err = translate(LossPolicy::Reject).unwrap_err();
         assert!(
-            matches!(err, Error::LossPolicy { message } if message.contains("messages[2].role"))
+            matches!(err, Error::LossPolicy { message } if message.contains("messages[3].role"))
         );
     }
 

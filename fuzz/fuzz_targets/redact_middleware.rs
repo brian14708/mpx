@@ -128,8 +128,8 @@ fn build_request(input: &Input, secret: &str) -> ModelRequest {
     for place in input.places.iter().take(24) {
         match place {
             Place::Instructions => request
-                .instructions
-                .push(ContentBlock::text(format!("system {secret}"))),
+                .messages
+                .push(Message::text(Role::System, format!("system {secret}"))),
             Place::Text => blocks.push(ContentBlock::text(format!("text {secret}"))),
             Place::StructuredText => blocks.push(ContentBlock::text(value.to_string())),
             Place::ToolCall => {
@@ -234,7 +234,7 @@ fn build_request(input: &Input, secret: &str) -> ModelRequest {
     }
     let mut message = Message::text(Role::User, "");
     message.content = blocks;
-    request.messages = vec![message];
+    request.messages.push(message);
     request.session_id = match input.session_id {
         SessionId::None => None,
         SessionId::Blank => Some(" \t".to_owned()),
@@ -367,7 +367,7 @@ fuzz_target!(|input: Input| {
     let mut expected = ModelResponse::builder()
         .id("echo")
         .model("fuzz-model")
-        .content(request.messages[0].content.clone())
+        .content(request.messages.last().unwrap().content.clone())
         .build();
     // Streams run through the accumulator, which turns a completed turn with
     // tool calls into a tool-use stop; a complete response passes unchanged.
@@ -413,7 +413,7 @@ fuzz_target!(|input: Input| {
             let response = ModelResponse::builder()
                 .id("echo")
                 .model("fuzz-model")
-                .content(request.body().messages[0].content.clone())
+                .content(request.body().messages.last().unwrap().content.clone())
                 .build();
             let body = match *upstream {
                 Upstream::Complete => ModelResponseBody::Complete(response),

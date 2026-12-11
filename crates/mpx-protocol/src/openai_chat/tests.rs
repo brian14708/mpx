@@ -9,6 +9,43 @@ use crate::{
 };
 
 #[test]
+fn chat_schema_retains_only_unmodeled_fields_and_reads_legacy_copies() {
+    let translator = Translator::default();
+    let response_format = json!({
+        "type": "json_schema",
+        "json_schema": {
+            "schema": null,
+            "name": "answer",
+            "strict": true,
+            "vendor": {"enabled": false}
+        }
+    });
+    let decoded = translator
+        .decode_http_request(request(
+            "/v1/chat/completions",
+            &json!({"model":"m", "messages": [], "response_format": response_format}),
+        ))
+        .unwrap();
+    let format = decoded.body().output_format.as_ref().unwrap();
+    assert_eq!(
+        format.extra.as_ref().unwrap().field("json_schema"),
+        Some(&json!({
+            "vendor": {"enabled": false}
+        }))
+    );
+    let mut normalized = serde_json::to_value(decoded.body()).unwrap();
+    normalized["output_format"]["extra"]["fields"]["json_schema"] =
+        response_format["json_schema"].clone();
+    let restored: crate::ModelRequest = serde_json::from_value(normalized).unwrap();
+    assert_eq!(&restored, decoded.body());
+    let encoded = translator
+        .encode_http_request(&decoded.map(|_| restored), Protocol::ChatCompletions)
+        .unwrap();
+    let encoded: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    assert_eq!(encoded["response_format"], response_format);
+}
+
+#[test]
 fn chat_empty_tool_ids_are_stable_and_pair_results() {
     let translator = Translator::default();
     let decoded = translator
@@ -33,6 +70,41 @@ fn chat_empty_tool_ids_are_stable_and_pair_results() {
     };
     assert_eq!(call_id, result_id);
     assert_eq!(call_id, "call_0_0");
+}
+
+#[test]
+fn chat_stop_sequences_accept_both_shapes_and_encode_by_count() {
+    let translator = Translator::default();
+    for (stop, sequences, encoded_stop) in [
+        (None, vec![], None),
+        (Some(Value::Null), vec![], None),
+        (Some(json!([])), vec![], None),
+        (Some(json!("end")), vec!["end"], Some(json!("end"))),
+        (Some(json!(["end"])), vec!["end"], Some(json!("end"))),
+        (
+            Some(json!(["end", "stop"])),
+            vec!["end", "stop"],
+            Some(json!(["end", "stop"])),
+        ),
+    ] {
+        let mut wire = json!({
+            "model":"m",
+            "messages":[{"role":"user","content":"hello"}]
+        });
+        if let Some(stop) = stop {
+            wire["stop"] = stop;
+        }
+        let decoded = translator
+            .decode_http_request(request("/v1/chat/completions", &wire))
+            .unwrap();
+        assert_eq!(decoded.body().sampling.stop_sequences, sequences);
+
+        let encoded = translator
+            .encode_http_request(&decoded, Protocol::ChatCompletions)
+            .unwrap();
+        let output: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        assert_eq!(output.get("stop"), encoded_stop.as_ref());
+    }
 }
 
 #[test]
@@ -206,8 +278,11 @@ async fn response_messages_keep_only_message_level_extensions() {
         .extra
         .expect("message fields are kept");
     assert_eq!(extra.protocol, Protocol::ChatCompletions);
-    assert_eq!(Value::Object(extra.fields), json!({"vendor":"message"}));
-    assert!(extra.nested.is_empty());
+    assert!(extra.nested().is_empty());
+    assert_eq!(
+        Value::Object(extra.into_fields()),
+        json!({"vendor":"message"})
+    );
 
     // ModelResponse-level fields alone leave the message without extensions.
     let response = ModelResponse::builder()

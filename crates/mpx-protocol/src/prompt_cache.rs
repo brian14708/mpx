@@ -67,8 +67,6 @@ pub enum Lifetime {
 pub enum PromptGap {
     /// After a tool definition.
     Tool(usize),
-    /// After an instruction block.
-    Instruction(usize),
     /// After an entire message.
     Message(usize),
     /// After a content block within a message.
@@ -90,23 +88,23 @@ pub enum PromptGap {
 }
 
 impl PromptGap {
-    const fn shift_messages(self, prepended: usize) -> Self {
+    const fn shift_messages(self, start: usize, count: usize) -> Self {
         match self {
-            Self::Message(message) => Self::Message(message + prepended),
-            Self::Part { message, part } => Self::Part {
-                message: message + prepended,
+            Self::Message(message) if message >= start => Self::Message(message + count),
+            Self::Part { message, part } if message >= start => Self::Part {
+                message: message + count,
                 part,
             },
             Self::ToolResultPart {
                 message,
                 part,
                 result_part,
-            } => Self::ToolResultPart {
-                message: message + prepended,
+            } if message >= start => Self::ToolResultPart {
+                message: message + count,
                 part,
                 result_part,
             },
-            Self::Tool(_) | Self::Instruction(_) => self,
+            _ => self,
         }
     }
 }
@@ -159,12 +157,13 @@ impl PromptBoundary {
         request: &mut ModelRequest,
         edit: impl FnOnce(&mut ModelRequest) -> T,
     ) -> T {
-        Self::edit_request_with_history(request, 0, edit)
+        Self::edit_request_with_history(request, 0, 0, edit)
     }
 
     pub(crate) fn edit_request_with_history<T>(
         request: &mut ModelRequest,
-        prepended_messages: usize,
+        start: usize,
+        count: usize,
         edit: impl FnOnce(&mut ModelRequest) -> T,
     ) -> T {
         let Some(cache) = request
@@ -189,7 +188,7 @@ impl PromptBoundary {
         for mark in &cache.breakpoints {
             let boundary = &mark.after;
             if valid(boundary) {
-                new_gaps.insert(boundary.gap.shift_messages(prepended_messages));
+                new_gaps.insert(boundary.gap.shift_messages(start, count));
             }
         }
         let result = edit(request);
@@ -200,7 +199,7 @@ impl PromptBoundary {
                 if !valid(boundary) {
                     return true;
                 }
-                let gap = boundary.gap.shift_messages(prepended_messages);
+                let gap = boundary.gap.shift_messages(start, count);
                 let Some(bound) = after.get(&gap) else {
                     return false;
                 };
@@ -276,18 +275,15 @@ impl PromptBoundary {
                 return boundaries;
             }
         }
-        for (index, block) in request.instructions.iter().enumerate() {
-            hash_element(&mut hash, &mut buffer, "instruction", block);
-            if record(PromptGap::Instruction(index), &hash) {
-                return boundaries;
-            }
-        }
         for (message_index, message) in request.messages.iter().enumerate() {
             hash_element(
                 &mut hash,
                 &mut buffer,
                 "message",
-                &(&message.role, &message.extra),
+                &(
+                    &message.role,
+                    message.extra.as_ref().filter(|extra| !extra.is_empty()),
+                ),
             );
             for (part, block) in message.content.iter().enumerate() {
                 if let crate::ContentBlock::ToolResult {
@@ -341,7 +337,7 @@ impl PromptBoundary {
 
 fn prompt_extra(extra: &crate::Extra) -> Option<serde_json::Value> {
     let fields: serde_json::Map<_, _> = extra
-        .fields
+        .fields()
         .iter()
         .filter(|(key, _)| {
             !matches!(
@@ -351,8 +347,8 @@ fn prompt_extra(extra: &crate::Extra) -> Option<serde_json::Value> {
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    (!fields.is_empty() || extra.nested.values().any(|fields| !fields.is_empty()))
-        .then(|| serde_json::json!([extra.protocol, fields, extra.nested]))
+    (!fields.is_empty() || extra.nested().values().any(|fields| !fields.is_empty()))
+        .then(|| serde_json::json!([extra.protocol, fields, extra.nested()]))
 }
 
 fn hash_element(hash: &mut Sha256, buffer: &mut Vec<u8>, kind: &str, value: &impl Serialize) {
@@ -372,8 +368,8 @@ pub(crate) const fn supports_breakpoints(protocol: crate::Protocol) -> bool {
 }
 pub(crate) use codec::{
     CacheEncodeContext, DecodedCache, RejectedCacheFields, SentCacheFields, UnmarkedChatHints,
-    carries_only_probe, contains_untyped_cache_fields, decode_request_cache, encode_request_cache,
-    merge_message_probe, request_cache_write_hint, requires_cache_sites, unmarked_chat_write_hint,
+    contains_untyped_cache_fields, decode_request_cache, encode_request_cache,
+    request_cache_write_hint, requires_cache_sites, unmarked_chat_write_hint,
     validate_request_cache,
 };
 

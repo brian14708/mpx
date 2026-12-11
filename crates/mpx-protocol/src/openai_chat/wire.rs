@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use serde_with::{DeserializeFromStr, SerializeDisplay};
+use serde_with::{DefaultOnNull, DeserializeFromStr, OneOrMany, SerializeDisplay};
 use strum::{AsRefStr, Display, EnumString};
 
 #[derive(
@@ -161,43 +161,32 @@ impl From<&FinishReason> for crate::EnumToken<crate::StopReason> {
     }
 }
 
+#[serde_with::serde_as]
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct RequestWire {
     #[serde(default)]
     pub(crate) model: String,
     #[serde(default)]
     pub(crate) messages: Vec<MessageWire>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stream: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stream_options: Option<StreamOptionsWire>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_completion_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) temperature: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) top_p: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) top_k: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) stop: Option<StopWire>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde_as(as = "DefaultOnNull<OneOrMany<_>>")]
+    pub(crate) stop: Vec<String>,
     pub(crate) seed: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) presence_penalty: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) frequency_penalty: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) tools: Vec<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tool_choice: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) parallel_tool_calls: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) response_format: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) metadata: Option<Map<String, Value>>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -211,29 +200,17 @@ pub(crate) struct StreamOptionsWire {
     pub(crate) extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum StopWire {
-    One(String),
-    Many(Vec<String>),
-}
-
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct MessageWire {
     pub(crate) role: WireRole,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) content: Option<MessageContentWire>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) tool_calls: Vec<ToolCallWire>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) refusal: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning_content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) audio: Option<AudioOutputWire>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -246,19 +223,15 @@ pub(crate) enum MessageContentWire {
     Parts(Vec<ContentPartWire>),
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ContentPartWire {
     #[serde(rename = "type")]
     pub(crate) kind: ContentPartKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) image_url: Option<ImageUrlWire>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) input_audio: Option<InputAudioWire>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) file: Option<FileWire>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) refusal: Option<String>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -274,7 +247,7 @@ pub(crate) enum ImageUrlWire {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ImageUrlObjectWire {
     pub(crate) url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) detail: Option<String>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -283,41 +256,38 @@ pub(crate) struct ImageUrlObjectWire {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct InputAudioWire {
     pub(crate) data: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) format: Option<String>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct FileWire {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) file_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) file_data: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) filename: Option<String>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct AudioOutputWire {
     #[serde(default)]
     pub(crate) data: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) transcript: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) format: Option<String>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ToolCallWire {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) id: Option<String>,
-    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "type")]
     pub(crate) kind: Option<ToolCallKind>,
     #[serde(default, skip_serializing_if = "FunctionCallWire::is_empty")]
     pub(crate) function: FunctionCallWire,
@@ -325,11 +295,10 @@ pub(crate) struct ToolCallWire {
     pub(crate) extra: Map<String, Value>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct FunctionCallWire {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) arguments: Option<String>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -341,19 +310,17 @@ impl FunctionCallWire {
     }
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ResponseWire {
     #[serde(default)]
     pub(crate) id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) object: Option<ChatObject>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) created: Option<u64>,
     #[serde(default)]
     pub(crate) model: String,
     #[serde(default)]
     pub(crate) choices: Vec<ChoiceWire>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) usage: Option<UsageWire>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -365,17 +332,17 @@ pub(crate) struct ChoiceWire {
     pub(crate) index: Option<u32>,
     #[serde(default)]
     pub(crate) message: MessageWire,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) finish_reason: Option<FinishReason>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ChunkWire {
     #[serde(default)]
     pub(crate) id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) object: Option<ChatObject>,
     #[serde(default)]
     pub(crate) created: u64,
@@ -383,7 +350,6 @@ pub(crate) struct ChunkWire {
     pub(crate) model: String,
     #[serde(default)]
     pub(crate) choices: Vec<StreamChoiceWire>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) usage: Option<UsageWire>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -395,7 +361,7 @@ pub(crate) struct StreamChoiceWire {
     pub(crate) index: Option<u32>,
     #[serde(default)]
     pub(crate) delta: DeltaWire,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) finish_reason: Option<FinishReason>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -422,15 +388,12 @@ fn choice_index<'de, D: serde::Deserializer<'de>>(
     })
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct DeltaWire {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) role: Option<WireRole>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) refusal: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) tool_calls: Vec<DeltaToolCallWire>,
@@ -438,13 +401,12 @@ pub(crate) struct DeltaWire {
     pub(crate) extra: Map<String, Value>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct DeltaToolCallWire {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) index: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) id: Option<String>,
-    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "type")]
     pub(crate) kind: Option<ToolCallKind>,
     #[serde(default, skip_serializing_if = "FunctionCallWire::is_empty")]
     pub(crate) function: FunctionCallWire,
@@ -452,28 +414,23 @@ pub(crate) struct DeltaToolCallWire {
     pub(crate) extra: Map<String, Value>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct UsageWire {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) prompt_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) completion_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) total_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) prompt_tokens_details: Option<PromptTokensDetailsWire>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) completion_tokens_details: Option<CompletionTokensDetailsWire>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct PromptTokensDetailsWire {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cached_tokens: Option<u64>,
     /// Tokens written to the provider-managed prompt cache.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cache_write_tokens: Option<u64>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -481,7 +438,7 @@ pub(crate) struct PromptTokensDetailsWire {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct CompletionTokensDetailsWire {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning_tokens: Option<u64>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
@@ -492,14 +449,13 @@ pub(crate) struct ErrorEnvelopeWire {
     pub(crate) error: ErrorBodyWire,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct ErrorBodyWire {
-    #[serde(default)]
     pub(crate) message: String,
-    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "type")]
     pub(super) kind: Option<ErrorType>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) code: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) param: Option<Value>,
 }

@@ -98,7 +98,7 @@ pub(crate) fn strip_block_bookkeeping(block: &mut ContentBlock) {
     if extra.protocol != Protocol::Responses {
         return;
     }
-    extra.fields.retain(|key, value| match key.as_str() {
+    extra.fields_mut().retain(|key, value| match key.as_str() {
         "internal_chat_message_metadata_passthrough" | MESSAGE_PART => false,
         "metadata" => !value
             .as_object()
@@ -110,7 +110,7 @@ pub(crate) fn strip_block_bookkeeping(block: &mut ContentBlock) {
     // The actual call ID is modeled separately. Block events may carry it too.
     if tool_call {
         extra
-            .fields
+            .fields_mut()
             .retain(|key, value| key != "id" || !value.is_string());
     }
 }
@@ -241,9 +241,7 @@ impl ResponsesStreamDecoder {
             (self.message_ids.get(&output), &mut block)
         {
             let extra = extra.get_or_insert_with(|| crate::Extra::new(Protocol::Responses));
-            extra
-                .fields
-                .insert(MESSAGE_PART.to_owned(), json!({"id":id,"index":content}));
+            extra.insert(MESSAGE_PART.to_owned(), json!({"id":id,"index":content}));
         }
         block
     }
@@ -271,7 +269,7 @@ impl ResponsesStreamDecoder {
                 });
             } else if let Some(annotations) = block
                 .extra()
-                .and_then(|extra| extra.fields.get("annotations"))
+                .and_then(|extra| extra.fields().get("annotations"))
                 .and_then(Value::as_array)
             {
                 for (annotation_index, annotation) in annotations.iter().enumerate() {
@@ -1518,13 +1516,12 @@ impl ResponsesStreamEncoder {
                 Ok(Vec::new())
             }
             StreamEvent::ResponseMetadata { extra } if extra.protocol == Protocol::Responses => {
-                if let Some(id) = extra.fields.get(MESSAGE_DONE).and_then(Value::as_str) {
+                if let Some(id) = extra.fields().get(MESSAGE_DONE).and_then(Value::as_str) {
                     return Ok(self.stop_message(id).into_iter().collect());
                 }
                 self.extra
                     .get_or_insert_with(|| crate::Extra::new(Protocol::Responses))
-                    .fields
-                    .extend(extra.fields);
+                    .extend(extra.into_fields());
                 Ok(Vec::new())
             }
             StreamEvent::Ping => {

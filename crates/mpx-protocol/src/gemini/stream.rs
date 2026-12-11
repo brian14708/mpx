@@ -209,7 +209,7 @@ impl GeminiStreamDecoder {
                 let code = extra.as_ref().is_some_and(|extra| {
                     ["executableCode", "codeExecutionResult"]
                         .iter()
-                        .any(|key| extra.fields.contains_key(*key))
+                        .any(|key| extra.fields().contains_key(*key))
                 });
                 if extra.is_some() {
                     // A signed (or otherwise annotated) text part keeps its
@@ -402,7 +402,7 @@ impl StreamEncoder for GeminiStreamEncoder {
                 self.safety.clear();
                 self.searches.clear();
                 if let Some(extra) = extra.as_mut().filter(|extra| extra.protocol == PROTOCOL) {
-                    self.continuation_token = take_continuation_token(&mut extra.fields);
+                    self.continuation_token = take_continuation_token(extra.fields_mut());
                     self.candidate_fields = take_candidate_extra(extra);
                     self.feedback_fields = extra.take_sub_object(PROMPT_FEEDBACK);
                 }
@@ -464,7 +464,7 @@ impl StreamEncoder for GeminiStreamEncoder {
                 )?])
             }
             StreamEvent::ResponseMetadata { mut extra } if extra.protocol == PROTOCOL => {
-                if let Some(token) = extra.fields.remove(CONTINUATION_TOKEN_FIELD) {
+                if let Some(token) = extra.remove(CONTINUATION_TOKEN_FIELD) {
                     self.continuation_token = Some(token);
                 }
                 self.candidate_fields
@@ -769,7 +769,7 @@ impl GeminiStreamEncoder {
 
     fn take_response_extra(&mut self, cx: &AdapterContext) -> Result<Map<String, Value>> {
         Extra::response_header_for(self.extra.take().as_ref(), PROTOCOL, cx, "stream.extra")
-            .map(|extra| response_fields(extra.fields))
+            .map(|extra| response_fields(extra.into_fields()))
     }
 }
 

@@ -268,7 +268,7 @@ impl ResponseAccumulator {
                         .is_none_or(|extra| extra.protocol == annotation.protocol)
                 {
                     let extra = extra.get_or_insert_with(|| Extra::new(annotation.protocol));
-                    annotation.insert_into(&mut extra.fields);
+                    annotation.insert_into(extra.fields_mut());
                 }
             }
             _ => {}

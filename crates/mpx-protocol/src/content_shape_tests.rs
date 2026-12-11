@@ -360,27 +360,41 @@ fn translated_responses_keeps_native_instruction_roles() {
 
 #[test]
 fn responses_relay_preserves_native_input() {
-    let native = json!({"model":"m","instructions":"Be brief.","input":[
-        {"role":"developer","content":"Plan only."},
-        {"role":"user","content":"Plan."},
-        {"role":"system","content":"Now implement."}
-    ]});
     let translator = Translator::default();
-    let decoded = translator
-        .decode_http_request(request("/v1/responses", &native))
-        .expect("decodes");
     let relay = UpstreamScope {
         protocol: Protocol::Responses,
         base_uri: "https://relay.example".parse().unwrap(),
         account_id: None,
     };
-    let encoded = translator
-        .encode_http_request_for_upstream(&decoded, &relay)
-        .expect("encodes");
-    let wire: Value = serde_json::from_slice(encoded.wire.body()).expect("JSON");
-    assert_eq!(wire["instructions"], "Be brief.");
-    assert_eq!(wire["input"][0]["role"], "developer");
-    assert_eq!(wire["input"][2]["role"], "system");
+    for instructions in [None, Some("Be brief.")] {
+        let mut native = json!({"model":"m","input":[
+            {"role":"system","content":[
+                {"type":"input_text","text":"Follow the plan."},
+                {"type":"input_text","text":"Ask before changing it."}
+            ]},
+            {"role":"developer","content":"Plan only."},
+            {"role":"user","content":"Plan."},
+            {"role":"system","content":"Now implement."}
+        ]});
+        if let Some(text) = instructions {
+            native["instructions"] = json!(text);
+        }
+        let decoded = translator
+            .decode_http_request(request("/v1/responses", &native))
+            .expect("decodes");
+        let normalized = serde_json::to_value(decoded.body()).unwrap();
+        assert!(normalized.get("instructions").is_none());
+        let encoded = translator
+            .encode_http_request_for_upstream(&decoded, &relay)
+            .expect("encodes");
+        let wire: Value = serde_json::from_slice(encoded.wire.body()).expect("JSON");
+        assert_eq!(wire["instructions"].as_str(), instructions);
+        assert_eq!(wire["input"][0]["role"], "system");
+        assert_eq!(wire["input"][0]["content"], native["input"][0]["content"]);
+        assert_eq!(wire["input"][1]["role"], "developer");
+        assert_eq!(wire["input"][2]["role"], "user");
+        assert_eq!(wire["input"][3]["role"], "system");
+    }
 }
 
 #[test]

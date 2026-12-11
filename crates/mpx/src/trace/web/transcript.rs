@@ -273,15 +273,8 @@ fn transcript_view(
                 content::message_blocks(cx, &response.content, 0, &pairs)?,
             ));
         }
-        let model = if matches!(page, TranscriptPage::Model(_)) {
-            Some(model::details(
-                cx,
-                path,
-                timing.duration.map(compact_duration),
-            )?)
-        } else {
-            None
-        };
+        let model = matches!(page, TranscriptPage::Model(_))
+            .then(|| model::details(cx, path, timing.duration.map(compact_duration)));
         let details = message_list(
             cx,
             response_model,
@@ -309,18 +302,6 @@ fn transcript_messages<'a>(
     selected: &CallRecord,
 ) -> mpx_store::Result<Vec<TranscriptMessage<'a>>> {
     let mut messages = Vec::new();
-    if !selected.request.instructions.is_empty() {
-        messages.push(TranscriptMessage {
-            message: Cow::Owned(
-                Message::builder()
-                    .role(Role::System)
-                    .content(selected.request.instructions.clone())
-                    .build(),
-            ),
-            reply_from: None,
-            compaction: None,
-        });
-    }
     for entry in calls {
         messages.extend(
             snapshot

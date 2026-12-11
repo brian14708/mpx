@@ -8,7 +8,7 @@ use {
     serde_json::{json, value::RawValue},
 };
 
-use crate::{Endpoint, NativeRoute, Protocol};
+use crate::{Endpoint, Protocol};
 use crate::{ResponseScope, ResponsesStore, translator::json_response};
 
 /// Model entries authorized for the caller of a model discovery request.
@@ -44,11 +44,9 @@ pub enum Operation {
         /// Response identifier.
         id: String,
     },
-    /// Caller-supplied routing metadata for opaque HTTP forwarding.
-    Passthrough {
-        /// Explicit method and path override.
-        target: Option<NativeRoute>,
-    },
+    /// A request handled by the caller as opaque HTTP. This marker exists only in memory.
+    #[serde(skip)]
+    Passthrough,
 }
 
 impl Operation {
@@ -62,7 +60,7 @@ impl Operation {
             Self::GetModel { .. } => "get_model",
             Self::GetResponse { .. } => "get_response",
             Self::DeleteResponse { .. } => "delete_response",
-            Self::Passthrough { .. } => "passthrough",
+            Self::Passthrough => "passthrough",
         }
     }
 
@@ -81,7 +79,7 @@ impl Operation {
     /// Whether the gateway forwards this operation as native HTTP.
     #[must_use]
     pub const fn is_native(&self) -> bool {
-        matches!(self, Self::Passthrough { .. })
+        matches!(self, Self::Passthrough)
     }
 
     /// Whether the operation counts input tokens.

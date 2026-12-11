@@ -278,7 +278,7 @@ pub(super) fn encode_content(block: &ContentBlock, cx: &AdapterContext) -> Resul
                 if mime.is_some_and(|mime| mime.starts_with("video/"))
                     || extra.as_ref().is_some_and(|extra| {
                         extra.protocol == PROTOCOL
-                            && extra.fields.get("type").and_then(Value::as_str) == Some("video")
+                            && extra.fields().get("type").and_then(Value::as_str) == Some("video")
                     })
                 {
                     "video"
@@ -395,7 +395,7 @@ pub(super) fn encode_step(block: &ContentBlock, cx: &AdapterContext) -> Result<O
                 content.push(json!({"type": "text", "text": text}));
             }
             if let Some(extra) = extra.as_ref().filter(|extra| extra.protocol == PROTOCOL)
-                && let Some(other) = extra.fields.get("summary").and_then(Value::as_array)
+                && let Some(other) = extra.fields().get("summary").and_then(Value::as_array)
             {
                 content.extend(other.iter().cloned());
             }

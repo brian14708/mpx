@@ -93,6 +93,7 @@ impl ReplyTranslator {
 
     /// The translator configured for this prepared request.
     #[doc(hidden)]
+    #[must_use]
     pub const fn translator(&self) -> &Translator {
         &self.upstream.translator
     }
@@ -304,8 +305,8 @@ impl Translator {
 
     /// Finds endpoint metadata, including the model in the path and the stream flag.
     ///
-    /// An explicit endpoint or configured route can carry a caller's passthrough
-    /// target. Unmatched requests have no endpoint.
+    /// An explicit endpoint or configured route can identify a protocol for
+    /// caller-handled HTTP. Unmatched requests have no endpoint.
     #[must_use]
     pub fn detect(&self, parts: &http::request::Parts) -> Option<Endpoint> {
         parts
@@ -548,9 +549,7 @@ impl Translator {
             ),
             Some(adapter) => {
                 let protocol = endpoint.protocol();
-                prompt_cache::decode_request_cache(protocol, payload(), |raw, probe| {
-                    let mut cx = cx.clone();
-                    cx.cache_probe = probe.map(Arc::from);
+                prompt_cache::decode_request_cache(protocol, payload(), |raw| {
                     adapter.decode_request(&endpoint, &parts, raw, &cx)
                 })?
             }
@@ -829,12 +828,10 @@ impl Translator {
                     rejected_fields,
                 };
                 cx.check_unmarked_chat = encode_context.is_cache_free_chat(&prepared);
-                let project = |raw: &RawValue, probe: &str| {
-                    let mut probe_cx = AdapterContext::default();
-                    probe_cx.cache_probe = Some(Arc::from(probe));
+                let project = |raw: &RawValue| {
                     let endpoint = Endpoint::from(protocol);
                     let (parts, ()) = http::Request::new(()).into_parts();
-                    adapter.decode_request(&endpoint, &parts, raw, &probe_cx)
+                    adapter.decode_request(&endpoint, &parts, raw, &AdapterContext::default())
                 };
                 prompt_cache::encode_request_cache(
                     encode_context,
@@ -1478,7 +1475,7 @@ pub(crate) fn classify_context_overflow(error: &mut ApiError, status: Option<Sta
 /// Approximates a request's input tokens when no upstream can count them.
 ///
 /// The estimate is about one token per four bytes of the serialized prompt
-/// (instructions, messages, and tools), with each inline media item counted
+/// (messages and tools), with each inline media item counted
 /// as a fixed 1024 tokens instead of its encoded size. It is approximate.
 fn estimate_token_count(
     request: &ModelRequest,
@@ -1512,7 +1509,6 @@ fn estimate_input_tokens(request: &ModelRequest) -> u64 {
         });
     }
     let bytes = [
-        json::wire_size(&prompt.instructions),
         json::wire_size(&prompt.messages),
         json::wire_size(&prompt.tools),
     ]
@@ -1553,11 +1549,10 @@ fn any_media_source(
             _ => false,
         })
     }
-    any(&request.instructions, &predicate)
-        || request
-            .messages
-            .iter()
-            .any(|message| any(&message.content, &predicate))
+    request
+        .messages
+        .iter()
+        .any(|message| any(&message.content, &predicate))
 }
 
 fn normalize_inline_media(request: &mut ModelRequest, target: Protocol, cx: &AdapterContext) {

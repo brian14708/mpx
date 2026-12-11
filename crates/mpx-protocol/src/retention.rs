@@ -8,6 +8,7 @@ use hashlink::LinkedHashMap;
 use crate::{
     ApiError, ApiErrorKind, ClientContext, Message, ModelRequest, ModelResponse, ModelResponseBody,
     Operation, PromptBoundary, Protocol, StopReason, StreamEvent,
+    openai_responses::is_request_instruction,
 };
 
 /// Authenticated identity and conversation for retained Responses.
@@ -199,10 +200,11 @@ impl ResponsesStore {
 }
 
 fn replay(request: &mut ModelRequest, turn: &RetainedTurn) {
-    let mut history = turn.history.clone();
-    PromptBoundary::edit_request_with_history(request, history.len(), |request| {
-        history.append(&mut request.messages);
-        request.messages = history;
+    let start = inherited_start(request);
+    PromptBoundary::edit_request_with_history(request, start, turn.history.len(), |request| {
+        request
+            .messages
+            .splice(start..start, turn.history.iter().cloned());
         if let Some(store) = request
             .continuation
             .take()
@@ -211,16 +213,19 @@ fn replay(request: &mut ModelRequest, turn: &RetainedTurn) {
             request
                 .extra
                 .get_or_insert_with(|| crate::Extra::new(Protocol::Responses))
-                .fields
-                .insert("store".into(), serde_json::Value::Bool(store));
+                .insert("store", serde_json::Value::Bool(store));
         }
     });
 }
 
 pub(crate) fn retained_history(request: &ModelRequest) -> Vec<Message> {
-    let mut history = request.messages.clone();
+    let mut history = request.messages[inherited_start(request)..].to_vec();
     neutral_history(&mut history);
     history
+}
+
+fn inherited_start(request: &ModelRequest) -> usize {
+    usize::from(request.messages.first().is_some_and(is_request_instruction))
 }
 
 /// Prepares turns for replay.
@@ -234,7 +239,9 @@ fn neutral_history(messages: &mut [Message]) {
         for block in &mut message.content {
             block.visit_mut(&mut |block| {
                 if let Some(extra) = block.extra_mut() {
-                    extra.fields.retain(|key, _| !key.starts_with("_mpx_"));
+                    extra
+                        .fields_mut()
+                        .retain(|key, _| !key.starts_with("_mpx_"));
                 }
             });
         }
@@ -295,7 +302,7 @@ impl ResponsesStore {
                 .or_else(|| {
                     body.extra
                         .as_ref()
-                        .and_then(|extra| extra.fields.get("store"))
+                        .and_then(|extra| extra.fields().get("store"))
                         .and_then(serde_json::Value::as_bool)
                 })
                 != Some(false);
@@ -458,29 +465,34 @@ fn retention_limit_error(reason: String) -> ApiError {
 mod tests {
     use super::*;
     use crate::{
-        Breakpoint, ContentBlock, Continuation, PromptCache, PromptGap, ResponseId, Role, Tool,
+        Breakpoint, Continuation, PromptCache, PromptGap, ResponseId, Role, Tool, Translator,
+        test_support::request, test_transport::HttpTranslator as _,
     };
 
     #[test]
     fn replay_keeps_tool_and_instruction_gaps_and_shifts_message_gaps() {
-        let mut request = ModelRequest {
-            tools: vec![Tool::function(
-                "lookup",
-                "Look up a value",
-                serde_json::json!({"type":"object"}),
-            )],
-            instructions: vec![ContentBlock::text("instructions")],
-            messages: vec![Message::text(Role::User, "next")],
-            continuation: Some(Continuation {
-                previous_response_id: ResponseId::new("resp_old"),
-                store: Some(false),
-            }),
-            ..ModelRequest::default()
-        };
+        let mut request = Translator::default()
+            .decode_http_request(request(
+                "/v1/responses",
+                &serde_json::json!({
+                    "model":"m", "instructions":"instructions", "input":"next"
+                }),
+            ))
+            .unwrap()
+            .into_body();
+        request.tools = vec![Tool::function(
+            "lookup",
+            "Look up a value",
+            serde_json::json!({"type":"object"}),
+        )];
+        request.continuation = Some(Continuation {
+            previous_response_id: ResponseId::new("resp_old"),
+            store: Some(false),
+        });
         let gaps = [
             PromptGap::Tool(0),
-            PromptGap::Instruction(0),
             PromptGap::Message(0),
+            PromptGap::Message(1),
         ];
         request.prompt_cache = Some(PromptCache {
             automatic: None,
@@ -492,11 +504,14 @@ mod tests {
                 })
                 .collect(),
         });
+        let mut earlier = request.clone();
+        let policy = Message::text(Role::System, "in-band policy");
+        earlier.messages.truncate(1);
+        earlier
+            .messages
+            .extend([policy.clone(), Message::text(Role::User, "earlier")]);
         let turn = RetainedTurn {
-            history: vec![
-                Message::text(Role::User, "earlier"),
-                Message::text(Role::Assistant, "answer"),
-            ],
+            history: retained_history(&earlier),
             response: ModelResponse::default(),
         };
 
@@ -510,12 +525,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 PromptGap::Tool(0),
-                PromptGap::Instruction(0),
-                PromptGap::Message(2)
+                PromptGap::Message(0),
+                PromptGap::Message(3)
             ]
         );
         assert!(marks.iter().all(|mark| mark.after.matches(&request)));
+        assert!(is_request_instruction(&request.messages[0]));
+        assert_eq!(request.messages[1], policy);
         assert!(request.continuation.is_none());
-        assert_eq!(request.extra.as_ref().unwrap().fields["store"], false);
+        assert_eq!(request.extra.as_ref().unwrap().fields()["store"], false);
     }
 }

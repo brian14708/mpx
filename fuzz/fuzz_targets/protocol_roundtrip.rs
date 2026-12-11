@@ -59,7 +59,7 @@ struct PortableRequest<'a> {
 /// Projects a request to the meaning every protocol translation preserves.
 impl<'a> From<&'a ModelRequest> for PortableRequest<'a> {
     fn from(request: &'a ModelRequest) -> Self {
-        // Protocols without an instruction field carry instructions as leading system messages.
+        // Some protocols combine leading instruction messages into one.
         let conversation_start = request
             .messages
             .iter()
@@ -68,14 +68,9 @@ impl<'a> From<&'a ModelRequest> for PortableRequest<'a> {
         Self {
             model: &request.model,
             session_id: request.session_id.as_deref(),
-            instructions: request
-                .instructions
+            instructions: request.messages[..conversation_start]
                 .iter()
-                .chain(
-                    request.messages[..conversation_start]
-                        .iter()
-                        .flat_map(|message| &message.content),
-                )
+                .flat_map(|message| &message.content)
                 .collect(),
             messages: request.messages[conversation_start..]
                 .iter()
@@ -107,8 +102,8 @@ fuzz_target!(|input: RoundtripInput| {
     let mut request = ModelRequest::builder()
         .model("fuzz-model")
         .session_id("fuzz-session")
-        .instructions(vec![ContentBlock::text(format!("instruction {value}"))])
         .messages(vec![
+            Message::text(Role::System, format!("instruction {value}")),
             Message::text(Role::User, format!("question {value}")),
             Message::text(Role::Assistant, format!("answer {value}")),
             Message::text(Role::User, format!("followup {value}")),

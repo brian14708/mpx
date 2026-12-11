@@ -4,22 +4,16 @@ use mpx_protocol::{
 };
 use mpx_store::Outcome;
 use topcoat::{
-    Result,
     context::Cx,
     view::{BoxView, View, ViewExt, view},
 };
 
 use super::super::outcome_badge;
-use super::{content, display_response};
+use super::display_response;
 
-pub(super) fn details(
-    cx: &Cx,
-    path: &CallPath,
-    duration: Option<String>,
-) -> Result<impl View + use<>> {
+pub(super) fn details(cx: &Cx, path: &CallPath, duration: Option<String>) -> impl View + use<> {
     let call = &path.envelope;
     let request = &call.request;
-    let instructions = content::blocks(cx, &request.instructions)?;
     let tools = request.tools.iter().map(tool_label).collect::<Vec<_>>();
     let request_fields = request_fields(path);
     let response = display_response(&call.outcome);
@@ -69,16 +63,10 @@ pub(super) fn details(
     ];
     let error_message = error.map(|error| error.message.clone());
     let cx = cx.clone();
-    Ok(view! {
+    view! {
         <section class="panel inspection-panel">
             <h2 class="section-title">"MPX request"</h2>
             (fields(cx, request_fields))
-            if let Some(instructions) = instructions {
-                <details class="disclosure">
-                    <summary>"Instructions"</summary>
-                    <div class="disclosure-body">(instructions)</div>
-                </details>
-            }
             if !tools.is_empty() {
                 <details class="disclosure">
                     <summary>"Available tools (" (tools.len()) ")"</summary>
@@ -108,7 +96,7 @@ pub(super) fn details(
                 (fields(cx, outcome_fields))
             }
         </section>
-    })
+    }
 }
 
 fn request_fields(

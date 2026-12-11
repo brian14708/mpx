@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Current SQLite and Parquet schema revision.
-pub const SCHEMA_VERSION: i32 = 2_026_120_702;
+pub const SCHEMA_VERSION: i32 = 2_026_121_102;
 
 const MAX_INGEST_BUNDLES: usize = 1024;
 // A full-size gateway request can appear at both HTTP boundaries and in the

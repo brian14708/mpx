@@ -58,8 +58,7 @@ agent and thread evidence.
 ## Storage
 
 Use `Sqlite::prune` to remove old traces and `Sqlite::compact` to reclaim disk
-space. The current SQLite and Parquet revision is `2026120702`. Use a fresh
-database if MPX reports an incompatible schema.
+space. Use a fresh database if MPX reports an incompatible schema.
 
 To use a custom `StoreBackend`, disable default features and enable
 `conformance` when testing the backend.

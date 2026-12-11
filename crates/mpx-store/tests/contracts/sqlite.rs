@@ -9,7 +9,10 @@ use std::{
 };
 
 use mpx_graph::{CallKind, CallOutcome, CallRecord, ThreadMetadata, snapshot::Snapshot};
-use mpx_protocol::{ContentBlock, Message, ModelRequest, ModelResponse, Role, TokenLogprob};
+use mpx_protocol::{
+    ContentBlock, EnumToken, Extra, Message, ModelRequest, ModelResponse, Protocol, Role,
+    TokenAlternative, TokenLogprob, Tool,
+};
 use mpx_store::{
     AttemptLog, Bundle, ConversationKey, Cursor, Error, Event, HttpMetadata, Outcome, RawBody,
     RawExchange, Recorder, RecorderConfig, RequestLog, RequestQuery, Sqlite, StoreBackend,
@@ -839,6 +842,137 @@ async fn sqlite_stores_jsonb_metadata_and_zstd_transcripts() -> mpx_store::Resul
     Ok(())
 }
 
+fn transcript_tool() -> Tool {
+    Tool::function(
+        "lookup",
+        "Find data",
+        serde_json::json!({"type":"object", "properties":{"query":{"type":"string"}}}),
+    )
+}
+
+async fn read_zstd_json(
+    inspector: &mut SqliteConnection,
+    sql: &'static str,
+) -> mpx_store::Result<serde_json::Value> {
+    let (frame, size): (Vec<u8>, i64) = sqlx::query_as(sql).fetch_one(inspector).await?;
+    let payload = zstd::bulk::decompress(&frame, usize::try_from(size).unwrap())?;
+    Ok(serde_json::from_slice(&payload)?)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn sqlite_shares_instruction_prefixes_and_tool_catalogs() -> mpx_store::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("compact.sqlite3");
+    let db = Sqlite::open(&path).await?;
+    let scope = key("owner");
+    let messages = vec![
+        Message::text(Role::User, "hello"),
+        Message::builder()
+            .role(EnumToken::with_text(Role::System, "developer"))
+            .content(vec![ContentBlock::Text {
+                text: "keep".into(),
+                extra: Some(Extra::new(Protocol::ChatCompletions).with_field("vendor", true)),
+            }])
+            .build(),
+    ];
+    let make = |scope: &ConversationKey, id, sequence, instruction| {
+        let mut input = messages.clone();
+        input.insert(0, Message::text(Role::System, instruction));
+        let mut bundle = bundle(scope, id, sequence, input);
+        let call = bundle.call.as_mut().unwrap();
+        call.request.tools = vec![transcript_tool()];
+        let CallOutcome::Complete { response, .. } = &mut call.outcome else {
+            unreachable!();
+        };
+        response.logprobs.insert(
+            0,
+            vec![
+                TokenLogprob::builder().token("o").logprob(-0.25).build(),
+                TokenLogprob::builder()
+                    .token("k")
+                    .logprob(-0.5)
+                    .bytes(vec![])
+                    .top_logprobs(vec![
+                        TokenAlternative::builder().token("c").logprob(-1.0).build(),
+                    ])
+                    .build(),
+            ],
+        );
+        bundle
+    };
+    let other_scope = key("other");
+    let records = vec![
+        make(&scope, "first", 1, "same instructions"),
+        make(&scope, "second", 2, "same instructions"),
+        make(&scope, "third", 3, "changed instructions"),
+        make(&other_scope, "separate", 1, "same instructions"),
+    ];
+    db.ingest(records.clone()).await?;
+    for record in &records {
+        let scope = record.request.conversation.as_ref().unwrap();
+        assert_eq!(
+            db.call(scope, &record.request.request_id).await?,
+            record.call
+        );
+    }
+    let mut inspector = inspect(&path).await?;
+    let parts: i64 = sqlx::query_scalar("SELECT count(*) FROM request_parts")
+        .fetch_one(&mut inspector)
+        .await?;
+    assert_eq!(parts, 2);
+    let roots: i64 = sqlx::query_scalar("SELECT count(*) FROM nodes WHERE parent IS NULL")
+        .fetch_one(&mut inspector)
+        .await?;
+    assert_eq!(roots, 3);
+    let call = read_zstd_json(
+        &mut inspector,
+        "SELECT payload, bytes FROM calls WHERE id = 'first'",
+    )
+    .await?;
+    let request = &call["envelope"]["request"];
+    assert!(request.get("messages").is_none());
+    assert!(request.get("tools").is_none());
+    let tokens = &call["envelope"]["outcome"]["response"]["logprobs"]["0"];
+    assert_eq!(
+        tokens,
+        &serde_json::json!([
+            {"token":"o", "logprob":-0.25},
+            {"token":"k", "logprob":-0.5, "bytes":[], "top_logprobs":[{"token":"c", "logprob":-1.0}]}
+        ])
+    );
+
+    let node = read_zstd_json(
+        &mut inspector,
+        "SELECT payload, bytes FROM nodes WHERE parent IS NULL AND scope = (
+             SELECT scope FROM calls WHERE id = 'separate'
+         )",
+    )
+    .await?;
+    assert_eq!(
+        node,
+        serde_json::json!({"v":1, "role":"system", "content":["same instructions"]})
+    );
+    let conversation = db.conversation(&scope).await?;
+    db.restore(conversation.clone()).await?;
+    assert_eq!(db.conversation(&scope).await?, conversation);
+
+    assert_eq!(db.prune(&scope.owner, 3, 100).await?, 2);
+    assert_eq!(db.call(&scope, "third").await?, records[2].call);
+    assert_eq!(db.prune(&scope.owner, 4, 100).await?, 1);
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM request_parts")
+        .fetch_one(&mut inspector)
+        .await?;
+    assert_eq!(remaining, 1);
+    assert_eq!(db.call(&other_scope, "separate").await?, records[3].call);
+    assert_eq!(db.delete_conversation(&other_scope).await?, 1);
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM request_parts")
+        .fetch_one(&mut inspector)
+        .await?;
+    assert_eq!(remaining, 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn mismatched_sqlite_version_requires_a_fresh_file() -> mpx_store::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -847,6 +981,7 @@ async fn mismatched_sqlite_version_requires_a_fresh_file() -> mpx_store::Result<
     let mut inspector = inspect(&path).await?;
     for version in [
         0,
+        2_026_120_702,
         mpx_store::SCHEMA_VERSION - 1,
         mpx_store::SCHEMA_VERSION + 1,
     ] {
@@ -1168,12 +1303,13 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
         &scope,
         "selected",
         1,
-        vec![Message::text(Role::User, "hello")],
+        vec![Message::text(Role::System, "archived instructions")],
     );
     let thread = ThreadMetadata::new("claude:worker");
     let call = selected.call.as_mut().unwrap();
     call.kind = CallKind::Compaction;
     call.thread = Some(thread.clone());
+    call.request.tools.push(transcript_tool());
     selected.attempts[0].event.model = Some("upstream".to_owned());
     selected.attempts[0].event.cost = Some(mpx_store::CostSummary {
         units: Some(42),
@@ -1185,7 +1321,7 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
     let diagnostic = mpx_protocol::Diagnostic::builder()
         .stage(mpx_protocol::DiagnosticStage::ClientResponseEncode)
         .kind(mpx_protocol::DiagnosticKind::Dropped)
-        .protocol(mpx_protocol::Protocol::Responses)
+        .protocol(Protocol::Responses)
         .path("response.logprobs")
         .message("the client adapter cannot emit token scores")
         .build();
@@ -1245,12 +1381,17 @@ async fn parquet_archive_separates_requests_attempts_and_transcripts() -> mpx_st
         serde_json::from_str(call.get_string(column(&call, "normalized_request"))?)?;
     assert_eq!(normalized.model, "example");
     assert_eq!(normalized.messages, [] as [Message; 0]);
+    assert_eq!(normalized.tools, [transcript_tool()]);
     assert_eq!(call.get_string(column(&call, "call_kind"))?, "compaction");
     assert_eq!(
         serde_json::from_str::<ThreadMetadata>(call.get_string(column(&call, "thread"))?)?,
         thread
     );
     let message = archive_row(archive.path(), "messages.parquet")?;
+    assert_eq!(
+        serde_json::from_str::<Message>(message.get_string(column(&message, "message"))?)?,
+        Message::text(Role::System, "archived instructions")
+    );
     assert_eq!(
         call.get_string(column(&call, "input_tip_id"))?,
         message.get_string(column(&message, "message_id"))?

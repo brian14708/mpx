@@ -70,8 +70,8 @@ pub(super) fn encode(
     request_model: &str,
     cx: &AdapterContext,
 ) -> Result<Value> {
-    let mut wire =
-        Extra::response_header_for(response.extra.as_ref(), PROTOCOL, cx, "response")?.fields;
+    let mut wire = Extra::response_header_for(response.extra.as_ref(), PROTOCOL, cx, "response")?
+        .into_fields();
     wire.entry("object").or_insert_with(|| json!("interaction"));
     wire.insert("id".to_owned(), json!(response.id));
     let model = if response.model.is_empty() {

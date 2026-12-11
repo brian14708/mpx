@@ -18,19 +18,20 @@ use serde_json::value::RawValue;
 
 use mpx_protocol::{
     ApiError, BoxError, ClientContext, Diagnostics, Endpoint, Error, GenerationBody, ModelRequest,
-    ModelResponseBody, NativeRoute, PreparedRequest, Protocol, ReplyTranslator, RequestContext,
-    Result, Translator, UpstreamScope, adapter::AdapterOptions, passthrough_response_headers,
-    prelude::*,
+    ModelResponseBody, PreparedRequest, Protocol, ReplyTranslator, RequestContext, Result,
+    Translator, UpstreamScope, adapter::AdapterOptions, passthrough_response_headers, prelude::*,
 };
 
 pub use body::forward_body;
+pub use passthrough::NativeRoute;
 pub use socket::ResponsesSocket;
 pub use sse::{ResponseBuffer, SseError, SseFramer, encode_event, is_event_stream};
 
 /// HTTP body type for the gateway transport.
 pub type Body = BoxBody<Bytes, Error>;
 
-/// Request extension that forwards the original HTTP route and body through ingress.
+/// Request extension that forwards HTTP through ingress using the original
+/// method and path by default. Attach a [`NativeRoute`] to override them.
 ///
 /// Insert this before ingress to bypass protocol detection and configured routes.
 #[derive(Clone, Copy, Debug)]
@@ -191,18 +192,24 @@ pub(crate) fn is_passthrough_request(request: &Request<ModelRequest>) -> bool {
 
 pub(super) fn route_http_request(
     translator: &Translator,
-    parts: &http::request::Parts,
+    parts: &mut http::request::Parts,
 ) -> Result<Option<Endpoint>> {
     if parts.extensions.get::<Passthrough>().is_some() {
         return Ok(None);
     }
-    let endpoint = match translator.detect(parts) {
-        Some(endpoint) => Some(endpoint),
-        None => passthrough::detect_resource(parts)?,
-    };
-    endpoint
-        .map(|endpoint| passthrough::resolve_endpoint(endpoint, &parts.method, &parts.uri))
-        .transpose()
+    if let Some(endpoint) = translator.detect(parts) {
+        if endpoint.is_native() && parts.extensions.get::<NativeRoute>().is_none() {
+            parts
+                .extensions
+                .insert(passthrough::origin_route(&parts.method, &parts.uri)?);
+        }
+        return Ok(Some(endpoint));
+    }
+    if let Some((endpoint, route)) = passthrough::detect_resource(parts)? {
+        parts.extensions.get_or_insert(route);
+        return Ok(Some(endpoint));
+    }
+    Ok(None)
 }
 
 pub(crate) fn decode_request(
@@ -229,19 +236,15 @@ fn decode_native_request(
     bytes: Bytes,
     endpoint: Option<Endpoint>,
 ) -> Result<Request<ModelRequest>> {
+    let route = parts
+        .extensions
+        .remove::<NativeRoute>()
+        .map_or_else(|| passthrough::origin_route(&parts.method, &parts.uri), Ok)?;
     let client = if let Some(endpoint) = endpoint {
-        passthrough::validate_resource_body(&endpoint, !bytes.is_empty())?;
+        passthrough::validate_resource_body(&endpoint, &route, !bytes.is_empty())?;
         Some(ClientContext::from_headers(endpoint, &parts.headers))
     } else {
         None
-    };
-    let route = match client.as_ref() {
-        Some(client) => client
-            .endpoint()
-            .native_target()
-            .expect("resolved native route")
-            .clone(),
-        None => passthrough::origin_route(&parts.method, &parts.uri)?,
     };
     let session = translator.session_id_from_headers(None, &parts.headers)?;
     parts.extensions.remove::<Endpoint>();
@@ -261,8 +264,8 @@ fn decode_native_request(
 
 impl HttpTranslator for Translator {
     fn decode_http_request(&self, request: Request<Bytes>) -> Result<Request<ModelRequest>> {
-        let (parts, bytes) = request.into_parts();
-        let endpoint = route_http_request(self, &parts)?;
+        let (mut parts, bytes) = request.into_parts();
+        let endpoint = route_http_request(self, &mut parts)?;
         decode_request(self, parts, bytes, endpoint)
     }
 
@@ -295,8 +298,8 @@ impl HttpTranslator for Translator {
         request: Request<Bytes>,
         protocol: Protocol,
     ) -> Result<PreparedHttpRequest> {
-        let (parts, bytes) = request.into_parts();
-        let endpoint = route_http_request(self, &parts)?;
+        let (mut parts, bytes) = request.into_parts();
+        let endpoint = route_http_request(self, &mut parts)?;
         let Some(endpoint) = endpoint else {
             let request = decode_native_request(self, parts, bytes, None)?;
             return self.encode_http_request(&request, protocol);
@@ -403,13 +406,8 @@ pub(crate) fn encode_native_request(
         .and_then(RequestContext::client_context)
         .filter(|client| client.endpoint().is_native());
     let native = request.extensions().get::<NativeRequest>();
-    let endpoint = client
-        .map(|client| {
-            let source = client.endpoint().clone();
-            passthrough::resolve_endpoint(source, request.method(), request.uri())
-        })
-        .transpose()?;
-    if let Some(endpoint) = &endpoint
+    let endpoint = client.map(ClientContext::endpoint);
+    if let Some(endpoint) = endpoint
         && Some(endpoint.protocol()) != protocol
     {
         return Err(Error::InvalidRequest {
@@ -417,15 +415,20 @@ pub(crate) fn encode_native_request(
             message: "a passthrough route requires an upstream of its own protocol".to_owned(),
         });
     }
-    let native_client =
-        endpoint.map(|endpoint| ClientContext::from_headers(endpoint, request.headers()));
-    let route = native_client
-        .as_ref()
-        .and_then(|client| client.endpoint().native_target())
+    let native_client = endpoint
+        .cloned()
+        .map(|endpoint| ClientContext::from_headers(endpoint, request.headers()));
+    let route = request
+        .extensions()
+        .get::<NativeRoute>()
         .or_else(|| native.map(|native| &native.route))
-        .expect("passthrough request has a native route");
+        .cloned()
+        .map_or_else(
+            || passthrough::origin_route(request.method(), request.uri()),
+            Ok,
+        )?;
     let mut wire = passthrough::encode_request(
-        route,
+        &route,
         native_client
             .as_ref()
             .map(|client| client.endpoint().stream()),

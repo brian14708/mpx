@@ -44,8 +44,10 @@ pub(super) fn entries(
         .filter(|_| primary_compaction.is_none())
         .into_iter()
         .collect();
+    let mut unidentified_roots = HashSet::from([primary.root().id]);
+    let selected_unidentified_root = selected.id().is_none().then(|| selected.root().id);
     let mut continuations = Vec::new();
-    let mut workers = Vec::new();
+    let mut agents = Vec::new();
     // A pinned call can still open after a newer call takes its place among the tips.
     for thread in std::iter::once(selected).chain(graph.tips()?) {
         let call = thread.tip();
@@ -56,18 +58,30 @@ pub(super) fn entries(
             if starts.insert(start) {
                 continuations.push((call, start));
             }
-        } else if let Some(id) = thread.id()
-            && threads.insert(id)
-        {
+        } else if let Some(id) = thread.id() {
+            if !threads.insert(id) {
+                continue;
+            }
             let fallback = if thread.delegation().is_some() {
                 "Subagent"
             } else {
                 "Agent thread"
             };
-            workers.push((call, thread_label(thread, fallback)));
+            agents.push((call, thread_label(thread, fallback)));
+        } else {
+            let root = thread.root().id;
+            // A continuation distinguishes a continuing history from a one-off request.
+            if call != root && unidentified_roots.insert(root) {
+                let call = if selected_unidentified_root == Some(root) {
+                    selected.tip()
+                } else {
+                    call
+                };
+                agents.push((call, "Agent thread".to_owned()));
+            }
         }
     }
-    workers.sort_unstable_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+    agents.sort_unstable_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
     let continuation_label = |start| {
         if starts.len() == 1 {
             "Continuation".to_owned()
@@ -77,7 +91,7 @@ pub(super) fn entries(
     };
     let primary_label = match (primary_compaction, primary.id()) {
         (Some(start), _) => continuation_label(start),
-        (None, Some(_)) if workers.is_empty() && continuations.is_empty() => {
+        (None, Some(_)) if agents.is_empty() && continuations.is_empty() => {
             thread_label(primary, "Conversation")
         }
         (None, Some(_)) => "Main conversation".to_owned(),
@@ -94,7 +108,7 @@ pub(super) fn entries(
             .into_iter()
             .map(|(call, start)| entry(call, continuation_label(start))),
     );
-    for group in workers.chunk_by(|left, right| left.1 == right.1) {
+    for group in agents.chunk_by(|left, right| left.1 == right.1) {
         entries.extend(group.iter().map(|(call, label)| {
             let label = if group.len() > 1 {
                 format!("{label} ({})", short_id(call))

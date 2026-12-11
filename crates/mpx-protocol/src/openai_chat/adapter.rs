@@ -1,4 +1,5 @@
 use http::StatusCode;
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
@@ -28,8 +29,8 @@ use super::{
         AudioOutputWire, ChatObject, ChoiceWire, ChunkWire, ContentPartKind, ContentPartWire,
         ErrorBodyWire, ErrorEnvelopeWire, ErrorType, FileWire, FinishReason, FunctionCallWire,
         ImageUrlObjectWire, ImageUrlWire, InputAudioWire, MessageContentWire, MessageWire,
-        RequestWire, ResponseWire, StopWire, StreamOptionsWire, ToolCallKind, ToolCallWire,
-        UsageWire, WireRole,
+        RequestWire, ResponseWire, StreamOptionsWire, ToolCallKind, ToolCallWire, UsageWire,
+        WireRole,
     },
 };
 
@@ -133,21 +134,6 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
                 "tool calls with an empty name and their results were dropped",
             )?;
         }
-        let instructions = if messages.first().is_some_and(|message| {
-            message.role.is(Role::System)
-                && message.role.text() == "system"
-                && crate::prompt_cache::carries_only_probe(
-                    message.extra.as_ref(),
-                    cx.cache_probe.as_deref(),
-                )
-        }) {
-            // Keep developer and subsequent system instructions in their original turns.
-            let mut message = messages.remove(0);
-            crate::prompt_cache::merge_message_probe(&mut message, cx.cache_probe.as_deref());
-            message.content
-        } else {
-            Vec::new()
-        };
         let tools = wire
             .tools
             .into_iter()
@@ -167,11 +153,6 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
                 effort: Some(parse_provider_effort(&effort)),
                 ..ReasoningParams::default()
             });
-        let stop_sequences = match wire.stop {
-            Some(StopWire::One(stop)) => vec![stop],
-            Some(StopWire::Many(stops)) => stops,
-            None => Vec::new(),
-        };
         let mut metadata = wire.metadata.unwrap_or_default();
         let session_id = take_session_id(&mut metadata);
         let enabled = take_bool(&mut wire.extra, "logprobs");
@@ -195,7 +176,6 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         Ok(ModelRequest {
             model,
             session_id,
-            instructions,
             messages,
             tools,
             tool_choice,
@@ -204,7 +184,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
                 temperature: wire.temperature,
                 top_p: wire.top_p,
                 top_k: wire.top_k,
-                stop_sequences,
+                stop_sequences: wire.stop,
                 seed: wire.seed,
                 presence_penalty: wire.presence_penalty,
                 frequency_penalty: wire.frequency_penalty,
@@ -283,7 +263,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         if let Some(created) = wire.created {
             extra.insert("created".to_owned(), Value::from(created));
         }
-        let message_extra = message.extra.map_or_else(Map::new, |extra| extra.fields);
+        let message_extra = message.extra.map_or_else(Map::new, Extra::into_fields);
         let mut logprobs = std::collections::BTreeMap::new();
         if let Some(scores) = choice
             .extra
@@ -334,7 +314,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
     fn decode_error(&self, parts: &http::response::Parts, body: &RawValue) -> ApiError {
         let fallback = ApiErrorKind::from_status(parts.status);
         let value = serde_json::from_str::<Value>(body.get()).unwrap_or(Value::Null);
-        match serde_json::from_value::<ErrorEnvelopeWire>(value.clone()) {
+        match ErrorEnvelopeWire::deserialize(&value) {
             Ok(envelope) => ApiError::new(
                 ApiErrorKind::classify(&value, fallback),
                 if envelope.error.message.is_empty() {
@@ -447,12 +427,6 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
     }
 }
 
-/// Instruction appended when JSON mode is requested without mentioning JSON.
-///
-/// `OpenAI` rejects `response_format: {"type":"json_object"}` unless a
-/// message contains the word "json".
-const JSON_MODE_HINT: &str = "Respond with a single JSON value.";
-
 fn has_extra_field(fields: &Map<String, Value>, path: &[&str]) -> bool {
     match path {
         [field] => fields.contains_key(*field),
@@ -514,21 +488,12 @@ fn encode_chat_request(
     } else {
         std::borrow::Cow::Borrowed(req.messages.as_slice())
     };
-    let mut instructions = req.instructions.clone();
-    if needs_json_hint(req) {
-        instructions.push(ContentBlock::text(JSON_MODE_HINT));
-    }
     let mut messages = WireMessages::default();
-    if !instructions.is_empty() {
-        let instructions = Message {
-            role: Role::System.into(),
-            content: instructions,
-            extra: None,
-        };
+    if req.needs_json_hint() {
         let encoded = encode_message(
-            &instructions,
+            &Message::text(Role::System, crate::request::JSON_MODE_HINT),
             cx,
-            "instructions",
+            "response_format",
             &mut messages.seen,
             EncodeMode::History {
                 after_tool: false,
@@ -667,11 +632,6 @@ fn encode_chat_request(
         remove_extra_field(&mut extra, path);
     }
     req.put_openai_shared(&mut extra);
-    let stop = match req.sampling.stop_sequences.as_slice() {
-        [] => None,
-        [stop] => Some(StopWire::One(stop.clone())),
-        stops => Some(StopWire::Many(stops.to_vec())),
-    };
     let stream_options = req.stream.then(|| StreamOptionsWire {
         include_usage: true,
         extra: Map::new(),
@@ -685,7 +645,7 @@ fn encode_chat_request(
         temperature: req.sampling.temperature,
         top_p: req.sampling.top_p,
         top_k: req.sampling.top_k,
-        stop,
+        stop: req.sampling.stop_sequences.clone(),
         seed: req.sampling.seed,
         presence_penalty: req.sampling.presence_penalty,
         frequency_penalty: req.sampling.frequency_penalty,
@@ -732,28 +692,6 @@ fn has_cache_fields(wire: &RequestWire) -> bool {
                 || matches!(&message.content, Some(MessageContentWire::Parts(parts))
                     if parts.iter().any(|part| contains_untyped_cache_fields(&part.extra)))
         })
-}
-
-/// Whether JSON mode is requested while no text mentions JSON.
-fn needs_json_hint(req: &ModelRequest) -> bool {
-    if req
-        .output_format
-        .as_ref()
-        .is_none_or(|format| !format.kind.is(OutputFormatKind::JsonObject))
-    {
-        return false;
-    }
-    let mentions = |blocks: &[ContentBlock]| {
-        blocks.iter().any(|block| match block {
-            ContentBlock::Text { text, .. } => text.to_ascii_lowercase().contains("json"),
-            _ => false,
-        })
-    };
-    !(mentions(&req.instructions)
-        || req
-            .messages
-            .iter()
-            .any(|message| mentions(&message.content)))
 }
 
 /// Encoded messages, with tool-result images carried to a user message.
@@ -950,7 +888,7 @@ pub(super) fn split_response_extra(
     let mut extra = Extra::response_header_for(extra, Protocol::ChatCompletions, cx, "extra")?;
     let mut message = extra.take_sub_object(Extra::MESSAGE);
     let mut choice = extra.take_sub_object(CHOICE);
-    let mut fields = extra.fields;
+    let mut fields = extra.into_fields();
     for object in [&mut message, &mut choice, &mut fields] {
         strip_retired_message_fields(object);
     }
@@ -1952,7 +1890,7 @@ fn encode_content_part(
             }))
         }
         ContentBlock::Native { protocol, json, .. } if *protocol == Protocol::ChatCompletions => {
-            serde_json::from_value(json.clone())
+            ContentPartWire::deserialize(json)
                 .ok()
                 .filter(|part| !retired_content_part(part))
                 .map_or_else(|| fallback_part(block, cx, path), |part| Ok(Some(part)))
@@ -2326,21 +2264,32 @@ fn decode_output_format(value: Value, cx: &AdapterContext) -> Result<Option<Outp
     let Some(kind) = kind else {
         return Ok(None);
     };
-    let schema = if kind.is(OutputFormatKind::JsonSchema) {
-        fields.get("json_schema").and_then(Value::as_object)
+    let (schema, name, strict) = if kind.is(OutputFormatKind::JsonSchema)
+        && let Some(Value::Object(object)) = fields.get_mut("json_schema")
+    {
+        let schema = object.remove("schema");
+        let name = object
+            .get("name")
+            .is_some_and(Value::is_string)
+            .then(|| take_str(object, "name"))
+            .flatten();
+        let strict = object
+            .get("strict")
+            .is_some_and(Value::is_boolean)
+            .then(|| take_bool(object, "strict"))
+            .flatten();
+        if object.is_empty() {
+            fields.remove("json_schema");
+        }
+        (schema, name, strict)
     } else {
-        None
+        (None, None, None)
     };
     Ok(Some(OutputFormat {
         kind,
-        schema: schema.and_then(|schema| schema.get("schema")).cloned(),
-        name: schema
-            .and_then(|schema| schema.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        strict: schema
-            .and_then(|schema| schema.get("strict"))
-            .and_then(Value::as_bool),
+        schema,
+        name,
+        strict,
         extra: make_extra(fields),
     }))
 }
@@ -2547,7 +2496,7 @@ fn fallback_error_message(status: StatusCode, body: &RawValue) -> String {
 /// one inside it.
 pub(crate) fn stream_error(chunk: &ChunkWire) -> Option<ApiError> {
     let value = chunk.extra.get("error")?;
-    let error: ErrorBodyWire = serde_json::from_value(value.clone()).ok()?;
+    let error = ErrorBodyWire::deserialize(value).ok()?;
     let status = numeric_status(&chunk.extra);
     let fallback = status
         .and_then(|code| StatusCode::from_u16(code).ok())

@@ -4,7 +4,7 @@ use mpx_tower::transport::Body;
 use std::fmt::Write as _;
 
 use bytes::Bytes;
-use http::{Method, Request, Response, StatusCode, Uri, header};
+use http::{Request, Response, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Full};
 use mpx_protocol::{Endpoint, Protocol, Translator, UpstreamScope, prelude::*};
 use mpx_redact::{Matcher, RedactionSession, Replacement, ReplacementMap, Rules, Slot};
@@ -1031,14 +1031,7 @@ async fn rejects_passthrough_before_dispatch() {
         Protocol::ChatCompletions,
     );
     let request = Request::post("/native")
-        .extension(
-            Endpoint::passthrough(
-                Protocol::ChatCompletions,
-                Method::POST,
-                "/native".parse().unwrap(),
-            )
-            .unwrap(),
-        )
+        .extension(Endpoint::passthrough(Protocol::ChatCompletions))
         .body(Full::new(Bytes::from_static(b"native")))
         .unwrap();
     assert_eq!(

@@ -345,7 +345,7 @@ impl MessagesStreamEncoder {
             .filter(|extra| extra.protocol == Protocol::Messages)
             && let Value::Object(map) = &mut message
         {
-            for (key, value) in &extra.fields {
+            for (key, value) in extra.fields() {
                 if matches!(key.as_str(), "stop_sequence" | "stop_details") {
                     self.final_delta.insert(key.clone(), value.clone());
                 } else {
@@ -588,7 +588,7 @@ impl MessagesStreamEncoder {
             }
             StreamEvent::Safety { .. } => Ok(Vec::new()),
             StreamEvent::ResponseMetadata { extra } if extra.protocol == Protocol::Messages => {
-                self.final_delta.extend(extra.fields.clone());
+                self.final_delta.extend(extra.fields().clone());
                 Ok(Vec::new())
             }
             StreamEvent::ResponseMetadata { .. } | StreamEvent::ResponseId { .. } => Ok(Vec::new()),

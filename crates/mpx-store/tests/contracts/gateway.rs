@@ -22,7 +22,9 @@ use mpx_store::{
     AttemptLog, ConversationKey, Outcome, Recorder, RecorderConfig, RequestLog, RequestQuery,
     Sqlite, StoreBackend, StreamEnd,
 };
-use mpx_tower::{CaptureScope, ClientLayer, IngressLayer, StoreCapture, Upstream, UpstreamService};
+use mpx_tower::{
+    CaptureScope, ClientLayer, IngressLayer, NativeRoute, StoreCapture, Upstream, UpstreamService,
+};
 use tower::{Layer, ServiceExt as _, service_fn};
 
 mod native;
@@ -735,14 +737,8 @@ async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_pr
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     let translator = Translator::builder()
         .routes(vec![Route::new(|parts| {
-            (parts.method == Method::POST && parts.uri.path() == "/files").then(|| {
-                Endpoint::passthrough(
-                    Protocol::Messages,
-                    Method::POST,
-                    PathAndQuery::from_static("/v1/files"),
-                )
-                .unwrap()
-            })
+            (parts.method == Method::POST && parts.uri.path() == "/files")
+                .then(|| Endpoint::passthrough(Protocol::Messages))
         })])
         .build();
     let upstream = UpstreamService::new(
@@ -760,7 +756,12 @@ async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_pr
     let gateway = IngressLayer::new(translator)
         .with_store_capture(StoreCapture::new(recorder.clone()))
         .layer(upstream);
-    let mut request = Request::post("/files").body(Full::new(Bytes::new()))?;
+    let mut request = Request::post("/files")
+        .extension(NativeRoute::new(
+            Method::POST,
+            PathAndQuery::from_static("/v1/files"),
+        )?)
+        .body(Full::new(Bytes::new()))?;
     request.extensions_mut().insert(CaptureScope {
         owner: "owner".into(),
         conversation: None,

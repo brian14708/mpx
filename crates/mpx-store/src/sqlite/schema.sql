@@ -45,13 +45,34 @@ CREATE TABLE raw_exchanges (
     CHECK (ordinal >= 0 OR request_complete IS NULL OR request_frame IS NOT NULL),
     CHECK ((response_frame IS NULL) = (response_complete IS NULL))
 ) STRICT;
+CREATE TABLE request_parts (
+    id INTEGER PRIMARY KEY,
+    scope BLOB NOT NULL REFERENCES conversations(scope) ON DELETE CASCADE,
+    digest BLOB NOT NULL, payload BLOB NOT NULL, bytes INTEGER NOT NULL CHECK (bytes >= 0),
+    UNIQUE (scope, digest),
+    UNIQUE (scope, id)
+) STRICT;
 CREATE TABLE calls (
     scope BLOB NOT NULL REFERENCES conversations(scope) ON DELETE CASCADE,
     id TEXT NOT NULL, tip TEXT, payload BLOB NOT NULL,
     bytes INTEGER NOT NULL CHECK (bytes >= 0),
-    PRIMARY KEY (scope, id)
+    tools_id INTEGER,
+    PRIMARY KEY (scope, id),
+    FOREIGN KEY (scope, tools_id) REFERENCES request_parts(scope, id)
 ) WITHOUT ROWID, STRICT;
 CREATE INDEX calls_scope_tip ON calls(scope, tip);
+CREATE INDEX calls_tools_id ON calls(tools_id) WHERE tools_id IS NOT NULL;
+CREATE TRIGGER release_request_parts AFTER DELETE ON calls
+WHEN OLD.tools_id IS NOT NULL
+BEGIN
+    DELETE FROM request_parts
+    WHERE id = OLD.tools_id
+      AND NOT EXISTS (SELECT 1 FROM calls WHERE tools_id = request_parts.id);
+END;
+CREATE VIEW transcript_calls AS
+    SELECT a.*, t.payload AS tools_payload, t.bytes AS tools_bytes
+    FROM calls a
+    LEFT JOIN request_parts t ON t.scope = a.scope AND t.id = a.tools_id;
 CREATE TABLE nodes (
     scope BLOB NOT NULL REFERENCES conversations(scope) ON DELETE CASCADE,
     id TEXT NOT NULL, parent TEXT, payload BLOB NOT NULL, bytes INTEGER NOT NULL CHECK (bytes >= 0),
