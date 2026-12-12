@@ -15,7 +15,7 @@ use std::{
     process::ExitCode,
 };
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use mpx_tower::BoxError;
 use tracing_subscriber::EnvFilter;
 
@@ -77,6 +77,17 @@ struct Run {
     args: Vec<OsString>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ExportFormat {
+    /// ATIF v1.8 JSONL.
+    V1,
+    /// ATIF v2.0 (RFC 0004) consolidated trajectories NDJSON or .tar.zst archive.
+    #[default]
+    V2,
+    /// ATIF v2.0 (RFC 0004) append-only events NDJSON (.atif-e.jsonl).
+    V2Events,
+}
+
 #[derive(Subcommand)]
 enum TraceAction {
     /// List session IDs, most recently active first.
@@ -89,14 +100,17 @@ enum TraceAction {
         /// SQLite file to inspect. Defaults to the shared trace database.
         path: Option<PathBuf>,
     },
-    /// Export sessions or the full trace as ATIF.
+    /// Export one session as ATIF (v2 by default, or v1 with --format v1).
     Export {
-        /// all or a comma-separated list of session IDs.
-        scope: String,
+        /// Session ID from `mpx trace list`.
+        session_id: String,
         /// SQLite file to export. Defaults to the shared trace database.
         path: Option<PathBuf>,
-        /// New directory for individual ATIF files.
-        #[arg(short, long, value_name = "DIR")]
+        /// ATIF format version to export.
+        #[arg(short, long, value_enum, default_value_t = ExportFormat::V2)]
+        format: ExportFormat,
+        /// Output file (.tar.zst archive for v2; JSONL file for v1 / v2-events). Defaults to stdout.
+        #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
     },
     /// Browse saved traces in a local web viewer.

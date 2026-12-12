@@ -4,7 +4,7 @@ use serde_json::Value;
 
 pub(super) fn atif_branches(snapshot: &MessageGraph) -> Result<Vec<Value>> {
     let mut documents = Vec::new();
-    crate::trace::atif::visit(snapshot, None, |document| {
+    crate::v1::visit(snapshot, None, |document| {
         documents.push(document);
         Ok::<_, Error>(())
     })?;
@@ -13,7 +13,7 @@ pub(super) fn atif_branches(snapshot: &MessageGraph) -> Result<Vec<Value>> {
 
 pub(super) fn atif_session(snapshot: &MessageGraph) -> Result<Vec<Value>> {
     let mut documents = Vec::new();
-    crate::trace::atif::visit_session(snapshot, None, |value| {
+    crate::v1::visit_session(snapshot, None, |value| {
         documents.push(value);
         Ok::<_, Error>(())
     })?;

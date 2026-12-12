@@ -276,7 +276,7 @@ fn combines_thread_metadata_with_launches_across_tool_formats() -> Result<()> {
         .iter()
         .find(|doc| doc["trajectory_id"] == "worker-c")
         .unwrap();
-    let direct = crate::trace::atif::at_tip(&graph, "worker-c")?;
+    let direct = crate::v1::at_tip(&graph, "worker-c")?;
     assert_eq!(&direct, worker);
     let references: Vec<_> = main["steps"]
         .as_array()

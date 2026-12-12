@@ -23,6 +23,7 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-rustls = { workspace = true, features = ["http1", "http2", "ring", "tls12", "webpki-tokio"] }
 hyper-util = { workspace = true, features = ["client-legacy", "server-graceful", "tokio"] }
+mpx-atif.workspace = true
 mpx-graph.workspace = true
 mpx-protocol.workspace = true
 mpx-store = { workspace = true, features = ["sqlite"] }

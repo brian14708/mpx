@@ -1,6 +1,6 @@
 //! Consolidated steps and projection from resolved thread messages and calls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bon::Builder;
 use mpx_protocol::{
@@ -100,7 +100,41 @@ pub struct Step {
     pub extensions: Extensions,
 }
 
-type ActionIndex = HashMap<String, (usize, usize)>;
+struct ActionRegistry {
+    used_ids: HashSet<String>,
+    by_raw_id: HashMap<String, Vec<(usize, usize)>>,
+}
+
+impl ActionRegistry {
+    fn new() -> Self {
+        Self {
+            used_ids: HashSet::new(),
+            by_raw_id: HashMap::new(),
+        }
+    }
+
+    fn allocate(&mut self, raw_id: &str, step_id: usize, position: usize) -> String {
+        let mut id = raw_id.to_owned();
+        if id.is_empty() || !self.used_ids.insert(id.clone()) {
+            id = format!("mpx-{step_id}-{}", position + 1);
+            while !self.used_ids.insert(id.clone()) {
+                id.push('-');
+            }
+        }
+        id
+    }
+
+    fn register(&mut self, raw_id: &str, step_idx: usize, act_idx: usize) {
+        self.by_raw_id
+            .entry(raw_id.to_owned())
+            .or_default()
+            .push((step_idx, act_idx));
+    }
+
+    fn resolve_latest(&self, raw_id: &str) -> Option<(usize, usize)> {
+        self.by_raw_id.get(raw_id)?.last().copied()
+    }
+}
 
 /// Projects a thread's resolved calls and messages into contiguous consolidated
 /// [`Step`]s with colocated [`Action`]s.
@@ -112,18 +146,25 @@ type ActionIndex = HashMap<String, (usize, usize)>;
 #[must_use]
 pub(crate) fn project_steps(calls: &[ThreadCall<'_>], messages: &[&Message]) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
-    let mut action_index = ActionIndex::new();
+    let mut registry = ActionRegistry::new();
     let mut agent_calls = calls.iter();
 
     for message in messages {
         match message.role.value().copied() {
             Some(Role::Assistant) => {
-                let step = project_assistant_step(
-                    steps.len(),
-                    message,
-                    agent_calls.next(),
-                    &mut action_index,
-                );
+                let call = agent_calls.next();
+                if let Some(compaction) = call.and_then(|c| c.compaction) {
+                    steps.push(
+                        Step::builder()
+                            .step_id(steps.len() + 1)
+                            .maybe_call_id(call.map(|c| c.id.to_owned()))
+                            .source(StepSource::System)
+                            .compaction(compaction.clone())
+                            .provenance(Provenance::Observed)
+                            .build(),
+                    );
+                }
+                let step = project_assistant_step(steps.len(), message, call, &mut registry);
                 steps.push(step);
             }
             Some(Role::System) => {
@@ -151,13 +192,15 @@ pub(crate) fn project_steps(calls: &[ThreadCall<'_>], messages: &[&Message]) -> 
                 } else {
                     StepSource::User
                 };
-                let remaining = fold_tool_results(message, &mut steps, &action_index);
-                if !remaining.is_empty() {
+                let (remaining, unmatched_actions) =
+                    fold_tool_results(message, steps.len() + 1, &mut steps, &mut registry);
+                if !remaining.is_empty() || !unmatched_actions.is_empty() {
                     steps.push(
                         Step::builder()
                             .step_id(steps.len() + 1)
                             .source(fallback_source)
                             .content(remaining)
+                            .actions(unmatched_actions)
                             .provenance(Provenance::Observed)
                             .build(),
                     );
@@ -173,8 +216,9 @@ fn project_assistant_step(
     step_idx: usize,
     message: &Message,
     call: Option<&ThreadCall<'_>>,
-    action_index: &mut ActionIndex,
+    registry: &mut ActionRegistry,
 ) -> Step {
+    let step_id = step_idx + 1;
     let call_id = call.map(|c| c.id.to_owned());
     let response = call.and_then(|c| match &c.record().outcome {
         CallOutcome::Complete { response, .. } => Some(response),
@@ -196,8 +240,8 @@ fn project_assistant_step(
             ..
         } = block
         {
-            let action_id = id.as_str().to_owned();
             let act_idx = actions.len();
+            let action_id = registry.allocate(id.as_str(), step_id, act_idx);
             actions.push(
                 Action::builder()
                     .action_id(action_id.clone())
@@ -211,7 +255,7 @@ fn project_assistant_step(
                     .provenance(Provenance::Observed)
                     .build(),
             );
-            action_index.insert(action_id.clone(), (step_idx, act_idx));
+            registry.register(id.as_str(), step_idx, act_idx);
             content.push(StepPart::ActionRef { action_id });
         } else {
             content.push(StepPart::Block(block.clone()));
@@ -219,11 +263,10 @@ fn project_assistant_step(
     }
 
     Step::builder()
-        .step_id(step_idx + 1)
+        .step_id(step_id)
         .maybe_call_id(call_id)
         .source(StepSource::Agent)
         .maybe_model(response.and_then(|r| (!r.model.is_empty()).then(|| r.model.clone())))
-        .maybe_compaction(call.and_then(|c| c.compaction.cloned()))
         .content(content)
         .actions(actions)
         .citations(response.map_or_else(Vec::new, |r| r.citations.clone()))
@@ -235,25 +278,42 @@ fn project_assistant_step(
 
 fn fold_tool_results(
     message: &Message,
+    next_step_id: usize,
     steps: &mut [Step],
-    action_index: &ActionIndex,
-) -> Vec<StepPart> {
+    registry: &mut ActionRegistry,
+) -> (Vec<StepPart>, Vec<Action>) {
     let mut remaining = Vec::new();
+    let mut unmatched_actions = Vec::new();
     for block in &message.content {
         if let ContentBlock::ToolResult {
             call_id,
+            name,
             content,
             is_error,
             ..
         } = block
-            && let Some(&(step_idx, act_idx)) = action_index.get(call_id.as_str())
         {
-            let action = &mut steps[step_idx].actions[act_idx];
-            action.output.extend(content.iter().cloned());
-            action.errored |= *is_error;
+            if let Some((step_idx, act_idx)) = registry.resolve_latest(call_id.as_str()) {
+                let action = &mut steps[step_idx].actions[act_idx];
+                action.output.extend(content.iter().cloned());
+                action.errored |= *is_error;
+            } else {
+                let action_id =
+                    registry.allocate(call_id.as_str(), next_step_id, unmatched_actions.len());
+                unmatched_actions.push(
+                    Action::builder()
+                        .action_id(action_id.clone())
+                        .name(name.clone().unwrap_or_else(|| "observation".to_owned()))
+                        .output(content.clone())
+                        .errored(*is_error)
+                        .provenance(Provenance::Observed)
+                        .build(),
+                );
+                remaining.push(StepPart::ActionRef { action_id });
+            }
             continue;
         }
         remaining.push(StepPart::Block(block.clone()));
     }
-    remaining
+    (remaining, unmatched_actions)
 }

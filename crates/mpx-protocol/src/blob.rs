@@ -4,6 +4,9 @@ use std::collections::BTreeMap;
 
 use bon::Builder;
 use serde::{Deserialize, Serialize};
+use serde_with::{As, DisplayFromStr, PickFirst, Same};
+
+type OptionalInteger = As<Option<PickFirst<(Same, DisplayFromStr)>>>;
 
 /// Content-addressed or URI-addressed reference to an offloaded payload.
 ///
@@ -24,6 +27,7 @@ pub struct BlobReference {
     #[builder(into)]
     pub media_type: String,
     /// Exact unencoded, uncompressed logical byte length matching `media_type`.
+    #[serde(default, with = "OptionalInteger")]
     pub size_bytes: Option<u64>,
     /// Optional original filename.
     #[builder(into)]
@@ -76,6 +80,7 @@ pub enum TruncationStrategy {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
 pub struct TruncationInfo {
     /// Original un-truncated UTF-8 or serialized JSON byte length.
+    #[serde(default, with = "OptionalInteger")]
     pub original_bytes: Option<u64>,
     /// Preview extraction strategy.
     pub strategy: Option<TruncationStrategy>,

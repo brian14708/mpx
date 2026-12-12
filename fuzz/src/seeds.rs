@@ -270,7 +270,7 @@ pub fn catalog() -> Vec<Seed> {
             "model":"m",
             "extensions":{
                 "mpx.wire.responses":{"vendor":{"value":1},"message":{"id":"msg_1"}},
-                "io.mpx.eval":{"score":1.0,"tags":["a","b"]}
+                "mpx.eval":{"score":1.0,"tags":["a","b"]}
             }
         }"#,
     ));

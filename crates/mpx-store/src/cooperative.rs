@@ -143,7 +143,7 @@ pub struct ExtensionRecord {
     pub target: ExtensionTarget,
     /// Entity identifier (conversation ID, request ID, call ID, or action ID).
     pub target_id: String,
-    /// Reverse-DNS or RFC 3986 URI namespace (for example `"io.mpx.eval"`).
+    /// Reverse-DNS or RFC 3986 URI namespace (for example `"mpx.eval"`).
     pub namespace: String,
     /// Last-updated timestamp in Unix nanoseconds.
     pub updated_at: u64,

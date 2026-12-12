@@ -36,17 +36,17 @@ and tool content.
 ## Export traces
 
 ```sh
-mpx trace export all > sessions.atif.jsonl
-mpx trace export session-a,session-b -o trajectories
+mpx trace export session-a > session-a.atif.jsonl
+mpx trace export session-a -o session-a.atif.tar.zst
+mpx trace export session-a --format v2-events > session-a.atif-e.jsonl
+mpx trace export session-a --format v1 > session-a.v1.jsonl
 ```
 
-Find session IDs with `mpx trace list`. Export `all` sessions or a
-comma-separated list of IDs. For sessions with an identified main thread, ATIF
-exports include one document per main branch with its linked subagent trajectories.
-Standard output uses JSONL. **Download session ATIF** uses JSON for one document
-and JSONL for multiple documents. Use `-o` with a new directory for individual
-ATIF JSON files.
-To export from a custom database, pass its path after the session selection.
+Find a session ID with `mpx trace list`. Export one session as ATIF v2
+trajectories JSONL on standard output (default), use `-o` to write a new
+`.tar.zst` archive, pass `--format v2-events` for ATIF v2 events
+(`.atif-e.jsonl`), or pass `--format v1` for ATIF v1.8 JSONL. To export from
+a custom database, pass its path after the session ID.
 
 For exports with embedded media, disable Harbor's local media-file check.
 

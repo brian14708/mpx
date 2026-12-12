@@ -58,7 +58,7 @@ fn atif_reports_only_known_token_counts_and_totals() -> Result<()> {
         ))?;
     }
     let graph = MessageGraph::from_snapshot(snapshot);
-    let reported = crate::trace::atif::at_tip(&graph, "cached")?;
+    let reported = crate::v1::at_tip(&graph, "cached")?;
     assert_eq!(
         reported["steps"][0]["metrics"],
         json!({"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0})
@@ -72,7 +72,7 @@ fn atif_reports_only_known_token_counts_and_totals() -> Result<()> {
         json!({"total_steps": 2, "total_prompt_tokens": 15, "total_completion_tokens": 2, "total_cached_tokens": 5})
     );
 
-    let output_only = crate::trace::atif::at_tip(&graph, "output-only")?;
+    let output_only = crate::v1::at_tip(&graph, "output-only")?;
     assert_eq!(
         output_only["steps"][2]["metrics"],
         json!({"completion_tokens": 3})
@@ -126,7 +126,7 @@ fn atif_reemits_instructions_after_an_empty_instruction_request() -> Result<()> 
     }
 
     let document =
-        crate::trace::atif::at_tip(&MessageGraph::from_snapshot(transcript), "restored")?;
+        crate::v1::at_tip(&MessageGraph::from_snapshot(transcript), "restored")?;
     assert_eq!(
         document["steps"]
             .as_array()
@@ -180,14 +180,14 @@ fn atif_exports_partial_replies_and_skips_calls_without_responses() -> Result<()
     }
     let graph = MessageGraph::from_snapshot(snapshot);
     for id in ["failed", "interrupted"] {
-        let document = crate::trace::atif::at_tip(&graph, id)?;
+        let document = crate::v1::at_tip(&graph, id)?;
         assert_eq!(
             document["steps"],
             json!([{"step_id": 1, "source": "system", "message": ""}])
         );
         assert!(document.get("extra").is_none());
     }
-    let partial = crate::trace::atif::at_tip(&graph, "partial")?;
+    let partial = crate::v1::at_tip(&graph, "partial")?;
     assert_eq!(partial["steps"][0]["message"], "until disconnect");
     assert_eq!(partial["steps"][0]["llm_call_count"], 1);
     assert!(partial["steps"][0].get("extra").is_none());
@@ -343,7 +343,7 @@ fn atif_renders_readable_and_opaque_provider_compaction() -> Result<()> {
             input,
             CallOutcome::complete(response(id, "answer")),
         ))?;
-        let view = crate::trace::atif::at_tip(&MessageGraph::from_snapshot(snapshot.clone()), id)?;
+        let view = crate::v1::at_tip(&MessageGraph::from_snapshot(snapshot.clone()), id)?;
         let boundary = &view["steps"][0];
         assert_eq!(
             boundary["extra"],
@@ -428,7 +428,7 @@ fn atif_projects_visible_content_without_mpx_metadata() -> Result<()> {
     ))?;
 
     let graph = MessageGraph::from_snapshot(transcript);
-    let document = crate::trace::atif::at_tip(&graph, "call")?;
+    let document = crate::v1::at_tip(&graph, "call")?;
     assert_eq!(
         document["steps"][0]["message"],
         format!("visible\n{}\n{native}", json!({"answer": 42}))
@@ -498,7 +498,7 @@ fn atif_exports_stored_tool_names_and_definitions() -> Result<()> {
     let mut transcript = Snapshot::empty("conversation");
     transcript.push(record("call", 1, input, CallOutcome::complete(reply)))?;
 
-    let document = crate::trace::atif::at_tip(&MessageGraph::from_snapshot(transcript), "call")?;
+    let document = crate::v1::at_tip(&MessageGraph::from_snapshot(transcript), "call")?;
     let definitions = document["agent"]["tool_definitions"].as_array().unwrap();
     let names: Vec<_> = definitions
         .iter()
@@ -561,7 +561,7 @@ fn atif_includes_definitions_from_tool_search_results() -> Result<()> {
     let mut transcript = Snapshot::empty("conversation");
     transcript.push(record("call", 1, input, CallOutcome::complete(reply)))?;
 
-    let document = crate::trace::atif::at_tip(&MessageGraph::from_snapshot(transcript), "call")?;
+    let document = crate::v1::at_tip(&MessageGraph::from_snapshot(transcript), "call")?;
     let step = document["steps"].as_array().unwrap().last().unwrap();
     assert_eq!(step["tool_calls"][0]["function_name"], "read");
     assert_eq!(

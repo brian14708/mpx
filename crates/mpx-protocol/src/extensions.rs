@@ -17,7 +17,7 @@ pub const WIRE_NAMESPACE_PREFIX: &str = "mpx.wire.";
 ///
 /// Unifies provider wire-fidelity fields (stored under `"mpx.wire.<protocol>"`,
 /// for example `"mpx.wire.responses"` or `"mpx.wire.messages"`) and domain- or
-/// host-owned metadata (for example `"io.opentelemetry"`, `"io.mpx.eval"`, or
+/// host-owned metadata (for example `"io.opentelemetry"`, `"mpx.eval"`, or
 /// `"com.anthropic.claude-code"`).
 ///
 /// Encoders emit fields from `"mpx.wire.<target>"` verbatim, diagnose dropped
@@ -563,7 +563,7 @@ mod tests {
         assert_eq!(size_of::<Extensions>(), size_of::<usize>());
         assert!(Extensions::default().is_empty());
         let mut base = Extensions::new().with_namespace(
-            "io.mpx.eval",
+            "mpx.eval",
             Map::from_iter([
                 ("score".to_owned(), json!(0.5)),
                 ("keep".to_owned(), json!(1)),
@@ -571,7 +571,7 @@ mod tests {
         );
         let patch = Extensions::new()
             .with_namespace(
-                "io.mpx.eval",
+                "mpx.eval",
                 Map::from_iter([("score".to_owned(), json!(1.0))]),
             )
             .with_namespace(
@@ -580,14 +580,14 @@ mod tests {
             );
         base.merge_from(&patch);
         assert_eq!(
-            base.namespace("io.mpx.eval"),
+            base.namespace("mpx.eval"),
             Some(&Map::from_iter([("score".to_owned(), json!(1.0))]))
         );
         assert_eq!(
             base.namespace("io.opentelemetry"),
             Some(&Map::from_iter([("trace_id".to_owned(), json!("abc"))]))
         );
-        base.remove_namespace("io.mpx.eval");
+        base.remove_namespace("mpx.eval");
         base.remove_namespace("io.opentelemetry");
         assert!(base.is_empty());
         assert_eq!(base, Extensions::default());
@@ -623,12 +623,12 @@ mod tests {
     fn namespace_validation_accepts_reverse_dns_and_uris() {
         assert!(Extensions::is_valid_namespace("mpx.wire.responses"));
         assert!(Extensions::is_valid_namespace("com.anthropic.claude-code"));
-        assert!(Extensions::is_valid_namespace("io.mpx.eval"));
+        assert!(Extensions::is_valid_namespace("mpx.eval"));
         assert!(Extensions::is_valid_namespace("https://example.com/ns/v1"));
         assert!(Extensions::is_valid_namespace("urn:mpx:eval"));
         assert!(!Extensions::is_valid_namespace(""));
         assert!(!Extensions::is_valid_namespace("flatkey"));
-        assert!(!Extensions::is_valid_namespace("io.mpx .bad"));
+        assert!(!Extensions::is_valid_namespace("mpx .bad"));
         assert!(!Extensions::is_valid_namespace(".leading.dot"));
     }
 }

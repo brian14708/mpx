@@ -1,4 +1,4 @@
-use crate::trace::atif::agent_from_user_agent;
+use mpx_atif::v1::agent_from_user_agent;
 use mpx_store::{Cursor, Outcome, RequestQuery, RequestSummary, UsageSummary};
 use serde::Deserialize;
 use topcoat::{

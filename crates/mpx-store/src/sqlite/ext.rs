@@ -438,7 +438,7 @@ mod tests {
         let grade = ExtensionRecord {
             target: ExtensionTarget::Session,
             target_id: "sess-1".to_owned(),
-            namespace: "io.mpx.eval".to_owned(),
+            namespace: "mpx.eval".to_owned(),
             updated_at: 100,
             data: Map::from_iter([("reward".to_owned(), json!(0.5))]),
         };
@@ -454,7 +454,7 @@ mod tests {
             .await?;
         assert_eq!(loaded_ext, vec![updated_grade]);
         assert!(
-            db.delete_extension(&key, ExtensionTarget::Session, "sess-1", "io.mpx.eval")
+            db.delete_extension(&key, ExtensionTarget::Session, "sess-1", "mpx.eval")
                 .await?
         );
         assert_eq!(

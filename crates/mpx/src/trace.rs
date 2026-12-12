@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     fs,
     io::{self, IsTerminal as _, Seek as _, Write},
     os::unix::fs::OpenOptionsExt as _,
@@ -12,9 +12,8 @@ use mpx_tower::BoxError;
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::{OWNER, TraceAction, create_private_dir, hex_bytes, invalid};
+use crate::{ExportFormat, OWNER, TraceAction, create_private_dir, invalid};
 
-mod atif;
 mod web;
 
 // Compacting calls render the full captured replacement context in the audit history.
@@ -64,28 +63,26 @@ pub(crate) async fn inspect(action: TraceAction) -> Result<(), BoxError> {
             list_requests(&open(path).await?, &mut writer, terminal).await?;
         }
         TraceAction::Export {
-            scope,
+            session_id,
             path,
+            format,
             output,
         } => {
-            let mut sessions = Vec::new();
-            if scope != "all" {
-                let mut seen = HashSet::new();
-                for id in scope.split(',').map(str::trim) {
-                    if id.eq_ignore_ascii_case("all") || id == "*" {
-                        return Err(invalid("use 'all' by itself to export the full trace"));
-                    }
-                    mpx_store::key_part(id)?;
-                    if seen.insert(id) {
-                        sessions.push(id);
-                    }
+            let id = session_id.trim();
+            if id.contains(',') || id.eq_ignore_ascii_case("all") || id == "*" {
+                return Err(invalid("specify one session ID from 'mpx trace list'"));
+            }
+            mpx_store::key_part(id)?;
+            let store = open(path).await?;
+            match format {
+                ExportFormat::V1 => {
+                    export_atif_v1(&store, id, output.as_deref(), &mut writer).await?;
+                }
+                ExportFormat::V2 => export_atif(&store, id, output.as_deref(), &mut writer).await?,
+                ExportFormat::V2Events => {
+                    export_atif_v2_events(&store, id, output.as_deref(), &mut writer).await?;
                 }
             }
-            let store = open(path).await?;
-            if let Some(output) = output {
-                return export_atif_files(&store, &output, &sessions).await;
-            }
-            export_atif(&store, &mut writer, &sessions).await?;
         }
         TraceAction::Serve { path, host, port } => {
             return web::serve(&path.map_or_else(default_path, Ok)?, (host, port).into()).await;
@@ -99,82 +96,228 @@ async fn open(path: Option<PathBuf>) -> Result<Sqlite, BoxError> {
     Ok(Sqlite::open_read_only(path.map_or_else(default_path, Ok)?).await?)
 }
 
-async fn export_atif_files(
-    store: &Sqlite,
-    output: &Path,
-    sessions: &[&str],
-) -> Result<(), BoxError> {
-    let staged = stage_directory(output, ".mpx-atif-")?;
-    visit_atif_sessions(store, sessions, |session| {
-        session.write_files(staged.path())
-    })
-    .await?;
-    publish_directory(&staged, output)
+pub(crate) struct AtifV2Session {
+    conversation: Conversation,
+    enrichment: BTreeMap<String, mpx_atif::v2::CallMetricsEnrichment>,
+    extensions: Vec<mpx_atif::v2::ExtensionRecord>,
 }
 
-fn stage_directory(output: &Path, prefix: &str) -> Result<tempfile::TempDir, BoxError> {
-    if output.try_exists()? {
-        return Err(invalid(format!(
-            "output already exists: {}",
-            output.display()
-        )));
+impl AtifV2Session {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn load(store: &Sqlite, session_id: &str) -> mpx_store::Result<Option<Self>> {
+        let key = ConversationKey {
+            owner: OWNER.to_owned(),
+            conversation: session_id.to_owned(),
+        };
+        let conversation = store.conversation(&key).await?;
+        if conversation.transcript.tips().len() == 0 {
+            return Ok(None);
+        }
+
+        let mut enrichment = BTreeMap::<String, mpx_atif::v2::CallMetricsEnrichment>::new();
+        for (call_id, nanos) in store.conversation_call_timestamps(&key).await? {
+            if nanos != 0
+                && conversation
+                    .transcript
+                    .snapshot()
+                    .call_path(&call_id)
+                    .is_some()
+            {
+                enrichment.insert(
+                    call_id,
+                    mpx_atif::v2::CallMetricsEnrichment::builder()
+                        .started_at_ns(nanos)
+                        .observed_at_ns(nanos)
+                        .build(),
+                );
+            }
+        }
+
+        // Enrich with RequestLog latency, TTFT, provider, and cost metadata when available.
+        let mut cursor = None;
+        loop {
+            let query = RequestQuery {
+                conversation: Some(key.clone()),
+                cursor,
+                limit: 1_000,
+                ..RequestQuery::default()
+            };
+            let Ok(requests) = store.requests(OWNER, query).await else {
+                break;
+            };
+            let Some(last) = requests.last() else {
+                break;
+            };
+            let next_cursor = Cursor {
+                started_at: last.event.started_at,
+                request_id: last.request_id.clone(),
+            };
+            let page_len = requests.len();
+            for req in requests {
+                let entry = if let Some(existing) = enrichment.get_mut(&req.request_id) {
+                    existing
+                } else if conversation
+                    .transcript
+                    .snapshot()
+                    .call_path(&req.request_id)
+                    .is_some()
+                {
+                    enrichment.entry(req.request_id.clone()).or_default()
+                } else {
+                    continue;
+                };
+                if req.event.started_at != 0 {
+                    entry.started_at_ns = Some(req.event.started_at);
+                }
+                if req.event.observed_at != 0 {
+                    entry.observed_at_ns = Some(req.event.observed_at);
+                }
+                if req.event.duration_ns != 0 {
+                    entry.duration_ns = Some(req.event.duration_ns);
+                }
+                entry.time_to_first_token_ns = req.event.time_to_first_token_ns;
+                entry.provider.clone_from(&req.event.provider);
+                entry.request_id = Some(req.request_id.clone());
+                if let Some(cost) = &req.event.cost
+                    && cost.partial == 0
+                    && cost.unavailable == 0
+                    && let Some(units) = cost.units
+                {
+                    #[allow(clippy::cast_precision_loss)]
+                    {
+                        entry.cost_usd = Some((units as f64) / 1_000_000_000.0);
+                    }
+                    entry.cost_source = cost.source.map(|s| match s {
+                        mpx_store::CostSource::Reported => "reported".to_owned(),
+                        mpx_store::CostSource::Estimated | _ => "estimated".to_owned(),
+                    });
+                }
+            }
+            if page_len < 1_000 {
+                break;
+            }
+            cursor = Some(next_cursor);
+        }
+
+        let stored_exts = store.extensions(&key, None, None).await.unwrap_or_default();
+        let extensions = stored_exts
+            .into_iter()
+            .map(|ext| {
+                mpx_atif::v2::ExtensionRecord::builder()
+                    .session_id(session_id.to_owned())
+                    .extension(
+                        mpx_atif::v2::ExtensionPayload::builder()
+                            .namespace(ext.namespace)
+                            .data(ext.data)
+                            .build(),
+                    )
+                    .build()
+            })
+            .collect();
+
+        Ok(Some(Self {
+            conversation,
+            enrichment,
+            extensions,
+        }))
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    Ok(tempfile::Builder::new().prefix(prefix).tempdir_in(parent)?)
+
+    pub(crate) fn as_input(&self) -> mpx_atif::v2::SessionInput<'_> {
+        mpx_atif::v2::SessionInput {
+            graph: &self.conversation.transcript,
+            call_enrichment: &self.enrichment,
+            extensions: &self.extensions,
+        }
+    }
 }
 
-fn publish_directory(staged: &tempfile::TempDir, output: &Path) -> Result<(), BoxError> {
-    // Claim the destination so concurrent exporters cannot replace one another's files.
-    fs::create_dir(output)?;
-    if let Err(error) = fs::rename(staged.path(), output) {
-        let _ = fs::remove_dir(output);
-        return Err(error.into());
+async fn export_atif_v1(
+    store: &Sqlite,
+    id: &str,
+    output: Option<&Path>,
+    writer: &mut impl Write,
+) -> Result<(), BoxError> {
+    let session = AtifSession::load(store, id)
+        .await?
+        .ok_or_else(|| invalid(format!("no exportable trajectory for session {id}")))?;
+    if let Some(path) = output {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        session.write_jsonl(&mut staged)?;
+        staged.persist_noclobber(path)?;
+    } else {
+        let mut staged = atif_output()?;
+        session.write_jsonl(&mut staged)?;
+        io::copy(&mut finish_atif_output(staged)?, writer)?;
+    }
+    Ok(())
+}
+
+async fn export_atif_v2_events(
+    store: &Sqlite,
+    id: &str,
+    output: Option<&Path>,
+    writer: &mut impl Write,
+) -> Result<(), BoxError> {
+    let session = AtifV2Session::load(store, id)
+        .await?
+        .ok_or_else(|| invalid(format!("no exportable trajectory for session {id}")))?;
+    let doc = mpx_atif::v2::project_session_events(
+        &[session.as_input()],
+        &mpx_atif::v2::EventsOptions::default(),
+    )?;
+    if let Some(path) = output {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        mpx_atif::v2::write_events_jsonl(&doc, &mut staged)?;
+        staged.persist_noclobber(path)?;
+    } else {
+        mpx_atif::v2::write_events_jsonl(&doc, writer)?;
     }
     Ok(())
 }
 
 async fn export_atif(
     store: &Sqlite,
+    id: &str,
+    output: Option<&Path>,
     writer: &mut impl Write,
-    sessions: &[&str],
 ) -> Result<(), BoxError> {
-    // Publish the export only after all selected projections succeed.
-    let mut staged = atif_output()?;
-    visit_atif_sessions(store, sessions, |session| {
-        session.write_jsonl(&mut staged).map(|_| ())
-    })
-    .await?;
-    io::copy(&mut finish_atif_output(staged)?, writer)?;
-    Ok(())
-}
-
-async fn visit_atif_sessions(
-    store: &Sqlite,
-    sessions: &[&str],
-    mut visit: impl FnMut(AtifSession) -> mpx_store::Result<()>,
-) -> Result<(), BoxError> {
-    if sessions.is_empty() {
-        let mut cursor = None;
-        loop {
-            let page = store.conversations(OWNER, cursor, 0).await?;
-            let Some(last) = page.last() else { break };
-            cursor = Some(last.clone());
-            for entry in page {
-                if let Some(session) = AtifSession::load(store, &entry.key.conversation).await? {
-                    visit(session)?;
-                }
-            }
-        }
+    if let Some(path) = output
+        && !path.as_os_str().as_encoded_bytes().ends_with(b".tar.zst")
+    {
+        return Err(invalid("output filename must end in .tar.zst"));
+    }
+    let session = AtifV2Session::load(store, id)
+        .await?
+        .ok_or_else(|| invalid(format!("no exportable trajectory for session {id}")))?;
+    let options = mpx_atif::v2::ProjectOptions::builder()
+        .truncation(mpx_atif::v2::TruncationConfig {
+            offload_blobs: output.is_some(),
+            ..mpx_atif::v2::TruncationConfig::default()
+        })
+        .build();
+    let (doc, blobs) = mpx_atif::v2::project_sessions(&[session.as_input()], &options)?;
+    if let Some(path) = output {
+        let events = mpx_atif::v2::project_session_events(
+            &[session.as_input()],
+            &mpx_atif::v2::EventsOptions::default(),
+        )?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        mpx_atif::v2::write_archive_tar_zst(&doc, &blobs, Some(&events), &mut staged)?;
+        staged.persist_noclobber(path)?;
     } else {
-        for &id in sessions {
-            let session = AtifSession::load(store, id)
-                .await?
-                .ok_or_else(|| invalid(format!("no exportable trajectory for session {id}")))?;
-            visit(session)?;
-        }
+        mpx_atif::v2::write_trajectories_jsonl(&doc, writer)?;
     }
     Ok(())
 }
@@ -226,30 +369,11 @@ impl AtifSession {
         Ok(documents)
     }
 
-    fn write_files(&self, directory: &Path) -> mpx_store::Result<()> {
-        self.visit(|trajectory| {
-            let (digest, _) = mpx_protocol::json::digest_counted(&(
-                &trajectory["session_id"],
-                &trajectory["trajectory_id"],
-            ))?;
-            let path = directory.join(format!("{}.json", hex_bytes(&digest)));
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)?;
-            let mut writer = io::BufWriter::new(file);
-            write_atif(&mut writer, trajectory)?;
-            writer.flush()?;
-            Ok(())
-        })
-    }
-
     fn visit(
         &self,
         mut visit: impl FnMut(&Value) -> mpx_store::Result<()>,
     ) -> mpx_store::Result<()> {
-        atif::visit_session(
+        mpx_atif::v1::visit_session(
             &self.conversation.transcript,
             Some(&self.timestamps),
             |trajectory| visit(&trajectory),
@@ -506,17 +630,4 @@ mod tests {
         assert_eq!(req_tty.lines().count(), 4);
         assert!(req_tty.lines().nth(1).unwrap().contains("----------"));
     }
-
-    #[test]
-    fn stage_and_publish_directory_publishes_atomically_and_rejects_existing_target() {
-        let root = tempfile::tempdir().unwrap();
-        let destination = root.path().join("export");
-        let staged = stage_directory(&destination, ".mpx-test-").unwrap();
-        fs::write(staged.path().join("data.txt"), b"hello").unwrap();
-        publish_directory(&staged, &destination).unwrap();
-        assert_eq!(fs::read(destination.join("data.txt")).unwrap(), b"hello");
-
-        assert!(stage_directory(&destination, ".mpx-test-").is_err());
-    }
-
 }

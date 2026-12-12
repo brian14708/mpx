@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use topcoat::router::{Body, Router, to_bytes};
 
 use crate::trace::{
-    export_atif, export_atif_files,
+    export_atif,
     web::test_support::{call_bundle as bundle, captured_prompt, get, page, viewer_router},
 };
 
@@ -54,10 +54,8 @@ async fn conversation_download_serves_one_document_as_json() {
     let body = atif_download(&router, "json").await;
     let document: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(document["trajectory_id"], "main");
-    let mut cli = Vec::new();
-    export_atif(&store, &mut cli, &["session"]).await.unwrap();
-    assert_eq!(body.as_ref(), cli);
-    assert_export_file(&store, &document).await;
+    assert_session_timestamps(&document);
+    assert_exports(&store).await;
 }
 
 #[tokio::test]
@@ -122,27 +120,40 @@ async fn atif_download(router: &Router, extension: &str) -> bytes::Bytes {
     body
 }
 
-async fn assert_export_file(store: &Sqlite, document: &Value) {
+async fn assert_exports(store: &Sqlite) {
+    let mut stdout = Vec::new();
+    export_atif(store, "session", None, &mut stdout)
+        .await
+        .unwrap();
+    let doc = mpx_atif::v2::read_trajectories_jsonl(stdout.as_slice()).unwrap();
+    assert_eq!(doc.sessions[0].session_id, "session");
+    stdout.clear();
     let directory = tempfile::tempdir().unwrap();
-    let output = directory.path().join("trajectories");
+    let output = directory.path().join("session.atif.tar.zst");
     assert!(
-        export_atif_files(store, &output, &["session", "missing"])
+        export_atif(store, "missing", Some(&output), &mut stdout)
             .await
             .is_err()
     );
     assert!(!output.exists());
-    export_atif_files(store, &output, &["session"])
+    export_atif(store, "session", Some(&output), &mut stdout)
         .await
         .unwrap();
-    let mut files = std::fs::read_dir(&output).unwrap();
-    let path = files.next().unwrap().unwrap().path();
-    assert!(files.next().is_none());
-    assert_eq!(path.extension().unwrap(), "json");
-    let main: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
-    assert_eq!(&main, document);
+    assert_eq!(stdout.len(), 0);
+    let archive =
+        mpx_atif::v2::read_archive_tar_zst(std::fs::File::open(&output).unwrap()).unwrap();
+    assert_eq!(archive.trajectories.trajectories, doc.trajectories);
+    assert!(
+        export_atif(store, "session", Some(&output), &mut stdout)
+            .await
+            .is_err()
+    );
+}
+
+fn assert_session_timestamps(main: &Value) {
     let child = &main["subagent_trajectories"][0];
     for (trajectory, id, timestamp) in [
-        (&main, "main", "1970-01-01T00:00:00.000000002Z"),
+        (main, "main", "1970-01-01T00:00:00.000000002Z"),
         (child, "child", "1970-01-01T00:00:00.000000003Z"),
     ] {
         assert_eq!(trajectory["trajectory_id"], id);
@@ -244,13 +255,9 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
     assert!(retained.contains("Retained context prefix"));
     assert!(resumed.contains("Resumed request"));
 
-    let mut jsonl = Vec::new();
-    export_atif(&store, &mut jsonl, &["session"]).await.unwrap();
-    let documents = atif_documents(&jsonl);
-    let latest = documents
-        .iter()
-        .find(|doc| doc["trajectory_id"] == "later")
-        .unwrap();
+    let body = atif_download(&router, "json").await;
+    let latest: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(latest["trajectory_id"], "later");
     let steps = latest["steps"].as_array().unwrap();
     let boundary = steps
         .iter()
@@ -548,9 +555,6 @@ async fn antigravity_main_stays_selected_as_subagents_advance() {
     );
 
     let body = atif_download(&router, "jsonl").await;
-    let mut cli = Vec::new();
-    export_atif(&store, &mut cli, &["session"]).await.unwrap();
-    assert_eq!(body.as_ref(), cli);
     let documents = atif_documents(&body);
     assert_eq!(documents.len(), 2);
     assert_eq!(documents[0]["trajectory_id"], "latest-main");

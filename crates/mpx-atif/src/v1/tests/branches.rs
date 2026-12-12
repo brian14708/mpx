@@ -25,7 +25,7 @@ fn branch_export_leaves_a_future_response_reference_external() -> Result<()> {
     let graph = MessageGraph::from_snapshot(snapshot);
     let selected = graph.thread("tail").unwrap();
     assert_eq!(selected.external_parent(), Some("duplicate"));
-    let atif = crate::trace::atif::at_tip(&graph, "tail")?;
+    let atif = crate::v1::at_tip(&graph, "tail")?;
     assert_eq!(trajectory_reply_texts(&atif), ["first", "tail"]);
     assert!(atif.get("extra").is_none());
     Ok(())
@@ -62,7 +62,7 @@ fn side_request_class_excludes_housekeeping_from_trajectory_links() -> Result<()
     assert_eq!(documents.len(), 1);
     assert_eq!(documents[0]["trajectory_id"], "main");
     assert_eq!(
-        crate::trace::atif::at_tip(&graph, "title")?["trajectory_id"],
+        crate::v1::at_tip(&graph, "title")?["trajectory_id"],
         "title"
     );
     Ok(())

@@ -23,7 +23,7 @@ use super::{TRANSCRIPT_SCRIPT, Viewer, compact_duration, document, identifier, q
 use crate::trace::projection_offset;
 use crate::{
     OWNER,
-    trace::{AtifSession, atif_output, finish_atif_output},
+    trace::{AtifSession, AtifV2Session, atif_output, finish_atif_output},
 };
 
 mod content;
@@ -185,12 +185,81 @@ pub(super) async fn conversation_page(cx: &Cx) -> Result<impl View> {
 #[derive(Debug, Deserialize)]
 struct AtifQuery {
     id: String,
+    #[serde(default)]
+    format: Option<String>,
 }
 
 #[route(GET "/conversation/atif")]
 pub(super) async fn download_atif(cx: &Cx) -> Result<([(header::HeaderName, String); 3], Body)> {
-    let AtifQuery { id } = query(cx)?;
+    let AtifQuery { id, format } = query(cx)?;
     identifier(&id)?;
+    if matches!(
+        format.as_deref(),
+        Some("v2" | "atif-v2" | "atif-v2.0" | "v2-archive" | "v2-events")
+    ) {
+        let archive = format.as_deref() == Some("v2-archive");
+        let events_only = format.as_deref() == Some("v2-events");
+        let session = AtifV2Session::load(&context::<Viewer>(cx).store, &id)
+            .await?
+            .ok_or_else(not_found)?;
+        let (file, size) = tokio::task::spawn_blocking(move || -> mpx_store::Result<_> {
+            let input = [session.as_input()];
+            let mut staged = atif_output()?;
+            if events_only {
+                let doc = mpx_atif::v2::project_session_events(
+                    &input,
+                    &mpx_atif::v2::EventsOptions::default(),
+                )
+                .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+                mpx_atif::v2::write_events_jsonl(&doc, &mut staged)
+                    .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+            } else {
+                let options = mpx_atif::v2::ProjectOptions::builder()
+                    .truncation(mpx_atif::v2::TruncationConfig {
+                        offload_blobs: archive,
+                        ..mpx_atif::v2::TruncationConfig::default()
+                    })
+                    .build();
+                let (doc, blobs) = mpx_atif::v2::project_sessions(&input, &options)
+                    .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+                if archive {
+                    let events = mpx_atif::v2::project_session_events(
+                        &input,
+                        &mpx_atif::v2::EventsOptions::default(),
+                    )
+                    .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+                    mpx_atif::v2::write_archive_tar_zst(&doc, &blobs, Some(&events), &mut staged)
+                        .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+                } else {
+                    mpx_atif::v2::write_trajectories_jsonl(&doc, &mut staged)
+                        .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+                }
+            }
+            let file = finish_atif_output(staged)?;
+            let size = file.metadata()?.len();
+            Ok((file, size))
+        })
+        .await??;
+        let (content_type, filename) = if archive {
+            ("application/zstd", "session.atif.tar.zst")
+        } else if events_only {
+            ("application/jsonl", "session.atif-e.jsonl")
+        } else {
+            ("application/jsonl", "session.atif.jsonl")
+        };
+        let chunks = ReaderStream::new(tokio::fs::File::from_std(file)).map_ok(Frame::data);
+        return Ok((
+            [
+                (header::CONTENT_TYPE, content_type.to_owned()),
+                (header::CONTENT_LENGTH, size.to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{filename}\""),
+                ),
+            ],
+            Body::new(StreamBody::new(chunks)),
+        ));
+    }
     let session = AtifSession::load(&context::<Viewer>(cx).store, &id)
         .await?
         .ok_or_else(not_found)?;

@@ -9,9 +9,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::trace::projection_offset;
-
-use super::{ATIF_SCHEMA, AtifExporter, agent_from_user_agent, media};
+use super::{ATIF_SCHEMA, AtifExporter, agent_from_user_agent, media, projection_offset};
 
 impl AtifExporter<'_> {
     pub(super) fn project_atif(&self, thread: Thread<'_>) -> Result<ProjectedBranch> {
