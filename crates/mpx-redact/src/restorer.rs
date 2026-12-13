@@ -88,14 +88,8 @@ impl Restorer {
             return;
         }
         if self.pending.is_empty() {
-            let consumed = scan_table::<true>(
-                table,
-                &mut self.aliases,
-                chunk,
-                output,
-                false,
-                &mut changed,
-            );
+            let consumed =
+                scan_table::<true>(table, &mut self.aliases, chunk, output, false, &mut changed);
             self.pending.push_str(&chunk[consumed..]);
         } else {
             let mut input = mem::take(&mut self.pending);

@@ -17,6 +17,9 @@ Pass agent arguments after `--`. To run against a different model, put
 See `mpx run --help` for selectors and provider options. From the repository
 root, use `nix run . --` or `cargo run --locked -p mpx --` in place of `mpx`.
 
+For translated requests, MPX looks up model metadata for the standard provider
+endpoints and OpenRouter. Other upstreams use protocol defaults.
+
 Run with your usual agent setup. `mpx run claude` requests Claude Code gateway
 hints by default. Set `CLAUDE_CODE_GATEWAY_HINT_HEADERS=0` to opt out. Claude
 settings can also set this value.

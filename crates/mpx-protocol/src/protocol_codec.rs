@@ -3,6 +3,7 @@ use std::{fmt, sync::Arc, time::Duration};
 use bon::Builder;
 use http::{HeaderMap, HeaderName};
 use serde_json::value::RawValue;
+#[cfg(test)]
 use serde_json::{Map, Value};
 
 use crate::{
@@ -11,44 +12,24 @@ use crate::{
     StreamEncoder,
     capability::ModelCapabilities,
     headers::{filtered_request_headers, forward_header},
+    openai_chat,
     openai_responses::ResponseEcho,
 };
 
-/// Features an adapter can provide, queryable without matching protocol names.
+/// Features a codec can provide, queryable without matching protocol names.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Builder)]
-pub struct AdapterCapabilities {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Builder)]
+pub struct CodecCapabilities {
     /// Whether the provider supports continuation by response identifier.
     #[builder(default)]
     pub server_continuation: bool,
     /// Whether an upstream can pause and resume generation in another request.
     #[builder(default)]
     pub pause_turn: bool,
-    /// Whether incremental responses are supported.
-    #[builder(default = true)]
-    pub streaming: bool,
-    /// Whether client function tools are supported.
-    #[builder(default = true)]
-    pub tool_calls: bool,
-    /// Whether reasoning controls and blocks are supported.
-    #[builder(default)]
-    pub reasoning: bool,
-    /// Whether normalized logprob request controls are supported.
-    #[builder(default)]
-    pub logprob_requests: bool,
-    /// Whether buffered responses can carry normalized token scores.
-    #[builder(default)]
-    pub buffered_logprobs: bool,
     /// Whether the provider counts input tokens natively, through
-    /// [`ProtocolAdapter::encode_count_tokens_request`].
+    /// [`Codec::encode_count_tokens_request`].
     #[builder(default)]
     pub count_tokens: bool,
-}
-
-impl Default for AdapterCapabilities {
-    fn default() -> Self {
-        Self::builder().build()
-    }
 }
 
 /// Client request state needed to encode its response faithfully.
@@ -114,8 +95,9 @@ impl ClientContext {
     /// Sets the request configuration to echo in Responses output.
     ///
     /// Only fields the Responses API echoes are retained.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_response_echo(mut self, fields: Map<String, Value>) -> Self {
+    pub(crate) fn with_response_echo(mut self, fields: Map<String, Value>) -> Self {
         self.response_echo = Some(ResponseEcho::from_fields(fields));
         self
     }
@@ -137,7 +119,7 @@ impl ClientContext {
     ) -> Self {
         Self {
             include_usage: endpoint.protocol() == Protocol::ChatCompletions
-                && wire.is_some_and(chat_include_usage),
+                && wire.is_some_and(openai_chat::include_usage),
             model: request.model.clone(),
             response_echo: wire
                 .filter(|_| endpoint.protocol() == Protocol::Responses)
@@ -173,39 +155,31 @@ impl ClientContext {
     }
 }
 
-fn chat_include_usage(wire: &RawValue) -> bool {
-    #[derive(serde::Deserialize)]
-    struct Wire {
-        stream_options: Option<StreamOptions>,
-    }
-    #[derive(serde::Deserialize)]
-    struct StreamOptions {
-        #[serde(default)]
-        include_usage: bool,
-    }
-    memchr::memmem::find(wire.get().as_bytes(), b"include_usage").is_some()
-        && serde_json::from_str::<Wire>(wire.get())
-            .ok()
-            .and_then(|wire| wire.stream_options)
-            .is_some_and(|options| options.include_usage)
-}
-
-/// Configuration passed to adapters by a [`crate::Translator`].
+/// Configuration passed to codecs by a [`crate::Transcoder`].
 ///
-/// Set these values through [`crate::Translator::builder`]; adapters read
-/// them from [`AdapterContext::options`].
+/// Set these values through [`crate::Transcoder::builder`]; codecs read
+/// them from [`CodecContext::options`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Builder)]
-pub struct AdapterOptions {
+pub struct CodecOptions {
     /// Whether loss diagnostics are warnings or errors.
     #[builder(default)]
     pub loss_policy: LossPolicy,
     /// `max_tokens` supplied when Anthropic Messages omits its required value.
     ///
-    /// `None` uses the model's known output limit, or 8192 for an unknown model.
+    /// `None` uses the selected model profile's default, or the
+    /// [protocol default](ModelCapabilities::for_protocol).
     pub default_max_tokens: Option<u32>,
     /// Preferred prompt-cache lifetime for translated requests without a client preference.
     pub default_prompt_cache_duration: Option<Duration>,
+    /// Use provider-managed cache placement for translated Messages requests
+    /// without a client preference.
+    #[builder(default)]
+    pub messages_automatic_cache: bool,
+    /// Synthesize missing reasoning history for Chat Completions backends
+    /// that require it around tool calls.
+    #[builder(default)]
+    pub chat_reasoning_history: bool,
     /// Whether to repair unmatched, split, and misplaced tool history for
     /// translated routes and for Messages, `generateContent`, and Chat
     /// Completions targets.
@@ -231,19 +205,17 @@ pub struct AdapterOptions {
     pub forward_headers: Vec<HeaderName>,
 }
 
-impl Default for AdapterOptions {
+impl Default for CodecOptions {
     fn default() -> Self {
-        Self::builder()
-            .default_prompt_cache_duration(Duration::from_hours(1))
-            .build()
+        Self::builder().build()
     }
 }
 
 /// Mutable state for one sans-IO encode or decode operation.
 #[derive(Debug, Clone)]
-pub struct AdapterContext {
-    /// Shared immutable adapter configuration.
-    pub options: Arc<AdapterOptions>,
+pub struct CodecContext {
+    /// Shared immutable codec configuration.
+    pub options: Arc<CodecOptions>,
     /// Invocation-local shared diagnostics.
     pub diagnostics: Diagnostics,
     stage: DiagnosticStage,
@@ -252,19 +224,18 @@ pub struct AdapterContext {
     pub(crate) check_unmarked_chat: bool,
     pub(crate) preserve_cache_parts: bool,
     pub(crate) tool_aliases: Option<Arc<crate::openai_responses::ToolAliases>>,
-    pub(crate) retry_effort_as_is: bool,
 }
 
-impl Default for AdapterContext {
+impl Default for CodecContext {
     fn default() -> Self {
-        Self::new(Arc::new(AdapterOptions::default()), Diagnostics::new())
+        Self::new(Arc::new(CodecOptions::default()), Diagnostics::new())
     }
 }
 
-impl AdapterContext {
+impl CodecContext {
     /// Creates a context from configuration and a shared diagnostics handle.
     #[must_use]
-    pub const fn new(options: Arc<AdapterOptions>, diagnostics: Diagnostics) -> Self {
+    pub const fn new(options: Arc<CodecOptions>, diagnostics: Diagnostics) -> Self {
         Self {
             options,
             diagnostics,
@@ -274,13 +245,12 @@ impl AdapterContext {
             check_unmarked_chat: false,
             preserve_cache_parts: false,
             tool_aliases: None,
-            retry_effort_as_is: false,
         }
     }
 
     /// Associates diagnostics from this operation with a transformation stage.
     #[must_use]
-    pub const fn with_stage(mut self, stage: DiagnosticStage) -> Self {
+    pub(crate) const fn with_stage(mut self, stage: DiagnosticStage) -> Self {
         self.stage = stage;
         self
     }
@@ -293,7 +263,7 @@ impl AdapterContext {
 
     /// Marks a request encoded for a native token-count endpoint.
     #[must_use]
-    pub const fn with_count_tokens(mut self, count_tokens: bool) -> Self {
+    pub(crate) const fn with_count_tokens(mut self, count_tokens: bool) -> Self {
         self.count_tokens = count_tokens;
         self
     }
@@ -312,12 +282,12 @@ impl AdapterContext {
         self
     }
 
-    /// Returns the destination profile, with built-in defaults for standalone adapters.
+    /// Returns the destination profile, falling back to protocol-level defaults.
     #[must_use]
-    pub fn model_capabilities(&self, protocol: Protocol, model: &str) -> ModelCapabilities {
+    pub fn model_capabilities(&self, protocol: Protocol) -> ModelCapabilities {
         self.model_capabilities
             .filter(|profile| profile.protocol() == protocol)
-            .unwrap_or_else(|| ModelCapabilities::for_model(protocol, model))
+            .unwrap_or_else(|| ModelCapabilities::for_protocol(protocol))
     }
 
     /// Records a loss, returning an error when [`LossPolicy::Reject`] is active.
@@ -396,29 +366,29 @@ impl AdapterContext {
     }
 }
 
-/// A synchronous, sans-IO adapter between one wire protocol and the model types.
+/// A synchronous, sans-IO codec between one wire protocol and the model types.
 ///
-/// Replace a built-in adapter through [`crate::TranslatorBuilder::adapters`].
-/// Explicit [`crate::Route`] overrides precede adapter detection. All methods are
+/// Replace a built-in codec through [`crate::TranscoderBuilder::codecs`].
+/// Explicit [`crate::RouteMatcher`] overrides precede codec detection. All methods are
 /// object-safe and runtime-agnostic.
 ///
-/// To extend a wire format, use [`crate::Translator::adapter`] to obtain the built-in
-/// adapter and delegate the methods it shares with yours. For example, an adapter
+/// To extend a wire format, use [`crate::Transcoder::codec`] to obtain the built-in
+/// codec and delegate the methods it shares with yours. For example, a codec
 /// can inspect a version header in [`Self::decode_request`] and set a provider header
 /// in [`Self::encode_request`] while reusing the built-in response and stream codecs.
-pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
-    /// Returns the protocol family implemented by this adapter.
+pub trait Codec: fmt::Debug + Send + Sync + 'static {
+    /// Returns the protocol family implemented by this codec.
     fn protocol(&self) -> Protocol;
 
     /// Recognizes an inbound endpoint before the request body is collected.
     ///
-    /// A replacement adapter inherits the protocol's routes by default.
+    /// A replacement codec inherits the protocol's routes by default.
     fn detect_endpoint(&self, parts: &http::request::Parts) -> Option<Endpoint> {
         self.protocol().detect_endpoint(parts)
     }
 
     /// Returns capabilities used by translation and continuation policy.
-    fn capabilities(&self) -> AdapterCapabilities {
+    fn capabilities(&self) -> CodecCapabilities {
         self.protocol().capabilities()
     }
 
@@ -435,7 +405,7 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
     /// Lists session identifiers a decoded request body carries in addition to
     /// [`ModelRequest::session_id`], such as a session embedded in a user identifier.
     ///
-    /// The translator reconciles these with the other body and primary header IDs.
+    /// The transcoder reconciles these with the other body and primary header IDs.
     /// The default uses the built-in family's body fields.
     fn body_session_ids(&self, request: &ModelRequest) -> Vec<String> {
         self.protocol().body_session_ids(request)
@@ -443,7 +413,7 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
 
     /// Reads session metadata from the wire when the full request could not be normalized.
     ///
-    /// The translator reconciles this hint with the provider's primary headers.
+    /// The transcoder reconciles this hint with the provider's primary headers.
     fn body_session_hint(&self, _body: &RawValue) -> Option<String> {
         None
     }
@@ -452,7 +422,7 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
     ///
     /// Return `true` after editing the request. Return `false` and leave the request
     /// as received when the response cannot be continued. The default uses the
-    /// protocol's built-in rules when the adapter advertises [`AdapterCapabilities::pause_turn`].
+    /// protocol's built-in rules when the codec advertises [`CodecCapabilities::pause_turn`].
     fn prepare_continuation(&self, request: &mut ModelRequest, response: &ModelResponse) -> bool {
         self.capabilities().pause_turn && self.protocol().prepare_continuation(request, response)
     }
@@ -461,7 +431,7 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
     /// and may learn constraints for `upstream`.
     ///
     /// Return `true` after editing the request for redispatch. Return `false`
-    /// without editing it when there is no known repair. The translator calls
+    /// without editing it when there is no known repair. The transcoder calls
     /// this hook for generation requests rejected with HTTP 400.
     fn prepare_retry(
         &self,
@@ -485,7 +455,7 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
 
     /// Returns the response extension field carrying a continuation token, when used.
     ///
-    /// An adapter returning a field name can prepare a streaming follow-up from segment
+    /// A codec returning a field name can prepare a streaming follow-up from segment
     /// metadata alone. The client withholds the token until it decides whether to resume.
     fn continuation_token_field(&self) -> Option<&'static str> {
         self.protocol().continuation_token_field()
@@ -502,30 +472,30 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
         endpoint: &Endpoint,
         parts: &http::request::Parts,
         body: &RawValue,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<ModelRequest>;
 
     /// Encodes a JSON upstream request with the original client context, when available.
     ///
-    /// For a token-count operation, [`AdapterContext::counts_tokens`] is set and the
-    /// result is passed to [`ProtocolAdapter::encode_count_tokens_request`].
+    /// For a token-count operation, [`CodecContext::counts_tokens`] is set and the
+    /// result is passed to [`Codec::encode_count_tokens_request`].
     fn encode_request(
         &self,
         req: &ModelRequest,
         client: Option<&ClientContext>,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<http::Request<Box<RawValue>>>;
 
     /// Decodes a token-count request body.
     ///
     /// The default unwraps the generation request a built-in family's count
-    /// body carries, then calls [`ProtocolAdapter::decode_request`].
+    /// body carries, then calls [`Codec::decode_request`].
     fn decode_count_tokens_request(
         &self,
         endpoint: &Endpoint,
         parts: &http::request::Parts,
         body: &RawValue,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<ModelRequest> {
         let generation = self.protocol().count_tokens_generation_body(body);
         self.decode_request(endpoint, parts, generation.unwrap_or(body), cx)
@@ -533,15 +503,15 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
 
     /// Rewrites an encoded generation request as a native token-count request.
     ///
-    /// Called only when [`AdapterCapabilities::count_tokens`] is set. `generation` is the
-    /// output of [`ProtocolAdapter::encode_request`] for `request`.
+    /// Called only when [`CodecCapabilities::count_tokens`] is set. `generation` is the
+    /// output of [`Codec::encode_request`] for `request`.
     /// The default applies the built-in family's
     /// endpoint, wrapping, and field rules.
     fn encode_count_tokens_request(
         &self,
         generation: http::Request<Box<RawValue>>,
         request: &ModelRequest,
-        _cx: &AdapterContext,
+        _cx: &CodecContext,
     ) -> Result<http::Request<Box<RawValue>>> {
         self.protocol()
             .encode_count_tokens_request(generation, request)
@@ -559,7 +529,7 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
         &self,
         parts: &http::response::Parts,
         body: &RawValue,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<ModelResponse>;
 
     /// Decodes a non-success body without discarding its provider error data.
@@ -570,7 +540,7 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
         &self,
         response: &ModelResponse,
         client: &ClientContext,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<http::Response<Box<RawValue>>>;
 
     /// Encodes an error in this protocol's wire shape.
@@ -584,7 +554,7 @@ pub trait ProtocolAdapter: fmt::Debug + Send + Sync + 'static {
 
     /// Adds protocol-specific headers from the filtered client headers.
     ///
-    /// The translator fills in additional configured headers after this hook.
+    /// The transcoder fills in additional configured headers after this hook.
     /// Headers already set by the encoder or this hook take precedence.
     fn apply_request_headers(
         &self,

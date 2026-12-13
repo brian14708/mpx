@@ -1,9 +1,9 @@
 use std::{fmt, time::Duration};
 
 use crate::{
-    AdapterContext, ApiError, Error, EventStream, Protocol, Result, StreamEvent,
+    ApiError, CodecContext, Error, EventStream, Protocol, Result, StreamEvent,
     native_content::StreamProjection, openai_responses::ToolCallRestorer,
-    translator::classify_context_overflow,
+    transcoder::classify_context_overflow,
 };
 use async_stream::{stream as async_stream, try_stream};
 use futures_util::{Stream, StreamExt, TryStreamExt, stream::BoxStream};
@@ -34,7 +34,7 @@ impl SseEvent {
 
     /// Returns whether this frame is an SSE comment rather than a data event.
     #[must_use]
-    pub fn is_comment(&self) -> bool {
+    pub(crate) fn is_comment(&self) -> bool {
         self.event == COMMENT_EVENT
     }
 }
@@ -45,14 +45,14 @@ pub enum StreamStatus {
     /// The stream is still open for more frames.
     Open,
     /// A terminal event (`MessageStop` or `Error`) was reached.
-    Complete,
+    Terminal,
 }
 
 impl StreamStatus {
     /// Returns whether the stream reached a terminal event.
     #[must_use]
-    pub const fn is_complete(self) -> bool {
-        matches!(self, Self::Complete)
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Terminal)
     }
 }
 
@@ -62,13 +62,13 @@ pub trait StreamDecoder: fmt::Debug + Send {
     fn decode(
         &mut self,
         event: SseEvent,
-        cx: &AdapterContext,
+        cx: &CodecContext,
         out: &mut Vec<StreamEvent>,
     ) -> Result<()>;
 
     /// Finishes the stream at EOF, appending a terminal event to `out` if one
     /// was not already emitted and the protocol treats EOF as completion.
-    fn finish(&mut self, _cx: &AdapterContext, _out: &mut Vec<StreamEvent>) -> Result<()> {
+    fn finish(&mut self, _cx: &CodecContext, _out: &mut Vec<StreamEvent>) -> Result<()> {
         Ok(())
     }
 }
@@ -79,12 +79,12 @@ pub trait StreamEncoder: fmt::Debug + Send {
     fn encode(
         &mut self,
         event: StreamEvent,
-        cx: &AdapterContext,
+        cx: &CodecContext,
         out: &mut Vec<SseEvent>,
     ) -> Result<()>;
 
     /// Finishes the client stream, appending any protocol terminal marker to `out`.
-    fn finish(&mut self, _cx: &AdapterContext, _out: &mut Vec<SseEvent>) -> Result<()> {
+    fn finish(&mut self, _cx: &CodecContext, _out: &mut Vec<SseEvent>) -> Result<()> {
         Ok(())
     }
 }
@@ -157,7 +157,7 @@ pub(crate) fn decode_event_stream(
                 yield Ok(event);
             }
             match result {
-                Ok(StreamStatus::Complete) => return,
+                Ok(StreamStatus::Terminal) => return,
                 Ok(StreamStatus::Open) => {}
                 Err(error) => {
                     yield Ok(stream_error(protocol, &error));
@@ -190,7 +190,7 @@ pub(crate) fn stream_error(protocol: Protocol, error: &Error) -> StreamEvent {
 /// Incremental generation decoder for already-framed SSE payloads.
 #[derive(Debug)]
 pub struct ResponseStreamDecoder {
-    cx: AdapterContext,
+    cx: CodecContext,
     decoder: Box<dyn StreamDecoder>,
     restore: Option<ToolCallRestorer>,
     buffer: Vec<StreamEvent>,
@@ -199,7 +199,7 @@ pub struct ResponseStreamDecoder {
 }
 
 impl ResponseStreamDecoder {
-    pub(crate) fn new(decoder: Box<dyn StreamDecoder>, cx: AdapterContext) -> Self {
+    pub(crate) fn new(decoder: Box<dyn StreamDecoder>, cx: CodecContext) -> Self {
         let remaining = cx.options.max_response_bytes;
         let restore = cx.tool_aliases.clone().map(ToolCallRestorer::new);
         Self {
@@ -213,9 +213,13 @@ impl ResponseStreamDecoder {
     }
 
     /// Translates one frame and reports whether it ended the generation.
-    pub fn push(&mut self, frame: SseEvent, observe: impl FnMut(StreamEvent)) -> Result<StreamStatus> {
+    pub fn push(
+        &mut self,
+        frame: SseEvent,
+        observe: impl FnMut(StreamEvent),
+    ) -> Result<StreamStatus> {
         if self.terminal {
-            return Ok(StreamStatus::Complete);
+            return Ok(StreamStatus::Terminal);
         }
         let size = frame
             .data
@@ -246,7 +250,7 @@ impl ResponseStreamDecoder {
         self.decoder.decode(frame, &self.cx, &mut self.buffer)?;
         self.terminal = emit_events(&mut self.buffer, self.restore.as_mut(), observe);
         Ok(if self.terminal {
-            StreamStatus::Complete
+            StreamStatus::Terminal
         } else {
             StreamStatus::Open
         })
@@ -291,7 +295,7 @@ pub(crate) fn encode_event_stream(
     mut events: EventStream,
     mut encoder: Box<dyn StreamEncoder>,
     target: Protocol,
-    cx: AdapterContext,
+    cx: CodecContext,
 ) -> SseEvents {
     Box::pin(try_stream! {
         let mut projection = StreamProjection::new(target);
@@ -318,7 +322,7 @@ pub(crate) fn encode_event_stream(
 pub(crate) fn encode_events(
     events: Vec<StreamEvent>,
     mut encoder: Box<dyn StreamEncoder>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Vec<SseEvent>> {
     let mut frames = Vec::new();
     for event in events {

@@ -182,7 +182,10 @@ fn custom_detectors_return_ranges_and_leave_no_mappings_on_failure() {
     ];
     for detector in failing {
         let rules = tagged(detector);
-        assert!(matches!(rules.find(text), Err(Error::DetectorFailed { .. })));
+        assert!(matches!(
+            rules.find(text),
+            Err(Error::DetectorFailed { .. })
+        ));
         let mut redactor = Redactor::new(&rules);
         assert!(matches!(
             redactor.mask(text),
@@ -263,8 +266,7 @@ fn generates_repeated_slots_and_wide_outputs() {
     let mut entries: Vec<_> = (0..2048).map(|index| format!("word{index}")).collect();
     entries.insert(1, String::from("word0"));
     let words = Slot::wordlist(entries).unwrap();
-    let alias =
-        Replacement::template("{}-{}@example.com", [words.clone(), words.clone()]).unwrap();
+    let alias = Replacement::template("{}-{}@example.com", [words.clone(), words.clone()]).unwrap();
     let marker =
         Replacement::template("<{}-{}-{}>", [words.clone(), words.clone(), words]).unwrap();
     let wide = Replacement::template("<{}-{}>", [Slot::base16(16), Slot::base16(16)]).unwrap();
@@ -713,12 +715,18 @@ fn masking_a_neighbor_cannot_expose_an_alias() {
 #[test]
 fn builtin_only_selects_requested_detector_kinds() {
     let text = "Email alice@example.org from 192.0.2.8 with sk-proj-abcdefghijklmnopqrstuvwxyz";
-    let rules = Rules::builtin_only([mpx_redact::BuiltinKind::Email, mpx_redact::BuiltinKind::ApiKey]);
+    let rules = Rules::builtin_only([
+        mpx_redact::BuiltinKind::Email,
+        mpx_redact::BuiltinKind::ApiKey,
+    ]);
     let mut redactor = Redactor::new(&rules);
     let masked = redactor.mask(text).unwrap().into_owned();
     assert!(masked.contains("{{EMAIL_"), "{masked}");
     assert!(masked.contains("{{API_KEY_"), "{masked}");
-    assert!(masked.contains("192.0.2.8"), "IP should stay visible: {masked}");
+    assert!(
+        masked.contains("192.0.2.8"),
+        "IP should stay visible: {masked}"
+    );
     assert_eq!(redactor.finish().restore(&masked), text);
 }
 

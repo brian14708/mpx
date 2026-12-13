@@ -1,47 +1,35 @@
+//! Cross-protocol contract suite (Tier 1 of `mpx-protocol`'s 3-tier test layout).
+//!
+//! 1. `tests/contracts/` (here): cross-protocol behavioral contracts via the public `Transcoder` API.
+//! 2. `src/<protocol>/tests.rs`: single-provider wire quirks and direct `Codec` / stream tests.
+//! 3. Inline `#[cfg(test)]` in `src/*.rs` (and `src/prompt_cache/tests.rs`): core IR and utility unit tests.
+
 // Integration tests expose no library API.
 #![allow(missing_docs)]
 
-mod adapter_hooks;
-mod content_shapes;
-mod history_repair;
+mod content;
+mod extensibility;
 mod http;
-mod model_and_errors;
 mod properties;
-mod reasoning_and_content;
 mod requests;
 mod round_trip;
 mod streams;
 mod tools;
+mod usage_and_errors;
 
 #[path = "../../src/test_support.rs"]
 mod test_support;
 
-use ::http::{Request, Response, header};
+use ::http::{Response, header};
 use bytes::Bytes;
-use mpx_protocol::{ClientContext, Endpoint, ModelRequest, Protocol, Translator};
-use mpx_tower::transport::{Body, HttpTranslator as _};
+use mpx_protocol::{ClientContext, Endpoint, Protocol, Transcoder};
+use mpx_tower::transport as test_transport;
+use mpx_tower::transport::HttpTranscoder as _;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use test_support::{body, collect_body, collect_json, request, sse_data, sse_frames, sse_json};
-
-const ALL_PROTOCOLS: [Protocol; 5] = [
-    Protocol::ChatCompletions,
-    Protocol::Responses,
-    Protocol::Messages,
-    Protocol::GenerateContent,
-    Protocol::Interactions,
-];
-
-fn encode_request_json(
-    translator: &Translator,
-    request: &Request<ModelRequest>,
-    target: Protocol,
-) -> Value {
-    let prepared = translator
-        .encode_http_request(request, target)
-        .expect("request encodes");
-    serde_json::from_slice(prepared.wire.body()).expect("encoded request is JSON")
-}
+use test_support::{
+    body, collect_body, collect_json, encode_request_json, request, sse_data, sse_frames, sse_json,
+};
 
 /// Projects a normalized model value to the fields that define its behavior.
 ///
@@ -83,45 +71,59 @@ fn normalize_gemini_compatibility_seal(object: &mut Map<String, Value>) {
 }
 
 async fn transcode_json(
-    translator: &Translator,
+    transcoder: &Transcoder,
     upstream: Protocol,
     target: Protocol,
     payload: &Value,
     stream: bool,
 ) -> Bytes {
-    let response = Response::builder()
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body(payload.to_string()))
-        .expect("test response is valid");
-    let response = translator
-        .decode_response(response, upstream)
-        .await
-        .expect("upstream response decodes");
-    let client = ClientContext::new(Endpoint::from(target).with_stream(stream));
-    let response = translator
-        .encode_response(response, &client)
-        .await
-        .expect("client response encodes");
-    collect_body(response.into_body()).await
+    transcode_response(
+        transcoder,
+        upstream,
+        target,
+        "application/json",
+        payload.to_string(),
+        stream,
+    )
+    .await
 }
 
 async fn transcode_sse(
-    translator: &Translator,
+    transcoder: &Transcoder,
     upstream: Protocol,
     target: Protocol,
     frames: impl Into<Bytes>,
     stream: bool,
 ) -> Bytes {
+    transcode_response(
+        transcoder,
+        upstream,
+        target,
+        "text/event-stream",
+        frames,
+        stream,
+    )
+    .await
+}
+
+async fn transcode_response(
+    transcoder: &Transcoder,
+    upstream: Protocol,
+    target: Protocol,
+    content_type: &str,
+    payload: impl Into<Bytes>,
+    stream: bool,
+) -> Bytes {
     let response = Response::builder()
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .body(body(frames))
+        .header(header::CONTENT_TYPE, content_type)
+        .body(body(payload))
         .expect("test response is valid");
-    let response = translator
+    let response = transcoder
         .decode_response(response, upstream)
         .await
         .expect("upstream response decodes");
     let client = ClientContext::new(Endpoint::from(target).with_stream(stream));
-    let response = translator
+    let response = transcoder
         .encode_response(response, &client)
         .await
         .expect("client response encodes");

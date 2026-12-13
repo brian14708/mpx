@@ -3,8 +3,6 @@ use serde_json::{Map, Value};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::{AsRefStr, Display, EnumString};
 
-use crate::reasoning::provider_effort_text;
-
 #[derive(
     Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
 )]
@@ -25,6 +23,7 @@ pub(super) enum FunctionCallingMode {
     Auto,
     Any,
     None,
+    Validated,
     #[strum(default, transparent)]
     Unknown(String),
 }
@@ -309,7 +308,7 @@ pub(super) struct GenerationConfig {
     Debug, Clone, PartialEq, Eq, AsRefStr, Display, EnumString, SerializeDisplay, DeserializeFromStr,
 )]
 #[strum(serialize_all = "snake_case", ascii_case_insensitive)]
-pub(crate) enum ThinkingLevel {
+pub(super) enum ThinkingLevel {
     #[strum(to_string = "THINKING_LEVEL_UNSPECIFIED")]
     Unspecified,
     Minimal,
@@ -320,21 +319,6 @@ pub(crate) enum ThinkingLevel {
     XHigh,
     #[strum(default, transparent)]
     Other(String),
-}
-
-impl ThinkingLevel {
-    pub(crate) fn from_effort(
-        effort: &crate::EnumToken<crate::ReasoningEffort>,
-        translated: bool,
-        levels: crate::capability::ReasoningLevels,
-    ) -> Option<String> {
-        let level = if translated {
-            levels.gemini_level(*effort.value()?)
-        } else {
-            provider_effort_text(effort).parse().ok()?
-        };
-        Some(level.to_string())
-    }
 }
 
 #[serde_with::skip_serializing_none]

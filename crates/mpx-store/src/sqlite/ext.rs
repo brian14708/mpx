@@ -137,13 +137,12 @@ impl Sqlite {
 
         for event in events {
             let encoded = serde_json::to_vec(event)?;
-            if let Some(existing) = sqlx::query(
-                "SELECT payload FROM runtime_events WHERE scope = ?1 AND event_id = ?2",
-            )
-            .bind(&scope)
-            .bind(&event.event_id)
-            .fetch_optional(&mut *tx)
-            .await?
+            if let Some(existing) =
+                sqlx::query("SELECT payload FROM runtime_events WHERE scope = ?1 AND event_id = ?2")
+                    .bind(&scope)
+                    .bind(&event.event_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
             {
                 let prev: Vec<u8> = existing.try_get(0)?;
                 if prev != encoded {

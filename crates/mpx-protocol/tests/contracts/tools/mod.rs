@@ -1,4 +1,7 @@
-use mpx_tower::transport::{HttpReply as _, HttpTranslator as _};
+mod history_repair;
+
+use crate::test_support::{encode_request_json, wire_json};
+use mpx_tower::transport::{HttpReply as _, HttpTranscoder as _};
 use std::{collections::BTreeMap, convert::Infallible, fmt::Write};
 
 use bytes::Bytes;
@@ -8,16 +11,22 @@ use http::{Response, header};
 use http_body::Frame;
 use http_body_util::{BodyDataStream, StreamBody};
 use mpx_protocol::{
-    ClientContext, DiagnosticKind, Endpoint, GenerationBody, ModelResponseBody, Protocol,
-    RequestExt as _, Translator,
+    ClientContext, DiagnosticKind, Endpoint, ModelResponseBody, Protocol, RequestExt as _,
+    Transcoder, WireResponseBody,
 };
+use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::{body, collect_body, request, sse_data, sse_frames, sse_json, transcode_sse};
+use super::{
+    body, collect_body, collect_json, request, sse_data, sse_frames, sse_json, transcode_sse,
+};
 
+#[rstest]
 #[tokio::test]
-async fn messages_tool_id_marks_thinking_replay_without_carrying_the_seal() {
-    let translator = Translator::default();
+async fn messages_tool_id_marks_thinking_replay_without_carrying_the_seal(
+    #[values(false, true)] stream: bool,
+) {
+    let transcoder = Transcoder::default();
     let reasoning = json!({"type":"reasoning","id":"rs_original","summary":[],
         "encrypted_content":"x".repeat(20_000)});
     let function = json!({"type":"function_call","id":"fc_original","call_id":"call_original",
@@ -30,87 +39,81 @@ async fn messages_tool_id_marks_thinking_replay_without_carrying_the_seal() {
         json!({"type":"response.output_item.done","output_index":1,"item":function}),
         json!({"type":"response.completed","response":completed}),
     ]);
-    for stream in [false, true] {
-        let upstream = if stream {
-            Response::builder()
-                .header(header::CONTENT_TYPE, "text/event-stream")
-                .body(body(events.clone()))
-                .unwrap()
-        } else {
-            Response::new(body(completed.to_string()))
-        };
-        let normalized = translator
-            .decode_response(upstream, Protocol::Responses)
-            .await
+    let upstream = if stream {
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(body(events))
+            .unwrap()
+    } else {
+        Response::new(body(completed.to_string()))
+    };
+    let normalized = transcoder
+        .decode_response(upstream, Protocol::Responses)
+        .await
+        .unwrap();
+    let client = ClientContext::new(Endpoint::from(Protocol::Messages).with_stream(stream));
+    let reply = transcoder
+        .encode_response(normalized, &client)
+        .await
+        .unwrap();
+    let wire = collect_body(reply.into_body()).await;
+    let content = if stream {
+        let frames = sse_json(&wire).await;
+        let mut blocks: Vec<_> = frames
+            .iter()
+            .filter_map(|event| event.get("content_block").cloned())
+            .collect();
+        let delta = frames
+            .iter()
+            .find(|event| event["delta"]["type"] == "signature_delta")
             .unwrap();
-        let client = ClientContext::new(Endpoint::from(Protocol::Messages).with_stream(stream));
-        let reply = translator
-            .encode_response(normalized, &client)
-            .await
-            .unwrap();
-        let wire = collect_body(reply.into_body()).await;
-        let content = if stream {
-            let frames = sse_json(&wire).await;
-            let mut blocks: Vec<_> = frames
-                .iter()
-                .filter_map(|event| event.get("content_block").cloned())
-                .collect();
-            let delta = frames
-                .iter()
-                .find(|event| event["delta"]["type"] == "signature_delta")
-                .unwrap();
-            blocks[0]["signature"] = delta["delta"]["signature"].clone();
-            blocks
-        } else {
-            serde_json::from_slice::<Value>(&wire).unwrap()["content"]
-                .as_array()
-                .unwrap()
-                .clone()
-        };
-        let call = &content[1];
-        assert_eq!(call["type"], "tool_use");
-        let id = call["id"].as_str().unwrap();
-        assert_eq!(id, "mpxrt_call_original");
-
-        let missing = translator
-            .decode_http_request(messages_tool_request(&json!([call]), id))
-            .unwrap();
-        assert!(
-            missing
-                .context()
-                .unwrap()
-                .diagnostics()
-                .entries()
-                .iter()
-                .any(|entry| {
-                    entry.kind == DiagnosticKind::Dropped
-                        && entry.message.contains("without its sealed thinking block")
-                })
-        );
-        let encoded = translator
-            .encode_http_request(&missing, Protocol::Responses)
-            .unwrap();
-        let encoded: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
-        let items = encoded["input"].as_array().unwrap();
-        assert!(items.iter().all(|item| item["type"] != "reasoning"));
-        assert_eq!(items[items.len() - 2]["call_id"], "call_original");
-        assert_eq!(items[items.len() - 1]["call_id"], "call_original");
-
-        let next_request =
-            replay_messages_tool(&translator, &json!(content), id, Protocol::Responses);
-        let seals: Vec<_> = next_request["input"]
+        blocks[0]["signature"] = delta["delta"]["signature"].clone();
+        blocks
+    } else {
+        serde_json::from_slice::<Value>(&wire).unwrap()["content"]
             .as_array()
             .unwrap()
+            .clone()
+    };
+    let call = &content[1];
+    assert_eq!(call["type"], "tool_use");
+    let id = call["id"].as_str().unwrap();
+    assert_eq!(id, "mpxrt_call_original");
+
+    let missing = transcoder
+        .decode_http_request(messages_tool_request(&json!([call]), id))
+        .unwrap();
+    assert!(
+        missing
+            .context()
+            .unwrap()
+            .diagnostics()
+            .entries()
             .iter()
-            .filter(|item| item["type"] == "reasoning")
-            .collect();
-        assert_eq!(seals, vec![&reasoning]);
-    }
+            .any(|entry| {
+                entry.kind == DiagnosticKind::Dropped
+                    && entry.message.contains("without its sealed thinking block")
+            })
+    );
+    let encoded = encode_request_json(&transcoder, &missing, Protocol::Responses);
+    let items = encoded["input"].as_array().unwrap();
+    assert!(items.iter().all(|item| item["type"] != "reasoning"));
+    assert_eq!(items[items.len() - 2]["call_id"], "call_original");
+    assert_eq!(items[items.len() - 1]["call_id"], "call_original");
+
+    let next_request = replay_messages_tool(&transcoder, &json!(content), id, Protocol::Responses);
+    let seals: Vec<_> = next_request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "reasoning")
+        .collect();
+    assert_eq!(seals, vec![&reasoning]);
 }
 
 #[tokio::test]
 async fn messages_tool_id_replays_gemini_call_signature() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let signed_call = json!({"functionCall":{"id":"call_original","name":"lookup","args":{}},
         "thoughtSignature":"c2ln"});
     let upstream = Response::new(body(
@@ -119,19 +122,19 @@ async fn messages_tool_id_replays_gemini_call_signature() {
         }]})
         .to_string(),
     ));
-    let response = translator
+    let response = transcoder
         .decode_response(upstream, Protocol::GenerateContent)
         .await
         .unwrap();
-    let reply = translator
+    let reply = transcoder
         .encode_response(response, &ClientContext::new(Protocol::Messages))
         .await
         .unwrap();
-    let reply: Value = serde_json::from_slice(&collect_body(reply.into_body()).await).unwrap();
+    let reply = collect_json(reply.into_body()).await;
     let call = &reply["content"][0];
     assert_ne!(call["id"], "call_original");
     let next_gemini_request = replay_messages_tool(
-        &translator,
+        &transcoder,
         &json!([call]),
         call["id"].as_str().unwrap(),
         Protocol::GenerateContent,
@@ -144,16 +147,16 @@ async fn messages_tool_id_replays_gemini_call_signature() {
 }
 
 fn replay_messages_tool(
-    translator: &Translator,
+    transcoder: &Transcoder,
     content: &Value,
     id: &str,
     protocol: Protocol,
 ) -> Value {
-    let next = translator
+    let next = transcoder
         .decode_http_request(messages_tool_request(content, id))
         .unwrap();
     assert!(next.context().unwrap().diagnostics().is_empty());
-    let replay = translator.encode_http_request(&next, protocol).unwrap();
+    let replay = transcoder.encode_http_request(&next, protocol).unwrap();
     serde_json::from_slice(replay.wire.body()).unwrap()
 }
 
@@ -193,8 +196,24 @@ fn interleaved_tools() -> String {
     stream
 }
 
+#[rstest]
+#[case::chat(
+    Protocol::ChatCompletions,
+    "/choices/0/message/tool_calls",
+    "/id",
+    "/function/name",
+    "/function/arguments"
+)]
+#[case::responses(Protocol::Responses, "/output", "/call_id", "/name", "/arguments")]
+#[case::messages(Protocol::Messages, "/content", "/id", "/name", "/input")]
 #[tokio::test]
-async fn gemini_chat_tool_calls_keep_identity_without_indexes() {
+async fn gemini_chat_tool_calls_keep_identity_without_indexes(
+    #[case] protocol: Protocol,
+    #[case] calls: &str,
+    #[case] id: &str,
+    #[case] name: &str,
+    #[case] arguments: &str,
+) {
     let delta = |call: Value| {
         json!({"id":"chat_gemini","model":"gemini","choices":[{"index":0,
             "delta":{"tool_calls":[call]}}]})
@@ -214,58 +233,40 @@ async fn gemini_chat_tool_calls_keep_identity_without_indexes() {
         json!({"id":"chat_gemini","model":"gemini","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
     ];
     let fixture = format!("{}data: [DONE]\n\n", sse_frames(&frames));
-    let translator = Translator::default();
-    for (protocol, calls, id, name, arguments) in [
-        (
-            Protocol::ChatCompletions,
-            "/choices/0/message/tool_calls",
-            "/id",
-            "/function/name",
-            "/function/arguments",
-        ),
-        (
-            Protocol::Responses,
-            "/output",
-            "/call_id",
-            "/name",
-            "/arguments",
-        ),
-        (Protocol::Messages, "/content", "/id", "/name", "/input"),
-    ] {
-        let bytes = transcode_sse(
-            &translator,
-            Protocol::ChatCompletions,
-            protocol,
-            fixture.clone(),
-            false,
-        )
-        .await;
-        let response: Value = serde_json::from_slice(&bytes).unwrap();
-        let calls = response
-            .pointer(calls)
-            .and_then(Value::as_array)
-            .expect("tool calls");
-        assert_eq!(calls.len(), 3, "{protocol}");
-        let ids: Vec<_> = calls
-            .iter()
-            .map(|call| {
-                call.pointer(id)
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .unwrap()
-            })
-            .collect();
-        assert_eq!(ids[0], "call_weather", "{protocol}");
-        assert_ne!(ids[1], ids[2], "{protocol}");
-        for (call, city) in calls.iter().zip(["Paris", "Lyon", "Nice"]) {
-            assert_eq!(call.pointer(name).unwrap(), "weather");
-            let expected = json!({"city":city});
-            match call.pointer(arguments).unwrap() {
-                Value::String(text) => {
-                    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), expected);
-                }
-                actual => assert_eq!(actual, &expected),
+    let transcoder = Transcoder::default();
+    let bytes = transcode_sse(
+        &transcoder,
+        Protocol::ChatCompletions,
+        protocol,
+        fixture,
+        false,
+    )
+    .await;
+    let response: Value = serde_json::from_slice(&bytes).unwrap();
+    let calls = response
+        .pointer(calls)
+        .and_then(Value::as_array)
+        .expect("tool calls");
+    assert_eq!(calls.len(), 3, "{protocol}");
+    let ids: Vec<_> = calls
+        .iter()
+        .map(|call| {
+            call.pointer(id)
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(ids[0], "call_weather", "{protocol}");
+    assert_ne!(ids[1], ids[2], "{protocol}");
+    for (call, city) in calls.iter().zip(["Paris", "Lyon", "Nice"]) {
+        assert_eq!(call.pointer(name).unwrap(), "weather");
+        let expected = json!({"city":city});
+        match call.pointer(arguments).unwrap() {
+            Value::String(text) => {
+                assert_eq!(serde_json::from_str::<Value>(text).unwrap(), expected);
             }
+            actual => assert_eq!(actual, &expected),
         }
     }
 }
@@ -277,14 +278,14 @@ async fn interleaved_calls_keep_identity_and_exact_arguments() {
         ("call_read", "read_file", "{\"path\": \"a/b.rs\"}"),
         ("call_list", "list_dir", "{\"dir\":\"src/x\"}"),
     ];
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     for (protocol, streaming) in [
         (Protocol::Responses, true),
         (Protocol::Messages, true),
         (Protocol::ChatCompletions, false),
     ] {
         let bytes = transcode_sse(
-            &translator,
+            &transcoder,
             Protocol::ChatCompletions,
             protocol,
             interleaved_tools(),
@@ -423,13 +424,13 @@ async fn first_argument_delta_is_visible_before_more_upstream_data_arrives() {
         .header(header::CONTENT_TYPE, "text/event-stream")
         .body(StreamBody::new(upstream))
         .expect("upstream is valid");
-    let translator = Translator::default();
-    let decoded = translator
+    let transcoder = Transcoder::default();
+    let decoded = transcoder
         .decode_response(upstream, Protocol::ChatCompletions)
         .await
         .expect("upstream decodes");
     let client = ClientContext::new(Endpoint::from(Protocol::Responses).with_stream(true));
-    let downstream = translator
+    let downstream = transcoder
         .encode_response(decoded, &client)
         .await
         .expect("response encodes");
@@ -448,17 +449,14 @@ async fn first_argument_delta_is_visible_before_more_upstream_data_arrives() {
 
 #[tokio::test]
 async fn namespaced_tools_round_trip_through_chat_streams() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let mut input = json!({"model":"m","input":"hi","stream":true,"tools":[
         {"type":"namespace","name":"weather","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}
     ]});
-    let decoded = translator
-        .decode_http_request(request("/v1/responses", &input))
+    let prepared = transcoder
+        .translate_http_request(request("/v1/responses", &input), Protocol::ChatCompletions)
         .unwrap();
-    let prepared = translator
-        .encode_http_request(&decoded, Protocol::ChatCompletions)
-        .unwrap();
-    let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+    let wire = wire_json(&prepared);
     assert_eq!(wire["tools"][0]["function"]["name"], "weather__lookup");
 
     let frames = sse_frames(&[
@@ -480,11 +478,11 @@ async fn namespaced_tools_round_trip_through_chat_streams() {
         .as_array_mut()
         .unwrap()
         .push(json!({"type":"function","name":"weather__lookup"}));
-    let request = translator
+    let request = transcoder
         .decode_http_request(request("/v1/responses", &input))
         .unwrap();
     assert!(
-        translator
+        transcoder
             .encode_http_request(&request, Protocol::ChatCompletions)
             .unwrap_err()
             .to_string()
@@ -494,7 +492,7 @@ async fn namespaced_tools_round_trip_through_chat_streams() {
 
 #[test]
 fn translated_tools_deduplicate_only_repeated_identities() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let namespaced = json!({"type":"namespace","name":"clock","tools":[
         {"type":"function","name":"lookup","parameters":{"type":"object"}}
     ]});
@@ -503,10 +501,10 @@ fn translated_tools_deduplicate_only_repeated_identities() {
         {"role":"user","content":"hi"}
     ],"tool_choice":{"type":"function","namespace":"clock","name":"lookup"}});
     let prepare = |input: &Value| {
-        let decoded = translator
+        let decoded = transcoder
             .decode_http_request(request("/v1/responses", input))
             .unwrap();
-        translator.encode_http_request(&decoded, Protocol::ChatCompletions)
+        transcoder.encode_http_request(&decoded, Protocol::ChatCompletions)
     };
     let wire: Value = serde_json::from_slice(prepare(&input).unwrap().wire.body()).unwrap();
     assert_eq!(wire["tools"].as_array().unwrap().len(), 1);
@@ -520,7 +518,7 @@ fn translated_tools_deduplicate_only_repeated_identities() {
 
 #[tokio::test]
 async fn namespaced_replies_use_the_same_flat_name_when_streamed() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let complete = json!({"id":"resp_1","model":"m","status":"completed","output":[
         {"type":"function_call","id":"fc_1","call_id":"c","name":"lookup","namespace":"clock","arguments":"{}"}
     ]});
@@ -533,12 +531,12 @@ async fn namespaced_replies_use_the_same_flat_name_when_streamed() {
     ] {
         for stream in [false, true] {
             let upstream = Response::new(body(complete.to_string()));
-            let decoded = translator
+            let decoded = transcoder
                 .decode_response(upstream, Protocol::Responses)
                 .await
                 .unwrap();
             let client = ClientContext::new(Endpoint::from(protocol).with_stream(stream));
-            let reply = translator.encode_response(decoded, &client).await.unwrap();
+            let reply = transcoder.encode_response(decoded, &client).await.unwrap();
             let bytes = collect_body(reply.into_body()).await;
             let frames = if stream {
                 sse_json(&bytes).await
@@ -564,12 +562,12 @@ async fn gemini_restores_the_name_it_actually_received() {
             {"type":"function","name":local,"parameters":{"type":"object"}}
         ]}
     ]});
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let prepare = |input: &Value| {
         let body = serde_json::value::to_raw_value(input).unwrap();
         let request = http::Request::post("/v1/responses").body(body).unwrap();
-        let decoded = translator.decode_request(request).unwrap();
-        translator.encode_request(&decoded, Protocol::GenerateContent)
+        let decoded = transcoder.decode_request(request).unwrap();
+        transcoder.encode_request(&decoded, Protocol::GenerateContent)
     };
     let prepared = prepare(&input).unwrap();
     let outbound: Value = serde_json::from_str(prepared.wire.body().get()).unwrap();
@@ -589,21 +587,17 @@ async fn gemini_restores_the_name_it_actually_received() {
             .unwrap(),
     ] {
         let translated = prepared.reply.translate(upstream).await.unwrap();
-        let translated: Value =
-            serde_json::from_slice(&collect_body(translated.into_body()).await).unwrap();
+        let translated = collect_json(translated.into_body()).await;
         let item = &translated["output"][0];
         assert_eq!(item["name"], local);
         assert_eq!(item["namespace"], "_x_test");
     }
 
-    let upstream = Response::new(GenerationBody::Json(
+    let upstream = Response::new(WireResponseBody::Json(
         serde_json::value::to_raw_value(&reply).unwrap(),
     ));
-    let ModelResponseBody::Complete(response) = prepared
-        .reply
-        .decode_generation(upstream)
-        .unwrap()
-        .into_body()
+    let ModelResponseBody::Complete(response) =
+        prepared.reply.decode_reply(upstream).unwrap().into_body()
     else {
         panic!("expected a complete response");
     };
@@ -623,7 +617,7 @@ async fn gemini_restores_the_name_it_actually_received() {
 
 #[tokio::test]
 async fn free_form_tool_input_keeps_its_type_and_spelling_across_reply_modes() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let input = "{}\nline two";
     let frames = sse_frames(&[
         json!({"id":"c","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"custom-1","type":"custom","custom":{"name":"editor","input":"{}"}}]}}]}),
@@ -631,7 +625,7 @@ async fn free_form_tool_input_keeps_its_type_and_spelling_across_reply_modes() {
     ]) + "data: [DONE]\n\n";
     for stream in [false, true] {
         let result = transcode_sse(
-            &translator,
+            &transcoder,
             Protocol::ChatCompletions,
             Protocol::Responses,
             frames.clone(),
@@ -647,7 +641,7 @@ async fn free_form_tool_input_keeps_its_type_and_spelling_across_reply_modes() {
         assert_eq!(call["type"], "custom_tool_call");
         assert_eq!(call["call_id"], "custom-1");
         assert_eq!(call["input"], input);
-        let next = translator.decode_http_request(request("/v1/responses", &json!({"model":"m","input":[call,{"type":"custom_tool_call_output","call_id":"custom-1","output":"ok"}]}))).unwrap();
+        let next = transcoder.decode_http_request(request("/v1/responses", &json!({"model":"m","input":[call,{"type":"custom_tool_call_output","call_id":"custom-1","output":"ok"}]}))).unwrap();
         assert!(
             matches!(&next.body().messages[0].content[0], mpx_protocol::ContentBlock::ToolCall { arguments, .. } if arguments.is_text() && arguments.as_str() == input)
         );
@@ -656,14 +650,14 @@ async fn free_form_tool_input_keeps_its_type_and_spelling_across_reply_modes() {
 
 #[test]
 fn discovery_stays_with_the_result_that_introduced_the_tools() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let found = json!([
         {"type":"function","name":"one","parameters":{},"strict":false},
         {"type":"namespace","name":"clock","tools":[
             {"type":"function","name":"two","parameters":{},"strict":true}
         ]}
     ]);
-    let decoded = translator.decode_http_request(request("/v1/responses", &json!({
+    let decoded = transcoder.decode_http_request(request("/v1/responses", &json!({
         "model":"m", "input":[
             {"type":"tool_search_call","call_id":"search","execution":"client","arguments":{}},
             {"type":"tool_search_output","call_id":"search","execution":"client","tools":found},
@@ -673,7 +667,7 @@ fn discovery_stays_with_the_result_that_introduced_the_tools() {
     assert!(matches!(&decoded.body().messages[1].content[0],
             mpx_protocol::ContentBlock::ToolResult { discovered_tools: Some(tools), .. }
             if matches!(&tools[..], [_, mpx_protocol::Tool::Function { name, .. }] if name == "two" && tools[1].namespace() == Some("clock"))));
-    let wire = translator
+    let wire = transcoder
         .encode_http_request(&decoded, Protocol::Responses)
         .unwrap()
         .wire;
@@ -684,8 +678,8 @@ fn discovery_stays_with_the_result_that_introduced_the_tools() {
 
 #[test]
 fn chat_custom_tool_results_follow_the_type_of_the_preceding_call() {
-    let translator = Translator::default();
-    let decoded = translator.decode_http_request(request("/v1/chat/completions", &json!({
+    let transcoder = Transcoder::default();
+    let decoded = transcoder.decode_http_request(request("/v1/chat/completions", &json!({
         "model":"m","messages":[
             {"role":"user","content":"hello"},
             {"role":"assistant","tool_calls":[
@@ -696,10 +690,7 @@ fn chat_custom_tool_results_follow_the_type_of_the_preceding_call() {
             {"role":"tool","tool_call_id":"editor-1","content":"done"}
         ]
     }))).unwrap();
-    let encoded = translator
-        .encode_http_request(&decoded, Protocol::Responses)
-        .unwrap();
-    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    let wire = encode_request_json(&transcoder, &decoded, Protocol::Responses);
     assert_eq!(wire["input"][1]["input"], "{}\nsecond line");
     assert_eq!(wire["input"][2]["arguments"], "{ \"x\": 1 }");
     assert_eq!(wire["input"][3]["type"], "function_call_output");
@@ -709,8 +700,8 @@ fn chat_custom_tool_results_follow_the_type_of_the_preceding_call() {
 
 #[test]
 fn tool_results_cannot_nest_tool_exchanges() {
-    let translator = Translator::default();
-    let mut decoded = translator
+    let transcoder = Transcoder::default();
+    let mut decoded = transcoder
         .decode_http_request(request(
             "/v1/messages",
             &json!({"model":"m","max_tokens":8,"messages":[
@@ -725,7 +716,7 @@ fn tool_results_cannot_nest_tool_exchanges() {
             content.push(mpx_protocol::ContentBlock::tool_call("t2", "f", "{}"));
         }
     });
-    let error = translator
+    let error = transcoder
         .encode_http_request(&decoded, Protocol::ChatCompletions)
         .expect_err("nested tool call is rejected");
     assert!(error.to_string().contains("nested tool_call"), "{error}");

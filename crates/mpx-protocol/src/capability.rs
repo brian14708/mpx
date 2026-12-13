@@ -4,65 +4,169 @@ use bon::Builder;
 
 use crate::{
     ContentBlock, Error, ModelRequest, OutputFormatKind, Protocol, ReasoningEffort, Result, Tool,
-    gemini::ThinkingLevel,
 };
 
-/// Reasoning effort labels accepted by the selected destination.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ReasoningLevels {
-    /// Use the ordinary labels for this protocol.
-    #[default]
-    Default,
-    /// Gemini accepts low and high.
-    Gemini,
-    /// Gemini accepts low, medium, and high.
-    GeminiMedium,
-    /// Gemini also accepts medium and xhigh.
-    GeminiExtended,
-    /// Gemini Flash also accepts minimal and medium.
-    GeminiFlash,
-    /// Gemini Flash also accepts minimal, medium, and xhigh.
-    GeminiFlashExtended,
+/// Ordered reasoning effort levels from lowest to highest.
+const EFFORT_ORDER: [ReasoningEffort; 7] = [
+    ReasoningEffort::Off,
+    ReasoningEffort::Minimal,
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+    ReasoningEffort::XHigh,
+    ReasoningEffort::Max,
+];
+
+/// Compact set of [`ReasoningEffort`] levels a model accepts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReasoningEfforts(u8);
+
+impl ReasoningEfforts {
+    /// Empty set, indicating no model-specific effort restrictions are configured.
+    pub const EMPTY: Self = Self(0);
+
+    /// Collects the recognized effort levels from a provider's metadata.
+    #[must_use]
+    pub fn from_provider_labels<'a>(labels: impl IntoIterator<Item = &'a str>) -> Self {
+        labels
+            .into_iter()
+            .filter_map(|label| {
+                if label.trim().eq_ignore_ascii_case("light") {
+                    Some(ReasoningEffort::Low)
+                } else {
+                    crate::reasoning::known_provider_effort(label)
+                }
+            })
+            .collect()
+    }
+
+    const fn bit(effort: ReasoningEffort) -> u8 {
+        match effort {
+            ReasoningEffort::Off => 1 << 0,
+            ReasoningEffort::Minimal => 1 << 1,
+            ReasoningEffort::Low => 1 << 2,
+            ReasoningEffort::Medium => 1 << 3,
+            ReasoningEffort::High => 1 << 4,
+            ReasoningEffort::XHigh => 1 << 5,
+            ReasoningEffort::Max => 1 << 6,
+        }
+    }
+
+    const fn rank(effort: ReasoningEffort) -> usize {
+        match effort {
+            ReasoningEffort::Off => 0,
+            ReasoningEffort::Minimal => 1,
+            ReasoningEffort::Low => 2,
+            ReasoningEffort::Medium => 3,
+            ReasoningEffort::High => 4,
+            ReasoningEffort::XHigh => 5,
+            ReasoningEffort::Max => 6,
+        }
+    }
+
+    /// Returns whether no effort levels are recorded.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns whether `effort` is in the set.
+    #[must_use]
+    pub const fn contains(self, effort: ReasoningEffort) -> bool {
+        self.0 & Self::bit(effort) != 0
+    }
+
+    /// Returns a copy of the set with `effort` included.
+    #[must_use]
+    pub const fn with(self, effort: ReasoningEffort) -> Self {
+        Self(self.0 | Self::bit(effort))
+    }
+
+    /// Adds `effort` to the set.
+    pub const fn insert(&mut self, effort: ReasoningEffort) {
+        self.0 |= Self::bit(effort);
+    }
+
+    /// Returns the supported effort nearest `want` in ascending effort order.
+    ///
+    /// Ties choose the higher effort. [`ReasoningEffort::Off`] is returned only
+    /// when `want` itself is `Off` and `Off` is supported. Returns `None` when
+    /// the set is empty or contains no matching effort.
+    #[must_use]
+    pub fn nearest(self, want: ReasoningEffort) -> Option<ReasoningEffort> {
+        if self.is_empty() {
+            return None;
+        }
+        if self.contains(want) {
+            return Some(want);
+        }
+        let target = Self::rank(want);
+        let mut best: Option<(usize, usize, ReasoningEffort)> = None;
+        for candidate in EFFORT_ORDER {
+            if candidate == ReasoningEffort::Off || !self.contains(candidate) {
+                continue;
+            }
+            let rank = Self::rank(candidate);
+            let distance = rank.abs_diff(target);
+            let better = match best {
+                None => true,
+                Some((best_dist, best_rank, _)) => {
+                    distance < best_dist || (distance == best_dist && rank > best_rank)
+                }
+            };
+            if better {
+                best = Some((distance, rank, candidate));
+            }
+        }
+        best.map(|(_, _, effort)| effort)
+    }
+}
+
+impl FromIterator<ReasoningEffort> for ReasoningEfforts {
+    fn from_iter<T: IntoIterator<Item = ReasoningEffort>>(iter: T) -> Self {
+        let mut set = Self::EMPTY;
+        for effort in iter {
+            set.insert(effort);
+        }
+        set
+    }
 }
 
 /// Wire capabilities for a selected model on one protocol.
 ///
-/// Attach a profile as an HTTP request extension after routing to override
-/// model-name defaults, including for provider-specific aliases. The translator
-/// resolves the profile against the destination protocol and final model ID.
+/// Attach the destination profile through
+/// [`crate::RequestContext::set_model_capabilities`] after routing.
 /// Use [`RouteCapabilities`] for end-to-end feature support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ModelCapabilities {
     protocol: Protocol,
-    /// Reasoning effort labels accepted by the destination.
-    pub reasoning_levels: ReasoningLevels,
-    /// Whether the destination accepts sampling controls.
+    /// Whether the destination accepts sampling controls (`temperature`, `top_p`, `top_k`).
     pub sampling: bool,
-    /// Default output limit when a Messages request omits its required limit.
+    /// Default output limit when a request protocol requires one and the client omits it.
     pub default_max_output_tokens: u32,
+    /// Supported reasoning effort levels for the model, when known.
+    ///
+    /// When empty, codecs fall back to protocol-level effort handling.
+    pub reasoning_efforts: ReasoningEfforts,
 }
 
 impl ModelCapabilities {
-    /// Returns the built-in defaults for a destination protocol and model ID.
+    /// Returns protocol-level defaults without model-name specialization.
+    ///
+    /// Anthropic Messages uses 64,000 as the default output-token budget.
     #[must_use]
-    pub fn for_model(protocol: Protocol, model: &str) -> Self {
-        let mut profile = Self {
-            protocol,
-            reasoning_levels: ReasoningLevels::default(),
-            sampling: true,
-            default_max_output_tokens: 8192,
+    pub const fn for_protocol(protocol: Protocol) -> Self {
+        let default_max_output_tokens = match protocol {
+            Protocol::Messages => 64_000,
+            _ => 8192,
         };
-        match protocol {
-            Protocol::Messages => {
-                crate::anthropic_messages::configure_model(&mut profile, model);
-            }
-            Protocol::GenerateContent | Protocol::Interactions => {
-                profile.reasoning_levels = crate::gemini::model_reasoning_levels(model);
-            }
-            Protocol::Responses | Protocol::ChatCompletions => {}
+        Self {
+            protocol,
+            sampling: true,
+            default_max_output_tokens,
+            reasoning_efforts: ReasoningEfforts::EMPTY,
         }
-        profile
     }
 
     /// Returns the protocol this profile configures.
@@ -72,32 +176,14 @@ impl ModelCapabilities {
     }
 }
 
-impl ReasoningLevels {
-    pub(crate) const fn gemini_level(self, effort: ReasoningEffort) -> ThinkingLevel {
-        let flash = matches!(self, Self::GeminiFlash | Self::GeminiFlashExtended);
-        let extended = matches!(self, Self::GeminiExtended | Self::GeminiFlashExtended);
-        match effort {
-            ReasoningEffort::Off | ReasoningEffort::Minimal if flash => ThinkingLevel::Minimal,
-            ReasoningEffort::Off | ReasoningEffort::Minimal | ReasoningEffort::Low => {
-                ThinkingLevel::Low
-            }
-            ReasoningEffort::Medium if flash || extended || matches!(self, Self::GeminiMedium) => {
-                ThinkingLevel::Medium
-            }
-            ReasoningEffort::XHigh | ReasoningEffort::Max if extended => ThinkingLevel::XHigh,
-            _ => ThinkingLevel::High,
-        }
-    }
-}
-
-/// How a selected route implements a model feature.
+/// How a selected route can count input tokens.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Support {
-    /// The selected provider supports the feature directly.
+pub enum TokenCountMode {
+    /// Forward the count request to the provider's native counting endpoint.
     Native,
-    /// The selected route supplies the feature through translation.
-    Translated,
-    /// The route cannot satisfy requests for this feature.
+    /// Estimate the count locally when the transcoder's policy allows it.
+    Estimate,
+    /// Reject token count requests on this route.
     #[default]
     Unsupported,
 }
@@ -111,43 +197,43 @@ pub enum Support {
 pub struct RouteCapabilities {
     /// Streaming response output.
     #[builder(default)]
-    pub streaming: Support,
+    pub streaming: bool,
     /// Function tools and call history.
     #[builder(default)]
-    pub function_tools: Support,
+    pub function_tools: bool,
     /// Provider-hosted tools.
     #[builder(default)]
-    pub hosted_tools: Support,
+    pub hosted_tools: bool,
     /// Reasoning controls and history.
     #[builder(default)]
-    pub reasoning: Support,
+    pub reasoning: bool,
     /// Image input.
     #[builder(default)]
-    pub images: Support,
+    pub images: bool,
     /// Audio input.
     #[builder(default)]
-    pub audio: Support,
+    pub audio: bool,
     /// File and video input.
     #[builder(default)]
-    pub files: Support,
+    pub files: bool,
     /// Structured output without a strict schema guarantee.
     #[builder(default)]
-    pub structured_output: Support,
+    pub structured_output: bool,
     /// Structured output with exact schema adherence.
     #[builder(default)]
-    pub strict_output: Support,
+    pub strict_output: bool,
     /// Provider-side continuation by response ID.
     #[builder(default)]
-    pub continuation: Support,
+    pub continuation: bool,
     /// Native counting, local estimation, or no counting support.
     #[builder(default)]
-    pub token_count: Support,
+    pub token_count: TokenCountMode,
 }
 
 impl RouteCapabilities {
     pub(crate) fn validate(&self, request: &ModelRequest, protocol: Protocol) -> Result<()> {
-        let check = |path: &str, requested, support| {
-            if requested && support == Support::Unsupported {
+        let check = |path: &str, requested, supported: bool| {
+            if requested && !supported {
                 Err(Error::InvalidRequest {
                     protocol: Some(protocol),
                     message: format!("{path} is unsupported on the selected route"),
@@ -196,7 +282,7 @@ impl RouteCapabilities {
     fn validate_block(
         &self,
         block: &ContentBlock,
-        check: &impl Fn(&str, bool, Support) -> Result<()>,
+        check: &impl Fn(&str, bool, bool) -> Result<()>,
     ) -> Result<()> {
         match block {
             ContentBlock::ToolCall { .. }
@@ -218,5 +304,73 @@ impl RouteCapabilities {
             ContentBlock::File { .. } => check("messages.file", true, self.files),
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearest_effort_snaps_with_ties_up_and_preserves_off_only_when_requested() {
+        assert_eq!(ReasoningEfforts::EMPTY.nearest(ReasoningEffort::High), None);
+
+        let lmhx = ReasoningEfforts::EMPTY
+            .with(ReasoningEffort::Low)
+            .with(ReasoningEffort::Medium)
+            .with(ReasoningEffort::High)
+            .with(ReasoningEffort::XHigh);
+        assert_eq!(
+            lmhx.nearest(ReasoningEffort::Off),
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            lmhx.nearest(ReasoningEffort::Minimal),
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            lmhx.nearest(ReasoningEffort::Medium),
+            Some(ReasoningEffort::Medium)
+        );
+        assert_eq!(
+            lmhx.nearest(ReasoningEffort::Max),
+            Some(ReasoningEffort::XHigh)
+        );
+
+        // Tie between Low and High goes up to High.
+        let lh = ReasoningEfforts::EMPTY
+            .with(ReasoningEffort::Low)
+            .with(ReasoningEffort::High);
+        assert_eq!(
+            lh.nearest(ReasoningEffort::Medium),
+            Some(ReasoningEffort::High)
+        );
+
+        // Off is returned only when Off itself is requested and supported.
+        let with_off = ReasoningEfforts::EMPTY
+            .with(ReasoningEffort::Off)
+            .with(ReasoningEffort::Low)
+            .with(ReasoningEffort::High);
+        assert_eq!(
+            with_off.nearest(ReasoningEffort::Off),
+            Some(ReasoningEffort::Off)
+        );
+        assert_eq!(
+            with_off.nearest(ReasoningEffort::Minimal),
+            Some(ReasoningEffort::Low)
+        );
+    }
+
+    #[test]
+    fn model_capabilities_apply_only_to_their_protocol() {
+        let mut profile = ModelCapabilities::for_protocol(Protocol::Messages);
+        profile.sampling = false;
+        profile.default_max_output_tokens = 4096;
+        let cx = crate::CodecContext::default().with_model_capabilities(profile);
+        assert_eq!(cx.model_capabilities(Protocol::Messages), profile);
+        assert_eq!(
+            cx.model_capabilities(Protocol::Responses),
+            ModelCapabilities::for_protocol(Protocol::Responses),
+        );
     }
 }

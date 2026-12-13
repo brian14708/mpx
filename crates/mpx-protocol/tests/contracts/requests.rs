@@ -1,19 +1,20 @@
+use crate::test_support::wire_json;
 use bytes::Bytes;
 use http::header;
 use mpx_protocol::{
-    ContentBlock, DiagnosticKind, Endpoint, Error, LossPolicy, Message, Operation, Protocol, Role,
-    Route, Translator, UpstreamScope,
-    capability::{ModelCapabilities, ReasoningLevels, RouteCapabilities},
-    prelude::*,
+    ContentBlock, DiagnosticKind, Endpoint, Error, LossPolicy, Message, Operation, Protocol,
+    ReasoningEffort, ReasoningParams, RequestExt as _, Role, RouteMatcher, Transcoder,
+    UpstreamScope,
+    capability::{ModelCapabilities, RouteCapabilities},
 };
-use mpx_tower::transport::HttpTranslator as _;
+use mpx_tower::transport::HttpTranscoder as _;
 use serde_json::{Value, json};
 
 use super::{encode_request_json, request};
 
 #[test]
 fn detects_all_builtin_endpoints_and_configured_routes() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let cases = [
         ("/v1/chat/completions", Protocol::ChatCompletions),
         ("/proxy/v1/responses", Protocol::Responses),
@@ -31,22 +32,20 @@ fn detects_all_builtin_endpoints_and_configured_routes() {
     ];
     for (path, protocol) in cases {
         let parts = request(path, &json!({})).into_parts().0;
-        let endpoint = translator.detect(&parts).expect("endpoint is detected");
+        let endpoint = transcoder.detect(&parts).expect("endpoint is detected");
         assert_eq!(endpoint.protocol(), protocol);
-        assert_eq!(
-            translator.classify_request(&parts),
-            Some((protocol, Some(Operation::Generate)))
-        );
+        assert_eq!(endpoint.operation(), Some(&Operation::Generate));
+        assert_eq!(transcoder.classify(&parts), Some(endpoint));
     }
 
-    let translator = Translator::builder()
+    let transcoder = Transcoder::builder()
         .routes(vec![
-            Route::method_alias(
+            RouteMatcher::method_alias(
                 http::Method::PUT,
                 "/gateway/{*rest}/chat",
                 Protocol::Messages,
             ),
-            Route::alias("/gateway/{*rest}/chat", Protocol::ChatCompletions),
+            RouteMatcher::alias("/gateway/{*rest}/chat", Protocol::ChatCompletions),
         ])
         .build();
     for (method, protocol) in [
@@ -59,18 +58,49 @@ fn detects_all_builtin_endpoints_and_configured_routes() {
             .body(())
             .unwrap()
             .into_parts();
-        assert_eq!(translator.detect(&parts).unwrap().protocol(), protocol);
+        assert_eq!(transcoder.detect(&parts).unwrap().protocol(), protocol);
     }
 }
 
 #[test]
+fn responses_compaction_is_buffered_generation_with_optional_input() {
+    let transcoder = Transcoder::builder()
+        .loss_policy(LossPolicy::Reject)
+        .build();
+    let path = "/proxy/v1/responses/compact";
+    let input = json!({"model":null,"previous_response_id":"resp_prior"});
+    let decoded = transcoder
+        .decode_http_request(request(path, &input))
+        .unwrap();
+    let endpoint = decoded.context().unwrap().endpoint().unwrap();
+    assert_eq!(endpoint.operation(), Some(&Operation::Generate));
+    assert!(endpoint.is_compaction());
+    assert!(!endpoint.stream());
+    assert_eq!(decoded.body().messages, Vec::<Message>::new());
+    let prepared = transcoder
+        .encode_request(&decoded, Protocol::Responses)
+        .unwrap();
+    assert!(prepared.reply.upstream_endpoint().is_compaction());
+    assert_eq!(prepared.wire.uri().path(), "/v1/responses/compact");
+    assert_eq!(
+        serde_json::from_str::<Value>(prepared.wire.body().get()).unwrap(),
+        input
+    );
+    assert!(prepared.reply.response_stream_decoder().is_err());
+    assert!(matches!(
+        transcoder.decode_http_request(request(path, &json!({"model":"m","stream":true}))),
+        Err(Error::InvalidRequest { .. })
+    ));
+}
+
+#[test]
 fn explicit_endpoints_override_detection_and_routes_do_not_depend_on_headers() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let mut request = request("/unknown", &json!({}));
     request
         .extensions_mut()
         .insert(Endpoint::from(Protocol::GenerateContent));
-    let endpoint = translator
+    let endpoint = transcoder
         .detect(&request.into_parts().0)
         .expect("override wins");
     assert_eq!(endpoint.protocol(), Protocol::GenerateContent);
@@ -80,14 +110,14 @@ fn explicit_endpoints_override_detection_and_routes_do_not_depend_on_headers() {
         .body(())
         .expect("test request is valid");
     let (parts, ()) = request.into_parts();
-    assert_eq!(translator.classify_request(&parts), None);
-    assert!(translator.detect(&parts).is_none());
+    assert_eq!(transcoder.classify(&parts), None);
+    assert!(transcoder.detect(&parts).is_none());
 
     let request = http::Request::post("/v1/messages")
         .header("anthropic-version", "2023-06-01")
         .body(())
         .expect("test request is valid");
-    let endpoint = translator
+    let endpoint = transcoder
         .detect(&request.into_parts().0)
         .expect("path wins");
     assert_eq!(endpoint.protocol(), Protocol::Messages);
@@ -95,21 +125,24 @@ fn explicit_endpoints_override_detection_and_routes_do_not_depend_on_headers() {
 
 #[test]
 fn requests_without_an_action_are_left_to_the_caller() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     for (path, classification) in [
-        ("/v1/messages", Some((Protocol::Messages, None))),
+        (
+            "/v1/messages",
+            Some(Endpoint::passthrough(Protocol::Messages)),
+        ),
         (
             "/v1beta/interactions/int1?stream=true",
-            Some((Protocol::Interactions, None)),
+            Some(Endpoint::passthrough(Protocol::Interactions)),
         ),
         ("/v1/files", None),
     ] {
         let json = serde_json::value::to_raw_value(&json!({})).unwrap();
         let request = http::Request::get(path).body(json).unwrap();
         let (parts, json) = request.into_parts();
-        assert_eq!(translator.classify_request(&parts), classification);
+        assert_eq!(transcoder.classify(&parts), classification);
         assert!(matches!(
-            translator.decode_request(http::Request::from_parts(parts, json)),
+            transcoder.decode_request(http::Request::from_parts(parts, json)),
             Err(Error::NotFound { .. })
         ));
     }
@@ -120,11 +153,11 @@ fn requests_without_an_action_are_left_to_the_caller() {
         .unwrap();
     let (parts, ()) = request.into_parts();
     assert_eq!(
-        translator.classify_request(&parts),
-        Some((Protocol::Messages, None))
+        transcoder.classify(&parts),
+        Some(Endpoint::passthrough(Protocol::Messages))
     );
     assert!(matches!(
-        translator.decode_request_head(parts),
+        transcoder.decode_request_head(parts),
         Err(Error::NotFound { .. })
     ));
 }
@@ -139,7 +172,7 @@ fn diagnostics_reject_loss_and_preserve_warnings() {
             json!({"model":"claude","messages":[{"role":"user","content":"hello"}]}).to_string(),
         ))
         .expect("request is valid");
-    let translator = Translator::builder()
+    let transcoder = Transcoder::builder()
         .default_max_tokens(64)
         .forward_headers(vec![header::AUTHORIZATION, header::USER_AGENT])
         .build();
@@ -152,10 +185,10 @@ fn diagnostics_reject_loss_and_preserve_warnings() {
         header::HeaderValue::from_static("test-agent"),
     );
     let diagnostics = request.context_mut().diagnostics().clone();
-    let request = translator
+    let request = transcoder
         .decode_http_request(request)
         .expect("request decodes");
-    let encoded = translator
+    let encoded = transcoder
         .encode_http_request(&request, Protocol::Messages)
         .expect("missing max_tokens is synthesized");
     assert!(!diagnostics.is_empty());
@@ -165,17 +198,17 @@ fn diagnostics_reject_loss_and_preserve_warnings() {
     let value: Value = serde_json::from_slice(&bytes).expect("body is JSON");
     assert_eq!(value["max_tokens"], 64);
 
-    let translator = Translator::builder()
+    let transcoder = Transcoder::builder()
         .loss_policy(LossPolicy::Reject)
         .build();
-    let request = translator
+    let request = transcoder
         .decode_http_request(
             http::Request::post("/v1/chat/completions")
                 .body(Bytes::from_static(br#"{"model":"gpt","messages":[]}"#))
                 .expect("request is valid"),
         )
         .expect("request decodes");
-    let error = translator
+    let error = transcoder
         .encode_http_request(&request, Protocol::Messages)
         .expect_err("loss is rejected");
     assert!(matches!(error, Error::LossPolicy { .. }));
@@ -244,11 +277,11 @@ fn request_fixtures() -> [(Protocol, &'static str, Value); 5] {
 #[test]
 fn supported_request_fields_survive_every_protocol_pair() {
     let fixtures = request_fixtures();
-    let translator = Translator::builder()
+    let transcoder = Transcoder::builder()
         .loss_policy(LossPolicy::Reject)
         .build();
     for (origin, path, fixture) in &fixtures {
-        let decoded = translator
+        let decoded = transcoder
             .decode_http_request(request(path, fixture))
             .expect("fixture decodes");
         let canonical = decoded.body();
@@ -277,13 +310,13 @@ fn supported_request_fields_survive_every_protocol_pair() {
         assert_eq!(canonical.sampling.max_output_tokens, Some(128));
 
         for (target, target_path, _) in &fixtures {
-            let encoded = translator
+            let encoded = transcoder
                 .encode_http_request(&decoded, *target)
                 .unwrap_or_else(|error| panic!("{origin} to {target}: {error}"));
             let (parts, body) = encoded.wire.into_parts();
             let wire: Value = serde_json::from_slice(&body).expect("translated body is JSON");
             if origin == target {
-                let actual = translator
+                let actual = transcoder
                     .decode_http_request(request(target_path, &wire))
                     .expect("translated request decodes");
                 assert_eq!(
@@ -301,7 +334,7 @@ fn supported_request_fields_survive_every_protocol_pair() {
                 ),
                 Protocol::Responses => (
                     &wire["input"],
-                    &wire["instructions"],
+                    &wire["input"][0]["content"][0]["text"],
                     &wire["max_output_tokens"],
                     &wire["temperature"],
                 ),
@@ -323,7 +356,7 @@ fn supported_request_fields_survive_every_protocol_pair() {
                     &wire["generation_config"]["max_output_tokens"],
                     &wire["generation_config"]["temperature"],
                 ),
-                _ => unreachable!("matrix enumerates the built-in adapters"),
+                _ => unreachable!("matrix enumerates the built-in codecs"),
             };
             assert_eq!(instruction, "Be concise", "{origin} to {target}");
             assert_eq!(budget, 128, "{origin} to {target}");
@@ -347,7 +380,10 @@ fn supported_request_fields_survive_every_protocol_pair() {
 
 fn assert_dialogue(origin: Protocol, target: Protocol, messages: &Value) {
     let messages = messages.as_array().expect("messages are an array");
-    let dialogue = &messages[usize::from(target == Protocol::ChatCompletions)..];
+    let dialogue = &messages[usize::from(matches!(
+        target,
+        Protocol::ChatCompletions | Protocol::Responses
+    ))..];
     assert_eq!(dialogue.len(), 3, "{origin} to {target}");
     for (index, (message, expected)) in dialogue
         .iter()
@@ -375,7 +411,7 @@ fn assert_dialogue(origin: Protocol, target: Protocol, messages: &Value) {
             Protocol::ChatCompletions => &message["content"],
             Protocol::Messages | Protocol::Responses => &message["content"][0]["text"],
             Protocol::GenerateContent => &message["parts"][0]["text"],
-            _ => unreachable!("matrix enumerates the built-in adapters"),
+            _ => unreachable!("matrix enumerates the built-in codecs"),
         };
         assert_eq!(message["role"], role, "{origin} to {target}");
         assert_eq!(text, expected, "{origin} to {target}");
@@ -385,7 +421,7 @@ fn assert_dialogue(origin: Protocol, target: Protocol, messages: &Value) {
 // Opaque provider-issued state must survive history re-encoding.
 #[test]
 fn native_reasoning_state_survives_request_reencoding() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     for (protocol, path, fixture, pointer) in [
         (
             Protocol::Messages,
@@ -414,10 +450,10 @@ fn native_reasoning_state_survives_request_reencoding() {
     ] {
         let expected = fixture.pointer(pointer).expect("fixture contains a seal");
         let expected = expected.as_str().expect("seal is a string");
-        let decoded = translator
+        let decoded = transcoder
             .decode_http_request(request(path, &fixture))
             .expect("history decodes");
-        let encoded = translator
+        let encoded = transcoder
             .encode_http_request(&decoded, protocol)
             .expect("history replays");
         let wire: Value =
@@ -441,10 +477,10 @@ fn json_contains_string(value: &Value, expected: &str) -> bool {
 
 #[test]
 fn strict_translation_rejects_an_orphan_tool_result() {
-    let translator = Translator::builder()
+    let transcoder = Transcoder::builder()
         .loss_policy(LossPolicy::Reject)
         .build();
-    let request = translator
+    let request = transcoder
         .decode_http_request(request(
             "/v1/chat/completions",
             &json!({
@@ -453,7 +489,7 @@ fn strict_translation_rejects_an_orphan_tool_result() {
             }),
         ))
         .unwrap();
-    let error = translator
+    let error = transcoder
         .encode_http_request(&request, Protocol::Messages)
         .unwrap_err();
     assert!(error.to_string().contains("orphan tool result"));
@@ -463,10 +499,10 @@ fn strict_translation_rejects_an_orphan_tool_result() {
 
 #[test]
 fn chat_translation_preserves_leading_developer_turns() {
-    let translator = Translator::builder()
+    let transcoder = Transcoder::builder()
         .loss_policy(LossPolicy::Reject)
         .build();
-    let req = translator.decode_http_request(request("/v1/responses", &json!({
+    let req = transcoder.decode_http_request(request("/v1/responses", &json!({
         "model":"gpt-5.6-sol","instructions":"base",
         "input":[{"role":"developer","content":"instruction"},{"role":"user","content":"hi"}]
     }))).unwrap();
@@ -479,17 +515,17 @@ fn chat_translation_preserves_leading_developer_turns() {
         base_uri: "https://relay.example".parse().unwrap(),
         ..public.clone()
     };
-    let unscoped = translator
+    let unscoped = transcoder
         .encode_http_request(&req, Protocol::ChatCompletions)
         .unwrap();
-    let openai = translator
+    let openai = transcoder
         .encode_http_request_for_upstream(&req, &public)
         .unwrap();
-    let relayed = translator
+    let relayed = transcoder
         .encode_http_request_for_upstream(&req, &relay)
         .unwrap();
     for encoded in [unscoped, openai, relayed] {
-        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        let wire = wire_json(&encoded);
         assert_eq!(
             wire["messages"],
             json!([
@@ -512,13 +548,13 @@ fn chat_translation_keeps_late_instructions_in_place() {
             {"role":"user", "content":literal}
         ]
     });
-    let translator = Translator::builder()
+    let transcoder = Transcoder::builder()
         .loss_policy(LossPolicy::Reject)
         .build();
-    let encoded = translator
+    let encoded = transcoder
         .translate_http_request(request("/v1/messages", &payload), Protocol::ChatCompletions)
         .unwrap();
-    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    let wire = wire_json(&encoded);
     assert_eq!(wire["messages"][0]["role"], "user");
     assert_eq!(wire["messages"][2]["role"], "developer");
     assert_eq!(
@@ -545,13 +581,13 @@ fn chat_translation_keeps_late_instructions_in_place() {
         base_uri: "https://relay.example".parse().unwrap(),
         account_id: None,
     };
-    let req = translator
+    let req = transcoder
         .decode_http_request(request("/v1/messages", &relay_inputs))
         .unwrap();
-    let encoded = translator
+    let encoded = transcoder
         .encode_http_request_for_upstream(&req, &relay)
         .unwrap();
-    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    let wire = wire_json(&encoded);
     assert_eq!(
         wire["messages"],
         json!([
@@ -579,13 +615,13 @@ fn late_instructions_keep_the_prefix_stable_across_targets() {
     let reminder = "<system-reminder>\nNew rules\n</system-reminder>";
     for target in [Protocol::GenerateContent, Protocol::Interactions] {
         let translate = |policy| {
-            Translator::builder()
+            Transcoder::builder()
                 .loss_policy(policy)
                 .build()
                 .translate_http_request(request("/v1/chat/completions", &payload), target)
         };
         let encoded = translate(LossPolicy::Warn).unwrap();
-        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        let wire = wire_json(&encoded);
         let (prefix, before, fallback) = match target {
             Protocol::GenerateContent => (
                 &wire["systemInstruction"]["parts"][0]["text"],
@@ -621,10 +657,10 @@ fn late_instructions_keep_the_prefix_stable_across_targets() {
 
     let mut claude = payload;
     claude["model"] = json!("claude-sonnet-4-8");
-    let encoded = Translator::default()
+    let encoded = Transcoder::default()
         .translate_http_request(request("/v1/chat/completions", &claude), Protocol::Messages)
         .unwrap();
-    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    let wire = wire_json(&encoded);
     assert_eq!(wire["system"][0]["text"], "Initial rules");
     let update = wire["messages"]
         .as_array()
@@ -647,11 +683,11 @@ fn interactions_allowlist_reaches_each_other_protocol() {
             "tool_choice":{"allowed_tools":{"mode":"any","tools":["a","c"]}}
         }
     });
-    let translator = Translator::builder()
+    let transcoder = Transcoder::builder()
         .loss_policy(LossPolicy::Reject)
         .build();
     let translated = |target| {
-        let request = translator
+        let request = transcoder
             .translate_http_request(request("/v1/interactions", &payload), target)
             .unwrap_or_else(|error| panic!("{target}: {error}"));
         serde_json::from_slice::<Value>(request.wire.body()).unwrap()
@@ -693,23 +729,144 @@ fn interactions_allowlist_reaches_each_other_protocol() {
 
     let mut optional = payload;
     optional["generation_config"]["tool_choice"]["allowed_tools"]["mode"] = json!("auto");
-    let prepared = translator
+    let prepared = transcoder
         .translate_http_request(
             request("/v1/interactions", &optional),
             Protocol::GenerateContent,
         )
         .unwrap();
-    let wire: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+    let wire = wire_json(&prepared);
     assert_eq!(
         wire["toolConfig"]["functionCallingConfig"],
-        json!({"mode":"AUTO"})
+        json!({"mode":"VALIDATED","allowedFunctionNames":["a","c"]})
     );
     let declarations = wire["tools"][0]["functionDeclarations"].as_array().unwrap();
     let names: Vec<_> = declarations
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["a", "c"]);
+    assert_eq!(names, ["a", "b", "c"]);
+}
+
+#[test]
+fn gemini_validated_mode_preserves_strict_optional_function_tools() {
+    let transcoder = Transcoder::builder()
+        .loss_policy(LossPolicy::Reject)
+        .build();
+    let input = json!({"model":"m", "max_completion_tokens":64,
+        "messages":[{"role":"user","content":"hi"}],
+        "tools":[{"type":"function","function":{"name":"lookup","strict":true,
+            "parameters":{"type":"object","additionalProperties":false}}}]
+    });
+    let decoded = transcoder
+        .decode_http_request(request("/v1/chat/completions", &input))
+        .unwrap();
+    let generate = encode_request_json(&transcoder, &decoded, Protocol::GenerateContent);
+    let interactions = encode_request_json(&transcoder, &decoded, Protocol::Interactions);
+    assert_eq!(
+        generate["toolConfig"]["functionCallingConfig"]["mode"],
+        "VALIDATED"
+    );
+    assert_eq!(
+        interactions["generation_config"]["tool_choice"],
+        "validated"
+    );
+    assert_eq!(interactions["store"], false);
+}
+
+#[test]
+fn same_protocol_model_overrides_apply_destination_reasoning_efforts() {
+    let transcoder = Transcoder::default();
+    for (protocol, path, raw) in request_fixtures() {
+        let effort_path = match protocol {
+            Protocol::Responses => "/reasoning/effort",
+            Protocol::ChatCompletions => "/reasoning_effort",
+            Protocol::Messages => "/output_config/effort",
+            Protocol::GenerateContent => "/generationConfig/thinkingConfig/thinkingLevel",
+            Protocol::Interactions => "/generation_config/thinking_level",
+            _ => unreachable!("fixture uses a built-in protocol"),
+        };
+        let mut decoded = transcoder.decode_http_request(request(path, &raw)).unwrap();
+        "target-model".clone_into(&mut decoded.body_mut().model);
+        decoded.body_mut().reasoning = Some(
+            ReasoningParams::builder()
+                .effort(ReasoningEffort::High)
+                .build(),
+        );
+        let wire = encode_request_json(&transcoder, &decoded, protocol);
+        assert_eq!(
+            wire.pointer(effort_path),
+            Some(&json!("high")),
+            "{protocol}"
+        );
+
+        let mut profile = ModelCapabilities::for_protocol(protocol);
+        profile.reasoning_efforts = [ReasoningEffort::Low, ReasoningEffort::Medium]
+            .into_iter()
+            .collect();
+        decoded.context_mut().set_model_capabilities(Some(profile));
+        let wire = encode_request_json(&transcoder, &decoded, protocol);
+        assert_eq!(
+            wire.pointer(effort_path),
+            Some(&json!("medium")),
+            "{protocol}"
+        );
+        assert!(
+            decoded
+                .context()
+                .unwrap()
+                .diagnostics()
+                .entries()
+                .iter()
+                .any(|entry| {
+                    entry.path == "reasoning.effort" && entry.kind == DiagnosticKind::Approximated
+                })
+        );
+    }
+}
+
+#[test]
+fn strict_translation_rejects_turning_off_into_an_active_reasoning_effort() {
+    let transcoder = Transcoder::builder()
+        .loss_policy(LossPolicy::Reject)
+        .build();
+    let raw = json!({"model":"m","max_completion_tokens":64,"reasoning_effort":"none",
+        "messages":[{"role":"user","content":"hello"}]
+    });
+    for target in [
+        Protocol::Responses,
+        Protocol::GenerateContent,
+        Protocol::Interactions,
+    ] {
+        let mut decoded = transcoder
+            .decode_http_request(request("/v1/chat/completions", &raw))
+            .unwrap();
+        let mut profile = ModelCapabilities::for_protocol(target);
+        profile.reasoning_efforts.insert(ReasoningEffort::Low);
+        decoded.context_mut().set_model_capabilities(Some(profile));
+        assert!(
+            matches!(transcoder.encode_request(&decoded, target), Err(Error::LossPolicy { message })
+            if message.contains("reasoning.effort") && message.contains("none") && message.contains("low"))
+        );
+    }
+}
+
+#[test]
+fn chat_reasoning_history_repair_is_a_backend_capability() {
+    let transcoder = Transcoder::default();
+    let decoded = transcoder.decode_http_request(request("/v1/chat/completions", &json!({
+        "model":"m", "reasoning_effort":"high", "messages":[
+            {"role":"user","content":"hi"},
+            {"role":"assistant","tool_calls":[{"type":"function","id":"call_1",
+                "function":{"name":"lookup","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call_1","content":"done"}
+        ], "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]
+    }))).unwrap();
+    let wire = encode_request_json(&transcoder, &decoded, Protocol::ChatCompletions);
+    assert!(wire["messages"][1].get("reasoning_content").is_none());
+    let backend = Transcoder::builder().chat_reasoning_history(true).build();
+    let wire = encode_request_json(&backend, &decoded, Protocol::ChatCompletions);
+    assert_eq!(wire["messages"][1]["reasoning_content"], " ");
 }
 
 #[test]
@@ -732,7 +889,7 @@ fn required_tool_choice_fails_after_filtering_unavailable_tools() {
         "toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["unknown"]}},
         "generationConfig":{"maxOutputTokens":64}
     });
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     for (path, payload, target) in [
         ("/v1/responses", &responses, Protocol::ChatCompletions),
         ("/v1/responses", &responses, Protocol::Messages),
@@ -744,25 +901,25 @@ fn required_tool_choice_fails_after_filtering_unavailable_tools() {
             Protocol::Messages,
         ),
     ] {
-        let error = translator
+        let error = transcoder
             .translate_http_request(request(path, payload), target)
             .unwrap_err();
         assert!(
             matches!(error, Error::InvalidRequest { message, .. } if message.contains("no callable tools"))
         );
     }
-    let native_search = translator
+    let native_search = transcoder
         .translate_http_request(request("/v1/responses", &hosted), Protocol::Messages)
         .unwrap();
-    let wire: Value = serde_json::from_slice(native_search.wire.body()).unwrap();
+    let wire = wire_json(&native_search);
     assert_eq!(wire["tool_choice"]["type"], "any");
     assert_eq!(wire["tools"][0]["name"], "web_search");
 }
 
 #[test]
 fn route_manifest_allows_disabling_tools_on_a_toolless_route() {
-    let translator = Translator::default();
-    let mut decoded = translator
+    let transcoder = Transcoder::default();
+    let mut decoded = transcoder
         .decode_http_request(request(
             "/v1/chat/completions",
             &json!({
@@ -775,66 +932,32 @@ fn route_manifest_allows_disabling_tools_on_a_toolless_route() {
     decoded
         .context_mut()
         .set_route_capabilities(Some(RouteCapabilities::default()));
-    let encoded = translator
-        .encode_http_request(&decoded, Protocol::ChatCompletions)
-        .unwrap();
-    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    let wire = encode_request_json(&transcoder, &decoded, Protocol::ChatCompletions);
     assert_eq!(wire["tool_choice"], "none");
 }
 
 #[test]
-fn route_manifest_rejects_unsupported_strict_structured_output() {
-    let translator = Translator::default();
-    let mut request = translator.decode_http_request(request("/v1/responses", &json!({
+fn route_manifest_controls_strict_structured_output() {
+    let transcoder = Transcoder::default();
+    let mut request = transcoder.decode_http_request(request("/v1/responses", &json!({
         "model":"m","input":"hello","text":{"format":{"type":"json_schema","name":"test","schema":{},"strict":true}}
     }))).unwrap();
     request
         .context_mut()
         .set_route_capabilities(Some(RouteCapabilities::default()));
     assert!(
-        translator
+        transcoder
             .encode_http_request(&request, Protocol::Responses)
             .unwrap_err()
             .to_string()
             .contains("output_format.strict")
     );
-}
 
-#[test]
-fn route_profile_selects_gemini_reasoning_dialect() {
-    let translator = Translator::default();
-
-    let mut profile = ModelCapabilities::for_model(Protocol::GenerateContent, "alias");
-    profile.reasoning_levels = ReasoningLevels::GeminiFlashExtended;
-    let mut decoded = translator
-        .decode_http_request(request(
-            "/v1/responses",
-            &json!({"model":"alias","input":"hi","reasoning":{"effort":"xhigh"}}),
-        ))
-        .unwrap();
-    decoded.context_mut().set_model_capabilities(Some(profile));
-    let gemini = encode_request_json(&translator, &decoded, Protocol::GenerateContent);
-    assert_eq!(
-        gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-        "xhigh"
-    );
-}
-
-#[test]
-fn chat_rejects_legacy_prefill_flags() {
-    let translator = Translator::default();
-    for field in ["prefix", "partial"] {
-        for value in [json!(true), json!(false), Value::Null] {
-            let input = json!({"model":"m","messages":[
-                {"role":"user","content":"hello"},
-                {"role":"assistant","content":"I am",(field):value}
-            ]});
-            assert!(
-                matches!(translator.decode_http_request(request("/v1/chat/completions", &input)),
-                Err(Error::InvalidRequest { message, .. }) if message.contains(field))
-            );
-        }
-    }
+    request.context_mut().set_route_capabilities(Some(
+        RouteCapabilities::builder().strict_output(true).build(),
+    ));
+    let wire = encode_request_json(&transcoder, &request, Protocol::Responses);
+    assert_eq!(wire["text"]["format"]["strict"], true);
 }
 
 #[test]
@@ -875,9 +998,9 @@ fn reencoding_never_keeps_edited_system_text_for_any_protocol() {
                 "contents":[{"role":"user","parts":[{"text":"hi"}]}]}),
         ),
     ];
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     for (path, protocol, input) in cases {
-        let mut decoded = translator
+        let mut decoded = transcoder
             .decode_http_request(request(path, &input))
             .expect("request decodes");
         decoded.body_mut().visit_blocks_mut(|block| {
@@ -885,7 +1008,7 @@ fn reencoding_never_keeps_edited_system_text_for_any_protocol() {
                 *text = text.replace("secret", "masked");
             }
         });
-        let encoded = translator
+        let encoded = transcoder
             .encode_http_request(&decoded, protocol)
             .expect("request encodes");
         let body = String::from_utf8(encoded.wire.into_body().to_vec()).expect("utf-8");
@@ -894,29 +1017,4 @@ fn reencoding_never_keeps_edited_system_text_for_any_protocol() {
             "{protocol}: edited text leaked: {body}"
         );
     }
-}
-
-#[test]
-fn wire_shape_markers_are_not_reported_as_dropped_fields() {
-    let translator = Translator::default();
-    let decoded = translator
-        .decode_http_request(request(
-            "/v1/chat/completions",
-            &json!({"model":"m","max_completion_tokens":8,"stream":true,
-                "stream_options":{"include_usage":true},
-                "messages":[{"role":"user","content":"hi"}]}),
-        ))
-        .expect("request decodes");
-    translator
-        .encode_http_request(&decoded, Protocol::Messages)
-        .expect("request encodes");
-    let dropped: Vec<_> = decoded
-        .context()
-        .unwrap()
-        .diagnostics()
-        .entries()
-        .into_iter()
-        .filter(|diagnostic| diagnostic.kind == DiagnosticKind::Dropped)
-        .collect();
-    assert!(dropped.is_empty(), "{dropped:?}");
 }

@@ -118,7 +118,10 @@ mod tests {
         let text = "ééé ababa 123 ABA";
         assert_eq!(rules.find(text).unwrap(), [0..6, 7..12, 13..16]);
         assert_eq!(Redactor::new(&rules).mask(text).unwrap(), "$1 $1 $1 ABA");
-        assert_eq!(rules.find("").unwrap(), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(
+            rules.find("").unwrap(),
+            Vec::<std::ops::Range<usize>>::new()
+        );
         let error = Matcher::regex("[").unwrap_err();
         assert!(matches!(error, Error::InvalidRegex { .. }));
         let source = std::error::Error::source(&error).unwrap();
@@ -167,7 +170,10 @@ mod tests {
         let mut restorer = map.restorer();
         assert_eq!(restorer.push("prefix {{SECRET_"), "prefix ");
         assert_eq!(restorer.finish(), "{{SECRET_");
-        assert!(matches!(map.restore("plain text"), Cow::Borrowed("plain text")));
+        assert!(matches!(
+            map.restore("plain text"),
+            Cow::Borrowed("plain text")
+        ));
     }
 
     #[test]

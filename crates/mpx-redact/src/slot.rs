@@ -326,7 +326,10 @@ mod tests {
         assert_eq!(generated(&Slot::base16(64), digest), hex);
         assert_eq!(generated(&Slot::base32(52), digest), base32);
         assert_eq!(generated(&Slot::base16(68), digest), format!("{hex}630d"));
-        assert_eq!(generated(&Slot::base32(56), digest), format!("{base32}mmg4"));
+        assert_eq!(
+            generated(&Slot::base32(56), digest),
+            format!("{base32}mmg4")
+        );
     }
 
     #[test]

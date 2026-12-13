@@ -39,12 +39,17 @@ pub fn classify_call(
     headers: &[(&str, &str)],
     call: Option<&mut CallRecord>,
 ) -> Option<CallKind> {
-    let first_message = call
+    let messages = call
         .as_deref()
-        .and_then(|call| call.request.messages.first());
-    let last_message = call
-        .as_deref()
-        .and_then(|call| call.request.messages.last());
+        .map_or(&[][..], |call| call.request.messages.as_slice());
+    let first_message = messages
+        .iter()
+        .find(|message| message.is_request_instruction())
+        .or_else(|| messages.first());
+    let last_message = messages
+        .iter()
+        .rev()
+        .find(|message| !message.is_request_instruction());
     let candidates = Builtin::ALL.map(|client| {
         (
             client.namespace(),

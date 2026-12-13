@@ -12,11 +12,12 @@ use http::{Request, Response, StatusCode, Uri, header};
 use http_body_util::Full;
 use mpx_protocol::{
     BlockDelta, CacheWrite, ContentBlock, ModelRequest, ModelResponseBody, Protocol, ServiceTier,
-    StopReason, StreamEvent, Translator,
+    StopReason, StreamEvent, Transcoder,
 };
 use mpx_tower::{
-    BoxError, ClientConfig, ClientLayer, IngressLayer, Upstream,
-    transport::{Body, HttpTranslator as _},
+    BoxError, ClientConfig, ClientLayer, ContinuationOrigin, IngressLayer, Upstream,
+    UpstreamIdentity,
+    transport::{Body, HttpTranscoder as _},
 };
 use serde_json::{Value, json};
 use tower::{Layer, ServiceExt, limit::ConcurrencyLimit, service_fn};
@@ -72,11 +73,11 @@ async fn client_replays_hosted_tool_blocks_when_resuming_a_buffered_pause() {
             }
         }
     });
-    let translator = Translator::builder().default_max_tokens(192).build();
+    let transcoder = Transcoder::builder().default_max_tokens(192).build();
     let client = ClientLayer::new()
-        .with_translator(translator.clone())
+        .with_transcoder(transcoder.clone())
         .layer(transport);
-    let mut request = translator
+    let mut request = transcoder
         .decode_http_request(
             Request::post("/v1/chat/completions")
                 .body(Bytes::from_static(
@@ -157,7 +158,7 @@ data: {"type":"message_stop"}
             }
         }
     });
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let client = ClientLayer::new()
         .default_upstream(Upstream::new(
             Protocol::Messages,
@@ -169,7 +170,7 @@ data: {"type":"message_stop"}
             ..ClientConfig::default()
         })
         .layer(ConcurrencyLimit::new(transport, 1));
-    let request = translator
+    let request = transcoder
         .decode_http_request(
             Request::post("/v1/messages")
                 .body(Bytes::from_static(br#"{"model":"claude-sonnet-4-8","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"go"}]}"#))
@@ -419,14 +420,14 @@ async fn generate_content_continuation_reuses_the_prompt_and_latest_token() {
             }
         }
     });
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let client = ClientLayer::new()
         .default_upstream(Upstream::new(
             Protocol::GenerateContent,
             Uri::from_static("https://upstream.example"),
         ))
         .layer(transport);
-    let request = translator
+    let request = transcoder
         .decode_http_request(
             Request::post("/v1beta/models/gemini:generateContent")
                 .body(Bytes::from_static(br#"{"contents":[{"role":"user","parts":[{"text":"go"}]}],"generationConfig":{"maxOutputTokens":100,"temperature":0.5}}"#))
@@ -483,14 +484,12 @@ async fn native_gemini_streams_continue_and_return_the_final_status() {
                 }
             }
         });
-        let translator = Translator::default();
+        let transcoder = Transcoder::default();
+        let upstream = Upstream::new(protocol, Uri::from_static("https://upstream.example"));
         let client = ClientLayer::new()
-            .default_upstream(Upstream::new(
-                protocol,
-                Uri::from_static("https://upstream.example"),
-            ))
+            .default_upstream(upstream.clone())
             .layer(transport);
-        let ingress = IngressLayer::new(translator);
+        let ingress = IngressLayer::new(transcoder);
         #[cfg(feature = "store")]
         let captures = Arc::new(std::sync::Mutex::new(Vec::new()));
         #[cfg(feature = "store")]
@@ -506,9 +505,18 @@ async fn native_gemini_streams_continue_and_return_the_final_status() {
             }
         }));
         let service = ingress.layer(client);
-        let request = Request::post(path)
+        let mut request = Request::post(path)
             .body(Full::new(Bytes::from_static(body)))
             .unwrap();
+        if protocol == Protocol::Interactions {
+            let identity = UpstreamIdentity("test-account".into());
+            request.extensions_mut().insert(identity.clone());
+            request.extensions_mut().insert(ContinuationOrigin {
+                response_id: "int_parent".into(),
+                upstream,
+                identity,
+            });
+        }
         #[cfg(feature = "store")]
         let request = {
             let mut request = request;

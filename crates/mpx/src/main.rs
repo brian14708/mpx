@@ -2,7 +2,7 @@
 
 mod agent;
 mod gateway;
-mod pricing;
+mod models_dev;
 mod provider;
 mod trace;
 
@@ -152,7 +152,7 @@ async fn main() -> ExitCode {
         Action::Run(run) => agent::run(run).await,
         Action::Pricing {
             action: PricingAction::Refresh,
-        } => pricing::refresh().await.map(|()| ExitCode::SUCCESS),
+        } => models_dev::refresh().await.map(|()| ExitCode::SUCCESS),
         Action::Trace { action } => trace::inspect(action).await.map(|()| ExitCode::SUCCESS),
     };
     match result {
@@ -162,16 +162,6 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn hex_bytes(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(hex, "{byte:02x}").expect("writing to a string cannot fail");
-    }
-    hex
 }
 
 fn invalid(message: impl Into<String>) -> BoxError {

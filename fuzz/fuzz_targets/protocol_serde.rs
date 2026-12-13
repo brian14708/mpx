@@ -4,9 +4,10 @@
 use std::fmt::Debug;
 
 use libfuzzer_sys::fuzz_target;
+use mpx_graph::{ErrorInfo, TruncationInfo};
 use mpx_protocol::{
-    ApiError, BlobReference, Citation, ErrorInfo, Extensions, Logprobs, ModelRequest,
-    ModelResponse, PromptCache, StreamEvent, ToolMetadata, TruncationInfo,
+    ApiError, BlobReference, BlockDelta, Citation, Extensions, ModelRequest, ModelResponse,
+    PromptCachePolicy, StreamEvent, ToolMetadata,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -35,10 +36,10 @@ fuzz_target!(|data: &[u8]| {
         0 => check::<ModelRequest>(payload, "model request"),
         1 => check::<ModelResponse>(payload, "model response"),
         2 => check::<StreamEvent>(payload, "stream event"),
-        3 => check::<PromptCache>(payload, "prompt cache"),
+        3 => check::<PromptCachePolicy>(payload, "prompt cache"),
         4 => check::<ApiError>(payload, "api error"),
         5 => check::<Extensions>(payload, "extensions"),
-        6 => check::<Logprobs>(payload, "logprobs"),
+        6 => check::<BlockDelta>(payload, "block delta"),
         7 => check::<BlobReference>(payload, "blob reference"),
         8 => check::<TruncationInfo>(payload, "truncation info"),
         9 => check::<Citation>(payload, "citation"),

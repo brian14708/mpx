@@ -20,12 +20,14 @@ static EMPTY_LABELS: BTreeMap<String, String> = BTreeMap::new();
 pub struct ThreadCall<'a> {
     /// Call identifier.
     pub id: &'a str,
-    /// Number of submitted messages already present in the resolved input history.
+    /// End of the matched prefix in the original submitted path.
+    /// Request-only instructions in that prefix still contribute to this call.
     pub submitted_from: usize,
     /// A replacement of the model-visible context at this call.
     pub compaction: Option<&'a Compaction>,
     snapshot: &'a Snapshot,
     path: &'a CallPath,
+    request_instructions: &'a [(usize, String)],
 }
 
 impl<'a> ThreadCall<'a> {
@@ -37,6 +39,7 @@ impl<'a> ThreadCall<'a> {
             compaction: entry.compaction.as_deref(),
             snapshot,
             path,
+            request_instructions: &entry.request_instructions,
         }
     }
 
@@ -59,6 +62,33 @@ impl<'a> ThreadCall<'a> {
     pub fn submitted(self, from: usize) -> Result<Vec<&'a MessageNode>> {
         self.snapshot
             .message_path(self.path.tip.as_deref(), self.path.length, from)
+    }
+
+    /// Project input from the given offset, paired with indices in the original request.
+    /// All request-only instructions appear at the end, including those before the offset.
+    ///
+    /// # Errors
+    /// Returns an error if `from` exceeds the call's submitted message count.
+    ///
+    /// # Panics
+    /// Panics if a resolved instruction node is missing from the validated snapshot.
+    pub fn projected_input(
+        self,
+        from: usize,
+    ) -> Result<impl Iterator<Item = (usize, &'a MessageNode)>> {
+        let instructions = self.request_instructions.iter().map(move |(index, id)| {
+            (
+                *index,
+                self.snapshot.node(id).expect("validated instruction node"),
+            )
+        });
+        Ok(self
+            .submitted(from)?
+            .into_iter()
+            .enumerate()
+            .filter(|(_, node)| !node.message.is_request_instruction())
+            .map(move |(offset, node)| (from + offset, node))
+            .chain(instructions))
     }
 }
 

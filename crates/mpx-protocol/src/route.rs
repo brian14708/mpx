@@ -3,39 +3,18 @@ use std::{fmt, sync::Arc};
 use http::{Method, request::Parts};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Operation, Protocol, Result};
+use crate::{Operation, Protocol};
 
 /// The detected endpoint and any model identity carried by its path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "EndpointFields")]
 pub struct Endpoint {
     protocol: Protocol,
     model_from_path: Option<String>,
     stream: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     operation: Option<Operation>,
-}
-
-#[derive(Deserialize)]
-struct EndpointFields {
-    protocol: Protocol,
-    model_from_path: Option<String>,
-    stream: bool,
-    #[serde(default)]
-    operation: Option<Operation>,
-}
-
-impl TryFrom<EndpointFields> for Endpoint {
-    type Error = Error;
-
-    fn try_from(fields: EndpointFields) -> Result<Self> {
-        let mut endpoint = match fields.operation {
-            Some(operation) => Self::from(fields.protocol).with_operation(operation)?,
-            None => Self::passthrough(fields.protocol),
-        };
-        endpoint.model_from_path = fields.model_from_path;
-        Ok(endpoint.with_stream(fields.stream))
-    }
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    compaction: bool,
 }
 
 impl From<Protocol> for Endpoint {
@@ -45,11 +24,21 @@ impl From<Protocol> for Endpoint {
             model_from_path: None,
             stream: false,
             operation: Some(Operation::Generate),
+            compaction: false,
         }
     }
 }
 
 impl Endpoint {
+    /// Creates a buffered Responses generation endpoint for context compaction.
+    #[must_use]
+    pub fn responses_compaction() -> Self {
+        Self {
+            compaction: true,
+            ..Self::from(Protocol::Responses)
+        }
+    }
+
     /// Returns the selected protocol family.
     #[must_use]
     pub const fn protocol(&self) -> Protocol {
@@ -71,7 +60,7 @@ impl Endpoint {
     /// Returns whether the endpoint selects streaming.
     #[must_use]
     pub const fn stream(&self) -> bool {
-        self.stream
+        self.stream && !self.is_compaction()
     }
 
     /// Sets the model selected by the request path.
@@ -84,19 +73,21 @@ impl Endpoint {
     /// Sets whether the endpoint selects streaming.
     #[must_use]
     pub const fn with_stream(mut self, stream: bool) -> Self {
-        self.stream = stream;
+        self.stream = stream && !self.is_compaction();
         self
     }
 
-    /// Selects an operation supported by this endpoint's protocol.
-    pub fn with_operation(mut self, operation: Operation) -> Result<Self> {
+    /// Selects the operation for this endpoint.
+    #[must_use]
+    pub fn with_operation(mut self, operation: Operation) -> Self {
         self.operation = Some(operation);
-        Ok(self)
+        self.compaction = self.is_compaction();
+        self
     }
 
     /// Identifies the protocol of a request that the caller handles as opaque HTTP.
     ///
-    /// The translator reports the protocol without an operation to translate.
+    /// The transcoder reports the protocol without an operation to translate.
     #[must_use]
     pub fn passthrough(protocol: Protocol) -> Self {
         Self {
@@ -112,6 +103,18 @@ impl Endpoint {
             self.operation,
             Some(Operation::ListModels | Operation::GetModel { .. })
         )
+    }
+
+    /// Returns whether the route generates a model response.
+    #[must_use]
+    pub const fn is_generation(&self) -> bool {
+        matches!(self.operation, Some(Operation::Generate))
+    }
+
+    /// Returns whether the route generates a compacted Responses context window.
+    #[must_use]
+    pub const fn is_compaction(&self) -> bool {
+        self.compaction && self.is_generation() && matches!(self.protocol, Protocol::Responses)
     }
 
     /// Returns whether the route is a token-count operation.
@@ -131,12 +134,12 @@ type Matcher = dyn Fn(&Parts) -> Option<Endpoint> + Send + Sync;
 
 /// A matcher that selects an endpoint from an incoming HTTP request.
 ///
-/// Routes are tried in registration order before adapter detection. An explicit
+/// Routes are tried in registration order before codec detection. An explicit
 /// [`Endpoint`] request extension takes precedence over both.
 #[derive(Clone)]
-pub struct Route(Arc<Matcher>);
+pub struct RouteMatcher(Arc<Matcher>);
 
-impl Route {
+impl RouteMatcher {
     /// Creates a matcher that can inspect the method, URI, headers, and extensions.
     pub fn new(matcher: impl Fn(&Parts) -> Option<Endpoint> + Send + Sync + 'static) -> Self {
         Self(Arc::new(matcher))
@@ -159,7 +162,9 @@ impl Route {
 
     fn path_alias(method: Option<Method>, pattern: &str, protocol: Protocol) -> Self {
         let pattern: Vec<_> = split_segments(pattern).map(Segment::parse).collect();
-        let has_wildcard = pattern.iter().any(|segment| matches!(segment, Segment::Wildcard));
+        let has_wildcard = pattern
+            .iter()
+            .any(|segment| matches!(segment, Segment::Wildcard));
         Self::new(move |parts| {
             (method.as_ref().is_none_or(|method| *method == parts.method)
                 && route_matches(&pattern, has_wildcard, parts.uri.path()))
@@ -172,9 +177,9 @@ impl Route {
     }
 }
 
-impl fmt::Debug for Route {
+impl fmt::Debug for RouteMatcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Route").finish_non_exhaustive()
+        f.debug_struct("RouteMatcher").finish_non_exhaustive()
     }
 }
 

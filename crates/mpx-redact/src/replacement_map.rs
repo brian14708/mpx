@@ -6,7 +6,9 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use crate::{JsonRestorer, Restorer, alias_trie::AliasTrie, replacement_template::is_alias, restorer};
+use crate::{
+    JsonRestorer, Restorer, alias_trie::AliasTrie, replacement_template::is_alias, restorer,
+};
 
 /// The immutable replacements emitted during an exchange, paired with their originals.
 ///
@@ -238,11 +240,16 @@ impl ReplacementMap {
 
     /// Iterates over distinct `(original, replacement)` pairs, including permanent masks.
     pub fn forward_entries(&self) -> impl Iterator<Item = (&str, &str)> {
-        let permanent = self.0.table.permanent.iter().flat_map(|(original, values)| {
-            values
-                .iter()
-                .map(move |replacement| (original.as_str(), replacement.as_str()))
-        });
+        let permanent = self
+            .0
+            .table
+            .permanent
+            .iter()
+            .flat_map(|(original, values)| {
+                values
+                    .iter()
+                    .map(move |replacement| (original.as_str(), replacement.as_str()))
+            });
         self.entries()
             .map(|(replacement, original)| (original, replacement))
             .chain(permanent)

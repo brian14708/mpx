@@ -5,26 +5,26 @@ use http::response::Parts;
 use serde_json::value::RawValue;
 
 use crate::{
-    AdapterContext, ApiError, ModelResponse, ProtocolAdapter, Result, SseEvent, SseEvents,
-    translator::{classify_context_overflow, error_header_details},
+    ApiError, Codec, CodecContext, ModelResponse, Result, SseEvent, SseEvents,
+    transcoder::{classify_context_overflow, error_header_details},
 };
 
-/// A generation reply at the provider payload boundary.
-pub enum GenerationBody {
+/// A provider reply before decoding or after encoding, without HTTP framing.
+pub enum WireResponseBody {
     /// A complete JSON payload, including a provider error on non-success status.
     Json(Box<RawValue>),
     /// An asynchronous stream of complete, unencoded SSE events.
     Sse(SseEvents),
 }
 
-impl GenerationBody {
+impl WireResponseBody {
     /// Wraps parsed SSE events without collecting the stream.
     pub fn sse(events: impl Stream<Item = Result<SseEvent>> + Send + 'static) -> Self {
         Self::Sse(Box::pin(events))
     }
 }
 
-impl fmt::Debug for GenerationBody {
+impl fmt::Debug for WireResponseBody {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Json(_) => formatter.debug_tuple("Json").finish_non_exhaustive(),
@@ -33,25 +33,21 @@ impl fmt::Debug for GenerationBody {
     }
 }
 
-pub(crate) fn decode_error(
-    adapter: &dyn ProtocolAdapter,
-    head: &Parts,
-    raw: &RawValue,
-) -> ApiError {
-    let mut error = adapter.decode_error(head, raw);
+pub(crate) fn decode_error(codec: &dyn Codec, head: &Parts, raw: &RawValue) -> ApiError {
+    let mut error = codec.decode_error(head, raw);
     classify_context_overflow(&mut error, Some(head.status));
     error_header_details(&mut error, head);
     error
 }
 
 pub(crate) fn decode_complete(
-    adapter: &dyn ProtocolAdapter,
+    codec: &dyn Codec,
     head: &Parts,
     raw: &RawValue,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<ModelResponse> {
-    let mut response = adapter.decode_response(head, raw, cx)?;
-    response.protocol.get_or_insert_with(|| adapter.protocol());
+    let mut response = codec.decode_response(head, raw, cx)?;
+    response.protocol.get_or_insert_with(|| codec.protocol());
     let has_tool_calls = crate::response::has_tool_calls(&response.content);
     let stop =
         crate::response::normalize_tool_stop_reason(response.stop_reason.clone(), has_tool_calls);
@@ -69,22 +65,23 @@ mod tests {
     use serde_json::{Value, json, value::to_raw_value};
 
     use crate::{
-        ClientContext, ContentBlock, Error, EventStream, GenerationBody, ModelRequest,
-        ModelResponseBody, Protocol, Role, StreamEvent, ToolArguments, Translator, Usage,
+        ClientContext, ContentBlock, Error, EventStream, ModelRequest, ModelResponseBody, Protocol,
+        Role, StreamEvent, ToolArguments, Transcoder, Usage, WireResponseBody,
     };
 
-    #[tokio::test]
-    async fn translates_raw_json_and_parsed_frames_without_http_bodies() {
+    async fn translate_frames(stream: bool) -> WireResponseBody {
         let request = Request::post("/v1/chat/completions")
             .body(
                 to_raw_value(&json!({
-                    "model":"m","messages":[{"role":"user","content":"hi"}],"stream":true
+                    "model":"m","messages":[{"role":"user","content":"hi"}],"stream":stream
                 }))
                 .unwrap(),
             )
             .unwrap();
-        let prepared = Translator::default()
-            .translate_request(request, Protocol::Messages)
+        let transcoder = Transcoder::default();
+        let decoded = transcoder.decode_request(request).unwrap();
+        let prepared = transcoder
+            .encode_request(&decoded, Protocol::Messages)
             .unwrap();
         let sent: Value = serde_json::from_str(prepared.wire.body().get()).unwrap();
         assert_eq!(sent["messages"][0]["content"][0]["text"], "hi");
@@ -107,12 +104,17 @@ mod tests {
                 .into_iter()
                 .map(|(kind, value)| Ok(crate::sse::named(kind, value.to_string()))),
         );
-        let decoded = prepared
+        let decoded_reply = prepared
             .reply
-            .decode_generation(Response::new(GenerationBody::sse(frames)))
+            .decode_reply(Response::new(WireResponseBody::sse(frames)))
             .unwrap();
-        let output = prepared.reply.encode_generation(decoded).unwrap();
-        let GenerationBody::Sse(frames) = output.into_body() else {
+        let buffered = prepared.reply.buffer_stream(decoded_reply).await.unwrap();
+        prepared.reply.encode_reply(buffered).unwrap().into_body()
+    }
+
+    #[tokio::test]
+    async fn translates_raw_json_and_parsed_frames_without_http_bodies() {
+        let WireResponseBody::Sse(frames) = translate_frames(true).await else {
             panic!("expected SSE frames")
         };
         let frames: Vec<_> = frames.try_collect().await.unwrap();
@@ -121,12 +123,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn buffers_frames_for_a_non_streaming_client() {
+        let WireResponseBody::Json(raw) = translate_frames(false).await else {
+            panic!("expected a buffered JSON reply")
+        };
+        let reply: Value = serde_json::from_str(raw.get()).unwrap();
+        assert_eq!(reply["choices"][0]["message"]["content"], "hello");
+    }
+
+    #[tokio::test]
     async fn buffering_parsed_events_requires_a_terminal_event() {
         let events = EventStream::from_events(vec![StreamEvent::BlockStart {
             index: 0,
             block: ContentBlock::text("partial reply"),
         }]);
-        let response = Translator::default()
+        let response = Transcoder::default()
             .buffer_stream(
                 Response::new(ModelResponseBody::Stream(events)),
                 &ClientContext::new(Protocol::ChatCompletions),
@@ -137,14 +148,14 @@ mod tests {
 
     #[tokio::test]
     async fn parsed_json_replies_round_trip_semantically() {
-        let translator = Translator::default();
+        let transcoder = Transcoder::default();
         let protocol = Protocol::ChatCompletions;
         let client = ClientContext::new(protocol);
         let original = r#"{"id":"r", "model":"m","choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
         let decode = || {
             let raw = serde_json::value::RawValue::from_string(original.to_owned()).unwrap();
-            translator
-                .decode_generation(Response::new(GenerationBody::Json(raw)), protocol)
+            transcoder
+                .decode_reply(Response::new(WireResponseBody::Json(raw)), protocol)
                 .unwrap()
         };
         let decoded = decode();
@@ -152,9 +163,9 @@ mod tests {
             panic!("expected a complete response")
         };
         let expected = expected.clone();
-        let encoded = translator.encode_generation(decoded, &client).unwrap();
-        let decoded = translator
-            .decode_generation(encoded, protocol)
+        let encoded = transcoder.encode_reply(decoded, &client).unwrap();
+        let decoded = transcoder
+            .decode_reply(encoded, protocol)
             .expect("encoded reply decodes");
         let ModelResponseBody::Complete(actual) = decoded.into_body() else {
             panic!("expected a complete reply")

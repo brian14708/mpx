@@ -13,7 +13,10 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{ExportFormat, OWNER, TraceAction, create_private_dir, invalid};
 
+mod cost;
 mod web;
+
+pub(crate) use cost::price_bundle;
 
 pub(crate) async fn create(path: Option<PathBuf>) -> Result<(PathBuf, Sqlite), BoxError> {
     let path = path.map_or_else(default_path, Ok)?;

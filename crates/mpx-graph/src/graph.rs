@@ -81,19 +81,21 @@ impl MessageGraph {
             .map(|path| {
                 let mut call = path.observe();
                 if call.agent.is_none() {
-                    let first_message = path.tip.as_deref().and_then(|mut id| {
-                        let mut node = self.snapshot.node(id)?;
+                    let mut last = path.tip.as_deref().and_then(|id| self.snapshot.node(id));
+                    let mut instruction = None;
+                    while let Some(node) = last.filter(|node| node.message.is_request_instruction())
+                    {
+                        instruction = Some(&node.message);
+                        last = node.parent.as_deref().and_then(|id| self.snapshot.node(id));
+                    }
+                    let first_message = instruction.or_else(|| {
+                        let mut node = last?;
                         while let Some(parent) = node.parent.as_deref() {
-                            id = parent;
-                            node = self.snapshot.node(id)?;
+                            node = self.snapshot.node(parent)?;
                         }
                         Some(&node.message)
                     });
-                    let last_message = path
-                        .tip
-                        .as_deref()
-                        .and_then(|id| self.snapshot.node(id))
-                        .map(|node| &node.message);
+                    let last_message = last.map(|node| &node.message);
                     let facts = classify_record(&path.envelope, first_message, last_message);
                     if call.kind == CallKind::Turn
                         && call.thread.is_none()
@@ -161,10 +163,24 @@ impl Graph {
             let call = &snapshot.calls[&entry.id];
             let reset = entry.compaction.is_some() && entry.previous_response_id.is_none();
             let continuation = entry.parent.filter(|_| !reset);
-            let submitted_from = if reset { 0 } else { entry.submitted_from };
-            let (mut parent, from) = continuation.map_or((None, submitted_from), |index| {
-                (outputs[index], submitted_from)
-            });
+            let from = entry.submitted_from;
+            let mut parent = continuation.and_then(|index| outputs[index]);
+            let mut append = |parent, node_idx: usize| {
+                let digest = match digests.entry(node_idx) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        *entry.insert(message_digest(&snapshot.nodes[node_idx].message))
+                    }
+                };
+                *edges.entry((parent, digest)).or_insert_with(|| {
+                    let index = messages.len();
+                    messages.push(Node {
+                        parent,
+                        message: GraphMessage::Submitted(node_idx),
+                    });
+                    index
+                })
+            };
             // The same submitted node can be attached to different response histories.
             let anchor = (parent, from);
             let mut path = call.tip.as_deref();
@@ -175,26 +191,19 @@ impl Graph {
                     parent = Some(index);
                     break;
                 }
-                pending.push(node_idx);
-                path = snapshot.nodes[node_idx].parent.as_deref();
+                let node = &snapshot.nodes[node_idx];
+                if !node.message.is_request_instruction() {
+                    pending.push(node_idx);
+                }
+                path = node.parent.as_deref();
             }
             while let Some(node_idx) = pending.pop() {
-                let digest = match digests.entry(node_idx) {
-                    Entry::Occupied(entry) => *entry.get(),
-                    Entry::Vacant(entry) => {
-                        *entry.insert(message_digest(&snapshot.nodes[node_idx].message))
-                    }
-                };
-                let index = *edges.entry((parent, digest)).or_insert_with(|| {
-                    let index = messages.len();
-                    messages.push(Node {
-                        parent,
-                        message: GraphMessage::Submitted(node_idx),
-                    });
-                    index
-                });
+                let index = append(parent, node_idx);
                 inputs.insert((anchor, node_idx), index);
                 parent = Some(index);
+            }
+            for (_, id) in &entry.request_instructions {
+                parent = Some(append(parent, snapshot.node_index[id]));
             }
             let input = parent;
             let reply = call.envelope.outcome.observed_reply().map(|message| {

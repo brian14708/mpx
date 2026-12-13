@@ -26,7 +26,7 @@ pub(crate) fn resolve(
     if !ordered.iter().all(|call| ids.insert(call.id)) {
         return Err(Error::Invalid("duplicate call ID"));
     }
-    let paths = replay::index_paths(ordered, nodes)?;
+    let paths = replay::index_paths(&calls, nodes)?;
     let mut agents = resolve_agents(session_id, ordered, nodes);
     let mut agent_ids: Vec<_> = ordered
         .iter()
@@ -64,6 +64,7 @@ pub(crate) fn resolve(
         .map(|(index, (call, compaction))| Entry {
             id: call.id.to_owned(),
             submitted_from: offsets[index],
+            request_instructions: replay::request_instructions(call.tip, &paths),
             compaction,
             kind: call.kind,
             parent: parents[index],
@@ -74,6 +75,7 @@ pub(crate) fn resolve(
     entries.extend(auxiliary.iter().map(|call| Entry {
         id: call.id.to_owned(),
         submitted_from: 0,
+        request_instructions: replay::request_instructions(call.tip, &paths),
         compaction: None,
         kind: call.kind,
         parent: None,

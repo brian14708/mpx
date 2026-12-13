@@ -2,7 +2,7 @@ use serde_json::{Map, Value};
 
 use crate::json::nonempty;
 use crate::{
-    AdapterContext, BlockDelta, ContentBlock, DiagnosticKind, Error, Extensions, Protocol, Result,
+    BlockDelta, CodecContext, ContentBlock, DiagnosticKind, Error, Extensions, Protocol, Result,
     SseEvent, StopReason, StreamDecoder, StreamEncoder, StreamEvent, ToolArguments, Usage,
 };
 
@@ -48,7 +48,7 @@ impl StreamDecoder for GeminiStreamDecoder {
     fn decode(
         &mut self,
         frame: SseEvent,
-        cx: &AdapterContext,
+        cx: &CodecContext,
         out: &mut Vec<StreamEvent>,
     ) -> Result<()> {
         if self.stopped {
@@ -83,7 +83,7 @@ impl StreamDecoder for GeminiStreamDecoder {
         Ok(())
     }
 
-    fn finish(&mut self, _cx: &AdapterContext, _out: &mut Vec<StreamEvent>) -> Result<()> {
+    fn finish(&mut self, _cx: &CodecContext, _out: &mut Vec<StreamEvent>) -> Result<()> {
         if self.stopped {
             Ok(())
         } else {
@@ -114,7 +114,7 @@ impl GeminiStreamDecoder {
     fn decode_response(
         &mut self,
         mut wire: GenerateContentResponse,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<Vec<StreamEvent>> {
         let empty_reply = !self.started
             && wire.candidates.is_empty()
@@ -128,7 +128,11 @@ impl GeminiStreamDecoder {
                 id: wire.response_id.clone().unwrap_or_default(),
                 model: wire.model_version.clone().unwrap_or_default(),
                 protocol: Some(PROTOCOL),
-                extensions: response_extras(std::mem::take(&mut wire.extra), Map::new(), Map::new()),
+                extensions: response_extras(
+                    std::mem::take(&mut wire.extra),
+                    Map::new(),
+                    Map::new(),
+                ),
             });
             self.started = true;
         }
@@ -215,7 +219,9 @@ impl GeminiStreamDecoder {
 
     fn emit_block(&mut self, block: ContentBlock, events: &mut Vec<StreamEvent>) {
         match block {
-            ContentBlock::Text { text, extensions } => {
+            ContentBlock::Text {
+                text, extensions, ..
+            } => {
                 let code = extensions.wire(PROTOCOL).is_some_and(|wire| {
                     ["executableCode", "codeExecutionResult"]
                         .iter()
@@ -254,7 +260,9 @@ impl GeminiStreamDecoder {
                     });
                 }
             }
-            ContentBlock::Refusal { text, extensions } => {
+            ContentBlock::Refusal {
+                text, extensions, ..
+            } => {
                 self.emit_streaming_text(StreamingKind::Refusal, text, extensions, None, events);
             }
             ContentBlock::ToolCall {
@@ -396,7 +404,7 @@ impl StreamEncoder for GeminiStreamEncoder {
     fn encode(
         &mut self,
         event: StreamEvent,
-        cx: &AdapterContext,
+        cx: &CodecContext,
         out: &mut Vec<SseEvent>,
     ) -> Result<()> {
         if self.finished {
@@ -482,12 +490,13 @@ impl StreamEncoder for GeminiStreamEncoder {
             | StreamEvent::ServiceTier { .. }
             // Gemini streams have no keepalive event, and an empty `data:`
             // frame breaks clients that parse every event as JSON.
+            | StreamEvent::Citations { .. }
             | StreamEvent::Ping => {}
         }
         Ok(())
     }
 
-    fn finish(&mut self, cx: &AdapterContext, out: &mut Vec<SseEvent>) -> Result<()> {
+    fn finish(&mut self, cx: &CodecContext, out: &mut Vec<SseEvent>) -> Result<()> {
         if self.finished {
             return Ok(());
         }
@@ -504,40 +513,15 @@ impl GeminiStreamEncoder {
         &mut self,
         index: u32,
         delta: &BlockDelta,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<Vec<SseEvent>> {
         if !self.open.contains_key(&index) {
-            if let BlockDelta::ScoredText { text, .. } = delta
-                && text.is_empty()
-            {
-                cx.diagnose(
-                    DiagnosticKind::Dropped,
-                    PROTOCOL,
-                    "stream.logprobs",
-                    "token scores are unavailable in this Gemini encoding",
-                )?;
-                return Ok(Vec::new());
-            }
             return Err(Error::InvalidRequest {
                 protocol: Some(PROTOCOL),
                 message: format!("stream delta references unopened block {index}"),
             });
         }
         match delta {
-            BlockDelta::ScoredText { text, refusal, .. } => {
-                cx.diagnose(
-                    DiagnosticKind::Dropped,
-                    PROTOCOL,
-                    "stream.logprobs",
-                    "token scores are unavailable in this Gemini encoding",
-                )?;
-                let kind = if *refusal {
-                    StreamingKind::Refusal
-                } else {
-                    StreamingKind::Text
-                };
-                self.emit_text_delta(index, text.clone(), kind, cx)
-            }
             BlockDelta::Annotation(_) => {
                 cx.diagnose(
                     DiagnosticKind::Dropped,
@@ -630,7 +614,7 @@ impl GeminiStreamEncoder {
         index: u32,
         text: String,
         kind: StreamingKind,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<Vec<SseEvent>> {
         let block = {
             let open = self
@@ -652,13 +636,19 @@ impl GeminiStreamEncoder {
                 ContentBlock::Text {
                     text: target,
                     extensions,
+                    ..
                 } => {
-                    target.push_str(&text);
+                    let text = if first_emission {
+                        target.push_str(&text);
+                        std::mem::take(target)
+                    } else {
+                        text
+                    };
                     ContentBlock::Text {
-                        text: if first_emission { target.clone() } else { text },
+                        text,
                         // Part fields such as a signature go out once.
                         extensions: if first_emission {
-                            extensions.clone()
+                            std::mem::take(extensions)
                         } else {
                             Extensions::new()
                         },
@@ -671,18 +661,23 @@ impl GeminiStreamEncoder {
                     redacted,
                     extensions,
                 } => {
-                    target.push_str(&text);
+                    let text = if first_emission {
+                        target.push_str(&text);
+                        std::mem::take(target)
+                    } else {
+                        text
+                    };
                     ContentBlock::Reasoning {
-                        text: if first_emission { target.clone() } else { text },
+                        text,
                         summary: if first_emission {
-                            summary.clone()
+                            std::mem::take(summary)
                         } else {
                             Vec::new()
                         },
-                        seal: if first_emission { seal.clone() } else { None },
+                        seal: if first_emission { seal.take() } else { None },
                         redacted: *redacted,
                         extensions: if first_emission {
-                            extensions.clone()
+                            std::mem::take(extensions)
                         } else {
                             Extensions::new()
                         },
@@ -691,13 +686,19 @@ impl GeminiStreamEncoder {
                 ContentBlock::Refusal {
                     text: target,
                     extensions,
+                    ..
                 } => {
-                    target.push_str(&text);
+                    let text = if first_emission {
+                        target.push_str(&text);
+                        std::mem::take(target)
+                    } else {
+                        text
+                    };
                     ContentBlock::Refusal {
-                        text: if first_emission { target.clone() } else { text },
+                        text,
                         // Part fields such as a signature go out once.
                         extensions: if first_emission {
-                            extensions.clone()
+                            std::mem::take(extensions)
                         } else {
                             Extensions::new()
                         },
@@ -706,23 +707,24 @@ impl GeminiStreamEncoder {
                 _ => return Err(mismatched_delta(index, "text kind")),
             }
         };
-        let part = encode_part(&block, "stream.content", Target::Response, cx)?.ok_or_else(
-            || Error::InvalidRequest {
-                protocol: Some(PROTOCOL),
-                message: "text stream delta was unexpectedly omitted".to_owned(),
-            },
-        )?;
+        let part =
+            encode_part(&block, "stream.content", Target::Response, cx)?.ok_or_else(|| {
+                Error::InvalidRequest {
+                    protocol: Some(PROTOCOL),
+                    message: "text stream delta was unexpectedly omitted".to_owned(),
+                }
+            })?;
         self.part_frame(part, cx).map(|frame| vec![frame])
     }
 
-    fn flush_block(&mut self, index: u32, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn flush_block(&mut self, index: u32, cx: &CodecContext) -> Result<Vec<SseEvent>> {
         let Some(open) = self.open.remove(&index) else {
             return Ok(Vec::new());
         };
         self.flush_entry(open, cx)
     }
 
-    fn flush_all(&mut self, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn flush_all(&mut self, cx: &CodecContext) -> Result<Vec<SseEvent>> {
         let entries = std::mem::take(&mut self.open);
         let mut frames = Vec::new();
         for (_, open) in entries {
@@ -731,7 +733,7 @@ impl GeminiStreamEncoder {
         Ok(frames)
     }
 
-    fn flush_entry(&mut self, open: EncoderBlock, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn flush_entry(&mut self, open: EncoderBlock, cx: &CodecContext) -> Result<Vec<SseEvent>> {
         if open.emitted {
             return Ok(Vec::new());
         }
@@ -752,7 +754,7 @@ impl GeminiStreamEncoder {
         Ok(vec![self.part_frame(part, cx)?])
     }
 
-    fn part_frame(&mut self, part: Part, cx: &AdapterContext) -> Result<SseEvent> {
+    fn part_frame(&mut self, part: Part, cx: &CodecContext) -> Result<SseEvent> {
         let extra = self.take_response_extra(cx)?;
         let response = response_chunk(
             vec![part],
@@ -765,7 +767,7 @@ impl GeminiStreamEncoder {
         crate::sse::json_data(PROTOCOL, &response)
     }
 
-    fn final_frame(&mut self, cx: &AdapterContext) -> Result<SseEvent> {
+    fn final_frame(&mut self, cx: &CodecContext) -> Result<SseEvent> {
         self.finished = true;
         let usage = match &self.usage {
             Some(usage) => Some(encode_usage(usage, cx)?),
@@ -802,7 +804,7 @@ impl GeminiStreamEncoder {
         crate::sse::json_data(PROTOCOL, &response)
     }
 
-    fn take_response_extra(&mut self, cx: &AdapterContext) -> Result<Map<String, Value>> {
+    fn take_response_extra(&mut self, cx: &CodecContext) -> Result<Map<String, Value>> {
         std::mem::take(&mut self.extensions)
             .response_header_wire_for(PROTOCOL, cx, "stream.extra")
             .map(response_fields)

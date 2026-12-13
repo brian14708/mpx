@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 
-use crate::{
-    ApiError, BlockDelta, ContentBlock, Extensions, ModelResponse, StopReason, StreamEvent, Usage,
-};
+use crate::{ApiError, BlockDelta, ContentBlock, ModelResponse, StopReason, StreamEvent, Usage};
 
 /// Builds a complete response from normalized stream events.
 ///
@@ -64,6 +62,9 @@ impl ResponseAccumulator {
             StreamEvent::ResponseMetadata { extensions } => {
                 self.response.extensions.extend_from(extensions);
             }
+            StreamEvent::Citations { citations } => {
+                self.response.citations.extend(citations);
+            }
             StreamEvent::MessageStop { stop_reason } => {
                 self.response.stop_reason = stop_reason;
                 self.stopped = true;
@@ -107,30 +108,6 @@ impl ResponseAccumulator {
                 } else {
                     summary.push(value.clone());
                 }
-                true
-            }
-            (
-                ContentBlock::Text { text, .. },
-                BlockDelta::ScoredText {
-                    text: value,
-                    refusal: false,
-                    logprobs,
-                },
-            )
-            | (
-                ContentBlock::Refusal { text, .. },
-                BlockDelta::ScoredText {
-                    text: value,
-                    refusal: true,
-                    logprobs,
-                },
-            ) => {
-                text.push_str(value);
-                self.response
-                    .logprobs
-                    .entry(position)
-                    .or_default()
-                    .extend(logprobs.iter().cloned());
                 true
             }
             (ContentBlock::ToolCall { arguments, .. }, BlockDelta::ToolArguments(value))
@@ -271,29 +248,6 @@ impl ResponseAccumulator {
             return;
         };
         match (block, delta) {
-            (
-                ContentBlock::Text { text, .. },
-                BlockDelta::ScoredText {
-                    text: value,
-                    refusal: false,
-                    logprobs,
-                },
-            )
-            | (
-                ContentBlock::Refusal { text, .. },
-                BlockDelta::ScoredText {
-                    text: value,
-                    refusal: true,
-                    logprobs,
-                },
-            ) => {
-                text.push_str(&value);
-                self.response
-                    .logprobs
-                    .entry(position)
-                    .or_default()
-                    .extend(logprobs);
-            }
             (ContentBlock::Reasoning { summary, .. }, BlockDelta::ReasoningSummary(value)) => {
                 if let Some(last) = summary.last_mut() {
                     last.push_str(&value);
@@ -349,20 +303,13 @@ fn append_initial(last: &mut ContentBlock, next: &ContentBlock) {
 
 fn block_for_delta(delta: &BlockDelta) -> ContentBlock {
     match delta {
-        BlockDelta::Text(_)
-        | BlockDelta::Annotation(_)
-        | BlockDelta::ScoredText { refusal: false, .. } => ContentBlock::text(""),
+        BlockDelta::Text(_) | BlockDelta::Annotation(_) => ContentBlock::text(""),
         BlockDelta::Reasoning(_)
         | BlockDelta::ReasoningSummary(_)
         | BlockDelta::Seal(_)
         | BlockDelta::Redacted => ContentBlock::reasoning(),
         BlockDelta::ToolArguments(_) => ContentBlock::tool_call("", "", ""),
-        BlockDelta::Refusal(_) | BlockDelta::ScoredText { refusal: true, .. } => {
-            ContentBlock::Refusal {
-                text: String::new(),
-                extensions: Extensions::new(),
-            }
-        }
+        BlockDelta::Refusal(_) => ContentBlock::refusal(""),
         BlockDelta::Native { protocol, json } => {
             ContentBlock::native(*protocol, json.clone(), vec![])
         }

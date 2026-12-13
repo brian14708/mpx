@@ -1,23 +1,23 @@
-use crate::test_transport::HttpTranslator as _;
+use crate::test_transport::HttpTranscoder as _;
 use http::{Response as HttpResponse, header};
 use serde_json::{Value, json};
 
-use crate::test_support::{body, collect_body, request, sse_json};
+use crate::test_support::{body, collect_body, collect_json, request, sse_json};
 use crate::{
-    AdapterContext, ClientContext, ContentBlock, DiagnosticKind, Endpoint, Extensions, MediaSource,
-    Protocol, Translator,
+    ClientContext, CodecContext, ContentBlock, DiagnosticKind, Endpoint, Extensions, MediaSource,
+    Protocol, Transcoder,
 };
 
 #[test]
 fn interactions_continuation_uses_native_id_and_preserves_tool_results() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let native = json!({
         "model": "gemini-3.8-flash",
         "previous_interaction_id": "int_1",
         "store": true,
         "input": { "type": "function_result", "call_id": "fc_1", "result": "52°F" }
     });
-    let mut decoded = translator
+    let mut decoded = transcoder
         .decode_http_request(request("/v1/interactions", &native))
         .expect("tool continuation decodes");
     let continuation = decoded.body().continuation.as_ref().expect("continuation");
@@ -28,12 +28,12 @@ fn interactions_continuation_uses_native_id_and_preserves_tool_results() {
         ContentBlock::ToolResult { call_id, .. } if call_id.as_str() == "fc_1"
     ));
     assert!(
-        translator
+        transcoder
             .encode_http_request(&decoded, Protocol::Responses)
             .is_err()
     );
     decoded.body_mut().stream = true;
-    let encoded = translator
+    let encoded = transcoder
         .encode_http_request(&decoded, Protocol::Interactions)
         .expect("native continuation encodes");
     assert_eq!(encoded.wire.headers()[header::ACCEPT], "text/event-stream");
@@ -48,7 +48,7 @@ fn interactions_continuation_uses_native_id_and_preserves_tool_results() {
 
 #[tokio::test]
 async fn interactions_reasoning_and_function_argument_deltas_survive_buffering() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let fixture = concat!(
         r#"data: {"event_type":"interaction.created","interaction":{"id":"int_1","status":"in_progress"}}"#,
         "\n\n",
@@ -69,7 +69,7 @@ async fn interactions_reasoning_and_function_argument_deltas_survive_buffering()
         r#"data: {"event_type":"interaction.completed","interaction":{"id":"int_1","status":"requires_action","usage":{"total_input_tokens":11,"total_cached_tokens":5}}}"#,
         "\n\n",
     );
-    let decoded = translator
+    let decoded = transcoder
         .decode_response(
             HttpResponse::builder()
                 .header(header::CONTENT_TYPE, "text/event-stream")
@@ -79,7 +79,7 @@ async fn interactions_reasoning_and_function_argument_deltas_survive_buffering()
         )
         .await
         .expect("stream decodes");
-    let buffered = translator
+    let buffered = transcoder
         .encode_response(decoded, &ClientContext::new(Protocol::Interactions))
         .await
         .expect("stream buffers");
@@ -95,7 +95,7 @@ async fn interactions_reasoning_and_function_argument_deltas_survive_buffering()
 
 #[tokio::test]
 async fn native_streams_keep_an_unknown_completion_status() {
-    let translator = Translator::builder()
+    let transcoder = Transcoder::builder()
         .loss_policy(crate::LossPolicy::Reject)
         .build();
     let upstream = http::Response::builder()
@@ -105,12 +105,12 @@ async fn native_streams_keep_an_unknown_completion_status() {
                 .to_string(),
         ))
         .unwrap();
-    let decoded = translator
+    let decoded = transcoder
         .decode_response(upstream, Protocol::Interactions)
         .await
         .expect("response decodes");
     let client = ClientContext::new(Endpoint::from(Protocol::Interactions).with_stream(true));
-    let encoded = translator
+    let encoded = transcoder
         .encode_response(decoded, &client)
         .await
         .expect("native status survives strict encoding");
@@ -123,35 +123,35 @@ async fn native_streams_keep_an_unknown_completion_status() {
 }
 
 fn interactions_request_body(path: &str, client: &Value) -> Value {
-    let translator = Translator::default();
-    let decoded = translator
+    let transcoder = Transcoder::default();
+    let decoded = transcoder
         .decode_http_request(request(path, client))
         .expect("client request decodes");
-    let encoded = translator
+    let encoded = transcoder
         .encode_http_request(&decoded, Protocol::Interactions)
         .expect("request encodes for Interactions");
     serde_json::from_slice(&encoded.wire.into_body()).expect("request is JSON")
 }
 
 async fn decode_interaction(upstream: &str, stream: bool) -> crate::ModelResponse {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let mut builder = HttpResponse::builder();
     if stream {
         builder = builder.header(header::CONTENT_TYPE, "text/event-stream");
     }
-    let decoded = translator
+    let decoded = transcoder
         .decode_response(
             builder.body(body(upstream.to_owned())).unwrap(),
             Protocol::Interactions,
         )
         .await
         .expect("interaction decodes");
-    let buffered = translator
+    let buffered = transcoder
         .encode_response(decoded, &ClientContext::new(Protocol::Messages))
         .await
         .expect("response buffers");
     let bytes = collect_body(buffered.into_body()).await;
-    let decoded = translator
+    let decoded = transcoder
         .decode_response(HttpResponse::new(body(bytes)), Protocol::Messages)
         .await
         .expect("Messages response decodes");
@@ -167,7 +167,7 @@ async fn interactions_usage_counts_thoughts_as_output() {
         "steps":[{"type":"model_output","content":[{"type":"text","text":"hi"}]}],
         "usage":{"total_input_tokens":11,"total_cached_tokens":5,"total_output_tokens":3,
             "total_thought_tokens":2,"total_tokens":16}});
-    let decoded = Translator::default()
+    let decoded = Transcoder::default()
         .decode_response(
             HttpResponse::new(body(wire.to_string())),
             Protocol::Interactions,
@@ -180,14 +180,14 @@ async fn interactions_usage_counts_thoughts_as_output() {
     assert_eq!(response.usage.output_tokens, Some(5));
     assert_eq!(response.usage.reasoning_tokens, Some(2));
     assert_eq!(response.usage.input_tokens, Some(6));
-    let encoded = Translator::default()
+    let encoded = Transcoder::default()
         .encode_response(
             HttpResponse::new(crate::ModelResponseBody::Complete(response)),
             &ClientContext::new(Protocol::Interactions),
         )
         .await
         .expect("interaction encodes");
-    let value: Value = serde_json::from_slice(&collect_body(encoded.into_body()).await).unwrap();
+    let value = collect_json(encoded.into_body()).await;
     assert_eq!(value["usage"], wire["usage"]);
 }
 
@@ -202,6 +202,26 @@ fn interactions_thinking_controls_send_only_allowed_values() {
         wire["generation_config"],
         json!({"thinking_level":"high","thinking_summaries":"auto"})
     );
+    let transcoder = Transcoder::default();
+    let mut decoded = transcoder
+        .decode_http_request(request(
+            "/v1/responses",
+            &json!({"model":"gemini-4-hydrogen","input":"hi","reasoning":{"effort":"xhigh"}}),
+        ))
+        .expect("request decodes");
+    let mut profile = crate::capability::ModelCapabilities::for_protocol(Protocol::Interactions);
+    profile.reasoning_efforts = crate::capability::ReasoningEfforts::EMPTY
+        .with(crate::ReasoningEffort::Low)
+        .with(crate::ReasoningEffort::Medium)
+        .with(crate::ReasoningEffort::High)
+        .with(crate::ReasoningEffort::XHigh);
+    crate::RequestExt::context_mut(&mut decoded).set_model_capabilities(Some(profile));
+    let prepared = transcoder
+        .encode_http_request(&decoded, Protocol::Interactions)
+        .expect("request encodes");
+    let wire = crate::test_support::wire_json(&prepared);
+    assert_eq!(wire["generation_config"]["thinking_level"], "xhigh");
+
     let wire = interactions_request_body(
         "/v1/messages",
         &json!({"model":"gemini-3-pro-preview","max_tokens":64000,
@@ -211,7 +231,7 @@ fn interactions_thinking_controls_send_only_allowed_values() {
     assert_eq!(wire["generation_config"]["thinking_level"], "low");
     assert!(wire["generation_config"].get("thinking_budget").is_none());
 
-    let decoded = Translator::default()
+    let decoded = Transcoder::default()
         .decode_http_request(request(
             "/v1/interactions",
             &json!({"model":"m","input":"hi","generation_config":{"thinking_level":"HIGH"}}),
@@ -245,16 +265,13 @@ fn interactions_accept_gemini_signatures_and_hosted_search() {
 
 #[test]
 fn interactions_report_semantic_losses_in_shared_content_blocks() {
-    let cx = AdapterContext::default();
+    let cx = CodecContext::default();
     for block in [
         ContentBlock::Json {
             value: json!({"answer":42}),
             extensions: Extensions::new(),
         },
-        ContentBlock::Refusal {
-            text: "I cannot help with that".to_owned(),
-            extensions: Extensions::new(),
-        },
+        ContentBlock::refusal("I cannot help with that"),
         ContentBlock::Image {
             source: MediaSource::Url {
                 url: "https://example.test/image.png".to_owned(),
@@ -317,9 +334,9 @@ async fn interactions_decode_pre_release_buffered_outputs() {
 
 #[test]
 fn interactions_ignore_pre_release_event_names() {
-    use crate::{AdapterContext, StreamDecoder};
+    use crate::{CodecContext, StreamDecoder};
 
-    let cx = AdapterContext::default();
+    let cx = CodecContext::default();
     for (name, payload) in [
         (
             "interaction.start",

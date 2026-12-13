@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use bon::Builder;
-use mpx_protocol::{BlobReference, ErrorInfo, Extensions, TruncatedFields};
+use mpx_graph::{ErrorInfo, TruncatedFields};
+use mpx_protocol::{BlobReference, Extensions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_with::{As, DisplayFromStr, PickFirst, Same};

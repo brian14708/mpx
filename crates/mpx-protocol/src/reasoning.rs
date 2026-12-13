@@ -3,7 +3,7 @@
 use bon::Builder;
 use serde::{Deserialize, Serialize};
 
-use crate::{Protocol, ReasoningEffort, ReasoningSummary};
+use crate::{CodecContext, DiagnosticKind, Protocol, ReasoningDisplay, ReasoningEffort, Result};
 
 /// A reasoning signature or encrypted reasoning payload.
 ///
@@ -34,13 +34,16 @@ impl ReasoningSeal {
 }
 
 pub(crate) fn parse_provider_effort(text: &str) -> crate::EnumToken<ReasoningEffort> {
-    let value = match text.trim().to_ascii_lowercase().as_str() {
-        "none" | "disabled" => Some(ReasoningEffort::Off),
+    crate::EnumToken::from_parsed(known_provider_effort(text), text.to_owned())
+}
+
+pub(crate) fn known_provider_effort(text: &str) -> Option<ReasoningEffort> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "none" => Some(ReasoningEffort::Off),
         "extra_high" => Some(ReasoningEffort::XHigh),
         "ultra" => Some(ReasoningEffort::Max),
         label => label.parse().ok(),
-    };
-    crate::EnumToken::from_parsed(value, text.to_owned())
+    }
 }
 
 pub(crate) fn provider_effort_label(effort: &ReasoningEffort) -> &str {
@@ -56,9 +59,30 @@ pub(crate) fn provider_effort_text(effort: &crate::EnumToken<ReasoningEffort>) -
         .map_or_else(|| effort.text(), provider_effort_label)
 }
 
-pub(crate) fn parse_provider_summary(text: &str) -> crate::EnumToken<ReasoningSummary> {
+pub(crate) fn diagnose_effort_mapping(
+    requested: ReasoningEffort,
+    target: ReasoningEffort,
+    protocol: Protocol,
+    cx: &CodecContext,
+) -> Result<()> {
+    if requested != target {
+        cx.diagnose(
+            DiagnosticKind::Approximated,
+            protocol,
+            "reasoning.effort",
+            format!(
+                "reasoning effort `{}` was mapped to `{}`",
+                provider_effort_label(&requested),
+                provider_effort_label(&target),
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_provider_summary(text: &str) -> crate::EnumToken<ReasoningDisplay> {
     let value = match text.trim().to_ascii_lowercase().as_str() {
-        "off" | "hidden" | "omitted" => Some(ReasoningSummary::None),
+        "off" | "hidden" | "omitted" => Some(ReasoningDisplay::None),
         label => label.parse().ok(),
     };
     crate::EnumToken::from_parsed(value, text.to_owned())
@@ -67,7 +91,7 @@ pub(crate) fn parse_provider_summary(text: &str) -> crate::EnumToken<ReasoningSu
 #[cfg(test)]
 mod tests {
     use super::{parse_provider_effort, parse_provider_summary};
-    use crate::{EnumToken, ReasoningEffort, ReasoningSummary};
+    use crate::{EnumToken, ReasoningDisplay, ReasoningEffort};
     use serde_json::json;
 
     #[test]
@@ -92,8 +116,8 @@ mod tests {
         let token = parse_provider_summary("hidden");
         assert_eq!(
             token,
-            EnumToken::with_text(ReasoningSummary::None, "hidden")
+            EnumToken::with_text(ReasoningDisplay::None, "hidden")
         );
-        assert_eq!(EnumToken::from(ReasoningSummary::None).text(), "none");
+        assert_eq!(EnumToken::from(ReasoningDisplay::None).text(), "none");
     }
 }

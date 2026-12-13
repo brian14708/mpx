@@ -565,6 +565,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "libfuzzer-sys",
+ "mpx-graph",
  "mpx-protocol",
  "mpx-redact",
  "mpx-tower",
@@ -572,6 +573,20 @@ dependencies = [
  "serde",
  "serde_json",
  "tower",
+]
+
+[[package]]
+name = "mpx-graph"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bon",
+ "mpx-protocol",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]

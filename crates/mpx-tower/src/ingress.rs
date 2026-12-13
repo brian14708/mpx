@@ -16,8 +16,8 @@ use tower_service::Service;
 #[cfg(feature = "store")]
 use mpx_protocol::ClientContext;
 use mpx_protocol::{
-    ApiError, ApiErrorKind, Endpoint, Error as ProtocolError, RequestContext, Translator,
-    prelude::*,
+    ApiError, ApiErrorKind, Endpoint, Error as ProtocolError, RequestContext, RequestExt as _,
+    Transcoder,
 };
 
 use crate::{
@@ -38,7 +38,7 @@ use crate::{
 /// cannot be cloned in `tower::buffer::Buffer`.
 #[derive(Clone)]
 pub struct IngressLayer {
-    translator: Translator,
+    transcoder: Transcoder,
     stream_passthrough_requests: bool,
     #[cfg(feature = "store")]
     capture: Option<crate::StoreCapture>,
@@ -51,7 +51,7 @@ type ErrorMapper = Arc<dyn Fn(&BoxError) -> ApiError + Send + Sync>;
 impl fmt::Debug for IngressLayer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IngressLayer")
-            .field("translator", &self.translator)
+            .field("transcoder", &self.transcoder)
             .finish_non_exhaustive()
     }
 }
@@ -59,9 +59,9 @@ impl fmt::Debug for IngressLayer {
 impl IngressLayer {
     /// Creates an ingress layer without a request-body size limit.
     #[must_use]
-    pub const fn new(translator: Translator) -> Self {
+    pub const fn new(transcoder: Transcoder) -> Self {
         Self {
-            translator,
+            transcoder,
             stream_passthrough_requests: false,
             #[cfg(feature = "store")]
             capture: None,
@@ -135,7 +135,7 @@ impl<S: fmt::Debug> fmt::Debug for Ingress<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ingress")
             .field("inner", &self.inner)
-            .field("translator", &self.layer.translator)
+            .field("transcoder", &self.layer.transcoder)
             .finish_non_exhaustive()
     }
 }
@@ -167,7 +167,7 @@ where
         let capture = layer
             .capture
             .as_ref()
-            .and_then(|capture| capture.begin(&mut parts, &layer.translator));
+            .and_then(|capture| capture.begin(&mut parts, &layer.transcoder));
         Box::pin(async move {
             let response = serve_http(
                 &layer,
@@ -202,13 +202,13 @@ where
     B: HttpBody<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
-    let translator = &layer.translator;
+    let transcoder = &layer.transcoder;
     #[cfg(feature = "store")]
     let body = Box::pin(body);
     #[cfg(feature = "store")]
     let body = crate::capture::RequestGuard::observe_request(capture, body);
     let result = async {
-        let endpoint = route_http_request(translator, &mut parts)
+        let endpoint = route_http_request(transcoder, &mut parts)
             .map_err(|error| (None, error.to_api_error()))?;
         let protocol = endpoint.as_ref().map(Endpoint::protocol);
         #[cfg(feature = "store")]
@@ -216,12 +216,12 @@ where
             capture.endpoint(endpoint.as_ref());
         }
         if let Some(endpoint) = &endpoint
-            && let Some(result) = translator.local_response(endpoint, &parts)
+            && let Some(result) = transcoder.local_response(endpoint, &parts)
         {
             #[cfg(feature = "store")]
             if let Some(capture) = capture
                 && let Ok(Some(session_id)) =
-                    translator.session_id_from_headers(protocol, &parts.headers)
+                    transcoder.session_id_from_headers(protocol, &parts.headers)
             {
                 capture.use_session(&session_id);
             }
@@ -247,7 +247,7 @@ where
         if let Some(capture) = capture {
             capture.reject(&error);
         }
-        encode_http_error(translator, protocol, &error)
+        encode_http_error(transcoder, protocol, &error)
     })
 }
 
@@ -266,7 +266,7 @@ where
     B: HttpBody<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
-    let translator = &layer.translator;
+    let transcoder = &layer.transcoder;
     let native = endpoint.as_ref().is_none_or(Endpoint::is_passthrough);
     let bytes = if layer.stream_passthrough_requests && endpoint.is_none() {
         parts
@@ -291,7 +291,7 @@ where
         decode_content_encoding(&mut parts.headers, bytes, None)?
     };
     let mut decoded =
-        decode_request(translator, parts, bytes, endpoint).map_err(|error| error.to_api_error())?;
+        decode_request(transcoder, parts, bytes, endpoint).map_err(|error| error.to_api_error())?;
     let client = decoded
         .context()
         .and_then(RequestContext::client_context)
@@ -324,8 +324,8 @@ where
     parts.extensions.insert(diagnostics);
     let response = http::Response::from_parts(parts, body);
     match client {
-        Some(client) => encode_gateway_response(translator, response, &client).await,
-        None => encode_native_response(translator, response, None),
+        Some(client) => encode_gateway_response(transcoder, response, &client).await,
+        None => encode_native_response(transcoder, response, None),
     }
     .map_err(|error| error.to_api_error())
 }

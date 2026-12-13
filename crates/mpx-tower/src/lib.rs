@@ -2,10 +2,10 @@
 //!
 //! Use [`IngressLayer`] with [`ClientLayer`] to translate client HTTP and dispatch
 //! requests with upstream retries and turn continuation. Share the
-//! [`mpx_protocol::Translator`] so both layers use the same adapters and policies.
+//! [`mpx_protocol::Transcoder`] so both layers use the same codecs and policies.
 //! Ingress uses the caller's configured upstream to forward unmatched HTTP
 //! requests. Hosts can reject them before ingress using
-//! [`mpx_protocol::Translator::classify_request`], or attach [`Passthrough`] to
+//! [`mpx_protocol::Transcoder::classify`], or attach [`Passthrough`] to
 //! force HTTP forwarding. Use [`Upstream::passthrough`] for an upstream dedicated
 //! to opaque HTTP traffic.
 //!
@@ -14,12 +14,12 @@
 //!
 //! use bytes::Bytes;
 //! use http_body_util::Full;
-//! use mpx_protocol::{Protocol, Translator};
+//! use mpx_protocol::{Protocol, Transcoder};
 //! use mpx_tower::{Body, ClientLayer, IngressLayer, Upstream};
 //! use tower::{Layer, ServiceExt, service_fn};
 //!
 //! # async fn example() -> Result<(), mpx_tower::BoxError> {
-//! let translator = Translator::default();
+//! let transcoder = Transcoder::default();
 //! let transport = service_fn(|request: http::Request<Body>| async move {
 //!     assert_eq!(request.uri(), "https://upstream.example/v1/messages");
 //!     Ok::<_, Infallible>(http::Response::new(Full::new(Bytes::from_static(
@@ -27,10 +27,10 @@
 //!     ))))
 //! });
 //! let client = ClientLayer::new()
-//!     .with_translator(translator.clone())
+//!     .with_transcoder(transcoder.clone())
 //!     .default_upstream(Upstream::new(Protocol::Messages, "https://upstream.example".parse()?))
 //!     .layer(transport);
-//! let gateway = IngressLayer::new(translator).layer(client);
+//! let gateway = IngressLayer::new(transcoder).layer(client);
 //! let request = http::Request::post("/v1/chat/completions").body(Full::new(Bytes::from_static(
 //!     br#"{"model":"claude-sonnet-4-8","messages":[{"role":"user","content":"Hello"}]}"#,
 //! )))?;

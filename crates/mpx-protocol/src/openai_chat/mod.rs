@@ -1,18 +1,19 @@
 //! `OpenAI` Chat Completions wire protocol support.
 
-mod adapter;
+mod codec;
 mod stream;
 mod wire;
 
-pub(crate) use adapter::detect;
+pub(crate) use codec::detect;
+pub(crate) use wire::include_usage;
 
-/// A synchronous, sans-IO adapter for `OpenAI` Chat Completions.
+/// A synchronous, sans-IO codec for `OpenAI` Chat Completions.
 ///
-/// The adapter supports complete JSON requests and responses as well as
+/// The codec supports complete JSON requests and responses as well as
 /// incremental SSE translation. Classic Azure deployment paths are not
 /// recognized as Chat Completions routes by default.
 #[derive(Debug, Clone)]
-pub(crate) struct ChatCompletionsAdapter;
+pub(crate) struct ChatCompletionsCodec;
 
 #[cfg(test)]
 mod tests;

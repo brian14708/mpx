@@ -3,14 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value};
 
 use crate::{
-    AdapterContext, BlockDelta, ClientContext, ContentBlock, DiagnosticKind, Error, Extensions,
+    BlockDelta, ClientContext, CodecContext, ContentBlock, DiagnosticKind, Error, Extensions,
     Protocol, ReasoningSeal, Result, SseEvent, StopReason, StreamDecoder, StreamEncoder,
     StreamEvent, ToolArguments, ToolCallId, Usage, response::normalize_tool_stop_reason,
     tool::unique_tool_call_id,
 };
 
 use super::{
-    adapter::{
+    codec::{
         decode_usage, delta_for_native, encode_usage, error_envelope, has_thought_signature,
         hidden_tool_call, make_extra, put_custom_call, same_extra, split_response_extra,
         stream_error, strip_thought_signature, take_custom_call,
@@ -174,7 +174,7 @@ fn validate_stream_fields(fields: &Map<String, Value>, path: &str) -> Result<()>
 fn scrub_stream_fields(
     fields: &mut Map<String, Value>,
     path: &str,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<()> {
     if let Some(field) = retired_field(fields) {
         cx.diagnose(
@@ -245,7 +245,7 @@ impl ChatStreamDecoder {
                 protocol: Some(Protocol::ChatCompletions),
                 id: chunk.id.clone(),
                 model: chunk.model.clone(),
-                extensions: super::adapter::response_extras(extra, Map::new(), Map::new()),
+                extensions: super::codec::response_extras(extra, Map::new(), Map::new()),
             });
         }
         if service_tier.is_some() && service_tier != self.service_tier {
@@ -322,17 +322,7 @@ impl ChatStreamDecoder {
     }
 
     fn ordinary_block(&mut self, kind: OrdinaryKind, text: String, events: &mut Vec<StreamEvent>) {
-        self.ordinary_block_with_scores(kind, text, Vec::new(), events);
-    }
-
-    fn ordinary_block_with_scores(
-        &mut self,
-        kind: OrdinaryKind,
-        text: String,
-        scores: Vec<crate::TokenLogprob>,
-        events: &mut Vec<StreamEvent>,
-    ) {
-        if text.is_empty() && scores.is_empty() {
+        if text.is_empty() {
             return;
         }
         self.saw_output = true;
@@ -350,10 +340,7 @@ impl ChatStreamDecoder {
             let block = match kind {
                 OrdinaryKind::Text => ContentBlock::text(""),
                 OrdinaryKind::Reasoning => ContentBlock::reasoning(),
-                OrdinaryKind::Refusal => ContentBlock::Refusal {
-                    text: String::new(),
-                    extensions: Extensions::new(),
-                },
+                OrdinaryKind::Refusal => ContentBlock::refusal(""),
             };
             events.push(StreamEvent::BlockStart { index, block });
             self.ordinary = Some(OrdinaryBlock { index, kind });
@@ -364,10 +351,7 @@ impl ChatStreamDecoder {
             OrdinaryKind::Reasoning => BlockDelta::Reasoning(text),
             OrdinaryKind::Refusal => BlockDelta::Refusal(text),
         };
-        events.push(StreamEvent::BlockDelta {
-            index,
-            delta: delta.with_scores(scores),
-        });
+        events.push(StreamEvent::BlockDelta { index, delta });
     }
 
     /// Opens a held call as the live block, with its arguments so far.
@@ -540,27 +524,20 @@ impl ChatStreamDecoder {
         events.push(StreamEvent::BlockStop { index: next_index });
     }
 
-    fn decode_delta(
-        &mut self,
-        delta: DeltaWire,
-        scores: Option<&Value>,
-        events: &mut Vec<StreamEvent>,
-    ) {
+    fn decode_delta(&mut self, delta: DeltaWire, events: &mut Vec<StreamEvent>) {
         self.ordinary_block(
             OrdinaryKind::Reasoning,
             delta.reasoning_content.unwrap_or_default(),
             events,
         );
-        self.ordinary_block_with_scores(
+        self.ordinary_block(
             OrdinaryKind::Text,
             delta.content.unwrap_or_default(),
-            crate::logprobs::scores(scores.and_then(|value| value.get("content"))),
             events,
         );
-        self.ordinary_block_with_scores(
+        self.ordinary_block(
             OrdinaryKind::Refusal,
             delta.refusal.unwrap_or_default(),
-            crate::logprobs::scores(scores.and_then(|value| value.get("refusal"))),
             events,
         );
         for call in delta.tool_calls {
@@ -579,7 +556,7 @@ impl StreamDecoder for ChatStreamDecoder {
     fn decode(
         &mut self,
         frame: SseEvent,
-        cx: &AdapterContext,
+        cx: &CodecContext,
         out: &mut Vec<StreamEvent>,
     ) -> Result<()> {
         if self.stopped {
@@ -640,7 +617,7 @@ impl StreamDecoder for ChatStreamDecoder {
                 )?;
                 continue;
             }
-            self.decode_delta(choice.delta, choice.extra.get("logprobs"), out);
+            self.decode_delta(choice.delta, out);
             let extra = meaningful_extra(choice.extra);
             if !extra.is_empty() {
                 self.close_ordinary(out);
@@ -686,7 +663,7 @@ impl StreamDecoder for ChatStreamDecoder {
         Ok(())
     }
 
-    fn finish(&mut self, _cx: &AdapterContext, out: &mut Vec<StreamEvent>) -> Result<()> {
+    fn finish(&mut self, _cx: &CodecContext, out: &mut Vec<StreamEvent>) -> Result<()> {
         if !self.stopped && self.pending_stop.is_none() {
             return Err(Error::Interrupted {
                 message: "Chat Completions stream ended before a finish reason or [DONE]"
@@ -744,7 +721,7 @@ impl ChatStreamEncoder {
         id: String,
         model: String,
         extensions: &Extensions,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<Vec<SseEvent>> {
         if self.started {
             return Ok(Vec::new());
@@ -771,12 +748,12 @@ impl ChatStreamEncoder {
         self.created = extra
             .created
             .filter(|created| *created != 0)
-            .unwrap_or_else(crate::translator::unix_now);
+            .unwrap_or_else(crate::transcoder::unix_now);
         self.chunk_with(delta, None, None, extra.fields, extra.choice)
             .map(|frame| vec![frame])
     }
 
-    fn ensure_started(&mut self, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn ensure_started(&mut self, cx: &CodecContext) -> Result<Vec<SseEvent>> {
         self.start(None, String::new(), String::new(), &Extensions::new(), cx)
     }
 
@@ -841,7 +818,7 @@ impl ChatStreamEncoder {
     fn terminal(
         &mut self,
         reason: &crate::EnumToken<StopReason>,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<Vec<SseEvent>> {
         if self.stop_emitted {
             return Ok(Vec::new());
@@ -873,7 +850,7 @@ impl ChatStreamEncoder {
         arguments: &ToolArguments,
         seal: Option<&ReasoningSeal>,
         extensions: &Extensions,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<Vec<SseEvent>> {
         let client_index = self.next_tool;
         self.next_tool = self.next_tool.saturating_add(1);
@@ -929,7 +906,7 @@ impl ChatStreamEncoder {
         .map(|frame| vec![frame])
     }
 
-    fn unsupported(&self, kind: &str, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn unsupported(&self, kind: &str, cx: &CodecContext) -> Result<Vec<SseEvent>> {
         if !cx.options.content_fallbacks {
             cx.diagnose(
                 DiagnosticKind::Dropped,
@@ -953,7 +930,7 @@ impl ChatStreamEncoder {
         &mut self,
         index: u32,
         block: &ContentBlock,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<Vec<SseEvent>> {
         Ok(match block {
             ContentBlock::Json { value, .. } => vec![self.text_chunk(value.to_string())?],
@@ -1039,7 +1016,7 @@ impl ChatStreamEncoder {
         })
     }
 
-    fn native_delta(json: &Value, cx: &AdapterContext) -> Result<Option<DeltaWire>> {
+    fn native_delta(json: &Value, cx: &CodecContext) -> Result<Option<DeltaWire>> {
         if json.is_object()
             && let Ok(delta) = <DeltaWire as serde::Deserialize>::deserialize(json)
             && validate_delta(&delta, "stream.delta").is_ok()
@@ -1059,33 +1036,10 @@ impl ChatStreamEncoder {
         &mut self,
         index: u32,
         delta: &BlockDelta,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<Vec<SseEvent>> {
         let mut frames = Vec::new();
         let wire_delta = match delta {
-            BlockDelta::ScoredText {
-                text,
-                refusal,
-                logprobs,
-            } => {
-                let mut wire = DeltaWire::default();
-                let key = if *refusal {
-                    wire.refusal = Some(text.clone());
-                    "refusal"
-                } else {
-                    wire.content = Some(text.clone());
-                    "content"
-                };
-                let extra =
-                    Map::from_iter([("logprobs".to_owned(), serde_json::json!({(key):logprobs}))]);
-                return Ok(vec![self.chunk_with(
-                    wire,
-                    None,
-                    None,
-                    Map::new(),
-                    extra,
-                )?]);
-            }
             BlockDelta::Text(text) => DeltaWire {
                 content: Some(text.clone()),
                 ..DeltaWire::default()
@@ -1168,7 +1122,7 @@ impl StreamEncoder for ChatStreamEncoder {
     fn encode(
         &mut self,
         event: StreamEvent,
-        cx: &AdapterContext,
+        cx: &CodecContext,
         out: &mut Vec<SseEvent>,
     ) -> Result<()> {
         // Nothing follows the finish chunk: a keepalive there would land
@@ -1239,11 +1193,12 @@ impl StreamEncoder for ChatStreamEncoder {
             // An SSE comment: clients that JSON-parse every data event
             // would fail on an empty `data:` field.
             StreamEvent::Ping => out.push(crate::sse::comment("ping")),
+            StreamEvent::Citations { .. } => {}
         }
         Ok(())
     }
 
-    fn finish(&mut self, cx: &AdapterContext, out: &mut Vec<SseEvent>) -> Result<()> {
+    fn finish(&mut self, cx: &CodecContext, out: &mut Vec<SseEvent>) -> Result<()> {
         if self.done_emitted {
             return Ok(());
         }

@@ -24,6 +24,7 @@ hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-rustls = { workspace = true, features = ["http1", "http2", "ring", "tls12", "webpki-tokio"] }
 hyper-util = { workspace = true, features = ["client-legacy", "server-graceful", "tokio"] }
 mpx-atif.workspace = true
+mpx-catalog.workspace = true
 mpx-graph.workspace = true
 mpx-protocol.workspace = true
 mpx-store = { workspace = true, features = ["sqlite"] }
@@ -31,7 +32,6 @@ mpx-tower = { workspace = true, features = ["store"] }
 nix = { workspace = true, features = ["signal"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
-sha2.workspace = true
 signal-hook = { workspace = true, features = ["extended-siginfo"] }
 subtle = { workspace = true }
 tempfile = { workspace = true }

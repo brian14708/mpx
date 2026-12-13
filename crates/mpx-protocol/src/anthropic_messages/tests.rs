@@ -1,12 +1,14 @@
-use crate::test_transport::HttpTranslator as _;
+use crate::test_support::translate;
+use crate::test_support::wire_json;
+use crate::test_transport::HttpTranscoder as _;
 use serde_json::{Value, json};
 
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Extensions,
-    Message, ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, Protocol,
-    ProtocolAdapter, ReasoningParams, ReasoningSeal, RefusalCause, Role, SearchResult, SseEvent,
-    StopReason, StreamEvent, Tool, ToolCallId, ToolChoice, Usage,
-    anthropic_messages::{MessagesAdapter, adapter::decode_block, wire},
+    ApiError, ApiErrorKind, BlockDelta, ClientContext, Codec, CodecContext, ContentBlock,
+    Extensions, Message, ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, Protocol,
+    ReasoningParams, ReasoningSeal, RefusalCause, Role, SearchResult, SseEvent, StopReason,
+    StreamEvent, Tool, ToolCallId, ToolChoice, Usage,
+    anthropic_messages::{MessagesCodec, codec::decode_block, wire},
 };
 
 fn user(text: &str) -> Message {
@@ -20,16 +22,16 @@ fn request(model: &str, messages: Vec<Message>) -> ModelRequest {
         .build()
 }
 
-fn encode_with(req: &ModelRequest, source: Option<Protocol>, cx: &AdapterContext) -> Value {
+fn encode_with(req: &ModelRequest, source: Option<Protocol>, cx: &CodecContext) -> Value {
     let client = source.map(ClientContext::new);
-    let encoded = MessagesAdapter
+    let encoded = MessagesCodec
         .encode_request(req, client.as_ref(), cx)
         .unwrap();
     serde_json::from_str(encoded.body().get()).unwrap()
 }
 
 fn encode(req: &ModelRequest) -> Value {
-    encode_with(req, None, &AdapterContext::default())
+    encode_with(req, None, &CodecContext::default())
 }
 
 fn decode(body: &Value) -> ModelRequest {
@@ -37,12 +39,12 @@ fn decode(body: &Value) -> ModelRequest {
         .body(body.to_string())
         .unwrap()
         .into_parts();
-    MessagesAdapter
+    MessagesCodec
         .decode_request(
             &Protocol::Messages.into(),
             &parts,
             serde_json::from_str(&body).unwrap(),
-            &AdapterContext::default(),
+            &CodecContext::default(),
         )
         .unwrap()
 }
@@ -87,14 +89,11 @@ fn tool_result(id: &str, text: &str) -> ContentBlock {
 
 fn encode_stream(events: Vec<StreamEvent>) -> Vec<SseEvent> {
     let client = ClientContext::new(Protocol::Messages);
-    crate::adapter_test_support::encode_stream(
-        &mut *MessagesAdapter.stream_encoder(&client),
-        events,
-    )
+    crate::codec_test_support::encode_stream(&mut *MessagesCodec.stream_encoder(&client), events)
 }
 
 fn encode_response(response: &ModelResponse) -> Value {
-    crate::adapter_test_support::encode_response(&MessagesAdapter, response)
+    crate::codec_test_support::encode_response(&MessagesCodec, response)
 }
 
 #[test]
@@ -102,10 +101,7 @@ fn adaptive_thinking_uses_supported_effort_levels() {
     let mut req = request("claude-opus-4-8", vec![user("hi")]);
     req.reasoning = Some(reasoning("high"));
     let body = encode(&req);
-    assert_eq!(
-        body["thinking"],
-        json!({"type":"adaptive","display":"summarized"})
-    );
+    assert_eq!(body["thinking"], json!({"type":"adaptive"}));
     assert_eq!(body["output_config"]["effort"], "high");
 
     req.reasoning = Some(reasoning("minimal"));
@@ -173,7 +169,7 @@ fn unsigned_thinking_is_omitted_from_requests() {
 fn empty_stream_signature_decodes_as_unsigned() {
     let block = decode_block(
         json!({"type":"thinking","thinking":"","signature":""}),
-        &AdapterContext::default(),
+        &CodecContext::default(),
     )
     .unwrap();
     assert!(matches!(block, ContentBlock::Reasoning { seal: None, .. }));
@@ -252,8 +248,17 @@ fn sampling_respects_thinking_and_model_limits() {
     assert!(body.get("temperature").is_none() && body.get("top_k").is_none());
 
     req.reasoning = None;
-    req.model = "claude-opus-4-8".to_owned();
-    let body = encode(&req);
+    let mut profile = crate::capability::ModelCapabilities::for_protocol(Protocol::Messages);
+    profile.sampling = false;
+    let cx = CodecContext::default().with_model_capabilities(profile);
+    let body: Value = serde_json::from_str(
+        MessagesCodec
+            .encode_request(&req, None, &cx)
+            .unwrap()
+            .body()
+            .get(),
+    )
+    .unwrap();
     assert!(body.get("temperature").is_none() && body.get("top_k").is_none());
 }
 
@@ -305,8 +310,8 @@ fn tool_choice_follows_declared_tools() {
     req.tools.clear();
     req.tool_choice = Some(ToolChoice::Required.into());
     assert!(
-        MessagesAdapter
-            .encode_request(&req, None, &AdapterContext::default())
+        MessagesCodec
+            .encode_request(&req, None, &CodecContext::default())
             .unwrap_err()
             .to_string()
             .contains("no callable tools")
@@ -318,8 +323,8 @@ fn tool_choice_follows_declared_tools() {
         tool_message(vec![tool_result("call_1", "ok")]),
     ];
     assert!(
-        MessagesAdapter
-            .encode_request(&req, None, &AdapterContext::default())
+        MessagesCodec
+            .encode_request(&req, None, &CodecContext::default())
             .is_err()
     );
     req.tool_choice = None;
@@ -377,7 +382,7 @@ fn stop_reasons_map_to_the_documented_set() {
 fn errors_use_anthropic_types() {
     let body = |kind, message: &str| -> Value {
         let error = ApiError::new(kind, message).with_code(Some("context_length_exceeded"));
-        serde_json::from_str(MessagesAdapter.encode_error(&error).body().get()).unwrap()
+        serde_json::from_str(MessagesCodec.encode_error(&error).body().get()).unwrap()
     };
     let overflow = body(ApiErrorKind::ContextLengthExceeded, "too many tokens");
     assert_eq!(overflow["error"]["type"], "invalid_request_error");
@@ -403,7 +408,7 @@ fn errors_use_anthropic_types() {
 fn stream_start_is_never_preceded_by_ping_and_is_always_sent() {
     let frames = encode_stream(vec![StreamEvent::Ping]);
     assert_eq!(frames[0].event, crate::sse::COMMENT_EVENT);
-    let json = crate::adapter_test_support::json_frames(&frames);
+    let json = crate::codec_test_support::json_frames(&frames);
     assert_eq!(json[0]["type"], "message_start");
     assert_eq!(
         json[0]["message"]["usage"],
@@ -447,7 +452,7 @@ fn stream_thinking_start_has_an_empty_signature_and_start_carries_usage() {
             stop_reason: StopReason::EndTurn.into(),
         },
     ]);
-    let json = crate::adapter_test_support::json_frames(&frames);
+    let json = crate::codec_test_support::json_frames(&frames);
     assert_eq!(json[0]["message"]["id"], "msg_1");
     assert_eq!(json[0]["message"]["usage"]["input_tokens"], 12);
     assert_eq!(
@@ -483,7 +488,7 @@ fn stream_omits_unrepresentable_blocks_and_renumbers_interleaved_blocks() {
         },
         StreamEvent::BlockStop { index: 7 },
     ]);
-    let json = crate::adapter_test_support::json_frames(&frames);
+    let json = crate::codec_test_support::json_frames(&frames);
     let blocks: Vec<_> = json
         .iter()
         .filter(|frame| frame.get("index").is_some())
@@ -502,8 +507,8 @@ fn stream_omits_unrepresentable_blocks_and_renumbers_interleaved_blocks() {
 
 #[test]
 fn stream_usage_distinguishes_omission_from_zero() {
-    let mut decoder = MessagesAdapter.stream_decoder();
-    let cx = AdapterContext::default();
+    let mut decoder = MessagesCodec.stream_decoder();
+    let cx = CodecContext::default();
     let mut decode = |data| {
         let mut out = Vec::new();
         decoder
@@ -544,7 +549,7 @@ fn stream_usage_distinguishes_omission_from_zero() {
         ),
         (Some(9), Some(4), Some(0))
     );
-    let frames = crate::adapter_test_support::json_frames(&encode_stream(events));
+    let frames = crate::codec_test_support::json_frames(&encode_stream(events));
     assert_eq!(frames[0]["message"]["usage"]["output_tokens"], 1);
     assert_eq!(frames[3]["usage"]["output_tokens"], 0);
     assert_eq!(frames[3]["usage"]["input_tokens"], 9);
@@ -567,7 +572,7 @@ async fn buffered_response_seeds_opening_usage_before_streaming_content() {
         })
         .build();
     let client = ClientContext::new(crate::Endpoint::from(Protocol::Messages).with_stream(true));
-    let wire = crate::Translator::default()
+    let wire = crate::Transcoder::default()
         .encode_response(
             http::Response::new(crate::ModelResponseBody::Complete(response)),
             &client,
@@ -664,8 +669,8 @@ fn foreign_web_search_is_paired_and_hosted_search_translated() {
 #[test]
 fn server_tool_use_stays_identifiable() {
     let call = json!({"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}});
-    let mut decoder = MessagesAdapter.stream_decoder();
-    let cx = AdapterContext::default();
+    let mut decoder = MessagesCodec.stream_decoder();
+    let cx = CodecContext::default();
     let mut accumulator = crate::ResponseAccumulator::new();
     for frame in [
         json!({"type":"message_start","message":{"id":"msg_1","model":"claude"}}),
@@ -724,26 +729,43 @@ fn text_documents_and_tool_references_decode_as_text() {
 }
 
 #[test]
-fn in_message_output_config_effort_is_decoded() {
-    let req = decode(&json!({
-        "model":"claude-opus-4-8","max_tokens":10,
-        "thinking":{"type":"adaptive"},
-        "messages":[
-            {"role":"user","content":"hi"},
-            {"role":"system","content":[],"output_config":{"effort":"low"}}
-        ]
-    }));
-    assert_eq!(
-        req.reasoning
-            .as_ref()
-            .and_then(|reasoning| reasoning.effort.as_ref())
-            .and_then(crate::EnumToken::value),
-        Some(&crate::ReasoningEffort::Low)
-    );
-    let body = encode(&req);
-    assert!(body.get("output_config").is_none());
-    assert_eq!(body["messages"][1]["role"], "system");
-    assert_eq!(body["messages"][1]["output_config"]["effort"], "low");
+fn native_output_config_keeps_effort_in_its_original_location() {
+    use crate::{ReasoningEffort, capability::ModelCapabilities};
+
+    let mut profile = ModelCapabilities::for_protocol(Protocol::Messages);
+    profile.reasoning_efforts.insert(ReasoningEffort::Medium);
+    let cx = CodecContext::default().with_model_capabilities(profile);
+    for (input, path, effort) in [
+        (
+            json!({"model":"claude","max_tokens":10,
+            "messages":[{"role":"user","content":"hi"}],"output_config":{"effort":"low"}}),
+            "/output_config/effort",
+            None,
+        ),
+        (
+            json!({"model":"claude","max_tokens":10,"thinking":{"type":"adaptive"},
+            "messages":[{"role":"user","content":"hi"},
+                        {"role":"system","content":[],"output_config":{"effort":"low"}}]}),
+            "/messages/1/output_config/effort",
+            Some(ReasoningEffort::Low),
+        ),
+    ] {
+        let req = decode(&input);
+        assert_eq!(
+            req.reasoning
+                .as_ref()
+                .and_then(ReasoningParams::effort)
+                .copied(),
+            effort
+        );
+        let body = encode_with(&req, Some(Protocol::Messages), &cx);
+        assert_eq!(body.get("thinking"), input.get("thinking"));
+        assert_eq!(
+            body.get("output_config").is_some(),
+            input.get("output_config").is_some()
+        );
+        assert_eq!(body.pointer(path), Some(&json!("medium")));
+    }
 }
 
 #[test]
@@ -759,7 +781,7 @@ fn mid_conversation_system_role_keeps_its_position() {
         "max_tokens":10,
         "messages":history,
     }));
-    let translated = translated(
+    let translated = translate(
         "/v1/responses",
         &json!({"model":"claude-opus-5-5", "input":history}),
         Protocol::Messages,
@@ -778,7 +800,7 @@ fn mid_conversation_system_role_keeps_its_position() {
 
 #[test]
 fn routed_messages_aliases_preserve_system_updates() {
-    let translator = crate::Translator::default();
+    let transcoder = crate::Transcoder::default();
     let body = json!({"model":"provider-alias","max_tokens":8,"messages":[
         {"role":"user","content":"before"},
         {"role":"system","content":"update"}
@@ -789,13 +811,13 @@ fn routed_messages_aliases_preserve_system_updates() {
         account_id: None,
     };
     for path in ["/v1/messages", "/v1/messages/count_tokens"] {
-        let req = translator
+        let req = transcoder
             .decode_http_request(crate::test_support::request(path, &body))
             .unwrap();
-        let encoded = translator
+        let encoded = transcoder
             .encode_http_request_for_upstream(&req, &upstream)
             .unwrap();
-        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        let wire = wire_json(&encoded);
         assert_eq!(encoded.wire.uri().path(), path);
         assert_eq!(wire["messages"][1]["role"], "system");
         assert_eq!(wire["messages"][1]["content"][0]["text"], "update");
@@ -808,8 +830,8 @@ fn translated_requests_get_cache_breakpoints() {
         "name":"a","parameters":{"type":"object"}
     }}],"messages":[{"role":"system","content":"system"},{"role":"user","content":"hi"},
         {"role":"user","content":"there"}]});
-    let body = translated("/v1/chat/completions", &body, Protocol::Messages);
-    let mark = json!({"type":"ephemeral","ttl":"1h"});
+    let body = translate("/v1/chat/completions", &body, Protocol::Messages);
+    let mark = json!({"type":"ephemeral"});
     assert_eq!(body["system"][0]["cache_control"], mark);
     assert!(body["tools"][0].get("cache_control").is_none());
     assert_eq!(body["messages"][0]["content"][1]["cache_control"], mark);
@@ -818,17 +840,6 @@ fn translated_requests_get_cache_breakpoints() {
             .get("cache_control")
             .is_none()
     );
-}
-
-fn translated(path: &str, body: &Value, target: Protocol) -> Value {
-    let translator = crate::Translator::default();
-    let decoded = translator
-        .decode_http_request(crate::test_support::request(path, body))
-        .expect("request decodes");
-    let encoded = translator
-        .encode_http_request(&decoded, target)
-        .expect("request encodes");
-    serde_json::from_slice(&encoded.wire.into_body()).expect("JSON body")
 }
 
 #[test]
@@ -845,8 +856,8 @@ fn responses_developer_updates_keep_the_anthropic_system_prefix_stable() {
             {"role":"user","content":"question"}
         ]
     });
-    let first = translated("/v1/responses", &body, Protocol::Messages);
-    let mark = json!({"type":"ephemeral","ttl":"1h"});
+    let first = translate("/v1/responses", &body, Protocol::Messages);
+    let mark = json!({"type":"ephemeral"});
     assert_eq!(
         first["system"],
         json!([
@@ -865,7 +876,7 @@ fn responses_developer_updates_keep_the_anthropic_system_prefix_stable() {
         json!({"role":"developer","content":"updated workspace"}),
         json!({"role":"user","content":"follow-up"}),
     ]);
-    let second = translated("/v1/responses", &body, Protocol::Messages);
+    let second = translate("/v1/responses", &body, Protocol::Messages);
     assert_eq!(second["system"], first["system"]);
     assert_eq!(second["messages"][2]["role"], "user");
     assert_eq!(second["messages"][2]["content"][0]["text"], "follow-up");
@@ -879,7 +890,7 @@ fn responses_developer_updates_keep_the_anthropic_system_prefix_stable() {
 
 #[test]
 fn responses_cache_retention_does_not_set_the_messages_breakpoint_ttl() {
-    let body = translated(
+    let body = translate(
         "/v1/responses",
         &json!({
             "model":"claude","input":"question","prompt_cache_retention":"in_memory"
@@ -888,7 +899,7 @@ fn responses_cache_retention_does_not_set_the_messages_breakpoint_ttl() {
     );
     assert_eq!(
         body["messages"][0]["content"][0]["cache_control"],
-        json!({"type":"ephemeral","ttl":"1h"})
+        json!({"type":"ephemeral"})
     );
 }
 
@@ -902,16 +913,16 @@ fn thinking_display_is_the_portable_reasoning_visibility() {
     });
     let req = decode(&hidden);
     let reasoning = req.reasoning.as_ref().unwrap();
-    assert_eq!(reasoning.summary(), Some(&crate::ReasoningSummary::None));
+    assert_eq!(reasoning.summary(), Some(&crate::ReasoningDisplay::None));
     assert_eq!(reasoning.summary.as_ref().unwrap().text(), "omitted");
     // The client's own display returns unchanged.
     assert_eq!(
-        encode_with(&req, Some(Protocol::Messages), &AdapterContext::default())["thinking"],
+        encode_with(&req, Some(Protocol::Messages), &CodecContext::default())["thinking"],
         json!({"type":"adaptive","display":"omitted"})
     );
-    let responses = translated("/v1/messages", &hidden, Protocol::Responses);
+    let responses = translate("/v1/messages", &hidden, Protocol::Responses);
     assert!(responses["reasoning"].get("summary").is_none());
-    let gemini = translated("/v1/messages", &hidden, Protocol::GenerateContent);
+    let gemini = translate("/v1/messages", &hidden, Protocol::GenerateContent);
     assert_eq!(
         gemini["generationConfig"]["thinkingConfig"]["includeThoughts"],
         false
@@ -922,7 +933,7 @@ fn thinking_display_is_the_portable_reasoning_visibility() {
         "thinking":{"type":"adaptive","display":"summarized"},
         "messages":[{"role":"user","content":"hi"}]
     });
-    let responses = translated("/v1/messages", &shown, Protocol::Responses);
+    let responses = translate("/v1/messages", &shown, Protocol::Responses);
     assert_eq!(responses["reasoning"]["summary"], "auto");
 
     // A Gemini client hiding its thoughts asks Claude to omit them.
@@ -930,7 +941,7 @@ fn thinking_display_is_the_portable_reasoning_visibility() {
         "contents":[{"role":"user","parts":[{"text":"hi"}]}],
         "generationConfig":{"thinkingConfig":{"thinkingLevel":"high","includeThoughts":false}}
     });
-    let messages = translated(
+    let messages = translate(
         "/v1beta/models/claude-opus-4-8:generateContent",
         &gemini,
         Protocol::Messages,
@@ -947,11 +958,11 @@ fn thinking_tokens_are_reasoning_tokens() {
             "output_tokens_details":{"thinking_tokens":710}}
     });
     let (parts, ()) = http::Response::new(()).into_parts();
-    let response = MessagesAdapter
+    let response = MessagesCodec
         .decode_response(
             &parts,
             &serde_json::value::to_raw_value(&body).unwrap(),
-            &AdapterContext::default(),
+            &CodecContext::default(),
         )
         .unwrap();
     assert_eq!(response.usage.reasoning_tokens, Some(710));
@@ -961,7 +972,7 @@ fn thinking_tokens_are_reasoning_tokens() {
         json!({"thinking_tokens":710})
     );
 
-    let mut decoder = MessagesAdapter.stream_decoder();
+    let mut decoder = MessagesCodec.stream_decoder();
     let mut events = Vec::new();
     decoder
         .decode(
@@ -972,7 +983,7 @@ fn thinking_tokens_are_reasoning_tokens() {
                 .to_string(),
                 ..SseEvent::default()
             },
-            &AdapterContext::default(),
+            &CodecContext::default(),
             &mut events,
         )
         .unwrap();

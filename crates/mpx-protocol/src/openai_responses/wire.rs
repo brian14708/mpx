@@ -100,8 +100,7 @@ pub(super) enum ToolCallKind {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ResponsesRequest {
-    #[serde(default)]
-    pub(crate) model: String,
+    pub(crate) model: Option<String>,
     pub(crate) instructions: Option<Value>,
     #[serde(default)]
     pub(crate) input: Value,

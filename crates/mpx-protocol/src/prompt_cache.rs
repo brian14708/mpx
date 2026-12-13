@@ -7,6 +7,7 @@ use std::{
     str::FromStr,
 };
 
+use bon::Builder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -82,24 +83,26 @@ impl fmt::Display for PromptCacheRetention {
 }
 
 /// Request policy for selecting reusable prompt prefixes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PromptCache {
+#[non_exhaustive]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
+pub struct PromptCachePolicy {
     /// Automatic placement policy. Omission delegates placement to the route or MPX.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automatic: Option<AutomaticCache>,
     /// Explicit cache declarations in source order.
+    #[builder(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breakpoints: Vec<Breakpoint>,
     /// Key grouping requests that share a prompt cache (`prompt_cache_key`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(into)]
     pub key: Option<String>,
     /// How long a provider keeps the prompt cache, such as `in_memory` or
     /// `24h` (`prompt_cache_retention`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(into)]
     pub retention: Option<EnumToken<PromptCacheRetention>>,
 }
 
-impl PromptCache {
+impl PromptCachePolicy {
     /// Returns whether no prompt-cache controls, key, or retention are set.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -111,6 +114,7 @@ impl PromptCache {
 }
 
 /// How the route should select implicit cache boundaries.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutomaticCache {
@@ -129,16 +133,18 @@ pub enum AutomaticCache {
 }
 
 /// Declaration marking the end of a reusable prefix.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Builder, Serialize, Deserialize)]
 pub struct Breakpoint {
     /// Checked reference to the end of the prefix.
     pub after: PromptBoundary,
     /// Requested lifetime. Omission delegates to the selected route.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<Lifetime>,
 }
 
 /// Prefix lifetime in nonzero seconds.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Lifetime {
@@ -425,7 +431,7 @@ impl PromptBoundary {
 
 fn prompt_extensions(extensions: &crate::Extensions) -> Option<serde_json::Value> {
     let mut filtered = serde_json::Map::new();
-    for (namespace, fields) in extensions.as_map() {
+    for (namespace, fields) in extensions.iter() {
         let Some(origin) = namespace.strip_prefix(crate::WIRE_NAMESPACE_PREFIX) else {
             continue;
         };
@@ -456,9 +462,7 @@ fn hash_element(hash: &mut Sha256, buffer: &mut Vec<u8>, kind: &str, value: &imp
 
 mod codec;
 mod dialect;
-mod inspection;
 
-pub use inspection::{WirePrompt, WirePromptSection};
 pub(crate) const fn supports_breakpoints(protocol: crate::Protocol) -> bool {
     dialect::CacheDialect::from_protocol(protocol).supports_breakpoints()
 }

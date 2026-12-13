@@ -18,9 +18,7 @@ pub use io::{
 pub use project::{
     CallMetricsEnrichment, MPX_EVIDENCE_NAMESPACE, ProjectOptions, SessionInput, project_sessions,
 };
-pub use truncate::{
-    DEFAULT_INLINE_LIMIT_BYTES, OffloadedBlob, TruncationConfig, apply_truncation,
-};
+pub use truncate::{DEFAULT_INLINE_LIMIT_BYTES, OffloadedBlob, TruncationConfig, apply_truncation};
 pub use wire::{
     Action, AgentMetadata, ApprovalInfo, AtifEventsDocument, AtifRecord, AtifTrajectoriesDocument,
     CanonicalAction, CanonicalExtension, CanonicalFileRead, CanonicalFileWrite,

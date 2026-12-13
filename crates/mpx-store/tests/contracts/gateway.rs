@@ -14,8 +14,8 @@ use http_body_util::{BodyExt as _, Full};
 use mpx_graph::{CallKind, CallOutcome};
 use mpx_protocol::{
     ApiErrorKind, CacheWrite, CacheWriteHint, ContentBlock, Endpoint, EventStream, Message,
-    ModelRequest, ModelResponse, ModelResponseBody, Protocol, Role, Route, StopReason, StreamEvent,
-    Translator,
+    ModelRequest, ModelResponse, ModelResponseBody, Protocol, Role, RouteMatcher, StopReason,
+    StreamEvent, Transcoder,
 };
 use mpx_store::{
     AttemptLog, Bundle, ConversationKey, Outcome, Recorder, RecorderConfig, RequestLog,
@@ -49,17 +49,17 @@ struct TestGateway<S> {
 
 impl<S> TestGateway<S> {
     async fn service(service: S) -> mpx_store::Result<Self> {
-        Self::service_with(service, Translator::default(), |capture| capture).await
+        Self::service_with(service, Transcoder::default(), |capture| capture).await
     }
 
     async fn service_with(
         service: S,
-        translator: Translator,
+        transcoder: Transcoder,
         configure: impl FnOnce(StoreCapture) -> StoreCapture,
     ) -> mpx_store::Result<Self> {
         let db = Sqlite::memory().await?;
         let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
-        let service = IngressLayer::new(translator)
+        let service = IngressLayer::new(transcoder)
             .with_store_capture(configure(StoreCapture::new(recorder.clone())))
             .layer(service);
         Ok(Self {
@@ -147,7 +147,7 @@ where
 {
     TestGateway::service_with(
         upstream_client(protocol, url, transport),
-        Translator::default(),
+        Transcoder::default(),
         configure,
     )
     .await
@@ -381,9 +381,11 @@ async fn session_ids_group_captured_requests() -> Result<(), mpx_tower::BoxError
                 .content(vec![ContentBlock::text("reply")])
                 .stop_reason(StopReason::EndTurn)
                 .build();
-            Ok::<_, Infallible>(Response::new(mpx_tower::ResponseBody::Model(ModelResponseBody::Complete(response))))
+            Ok::<_, Infallible>(Response::new(mpx_tower::ResponseBody::Model(
+                ModelResponseBody::Complete(response),
+            )))
         }),
-        Translator::default(),
+        Transcoder::default(),
         |capture| capture.with_fallback_session("launch"),
     )
     .await?;
@@ -663,9 +665,11 @@ async fn buffered_encoding_failure_keeps_partial_response_and_error()
                 ])
                 .build();
             let stream = EventStream::from_events(reply.into_stream_events());
-            Ok::<_, Infallible>(Response::new(mpx_tower::ResponseBody::Model(ModelResponseBody::Stream(stream))))
+            Ok::<_, Infallible>(Response::new(mpx_tower::ResponseBody::Model(
+                ModelResponseBody::Stream(stream),
+            )))
         }),
-        Translator::builder().max_response_bytes(1024).build(),
+        Transcoder::builder().max_response_bytes(1024).build(),
         |capture| capture,
     )
     .await?;
@@ -799,8 +803,8 @@ async fn stream_completion_interruption_and_unpolled_drop_finalize_once()
 async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_tower::BoxError> {
     const CONTENT_TYPE: &str = "multipart/mixed; boundary=\"mpx-test\"";
     const MULTIPART: &[u8] = b"--mpx-test\r\nContent-Type: text/plain\r\n\r\nhello\r\n--mpx-test\r\nContent-Type: application/octet-stream\r\n\r\n\0\xff\r\n--mpx-test--\r\n";
-    let translator = Translator::builder()
-        .routes(vec![Route::new(|parts| {
+    let transcoder = Transcoder::builder()
+        .routes(vec![RouteMatcher::new(|parts| {
             (parts.method == Method::POST && parts.uri.path() == "/files")
                 .then(|| Endpoint::passthrough(Protocol::Messages))
         })])
@@ -811,13 +815,13 @@ async fn multipart_passthrough_retains_bytes_and_boundary() -> Result<(), mpx_to
                 .header(header::CONTENT_TYPE, CONTENT_TYPE)
                 .body(Full::new(Bytes::from_static(MULTIPART)))
         }),
-        translator.clone(),
+        transcoder.clone(),
     )
     .default_upstream(Upstream::new(
         Protocol::Messages,
         "https://example.test".parse()?,
     ));
-    let gw = TestGateway::service_with(upstream, translator, |capture| capture).await?;
+    let gw = TestGateway::service_with(upstream, transcoder, |capture| capture).await?;
     let mut request = Request::post("/files")
         .extension(NativeRoute::new(
             Method::POST,
@@ -946,9 +950,11 @@ async fn stream_transcript_limit_keeps_response_and_metadata() -> Result<(), mpx
                 .content(vec![ContentBlock::text("x".repeat(4096))])
                 .build();
             let stream = EventStream::from_events(reply.into_stream_events());
-            Ok::<_, Infallible>(Response::new(mpx_tower::ResponseBody::Model(ModelResponseBody::Stream(stream))))
+            Ok::<_, Infallible>(Response::new(mpx_tower::ResponseBody::Model(
+                ModelResponseBody::Stream(stream),
+            )))
         }),
-        Translator::default(),
+        Transcoder::default(),
         |capture| capture.with_limits(2048, 8192),
     )
     .await?;
@@ -977,6 +983,36 @@ async fn stream_transcript_limit_keeps_response_and_metadata() -> Result<(), mpx
 }
 
 #[tokio::test]
+async fn responses_compaction_records_generation_usage_and_context()
+-> Result<(), mpx_tower::BoxError> {
+    const COMPACT_REPLY: &[u8] = br#"{"id":"resp_compact","object":"response.compaction","created_at":123,"output":[{"id":"cmp_1","type":"compaction","encrypted_content":"opaque"}],"usage":{"input_tokens":12,"output_tokens":4}}"#;
+    let gw = translated_gateway(
+        Protocol::Responses,
+        service_fn(|_: Request<Body>| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(COMPACT_REPLY))))
+        }),
+    )
+    .await?;
+    let mut request = request(br#"{"model":"example","input":"hello"}"#);
+    *request.uri_mut() = "/v1/responses/compact".parse()?;
+    gw.send_ok(request).await?;
+    let bundles = gw.finish_bundles(1).await?;
+    let bundle = &bundles[0];
+    let attempt = &bundle.attempts[0].event;
+    assert_eq!(attempt.operation.as_deref(), Some("generate"));
+    assert_eq!(attempt.usage.output_tokens, Some(4));
+    assert_eq!(bundle.request.call_kind, Some(CallKind::Compaction));
+    let call = bundle.call.as_ref().unwrap();
+    assert_eq!(call.kind, CallKind::Compaction);
+    let reply = call.outcome.reply().unwrap();
+    assert_eq!(
+        reply.content[0].native_compaction().unwrap().id,
+        Some("cmp_1")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn translated_compaction_is_tagged_before_projection() -> Result<(), mpx_tower::BoxError> {
     const COMPACT: &[u8] = br#"{"model":"example","messages":[{"role":"user","content":"You are performing a CONTEXT CHECKPOINT COMPACTION. Create a summary."}]}"#;
     let projected = Arc::new(AtomicUsize::new(0));
@@ -987,9 +1023,11 @@ async fn translated_compaction_is_tagged_before_projection() -> Result<(), mpx_t
                 .model("example")
                 .content(vec![ContentBlock::text("Progress")])
                 .build();
-            Ok::<_, Infallible>(Response::new(mpx_tower::ResponseBody::Model(ModelResponseBody::Complete(response))))
+            Ok::<_, Infallible>(Response::new(mpx_tower::ResponseBody::Model(
+                ModelResponseBody::Complete(response),
+            )))
         }),
-        Translator::default(),
+        Transcoder::default(),
         |capture| {
             capture.with_projection({
                 let projected = Arc::clone(&projected);
@@ -1043,7 +1081,9 @@ async fn empty_stream_blocks_do_not_record_first_token() -> Result<(), mpx_tower
                 stop_reason: StopReason::EndTurn.into(),
             },
         ]);
-        Ok::<_, Infallible>(Response::new(mpx_tower::ResponseBody::Model(ModelResponseBody::Stream(events))))
+        Ok::<_, Infallible>(Response::new(mpx_tower::ResponseBody::Model(
+            ModelResponseBody::Stream(events),
+        )))
     }))
     .await?;
     let _ = gw

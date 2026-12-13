@@ -20,7 +20,7 @@ pub(crate) struct ObservedCall<'a> {
     pub sequence: u64,
     /// Purpose of the captured call.
     pub kind: CallKind,
-    /// Namespace of the selected agent adapter, when captured.
+    /// Namespace of the selected agent codec, when captured.
     pub agent: Option<&'a str>,
     /// Tip of the submitted message path.
     pub tip: Option<&'a str>,
@@ -128,6 +128,7 @@ pub struct Compaction {
 pub(crate) struct Entry {
     pub(crate) id: String,
     pub(crate) submitted_from: usize,
+    pub(crate) request_instructions: Vec<(usize, String)>,
     pub(crate) compaction: Option<Box<Compaction>>,
     pub(crate) kind: CallKind,
     pub(crate) parent: Option<usize>,

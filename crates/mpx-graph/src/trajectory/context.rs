@@ -1,8 +1,10 @@
 //! Cooperative harness, principal, and runtime environment metadata types.
 
 use bon::Builder;
-use mpx_protocol::{BlobReference, Extensions, TruncatedFields};
+use mpx_protocol::{BlobReference, Extensions};
 use serde::{Deserialize, Serialize};
+
+use super::TruncatedFields;
 
 /// Caller or actor identity for a session or trajectory.
 #[non_exhaustive]

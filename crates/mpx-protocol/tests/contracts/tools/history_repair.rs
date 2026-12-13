@@ -1,17 +1,17 @@
-use mpx_protocol::{Protocol, Translator, prelude::*};
-use mpx_tower::transport::HttpTranslator as _;
+use mpx_protocol::{Protocol, RequestExt as _, Transcoder};
+use mpx_tower::transport::HttpTranscoder as _;
 use serde_json::{Value, json};
 
-use super::request;
+use crate::request;
 
 /// Decodes a client request, encodes it for `target`, and returns the
 /// upstream body with the repair messages recorded.
 fn repaired(path: &str, input: &Value, target: Protocol) -> (Value, Vec<String>) {
-    let translator = Translator::default();
-    let decoded = translator
+    let transcoder = Transcoder::default();
+    let decoded = transcoder
         .decode_http_request(request(path, input))
         .expect("request decodes");
-    let encoded = translator
+    let encoded = transcoder
         .encode_http_request(&decoded, target)
         .expect("request encodes");
     let body = serde_json::from_slice(&encoded.wire.into_body()).expect("upstream body is JSON");

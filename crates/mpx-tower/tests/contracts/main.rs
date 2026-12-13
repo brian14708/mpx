@@ -15,7 +15,8 @@ mod test_support;
 use bytes::Bytes;
 use http::{Request, Response};
 use http_body_util::Full;
-use mpx_protocol::{Protocol, Translator};
+use mpx_protocol::{Protocol, Transcoder};
+use mpx_tower::transport as test_transport;
 use mpx_tower::{BoxError, Client, ClientLayer, Ingress, IngressLayer, Upstream, transport::Body};
 use serde_json::Value;
 use tower::Layer;
@@ -29,13 +30,13 @@ fn post_json(path: &str, value: &Value) -> Request<Full<Bytes>> {
 }
 
 fn model_ingress<T>(
-    translator: Translator,
+    transcoder: Transcoder,
     transport: T,
     protocol: Protocol,
 ) -> Ingress<Client<T>> {
-    IngressLayer::new(translator.clone()).layer(
+    IngressLayer::new(transcoder.clone()).layer(
         ClientLayer::new()
-            .with_translator(translator)
+            .with_transcoder(transcoder)
             .default_upstream(Upstream::new(
                 protocol,
                 "https://example.test".parse().unwrap(),

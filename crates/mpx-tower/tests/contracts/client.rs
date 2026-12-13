@@ -13,13 +13,13 @@ use http::{Request, Response, StatusCode, Uri, header};
 use http_body::Frame;
 use http_body_util::{Full, StreamBody};
 use mpx_protocol::{
-    CacheWriteHint, ClientContext, Message, ModelRequest, ModelResponseBody, PromptCache, Protocol,
-    RequestUsageHints, Role, StreamEvent, Translator, UpstreamScope, prelude::*,
+    CacheWriteHint, ClientContext, Message, ModelRequest, ModelResponseBody, PromptCachePolicy,
+    Protocol, RequestExt as _, RequestUsageHints, Role, StreamEvent, Transcoder, UpstreamScope,
     prompt_cache::{Breakpoint, Lifetime, PromptBoundary, PromptGap},
 };
 use mpx_tower::{
     BoxError, ClientConfig, ClientLayer, Upstream,
-    transport::{Body, HttpReply as _, HttpTranslator as _},
+    transport::{Body, HttpReply as _, HttpTranscoder as _},
 };
 use serde_json::{Value, json};
 use tower::{Layer, ServiceExt, limit::ConcurrencyLimit, service_fn};
@@ -143,7 +143,7 @@ async fn client_retries_transient_http_errors_and_preserves_terminal_errors() {
                 error_response
                     .extensions_mut()
                     .clone_from(response.extensions());
-                let encoded = Translator::default()
+                let encoded = Transcoder::default()
                     .encode_response(error_response, &ClientContext::new(protocol))
                     .await
                     .unwrap();
@@ -330,9 +330,9 @@ async fn responses_retry_remembers_unsupported_cache_breakpoints_by_upstream() {
             }
         }
     });
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let client = ClientLayer::new()
-        .with_translator(translator)
+        .with_transcoder(transcoder)
         .layer(transport);
     for origin in [
         "https://relay.example",
@@ -349,14 +349,16 @@ async fn responses_retry_remembers_unsupported_cache_breakpoints_by_upstream() {
                 .build(),
         );
         let after = PromptBoundary::bind(request.body(), PromptGap::Message(0)).unwrap();
-        request.body_mut().prompt_cache = Some(PromptCache {
-            automatic: None,
-            breakpoints: vec![Breakpoint {
-                after,
-                lifetime: Some(Lifetime::Minimum(43_200.try_into().unwrap())),
-            }],
-            ..PromptCache::default()
-        });
+        request.body_mut().prompt_cache = Some(
+            PromptCachePolicy::builder()
+                .breakpoints(vec![
+                    Breakpoint::builder()
+                        .after(after)
+                        .lifetime(Lifetime::Minimum(43_200.try_into().unwrap()))
+                        .build(),
+                ])
+                .build(),
+        );
         request
             .extensions_mut()
             .insert(Upstream::new(Protocol::Responses, Uri::from_static(origin)));
@@ -402,14 +404,14 @@ async fn cache_retry_distinguishes_root_and_inline_cache_control() {
         ("cache_control", true),
         ("/messages/0/content/0/cache_control", false),
     ] {
-        let translator = Translator::default();
+        let transcoder = Transcoder::default();
         let mut raw = Request::post("/v1/messages")
             .body(Bytes::from(body.to_string()))
             .unwrap();
         raw.context_mut()
             .set_source_prompt_cache_scope(scope.clone());
-        let mut request = translator.decode_http_request(raw).unwrap();
-        let initial = translator
+        let mut request = transcoder.decode_http_request(raw).unwrap();
+        let initial = transcoder
             .encode_http_request_for_upstream(&request, &scope)
             .unwrap();
         assert_eq!(
@@ -428,17 +430,18 @@ async fn cache_retry_distinguishes_root_and_inline_cache_control() {
             )
             .await
             .unwrap();
-        let mpx_tower::ResponseBody::Model(ModelResponseBody::Error(error)) = response.body() else {
+        let mpx_tower::ResponseBody::Model(ModelResponseBody::Error(error)) = response.body()
+        else {
             panic!("expected error response");
         };
-        assert!(translator.prepare_retry(
+        assert!(transcoder.prepare_retry(
             &mut request,
             &scope,
             response.status(),
             response.extensions(),
             error
         ));
-        let retry = translator
+        let retry = transcoder
             .encode_http_request_for_upstream(&request, &scope)
             .unwrap();
         let wire: Value = serde_json::from_slice(retry.wire.body()).unwrap();
@@ -461,14 +464,14 @@ async fn cache_retry_detects_opaque_only_options() {
         base_uri: "https://api.openai.com".parse().unwrap(),
         account_id: None,
     };
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let mut raw = Request::post("/v1/responses")
         .body(Bytes::from(body.to_string()))
         .unwrap();
     raw.context_mut()
         .set_source_prompt_cache_scope(scope.clone());
-    let mut request = translator.decode_http_request(raw).unwrap();
-    let initial = translator
+    let mut request = transcoder.decode_http_request(raw).unwrap();
+    let initial = transcoder
         .encode_http_request_for_upstream(&request, &scope)
         .unwrap();
     let wire: Value = serde_json::from_slice(initial.wire.body()).unwrap();
@@ -486,16 +489,16 @@ async fn cache_retry_detects_opaque_only_options() {
         .await
         .unwrap();
     let mpx_tower::ResponseBody::Model(ModelResponseBody::Error(error)) = response.body() else {
-            panic!("expected error response");
-        };
-        assert!(translator.prepare_retry(
-            &mut request,
-            &scope,
-            response.status(),
-            response.extensions(),
-            error
-        ));
-    let retry = translator
+        panic!("expected error response");
+    };
+    assert!(transcoder.prepare_retry(
+        &mut request,
+        &scope,
+        response.status(),
+        response.extensions(),
+        error
+    ));
+    let retry = transcoder
         .encode_http_request_for_upstream(&request, &scope)
         .unwrap();
     let wire: Value = serde_json::from_slice(retry.wire.body()).unwrap();

@@ -44,9 +44,9 @@ impl ResponsesSocket {
             .model(request.body().model.clone())
             .stop_reason(mpx_protocol::StopReason::EndTurn)
             .build();
-        Some(http::Response::new(mpx_protocol::ModelResponseBody::Complete(
-            response,
-        )))
+        Some(http::Response::new(
+            mpx_protocol::ModelResponseBody::Complete(response),
+        ))
     }
 
     /// Sets the maximum size of a WebSocket JSON frame.

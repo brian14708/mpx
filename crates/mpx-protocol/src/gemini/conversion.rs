@@ -7,11 +7,11 @@ use serde_json::{Map, Value, json};
 
 use crate::json::{merge_missing, nonempty};
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, ContentBlock, DiagnosticKind, DiagnosticSeverity,
+    ApiError, ApiErrorKind, CodecContext, ContentBlock, DiagnosticKind, DiagnosticSeverity,
     Endpoint, EnumToken, Error, Extensions, MediaSource, Message, ModelRequest, ModelResponse,
-    OutputFormat, OutputFormatKind, Protocol, ReasoningEffort, ReasoningParams, ReasoningSeal,
-    ReasoningSummary, RefusalCause, Result, Role, SamplingParams, SearchResult, StopReason, Tool,
-    ToolArguments, ToolCallId, ToolChoice, Usage, request::take_session_id,
+    OutputFormat, OutputFormatKind, Protocol, ReasoningDisplay, ReasoningParams, ReasoningSeal,
+    RefusalCause, Result, Role, SamplingParams, SearchResult, StopReason, Tool, ToolArguments,
+    ToolCallId, ToolChoice, Usage, request::take_session_id,
 };
 
 use super::compat;
@@ -19,8 +19,8 @@ use super::wire::{
     Blob, Candidate, Content, ErrorEnvelope, FileData, FinishReason, FunctionCall,
     FunctionCallingConfig, FunctionCallingMode, FunctionDeclaration, FunctionResponse,
     GenerateContentRequest, GenerateContentResponse, GenerationConfig, Part, PromptFeedback,
-    ProviderError, ResponseMimeType, RpcStatus, ThinkingConfig, ThinkingLevel, Tool as WireTool,
-    ToolConfig, UsageMetadata, WireRole,
+    ProviderError, ResponseMimeType, RpcStatus, ThinkingConfig, Tool as WireTool, ToolConfig,
+    UsageMetadata, WireRole,
 };
 
 const PROTOCOL: Protocol = Protocol::GenerateContent;
@@ -95,7 +95,7 @@ pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelR
 pub(super) fn decode_request(
     endpoint: &Endpoint,
     body: &RawValue,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<ModelRequest> {
     let wire: GenerateContentRequest = crate::json::from_raw(PROTOCOL, body)?;
     let mut messages = Vec::with_capacity(wire.contents.len());
@@ -143,7 +143,7 @@ pub(super) fn decode_request(
         .unwrap_or_default();
     let (sampling, reasoning, output_format) = wire
         .generation_config
-        .map(|config| decode_generation_config(config, &model, cx))
+        .map(decode_generation_config)
         .transpose()?
         .unwrap_or_default();
     let mut extra = wire.extra;
@@ -163,7 +163,6 @@ pub(super) fn decode_request(
         sampling,
         reasoning,
         output_format,
-        logprobs: None,
         parallel_tool_calls: None,
         stream: endpoint.stream(),
         metadata: Map::new(),
@@ -175,7 +174,7 @@ pub(super) fn decode_request(
     Ok(request)
 }
 
-fn normalize_tool_history(messages: Vec<Message>, cx: &AdapterContext) -> Result<Vec<Message>> {
+fn normalize_tool_history(messages: Vec<Message>, cx: &CodecContext) -> Result<Vec<Message>> {
     let mut split = Vec::with_capacity(messages.len());
     let mut soft_boundaries = HashSet::new();
     for message in messages {
@@ -268,7 +267,7 @@ fn link_tool_results(messages: &mut [Message], soft_boundaries: &HashSet<usize>)
 fn defer_interrupted_model_text(
     messages: Vec<Message>,
     soft_boundaries: &HashSet<usize>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Vec<Message>> {
     if soft_boundaries.is_empty() {
         return Ok(messages);
@@ -344,7 +343,7 @@ fn defer_interrupted_model_text(
 pub(super) fn encode_request(
     req: &ModelRequest,
     source: Option<Protocol>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<GenerateContentRequest> {
     let translated = source.is_some_and(|source| source != PROTOCOL);
     if req.continuation.is_some() {
@@ -440,17 +439,45 @@ pub(super) fn encode_request(
         }
         None => None,
     };
+    let optional_allowlist = choice.filter(|choice| {
+        matches!(
+            choice,
+            ToolChoice::AllowedFunctions {
+                required: false,
+                ..
+            }
+        )
+    });
+    let validated_allowlist = optional_allowlist.is_some_and(|choice| {
+        !req.tools.iter().any(|tool| {
+            choice.allows_declaration(tool)
+                && matches!(
+                    tool,
+                    Tool::Function {
+                        strict: Some(false),
+                        ..
+                    }
+                )
+        })
+    });
+    let validated = validated_allowlist || compat::validates_all_functions(&req.tools, choice);
+    // ANY also enforces function schema adherence on Gemini.
+    let enforces_schema = validated
+        || matches!(
+            choice,
+            Some(
+                ToolChoice::Required
+                    | ToolChoice::Named(_)
+                    | ToolChoice::AllowedFunctions { required: true, .. }
+            )
+        );
     let tools = encode_tools(
         req.tools.iter().filter(|tool| {
-            !matches!(
-                choice,
-                Some(ToolChoice::AllowedFunctions {
-                    required: false,
-                    ..
-                })
-            ) || matches!(tool, Tool::Hosted { .. })
-                || choice.is_some_and(|choice| choice.allows_declaration(tool))
+            validated_allowlist
+                || matches!(tool, Tool::Hosted { .. })
+                || optional_allowlist.is_none_or(|choice| choice.allows_declaration(tool))
         }),
+        enforces_schema,
         cx,
     )?;
     let declared = req.tools.iter().filter_map(|tool| match tool {
@@ -463,7 +490,8 @@ pub(super) fn encode_request(
         system_instruction,
         tools,
         tool_config: choice
-            .map(|choice| encode_tool_choice(choice, declared, cx))
+            .or_else(|| validated.then_some(&ToolChoice::Auto))
+            .map(|choice| encode_tool_choice(choice, declared, validated, cx))
             .transpose()?,
         generation_config,
         model,
@@ -485,7 +513,7 @@ fn endpoint_model_is_useful(value: &Value) -> bool {
     value.as_str().is_some_and(|model| !model.is_empty())
 }
 
-pub(super) fn decode_response(body: &RawValue, cx: &AdapterContext) -> Result<ModelResponse> {
+pub(super) fn decode_response(body: &RawValue, cx: &CodecContext) -> Result<ModelResponse> {
     let mut value: Value = crate::json::from_raw(PROTOCOL, body)?;
     // Code Assist and some Vertex routes wrap the response as `{response}`.
     if let Some(object) = value.as_object_mut()
@@ -502,7 +530,7 @@ pub(super) fn decode_response(body: &RawValue, cx: &AdapterContext) -> Result<Mo
 
 pub(super) fn response_from_wire(
     mut wire: GenerateContentResponse,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<ModelResponse> {
     if wire.candidates.len() > 1 {
         cx.diagnose(
@@ -551,14 +579,11 @@ pub(super) fn response_from_wire(
     let has_tool_call = crate::response::has_tool_calls(&content);
     let stop_reason = normalized_stop_reason(finish_reason.as_ref(), blocked, has_tool_call);
     Ok(ModelResponse {
-        logprobs: std::collections::BTreeMap::new(),
         id: wire.response_id.unwrap_or_default(),
         model: wire.model_version.unwrap_or_default(),
         service_tier: None,
         content,
         citations: Vec::new(),
-        prompt_token_ids: Vec::new(),
-        completion_token_ids: Vec::new(),
         stop_reason,
         usage: decode_usage(wire.usage_metadata),
         protocol: Some(PROTOCOL),
@@ -735,7 +760,7 @@ pub(super) fn encode_finish_reason(
 
 pub(super) fn encode_response(
     response: &ModelResponse,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<GenerateContentResponse> {
     let mut extra = response
         .extensions
@@ -784,7 +809,7 @@ fn decode_message(
     content: Content,
     message_index: usize,
     path: &str,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Message> {
     let role = match content.role {
         Some(WireRole::Model) => EnumToken::with_text(Role::Assistant, "model"),
@@ -814,7 +839,7 @@ fn decode_message(
 fn encode_contents(
     history: &[Message],
     first_turn: usize,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Vec<Content>> {
     let mut contents: Vec<Content> = Vec::with_capacity(history.len());
     let mut answered = HashSet::new();
@@ -883,7 +908,7 @@ fn drop_second_answers<'a>(
     message: &'a Message,
     message_index: usize,
     answered: &mut HashSet<ToolCallId>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Cow<'a, Message>> {
     let mut kept: Option<Vec<ContentBlock>> = None;
     for (index, block) in message.content.iter().enumerate() {
@@ -1030,7 +1055,7 @@ fn sign_function_calls(contents: &mut [Content]) {
     }
 }
 
-fn encode_message(message: &Message, message_index: usize, cx: &AdapterContext) -> Result<Content> {
+fn encode_message(message: &Message, message_index: usize, cx: &CodecContext) -> Result<Content> {
     let role = match message.role.value() {
         Some(Role::Assistant) => WireRole::Model,
         None => WireRole::Unknown(message.role.text().to_owned()),
@@ -1065,7 +1090,7 @@ pub(super) fn decode_blocks(
     parts: Vec<Part>,
     path: &str,
     origin: Origin,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Vec<ContentBlock>> {
     let mut blocks = Vec::with_capacity(parts.len());
     for (part_index, part) in parts.into_iter().enumerate() {
@@ -1092,7 +1117,7 @@ pub(super) fn decode_part(
     part: Part,
     deterministic_position: Option<&str>,
     path: &str,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Option<ContentBlock>> {
     let primary_count = usize::from(part.text.is_some())
         + usize::from(part.inline_data.is_some())
@@ -1317,7 +1342,7 @@ fn decode_function_result(
     parts: Vec<Part>,
     deterministic_position: &str,
     path: &str,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Vec<ContentBlock>> {
     let mut content = Vec::with_capacity(parts.len() + 1);
     if !response.is_null() {
@@ -1368,7 +1393,7 @@ fn encode_blocks(
     blocks: &[ContentBlock],
     path: &str,
     target: Target,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Vec<Part>> {
     let mut parts = Vec::with_capacity(blocks.len());
     for (index, block) in blocks.iter().enumerate() {
@@ -1392,7 +1417,7 @@ pub(super) fn encode_part(
     block: &ContentBlock,
     path: &str,
     target: Target,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Option<Part>> {
     let mut part = Part::default();
     match block {
@@ -1400,7 +1425,9 @@ pub(super) fn encode_part(
             part.text = Some(value.to_string());
             part.extra = take_part_extra(extensions, target, cx, &format!("{path}.extra"))?;
         }
-        ContentBlock::Text { text, extensions } => {
+        ContentBlock::Text {
+            text, extensions, ..
+        } => {
             let mut fields = take_part_extra(extensions, target, cx, &format!("{path}.extra"))?;
             part.thought_signature = match fields.remove(THOUGHT_SIGNATURE) {
                 Some(Value::String(signature)) => Some(signature),
@@ -1581,7 +1608,9 @@ pub(super) fn encode_part(
             });
             part.extra = extra;
         }
-        ContentBlock::Refusal { text, extensions } => {
+        ContentBlock::Refusal {
+            text, extensions, ..
+        } => {
             cx.diagnose(
                 DiagnosticKind::Fallback,
                 PROTOCOL,
@@ -1664,7 +1693,7 @@ fn encode_function_result(
     content: &[ContentBlock],
     is_error: bool,
     path: &str,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<(Value, Vec<Part>)> {
     // `response` must be a JSON object, and `parts` may hold only media.
     let mut payload = content.iter().filter(|block| {
@@ -1681,7 +1710,12 @@ fn encode_function_result(
         }),
         _ => None,
     };
-    let (mut value, parts) = if let [ContentBlock::Text { text, extensions }] = content {
+    let (mut value, parts) = if let [
+        ContentBlock::Text {
+            text, extensions, ..
+        },
+    ] = content
+    {
         // Other protocols can provide a JSON object as their entire text result.
         let object = if extensions
             .wire_object(PROTOCOL, EXPLICIT_OUTPUT_MARKER)
@@ -1706,9 +1740,12 @@ fn encode_function_result(
             {
                 continue;
             }
-            if let Some(part) =
-                encode_part(block, &format!("{path}.content[{index}]"), Target::Request, cx)?
-            {
+            if let Some(part) = encode_part(
+                block,
+                &format!("{path}.content[{index}]"),
+                Target::Request,
+                cx,
+            )? {
                 if part.inline_data.is_some() || part.file_data.is_some() {
                     media.push(part);
                 } else if let Some(value) = part.text {
@@ -1766,7 +1803,8 @@ fn decode_tools(tools: Vec<WireTool>) -> Result<Vec<Tool>> {
 
 fn encode_tools<'a>(
     tools: impl IntoIterator<Item = &'a Tool>,
-    cx: &AdapterContext,
+    enforces_schema: bool,
+    cx: &CodecContext,
 ) -> Result<Vec<WireTool>> {
     let mut wire = Vec::new();
     let mut declarations = Vec::new();
@@ -1790,7 +1828,9 @@ fn encode_tools<'a>(
                 metadata: _,
                 extensions,
             } => {
-                if strict.is_some() || defer_loading.is_some() {
+                if strict.is_some_and(|strict| !strict || !enforces_schema)
+                    || defer_loading.is_some()
+                {
                     cx.diagnose(
                         DiagnosticKind::Dropped,
                         PROTOCOL,
@@ -1859,7 +1899,7 @@ fn is_foreign_web_search(json: &Value) -> bool {
         .is_some_and(|kind| kind.starts_with("web_search") || kind == "google_search")
 }
 
-fn wire_function_name(name: &str, cx: &AdapterContext, path: &str) -> Result<String> {
+fn wire_function_name(name: &str, cx: &CodecContext, path: &str) -> Result<String> {
     let (wire, exact) = compat::wire_function_name(name);
     if !exact {
         cx.diagnose(
@@ -1929,10 +1969,11 @@ fn native_tool_choice(config: ToolConfig) -> Result<EnumToken<ToolChoice>> {
 fn encode_tool_choice<'a>(
     choice: &ToolChoice,
     declared: impl Iterator<Item = &'a str>,
-    cx: &AdapterContext,
+    validated: bool,
+    cx: &CodecContext,
 ) -> Result<ToolConfig> {
     let (mode, names) = match choice {
-        ToolChoice::Auto => ("AUTO", Vec::new()),
+        ToolChoice::Auto => (if validated { "VALIDATED" } else { "AUTO" }, Vec::new()),
         ToolChoice::None => ("NONE", Vec::new()),
         ToolChoice::Required => ("ANY", Vec::new()),
         ToolChoice::Named(name) => ("ANY", vec![wire_function_name(name, cx, "tool_choice")?]),
@@ -1942,19 +1983,24 @@ fn encode_tool_choice<'a>(
                 message: "this protocol cannot require a free-form custom tool".to_owned(),
             });
         }
-        ToolChoice::AllowedFunctions {
-            names,
-            required: true,
-        } => {
-            let names = declared
-                .filter(|name| names.iter().any(|allowed| allowed == name))
-                .map(|name| wire_function_name(name, cx, "tool_choice"))
-                .collect::<Result<Vec<_>>>()?;
-            ("ANY", names)
+        ToolChoice::AllowedFunctions { names, required } => {
+            if *required || validated {
+                let names = declared
+                    .filter(|name| names.iter().any(|allowed| allowed == name))
+                    .map(|name| wire_function_name(name, cx, "tool_choice"))
+                    .collect::<Result<Vec<_>>>()?;
+                let mode = if *required {
+                    "ANY"
+                } else if names.is_empty() {
+                    "NONE"
+                } else {
+                    "VALIDATED"
+                };
+                (mode, names)
+            } else {
+                ("AUTO", Vec::new())
+            }
         }
-        ToolChoice::AllowedFunctions {
-            required: false, ..
-        } => ("AUTO", Vec::new()),
         ToolChoice::Native {
             protocol: PROTOCOL,
             json,
@@ -1977,6 +2023,7 @@ fn encode_tool_choice<'a>(
                 "AUTO" => FunctionCallingMode::Auto,
                 "ANY" => FunctionCallingMode::Any,
                 "NONE" => FunctionCallingMode::None,
+                "VALIDATED" => FunctionCallingMode::Validated,
                 _ => FunctionCallingMode::Unknown(mode.to_owned()),
             }),
             allowed_function_names: names,
@@ -2004,8 +2051,6 @@ fn validate_candidate_count(config: &GenerationConfig) -> Result<()> {
 
 fn decode_generation_config(
     config: GenerationConfig,
-    model: &str,
-    cx: &AdapterContext,
 ) -> Result<(
     SamplingParams,
     Option<ReasoningParams>,
@@ -2013,7 +2058,7 @@ fn decode_generation_config(
 )> {
     let reasoning = config
         .thinking_config
-        .map(|thinking| decode_thinking_config(thinking, model, cx))
+        .map(decode_thinking_config)
         .transpose()?;
     if config.extra.contains_key("responseSchema") || config.extra.contains_key("response_schema") {
         return Err(Error::InvalidRequest {
@@ -2079,64 +2124,24 @@ fn decode_generation_config(
     Ok((sampling, reasoning, output_format))
 }
 
-fn decode_thinking_config(
-    thinking: ThinkingConfig,
-    model: &str,
-    cx: &AdapterContext,
-) -> Result<ReasoningParams> {
-    let effort = if let Some(budget) = thinking.thinking_budget {
-        if compat::generation(&model.to_ascii_lowercase()) != Some(3) {
-            return Err(Error::InvalidRequest {
-                protocol: Some(PROTOCOL),
-                message: "Gemini reasoning uses thinkingLevel instead of thinkingBudget".to_owned(),
-            });
-        }
-        let budget = budget
-            .as_i64()
-            .and_then(|budget| i32::try_from(budget).ok())
-            .ok_or_else(|| Error::InvalidRequest {
-                protocol: Some(PROTOCOL),
-                message: "thinkingBudget must be an integer".to_owned(),
-            })?;
-        if thinking.thinking_level.is_some() || budget < -1 {
-            return Err(Error::InvalidRequest {
-                protocol: Some(PROTOCOL),
-                message:
-                    "thinkingBudget must be -1 or nonnegative and cannot accompany thinkingLevel"
-                        .to_owned(),
-            });
-        }
-        // Use Google's Gemini 3 migration examples to approximate the old token budgets.
-        let level = match budget {
-            0 => ReasoningEffort::Minimal,
-            1..=1024 => ReasoningEffort::Low,
-            1025..=8192 => ReasoningEffort::Medium,
-            _ => ReasoningEffort::High,
-        };
-        cx.diagnose(
-            DiagnosticKind::Approximated,
-            PROTOCOL,
-            "generationConfig.thinkingConfig.thinkingBudget",
-            format!("thinking budget {budget} was converted to {level} reasoning effort"),
-        )?;
-        Some(match thinking.thinking_level {
-            Some(text) => EnumToken::with_text(level, text),
-            None => level.into(),
-        })
-    } else {
-        thinking
-            .thinking_level
-            .as_deref()
-            .map(crate::reasoning::parse_provider_effort)
-    };
+fn decode_thinking_config(thinking: ThinkingConfig) -> Result<ReasoningParams> {
+    if thinking.thinking_budget.is_some() {
+        return Err(Error::InvalidRequest {
+            protocol: Some(PROTOCOL),
+            message: "Gemini reasoning uses thinkingLevel instead of thinkingBudget".to_owned(),
+        });
+    }
+    let effort = thinking
+        .thinking_level
+        .as_deref()
+        .map(crate::reasoning::parse_provider_effort);
     Ok(ReasoningParams {
         effort,
-        budget: None,
         summary: thinking.include_thoughts.map(|include| {
             if include {
-                ReasoningSummary::Auto.into()
+                ReasoningDisplay::Auto.into()
             } else {
-                ReasoningSummary::None.into()
+                ReasoningDisplay::None.into()
             }
         }),
         extensions: make_extra(thinking.extra),
@@ -2146,7 +2151,7 @@ fn decode_thinking_config(
 fn encode_generation_config(
     req: &ModelRequest,
     translated: bool,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Option<GenerationConfig>> {
     if req.sampling == SamplingParams::default()
         && req.reasoning.is_none()
@@ -2154,12 +2159,26 @@ fn encode_generation_config(
     {
         return Ok(None);
     }
+    let profile = cx.model_capabilities(PROTOCOL);
     let sampling = &req.sampling;
+    let (temperature, top_p, top_k) = if profile.sampling {
+        (sampling.temperature, sampling.top_p, sampling.top_k)
+    } else {
+        if sampling.temperature.is_some() || sampling.top_p.is_some() || sampling.top_k.is_some() {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                PROTOCOL,
+                "generationConfig.temperature",
+                "this model does not accept temperature, top_p, or top_k",
+            )?;
+        }
+        (None, None, None)
+    };
     let mut config = GenerationConfig {
         max_output_tokens: sampling.max_output_tokens,
-        temperature: sampling.temperature,
-        top_p: sampling.top_p,
-        top_k: sampling.top_k,
+        temperature,
+        top_p,
+        top_k,
         stop_sequences: sampling.stop_sequences.clone(),
         seed: sampling.seed,
         presence_penalty: sampling.presence_penalty,
@@ -2168,12 +2187,7 @@ fn encode_generation_config(
         ..GenerationConfig::default()
     };
     if let Some(reasoning) = &req.reasoning {
-        config.thinking_config = Some(encode_thinking_config(
-            reasoning,
-            &req.model,
-            translated,
-            cx,
-        )?);
+        config.thinking_config = Some(encode_thinking_config(reasoning, translated, cx)?);
     }
     if let Some(output) = &req.output_format {
         // Gemini has no schema name; the name carries no model semantics.
@@ -2207,9 +2221,8 @@ fn encode_generation_config(
 
 fn encode_thinking_config(
     reasoning: &ReasoningParams,
-    model: &str,
     translated: bool,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<ThinkingConfig> {
     let mut extra = take_extra(&reasoning.extensions, cx, "reasoning.extra")?;
     for field in [
@@ -2220,26 +2233,18 @@ fn encode_thinking_config(
     ] {
         extra.remove(field);
     }
-    // A translated request asking for reasoning shows it, as the client's
-    // own protocol would.
-    let include_thoughts = match reasoning.summary.as_ref() {
-        Some(summary) => Some(summary.value().is_none_or(ReasoningSummary::is_visible)),
-        None if translated && crate::tool::wants_visible_reasoning(reasoning) => Some(true),
-        None => None,
-    };
-    let levels = cx.model_capabilities(PROTOCOL, model).reasoning_levels;
+    let include_thoughts = reasoning.summary.as_ref().map(|summary| {
+        summary
+            .value()
+            .copied()
+            .is_none_or(ReasoningDisplay::is_visible)
+    });
     let thinking_level = reasoning
         .effort
         .as_ref()
-        .and_then(|effort| ThinkingLevel::from_effort(effort, translated, levels));
-    if translated && reasoning.effort.is_some() && thinking_level.is_none() {
-        cx.diagnose(
-            DiagnosticKind::Dropped,
-            PROTOCOL,
-            "reasoning.effort",
-            "an unrecognized reasoning effort was omitted",
-        )?;
-    }
+        .map(|effort| compat::thinking_level(effort, translated, PROTOCOL, cx))
+        .transpose()?
+        .flatten();
     Ok(ThinkingConfig {
         thinking_level,
         thinking_budget: None,
@@ -2276,7 +2281,7 @@ pub(super) fn decode_usage(usage: Option<UsageMetadata>) -> Usage {
     })
 }
 
-pub(super) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<UsageMetadata> {
+pub(super) fn encode_usage(usage: &Usage, cx: &CodecContext) -> Result<UsageMetadata> {
     if usage.cache_write_tokens() != 0 {
         cx.diagnose_with_severity(
             DiagnosticSeverity::Info,
@@ -2383,7 +2388,7 @@ pub(super) fn make_extra(fields: Map<String, Value>) -> Extensions {
 
 pub(super) fn take_extra(
     extensions: &Extensions,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
 ) -> Result<Map<String, Value>> {
     extensions.wire_fields_for(PROTOCOL, cx, path)
@@ -2392,7 +2397,7 @@ pub(super) fn take_extra(
 fn take_part_extra(
     extensions: &Extensions,
     target: Target,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
 ) -> Result<Map<String, Value>> {
     match target {
@@ -2403,7 +2408,7 @@ fn take_part_extra(
 
 pub(super) fn take_response_metadata(
     extensions: &Extensions,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
 ) -> Result<Map<String, Value>> {
     let responses_ns = Extensions::wire_namespace(Protocol::Responses);
@@ -2487,7 +2492,7 @@ pub(super) fn prompt_feedback(mut extra: Map<String, Value>) -> Option<PromptFee
 pub(super) fn encode_seal(
     seal: Option<&ReasoningSeal>,
     target: Target,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
 ) -> Result<Option<String>> {
     match seal {

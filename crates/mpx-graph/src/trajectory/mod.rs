@@ -6,10 +6,11 @@
 
 mod action;
 mod context;
+mod metadata;
 mod step;
 
 use bon::Builder;
-use mpx_protocol::{EnumToken, ErrorInfo, Extensions, StopReason, TruncatedFields};
+use mpx_protocol::{EnumToken, Extensions, StopReason};
 use serde::{Deserialize, Serialize};
 
 use crate::Locator;
@@ -18,6 +19,9 @@ pub use action::{Action, ApprovalAuthority, ApprovalDecision, ApprovalInfo, Cano
 pub use context::{
     AgentMetadata, EnvironmentDefinition, McpServerDefinition, Principal, SandboxInfo,
     SkillDefinition, SubagentDefinition, VcsInfo,
+};
+pub use metadata::{
+    ErrorInfo, TruncatedFields, TruncationInfo, TruncationStrategy, truncate_utf8_preview,
 };
 pub(crate) use step::project_steps;
 pub use step::{Step, StepPart, StepSource};

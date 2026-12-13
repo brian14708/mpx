@@ -5,27 +5,10 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{Extensions, Protocol};
+use crate::Protocol;
 
 /// The result type used by protocol operations.
 pub type Result<T> = core::result::Result<T, Error>;
-
-/// Structured error payload for steps, actions, or trajectories.
-#[non_exhaustive]
-#[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
-pub struct ErrorInfo {
-    /// Machine-readable error code.
-    #[builder(into)]
-    pub code: Option<String>,
-    /// Human-readable error message.
-    #[builder(into)]
-    pub message: Option<String>,
-    /// Namespaced provider or runtime error details.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
-    pub extensions: Extensions,
-}
 
 /// Broad API error categories shared by all supported providers.
 #[non_exhaustive]
@@ -53,7 +36,7 @@ pub enum ApiErrorKind {
     /// The prompt exceeded the model's context window.
     ///
     /// Clients such as Claude Code and Codex auto-compact only when they see
-    /// their protocol's exact overflow error, so adapters map this kind to it.
+    /// their protocol's exact overflow error, so codecs map this kind to it.
     ContextLengthExceeded,
     /// The upstream returned an invalid response.
     BadResponse,

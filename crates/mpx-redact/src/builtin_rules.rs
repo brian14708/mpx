@@ -116,7 +116,9 @@ pub(crate) fn rules() -> Vec<(Matcher, Replacement)> {
 }
 
 /// Builds the deterministic built-in detectors for the requested `kinds`.
-pub(crate) fn rules_for(kinds: impl IntoIterator<Item = BuiltinKind>) -> Vec<(Matcher, Replacement)> {
+pub(crate) fn rules_for(
+    kinds: impl IntoIterator<Item = BuiltinKind>,
+) -> Vec<(Matcher, Replacement)> {
     let mut enabled = [false; 7];
     for kind in kinds {
         enabled[kind_index(kind)] = true;
@@ -345,10 +347,16 @@ fn find_ipv6(text: &str) -> impl Iterator<Item = Range<usize>> {
 
 fn jwt_value(value: &str) -> bool {
     let mut parts = value.split('.');
-    let Some(header_bytes) = parts.next().and_then(|part| URL_SAFE_NO_PAD.decode(part).ok()) else {
+    let Some(header_bytes) = parts
+        .next()
+        .and_then(|part| URL_SAFE_NO_PAD.decode(part).ok())
+    else {
         return false;
     };
-    let Some(claims_bytes) = parts.next().and_then(|part| URL_SAFE_NO_PAD.decode(part).ok()) else {
+    let Some(claims_bytes) = parts
+        .next()
+        .and_then(|part| URL_SAFE_NO_PAD.decode(part).ok())
+    else {
         return false;
     };
     let Ok(header) = std::str::from_utf8(&header_bytes) else {
@@ -459,7 +467,11 @@ impl<'a> JsonCursor<'a> {
     }
 
     fn eat_bytes(&mut self, lit: &[u8]) -> bool {
-        if self.bytes.get(self.pos..).is_some_and(|rest| rest.starts_with(lit)) {
+        if self
+            .bytes
+            .get(self.pos..)
+            .is_some_and(|rest| rest.starts_with(lit))
+        {
             self.pos += lit.len();
             true
         } else {

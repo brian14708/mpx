@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/mpx",
     "crates/mpx-atif",
+    "crates/mpx-catalog",
     "crates/mpx-graph",
     "crates/mpx-protocol",
     "crates/mpx-redact",
@@ -42,6 +43,7 @@ hyper-util = "0.1"
 lazy-regex = "3"
 memchr = "2"
 mpx-atif = { path = "crates/mpx-atif" }
+mpx-catalog = { path = "crates/mpx-catalog" }
 mpx-graph = { path = "crates/mpx-graph" }
 mpx-protocol = { path = "crates/mpx-protocol", default-features = false }
 mpx-redact = { path = "crates/mpx-redact" }
@@ -51,6 +53,7 @@ nix = "0.32"
 percent-encoding = "2"
 proptest = { version = "1.12.0", default-features = false }
 regex = "1"
+rstest = { version = "0.29", default-features = false }
 serde = "1"
 serde_json = "1"
 serde_with = { version = "3.25", default-features = false, features = ["alloc", "macros"] }

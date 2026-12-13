@@ -1,13 +1,11 @@
 //! Colocated tool actions, approvals, and semantic canonical overlays.
 
 use bon::Builder;
-use mpx_protocol::{
-    ContentBlock, ErrorInfo, Extensions, ToolArguments, ToolExecutor, TruncatedFields,
-};
+use mpx_protocol::{ContentBlock, Extensions, ToolArguments, ToolExecutor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::Provenance;
+use super::{ErrorInfo, Provenance, TruncatedFields};
 use crate::Locator;
 
 /// Human or policy approval decision for an action.

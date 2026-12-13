@@ -32,7 +32,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{Run, gateway, invalid, pricing, provider::Target, trace};
+use crate::{Run, gateway, invalid, models_dev, provider::Target, trace};
 
 const TOKEN_ENV: &str = "MPX_AGENT_TOKEN";
 const CLAUDE_GATEWAY_HINTS: &str = "CLAUDE_CODE_GATEWAY_HINT_HEADERS";
@@ -268,19 +268,30 @@ pub(crate) async fn run(run: Run) -> Result<ExitCode, BoxError> {
     let mut terminate = signal(SignalKind::terminate())?;
     let (path, database) = trace::create(run.trace_db).await?;
     let recorder = Recorder::new(database, RecorderConfig::default())?;
-    let (pricing_updates, prices) = watch::channel(pricing::Pricing::default());
-    let gateway = gateway::build(target, protocol, &token, session, recorder.clone(), prices)?;
+    let (catalog_updates, catalog) = watch::channel(mpx_catalog::Catalog::default());
+    let (pricing_updates, prices) = watch::channel(mpx_catalog::Pricing::default());
+    let refresh_catalog = models_dev::load(catalog_updates, pricing_updates)
+        .await
+        .inspect_err(|error| eprintln!("MPX models.dev: {error}"))
+        .ok();
+    let gateway = gateway::build(
+        target,
+        protocol,
+        &token,
+        session,
+        recorder.clone(),
+        catalog,
+        prices,
+    )?;
     let (stop, stopped) = oneshot::channel();
     let mut server = tokio::spawn(gateway::serve(listener, gateway, stopped));
     tracing::info!(path = %path.display(), "recording trace");
-    let mut pricing_tasks = JoinSet::new();
+    let mut catalog_tasks = JoinSet::new();
     let exit = match command.spawn() {
         Ok(mut child) => {
-            pricing_tasks.spawn(async move {
-                if let Err(error) = pricing::load(pricing_updates).await {
-                    eprintln!("MPX pricing: {error}");
-                }
-            });
+            if let Some(refresh) = refresh_catalog {
+                catalog_tasks.spawn(refresh);
+            }
             tokio::select! {
                 status = wait(&mut child, &mut interrupt, &mut terminate) => status.map_err(BoxError::from),
                 result = &mut server => {

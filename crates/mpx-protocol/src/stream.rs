@@ -63,18 +63,6 @@ impl TextAnnotation {
 pub enum BlockDelta {
     /// Append visible text.
     Text(String),
-    /// Append visible text or refusal text with the associated token scores.
-    /// A score-only update can follow a block's stop when the provider reports
-    /// its remaining scores in the final response.
-    ScoredText {
-        /// Visible text carried by this delta.
-        text: String,
-        /// Whether the text is a refusal.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        refusal: bool,
-        /// Token scores in generation order.
-        logprobs: Vec<crate::TokenLogprob>,
-    },
     /// Append reasoning text.
     Reasoning(String),
     /// Append a reasoning summary.
@@ -99,21 +87,6 @@ pub enum BlockDelta {
 }
 
 impl BlockDelta {
-    pub(crate) fn with_scores(self, logprobs: Vec<crate::TokenLogprob>) -> Self {
-        if logprobs.is_empty() {
-            return self;
-        }
-        let refusal = matches!(&self, Self::Refusal(_));
-        match self {
-            Self::Text(text) | Self::Refusal(text) => Self::ScoredText {
-                text,
-                refusal,
-                logprobs,
-            },
-            other => other,
-        }
-    }
-
     pub(crate) const fn text_annotation(&self) -> Option<&TextAnnotation> {
         match self {
             Self::Annotation(annotation) => Some(annotation),
@@ -188,6 +161,11 @@ pub enum StreamEvent {
         /// Namespaced response extensions (including `mpx.wire.<protocol>`).
         extensions: Extensions,
     },
+    /// Cited sources or grounding references returned with the response.
+    Citations {
+        /// Grounding references.
+        citations: Vec<crate::Citation>,
+    },
     /// Ends the response after all blocks and usage.
     MessageStop {
         /// Terminal generation reason.
@@ -222,8 +200,7 @@ impl StreamEvent {
                 | BlockDelta::Reasoning(text)
                 | BlockDelta::ReasoningSummary(text)
                 | BlockDelta::ToolArguments(text)
-                | BlockDelta::Refusal(text)
-                | BlockDelta::ScoredText { text, .. } => !text.is_empty(),
+                | BlockDelta::Refusal(text) => !text.is_empty(),
                 BlockDelta::Seal(_)
                 | BlockDelta::Redacted
                 | BlockDelta::Annotation(_)
@@ -236,6 +213,7 @@ impl StreamEvent {
             | Self::ServiceTier { .. }
             | Self::ResponseId { .. }
             | Self::ResponseMetadata { .. }
+            | Self::Citations { .. }
             | Self::MessageStop { .. }
             | Self::Error { .. }
             | Self::Ping => false,
@@ -252,10 +230,6 @@ impl StreamEvent {
                 | BlockDelta::ReasoningSummary(text)
                 | BlockDelta::ToolArguments(text)
                 | BlockDelta::Refusal(text) => text.len().saturating_add(32),
-                BlockDelta::ScoredText { text, logprobs, .. } => text
-                    .len()
-                    .saturating_add(logprobs.len().saturating_mul(64))
-                    .saturating_add(48),
                 BlockDelta::Seal(seal) => seal.value.len().saturating_add(48),
                 BlockDelta::Redacted => 32,
                 BlockDelta::Annotation(_) | BlockDelta::Native { .. } => {
@@ -269,6 +243,7 @@ impl StreamEvent {
             Self::MessageStart { .. }
             | Self::BlockStart { .. }
             | Self::ResponseMetadata { .. }
+            | Self::Citations { .. }
             | Self::Error { .. } => crate::json::wire_size(self).unwrap_or(64),
         }
     }
@@ -339,17 +314,6 @@ impl EventStream {
     /// Collects all events into a vector.
     pub async fn into_events(self) -> Result<Vec<StreamEvent>> {
         self.try_collect().await
-    }
-
-    /// Inspects the next item without consuming it.
-    pub async fn inspect_first<T>(
-        &mut self,
-        inspect: impl FnOnce(Option<&Result<StreamEvent>>) -> T,
-    ) -> T {
-        if self.held.is_empty() {
-            self.read_ahead().await;
-        }
-        inspect(self.held.front())
     }
 
     /// Reads ahead through the first content event (see

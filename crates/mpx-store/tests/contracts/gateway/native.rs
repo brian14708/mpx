@@ -10,7 +10,7 @@ use bytes::Bytes;
 use http::{Request, Response, StatusCode, header};
 use http_body_util::{BodyExt as _, Full};
 use mpx_graph::{CallKind, CallOutcome};
-use mpx_protocol::{ApiErrorKind, CacheWrite, CacheWriteHint, ContentBlock, Protocol, Translator};
+use mpx_protocol::{ApiErrorKind, CacheWrite, CacheWriteHint, ContentBlock, Protocol, Transcoder};
 use mpx_store::{
     Bundle, ConversationKey, Outcome, Recorder, RecorderConfig, RequestQuery, Sqlite, StoreBackend,
     StreamEnd,
@@ -24,14 +24,14 @@ use super::{STREAM_REQUEST, scope};
 
 fn passthrough_client<T>(
     transport: T,
-    translator: &Translator,
+    transcoder: &Transcoder,
     upstream: &str,
 ) -> <ClientLayer as Layer<T>>::Service
 where
     ClientLayer: Layer<T>,
 {
     ClientLayer::new()
-        .with_translator(translator.clone())
+        .with_transcoder(transcoder.clone())
         .default_upstream(Upstream::passthrough(
             upstream.parse().expect("valid upstream URL"),
         ))
@@ -51,12 +51,12 @@ async fn bundle_sink_receives_native_responses_options() -> Result<(), mpx_tower
                 .body(Full::new(Bytes::from_static(REPLY)))?,
         )
     });
-    let translator = Translator::default();
-    let client = passthrough_client(transport, &translator, "https://api.openai.com");
+    let transcoder = Transcoder::default();
+    let client = passthrough_client(transport, &transcoder, "https://api.openai.com");
     let captured = Arc::new(Mutex::new(Vec::new()));
     let evidence = Arc::clone(&captured);
     let sink_recorder = recorder.clone();
-    let gateway = IngressLayer::new(translator)
+    let gateway = IngressLayer::new(transcoder)
         .stream_passthrough_requests()
         .with_store_capture(StoreCapture::from_sink(move |bundle| {
             let [attempt] = bundle.attempts.as_slice() else {
@@ -198,9 +198,9 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}
                 }
             }
         });
-        let translator = Translator::builder().max_sse_event_bytes(256).build();
-        let client = passthrough_client(transport, &translator, "https://example.test");
-        let gateway = IngressLayer::new(translator)
+        let transcoder = Transcoder::builder().max_sse_event_bytes(256).build();
+        let client = passthrough_client(transport, &transcoder, "https://example.test");
+        let gateway = IngressLayer::new(transcoder)
             .with_store_capture(StoreCapture::new(recorder.clone()).with_limits(1, 1))
             .layer(client);
         let request = native_request(route, provider, br#"{"model":"submitted"}"#, Some(scope()))?;
@@ -266,9 +266,9 @@ where
 {
     let bundles = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&bundles);
-    let translator = Translator::default();
-    let client = passthrough_client(transport, &translator, "http://example.test");
-    let gateway = IngressLayer::new(translator)
+    let transcoder = Transcoder::default();
+    let client = passthrough_client(transport, &transcoder, "http://example.test");
+    let gateway = IngressLayer::new(transcoder)
         .stream_passthrough_requests()
         .with_store_capture(
             StoreCapture::from_sink(move |bundle| sink.lock().unwrap().push(bundle))
@@ -326,7 +326,7 @@ async fn native_observation_builds_trajectories_without_changing_streams()
     );
     let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let transport = service_fn(|request: Request<Body>| async move {
         let truncated = request.uri().query().is_some();
         assert_eq!(
@@ -342,8 +342,8 @@ async fn native_observation_builds_trajectories_without_changing_streams()
             .header(header::CONTENT_TYPE, "text/event-stream")
             .body(Full::new(Bytes::from(wire)))
     });
-    let client = passthrough_client(transport, &translator, "http://example.test");
-    let gateway = IngressLayer::new(translator)
+    let client = passthrough_client(transport, &transcoder, "http://example.test");
+    let gateway = IngressLayer::new(transcoder)
         .stream_passthrough_requests()
         .with_store_capture(StoreCapture::new(recorder.clone()))
         .layer(client);

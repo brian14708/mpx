@@ -1,5 +1,5 @@
-use mpx_protocol::{Error, Extensions, Message, ModelRequest, Protocol, Role, Translator};
-use mpx_tower::transport::HttpTranslator as _;
+use mpx_protocol::{Error, Extensions, Message, ModelRequest, Protocol, Role, Transcoder};
+use mpx_tower::transport::HttpTranscoder as _;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
@@ -12,22 +12,22 @@ proptest! {
         limit in 1..100_000u32, extension in any::<u64>(),
         effort in prop::sample::select(vec!["low", "medium", "high"]),
     ) {
-        let translator = Translator::default();
+        let transcoder = Transcoder::default();
         let input = json!({
             "model": "client", "max_completion_tokens": limit, "reasoning_effort": effort,
             "vendor_field": extension,
             "messages": [{"role": "user", "content": prompt}],
         });
-        let mut decoded = translator.decode_http_request(request("/v1/chat/completions", &input)).unwrap();
+        let mut decoded = transcoder.decode_http_request(request("/v1/chat/completions", &input)).unwrap();
         decoded.body_mut().model.clone_from(&model);
-        let wire = encode_request_json(&translator, &decoded, Protocol::ChatCompletions);
+        let wire = encode_request_json(&transcoder, &decoded, Protocol::ChatCompletions);
         prop_assert_eq!(&wire["model"], &json!(model));
         prop_assert_eq!(&wire["max_completion_tokens"], &json!(limit));
         prop_assert_eq!(&wire["reasoning_effort"], &json!(effort));
         prop_assert!(wire.get("max_tokens").is_none());
         prop_assert_eq!(&wire["vendor_field"], &json!(extension));
 
-        let round_trip = translator.decode_http_request(request("/v1/chat/completions", &wire)).unwrap();
+        let round_trip = transcoder.decode_http_request(request("/v1/chat/completions", &wire)).unwrap();
         prop_assert_eq!(&round_trip.body().messages, &decoded.body().messages);
         prop_assert_eq!(round_trip.body().sampling.max_output_tokens, Some(limit));
     }
@@ -36,7 +36,7 @@ proptest! {
     fn chat_extensions_cannot_shadow_modeled_request_fields(
         prompt in ".{1,40}", shadow in ".{1,40}", extension in any::<bool>(),
     ) {
-        let translator = Translator::default();
+        let transcoder = Transcoder::default();
         let model = ModelRequest::builder()
             .model("target")
             .protocol(Protocol::ChatCompletions)
@@ -51,7 +51,7 @@ proptest! {
                 ],
             ))
             .build();
-        let wire = encode_request_json(&translator, &::http::Request::new(model), Protocol::ChatCompletions);
+        let wire = encode_request_json(&transcoder, &::http::Request::new(model), Protocol::ChatCompletions);
         prop_assert_eq!(&wire["model"], &json!("target"));
         prop_assert_eq!(&wire["messages"][0]["content"], &json!(prompt));
         prop_assert!(wire.get("stream").is_none());
@@ -62,7 +62,7 @@ proptest! {
     fn tool_ids_and_tool_schema_survive_translation(
         suffix in "[a-z0-9]{1,16}", property in "[a-z]{1,12}", return_value in any::<i64>(),
     ) {
-        let translator = Translator::default();
+        let transcoder = Transcoder::default();
         let id = format!("call_{suffix}");
         let schema = json!({
             "type":"object", "properties":{(property.as_str()):{"type":["string","null"]}},
@@ -77,15 +77,15 @@ proptest! {
                 {"role":"tool","tool_call_id":id,"content":return_value.to_string()},
             ],
         });
-        let decoded = translator.decode_http_request(request("/v1/chat/completions", &input)).unwrap();
-        let wire = encode_request_json(&translator, &decoded, Protocol::Responses);
+        let decoded = transcoder.decode_http_request(request("/v1/chat/completions", &input)).unwrap();
+        let wire = encode_request_json(&transcoder, &decoded, Protocol::Responses);
         prop_assert_eq!(&wire["tools"][0]["parameters"], &schema);
         for item in ["function_call", "function_call_output"] {
             let wire_item = wire["input"].as_array().unwrap().iter().find(|value| value["type"] == item);
             prop_assert_eq!(wire_item.map(|value| &value["call_id"]), Some(&json!(id)));
         }
 
-        let gemini = encode_request_json(&translator, &decoded, Protocol::GenerateContent);
+        let gemini = encode_request_json(&transcoder, &decoded, Protocol::GenerateContent);
         prop_assert_eq!(&gemini["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"], &schema);
         prop_assert_eq!(&gemini["contents"][1]["parts"][0]["functionCall"]["id"], &json!(id));
         prop_assert_eq!(&gemini["contents"][2]["parts"][0]["functionResponse"]["id"], &json!(id));
@@ -96,15 +96,15 @@ proptest! {
         field in prop::sample::select(vec!["functions", "function_call", "user", "max_tokens", "reasoning", "thinking", "output_config", "enable_thinking", "thinking_config"]),
         value in prop_oneof![any::<bool>().prop_map(Value::Bool), ".{0,24}".prop_map(Value::String), Just(Value::Null)],
     ) {
-        let translator = Translator::default();
+        let transcoder = Transcoder::default();
         let input = json!({"model":"target","messages":[{"role":"user","content":"hi"}],(field):value});
-        let decoded = translator.decode_http_request(request("/v1/chat/completions", &input));
+        let decoded = transcoder.decode_http_request(request("/v1/chat/completions", &input));
         prop_assert!(matches!(decoded, Err(Error::InvalidRequest { .. })), "accepted {}", field);
     }
 
     #[test]
     fn translated_stream_has_one_terminal_event_and_preserves_text(parts in prop::collection::vec(".{1,20}", 1..8)) {
-        let translator = Translator::default();
+        let transcoder = Transcoder::default();
         let mut frames = parts.iter().map(|part| json!({
             "object":"chat.completion.chunk", "id":"test", "model":"target",
             "choices":[{"index":0,"delta":{"content":part},"finish_reason":null}]
@@ -115,7 +115,7 @@ proptest! {
         }));
         let source = super::sse_frames(&frames) + "data: [DONE]\n\n";
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let bytes = runtime.block_on(transcode_sse(&translator, Protocol::ChatCompletions, Protocol::Responses, source, true));
+        let bytes = runtime.block_on(transcode_sse(&transcoder, Protocol::ChatCompletions, Protocol::Responses, source, true));
         let events = runtime.block_on(sse_data(&bytes)).into_iter()
             .map(|data| serde_json::from_str::<Value>(&data).unwrap()).collect::<Vec<_>>();
         let completed = events.iter().filter(|event| event["type"] == "response.completed").count();

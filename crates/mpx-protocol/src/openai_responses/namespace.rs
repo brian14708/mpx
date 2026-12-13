@@ -135,7 +135,7 @@ impl ToolAliases {
                         invalid(protocol, "a tool namespace requires an array of tools")
                     })?;
                     for member in members {
-                        let tool = super::adapter::decode_tool(member.clone());
+                        let tool = super::codec::decode_tool(member.clone());
                         tools.extend(aliases.offer_named(
                             tool,
                             Some(namespace.to_owned()),
@@ -185,7 +185,7 @@ impl ToolAliases {
             };
             request.tool_choice = Some(translated);
         }
-        // Gemini can rewrite even a plain name. Other adapters can return it as is.
+        // Gemini can rewrite even a plain name. Other codecs can return it as is.
         if protocol != Protocol::GenerateContent {
             aliases
                 .by_wire_name
@@ -205,7 +205,8 @@ impl ToolAliases {
                     ..
                 } => {
                     if client_call
-                        && let Cow::Owned(flat) = self.reference(call_namespace(extensions), name)?
+                        && let Cow::Owned(flat) =
+                            self.reference(call_namespace(extensions), name)?
                     {
                         *name = flat;
                     }

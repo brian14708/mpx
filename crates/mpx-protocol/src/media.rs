@@ -1,11 +1,11 @@
-//! Media helpers shared by the protocol adapters: data URLs, media-type
+//! Media helpers shared by the protocol codecs: data URLs, media-type
 //! detection, and provider file ownership.
 
 use base64::Engine as _;
 
 use crate::{
-    AdapterContext, ContentBlock, DiagnosticKind, Error, MediaSource, ModelRequest, Protocol,
-    Result, Role,
+    CodecContext, ContentBlock, DiagnosticKind, Error, MediaSource, ModelRequest, Protocol, Result,
+    Role,
 };
 
 /// Wraps bare base64 in a data URL, leaving an existing data URL unchanged.
@@ -261,7 +261,7 @@ fn foreign_owner(block: &ContentBlock, target: Protocol) -> Option<Protocol> {
 pub(crate) fn portable_files(
     req: &ModelRequest,
     target: Protocol,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Option<ModelRequest>> {
     let mut found = false;
     let mut probe = |block: &ContentBlock| found |= foreign_owner(block, target).is_some();

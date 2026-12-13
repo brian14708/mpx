@@ -1,5 +1,5 @@
 use crate::transport::{
-    Body, HttpReply as _, HttpReplyTranslator, HttpTranslator as _, PreparedHttpRequest,
+    Body, HttpReply as _, HttpReplyTranscoder, HttpTranscoder as _, PreparedHttpRequest,
     UpstreamBody, encode_native_request, is_passthrough_request,
 };
 use std::{
@@ -16,8 +16,8 @@ use tower_service::Service;
 
 use http_body_util::{BodyExt, Full};
 use mpx_protocol::{
-    Error, ModelRequest, ModelResponseBody, Protocol, ResponseId, Translator, UpstreamScope,
-    adapter::ProtocolAdapter,
+    Error, ModelRequest, ModelResponseBody, Protocol, ResponseId, Transcoder, UpstreamScope,
+    codec::Codec,
 };
 
 use crate::{BoxError, ResponseBody, ServiceError};
@@ -28,7 +28,7 @@ pub(crate) type ResponseFuture =
 enum Dispatch {
     Upstream(
         http::Request<Bytes>,
-        HttpReplyTranslator,
+        HttpReplyTranscoder,
         Option<Protocol>,
         Option<Body>,
     ),
@@ -135,9 +135,11 @@ fn validate_origin(
     let Some(continuation) = request.body().continuation.as_ref() else {
         return Ok(());
     };
-    if upstream.protocol != Some(Protocol::Responses) {
-        return Ok(());
-    }
+    let (protocol, field) = match upstream.protocol {
+        Some(Protocol::Responses) => (Protocol::Responses, "previous_response_id"),
+        Some(Protocol::Interactions) => (Protocol::Interactions, "previous_interaction_id"),
+        _ => return Ok(()),
+    };
     let extensions = request.extensions();
     if extensions
         .get::<ContinuationOrigin>()
@@ -151,8 +153,8 @@ fn validate_origin(
         return Ok(());
     }
     Err(Error::invalid_request(
-        Protocol::Responses,
-        "previous_response_id has no authorized origin on the selected provider account",
+        protocol,
+        format!("{field} has no authorized origin on the selected provider account"),
     ))
 }
 
@@ -160,7 +162,7 @@ fn validate_origin(
 #[derive(Debug, Clone)]
 pub struct UpstreamService<C> {
     transport: C,
-    translator: Translator,
+    transcoder: Transcoder,
     default_upstream: Option<Upstream>,
 }
 
@@ -169,10 +171,10 @@ impl<C> UpstreamService<C> {
     ///
     /// Requests must then carry an [`Upstream`] extension.
     #[must_use]
-    pub const fn new(transport: C, translator: Translator) -> Self {
+    pub const fn new(transport: C, transcoder: Transcoder) -> Self {
         Self {
             transport,
-            translator,
+            transcoder,
             default_upstream: None,
         }
     }
@@ -194,13 +196,13 @@ impl<C> UpstreamService<C> {
             .or(self.default_upstream.as_ref())
     }
 
-    pub(crate) fn continuation_adapter(
+    pub(crate) fn continuation_codec(
         &self,
         request: &http::Request<ModelRequest>,
-    ) -> Option<Arc<dyn ProtocolAdapter>> {
+    ) -> Option<Arc<dyn Codec>> {
         let protocol = self.upstream_for(request)?.protocol?;
-        let adapter = self.translator.adapter(protocol)?;
-        adapter.capabilities().pause_turn.then_some(adapter)
+        let codec = self.transcoder.codec(protocol)?;
+        codec.capabilities().pause_turn.then_some(codec)
     }
 
     pub(crate) fn prepare_retry(
@@ -212,7 +214,7 @@ impl<C> UpstreamService<C> {
             return false;
         };
         self.scope_for(request).is_some_and(|upstream| {
-            self.translator.prepare_retry(
+            self.transcoder.prepare_retry(
                 request,
                 &upstream,
                 response.status(),
@@ -224,7 +226,7 @@ impl<C> UpstreamService<C> {
 
     pub(crate) fn apply_cached_repair(&self, request: &mut http::Request<ModelRequest>) {
         if let Some(upstream) = self.scope_for(request) {
-            self.translator.apply_cached_repair(request, &upstream);
+            self.transcoder.apply_cached_repair(request, &upstream);
         }
     }
 
@@ -250,16 +252,16 @@ impl<C> UpstreamService<C> {
             .upstream_for(request)
             .ok_or(ServiceError::MissingUpstream)?;
         let PreparedHttpRequest { mut wire, reply } = if is_passthrough_request(request) {
-            encode_native_request(&self.translator, request, upstream.protocol)?
+            encode_native_request(&self.transcoder, request, upstream.protocol)?
         } else {
             let scope = Self::scope(upstream, request).ok_or_else(|| {
                 Error::invalid_request(None, "a model request requires an upstream protocol")
             })?;
-            if let Some(response) = self.translator.local_token_count(request, scope.protocol)? {
+            validate_origin(request, upstream)?;
+            if let Some(response) = self.transcoder.local_token_count(request, scope.protocol)? {
                 return Ok(Dispatch::Local(response.map(ResponseBody::Model)));
             }
-            validate_origin(request, upstream)?;
-            self.translator
+            self.transcoder
                 .encode_http_request_for_upstream(request, &scope)?
         };
         upstream.apply(wire.uri_mut())?;
@@ -276,9 +278,8 @@ impl<C> UpstreamService<C> {
 fn native_generation_protocol(
     protocol: Option<Protocol>,
     wire: &http::Request<Bytes>,
-    translator: &Translator,
+    transcoder: &Transcoder,
 ) -> Option<Protocol> {
-    use mpx_protocol::Operation;
     if protocol.is_some() || wire.method() != http::Method::POST {
         return None;
     }
@@ -286,8 +287,8 @@ fn native_generation_protocol(
         .body(())
         .ok()?
         .into_parts();
-    let endpoint = translator.detect(&parts)?;
-    (endpoint.operation() == Some(&Operation::Generate)).then_some(endpoint.protocol())
+    let endpoint = transcoder.detect(&parts)?;
+    endpoint.is_generation().then_some(endpoint.protocol())
 }
 
 impl<C, B> Service<http::Request<ModelRequest>> for UpstreamService<C>
@@ -333,7 +334,7 @@ where
                             let provider = request.extensions().get::<crate::CaptureProvider>();
                             state.dispatch(
                                 protocol,
-                                native_generation_protocol(protocol, &wire, &self.translator),
+                                native_generation_protocol(protocol, &wire, &self.transcoder),
                                 request.body(),
                                 provider,
                                 &wire,
@@ -356,7 +357,7 @@ where
                 });
                 let response = self.transport.call(wire);
                 #[cfg(feature = "store")]
-                let translator = self.translator.clone();
+                let transcoder = self.transcoder.clone();
                 return Box::pin(async move {
                     let response = response.await.map_err(transport_error);
                     #[cfg(feature = "store")]
@@ -369,7 +370,7 @@ where
                             Err(error) => Err(error),
                         };
                         return match decoded {
-                            Ok(response) => Ok(observation.response(response, &translator)),
+                            Ok(response) => Ok(observation.response(response, &transcoder)),
                             Err(error) => {
                                 observation.error(&error.to_api_error());
                                 Err(error)

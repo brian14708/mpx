@@ -1,7 +1,29 @@
-//! Gemini model-family rules and wire-value conversions.
+//! Gemini wire-value conversions and compatibility helpers.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+
+use crate::{
+    CodecContext, DiagnosticKind, EnumToken, Protocol, ReasoningEffort, Result, Tool, ToolChoice,
+    reasoning::{diagnose_effort_mapping, known_provider_effort, provider_effort_text},
+};
+
+use super::wire::ThinkingLevel;
+
+/// A request-wide validated mode can preserve an optional choice with all-strict functions.
+pub(crate) fn validates_all_functions(tools: &[Tool], choice: Option<&ToolChoice>) -> bool {
+    matches!(choice, None | Some(ToolChoice::Auto))
+        && !tools.is_empty()
+        && tools.iter().all(|tool| {
+            matches!(
+                tool,
+                Tool::Function {
+                    strict: Some(true),
+                    ..
+                }
+            )
+        })
+}
 
 /// Stands in for a thought signature on a function call Gemini did not make.
 ///
@@ -21,24 +43,6 @@ const IMAGE_TYPES: [&str; 5] = [
     "image/heic",
     "image/heif",
 ];
-
-/// Returns the major Gemini generation named by a lowercase model ID, if any.
-///
-/// Accepts `gemini-2.5-pro`, `models/gemini-3-flash`, and Vertex publisher
-/// paths. Aliases such as `gemini-flash-latest` name no generation.
-pub(super) fn generation(model: &str) -> Option<u32> {
-    let mut rest = model;
-    while let Some(position) = rest.find("gemini-") {
-        let preceded_ok = position == 0 || rest.as_bytes()[position - 1] == b'/';
-        let tail = &rest[position + "gemini-".len()..];
-        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
-        if preceded_ok && digits > 0 {
-            return tail[..digits].parse().ok();
-        }
-        rest = tail;
-    }
-    None
-}
 
 /// Returns whether Gemini reads an inline image of this MIME type.
 pub(super) fn accepts_image_type(media_type: &str) -> bool {
@@ -126,57 +130,64 @@ pub(crate) fn restore_function_name(name: &str) -> Cow<'_, str> {
     String::from_utf8(restored).map_or(Cow::Borrowed(name), Cow::Owned)
 }
 
-pub(crate) fn model_reasoning_levels(model: &str) -> crate::capability::ReasoningLevels {
-    use crate::capability::ReasoningLevels;
+const fn effort_to_thinking_level(effort: ReasoningEffort) -> ThinkingLevel {
+    match effort {
+        ReasoningEffort::Off | ReasoningEffort::Minimal => ThinkingLevel::Minimal,
+        ReasoningEffort::Low => ThinkingLevel::Low,
+        ReasoningEffort::Medium => ThinkingLevel::Medium,
+        ReasoningEffort::High => ThinkingLevel::High,
+        ReasoningEffort::XHigh | ReasoningEffort::Max => ThinkingLevel::XHigh,
+    }
+}
 
-    let model = model.rsplit_once('/').map_or(model, |(_, id)| id);
-    let model = model.to_ascii_lowercase();
-    let profiles: &[(&[&str], ReasoningLevels)] = &[
-        (
-            &["gemini-4-neon", "gemini-4-hydrogen"],
-            ReasoningLevels::GeminiExtended,
-        ),
-        (
-            &[
-                "gemini-4-carbon",
-                "gemini-4-argon",
-                "gemini-3.8-flash",
-                "gemini-3.1-pro-preview",
-            ],
-            ReasoningLevels::GeminiMedium,
-        ),
-        (
-            &[
-                "gemini-3.6-flash",
-                "gemini-3.5-flash-lite",
-                "gemini-3.1-flash-lite",
-                "gemini-3-flash-preview",
-            ],
-            ReasoningLevels::GeminiFlash,
-        ),
-    ];
-    profiles
-        .iter()
-        .find(|(names, _)| names.iter().any(|&name| model.contains(name)))
-        .map_or(ReasoningLevels::Gemini, |&(_, levels)| levels)
+/// Maps a reasoning effort to the thinking level sent on Gemini's wire.
+pub(crate) fn thinking_level(
+    effort: &EnumToken<ReasoningEffort>,
+    translated: bool,
+    protocol: Protocol,
+    cx: &CodecContext,
+) -> Result<Option<String>> {
+    let supported = cx.model_capabilities(protocol).reasoning_efforts;
+    let requested = effort.value().copied();
+    let selected = requested.and_then(|want| supported.nearest(want));
+    if !translated && selected.is_none() {
+        return Ok(provider_effort_text(effort)
+            .parse::<ThinkingLevel>()
+            .ok()
+            .map(|level| level.to_string()));
+    }
+    let Some(want) = requested else {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            protocol,
+            "reasoning.effort",
+            "an unrecognized reasoning effort was omitted",
+        )?;
+        return Ok(None);
+    };
+    let level = selected.map_or(
+        match want {
+            ReasoningEffort::Off | ReasoningEffort::Minimal | ReasoningEffort::Low => {
+                ThinkingLevel::Low
+            }
+            ReasoningEffort::Medium => ThinkingLevel::Medium,
+            ReasoningEffort::High | ReasoningEffort::XHigh | ReasoningEffort::Max => {
+                ThinkingLevel::High
+            }
+        },
+        effort_to_thinking_level,
+    );
+    let text = level.to_string();
+    if let Some(target) = known_provider_effort(&text) {
+        diagnose_effort_mapping(want, target, protocol, cx)?;
+    }
+    Ok(Some(text))
 }
 
 #[cfg(test)]
 mod tests {
 
     use super::*;
-
-    #[test]
-    fn generation_reads_model_ids() {
-        assert_eq!(generation("gemini-3.1-pro-preview"), Some(3));
-        assert_eq!(generation("models/gemini-3-flash-preview"), Some(3));
-        assert_eq!(
-            generation("projects/p/locations/l/publishers/google/models/gemini-4-argon"),
-            Some(4)
-        );
-        assert_eq!(generation("gemini-flash-latest"), None);
-        assert_eq!(generation("not-gemini-3"), None);
-    }
 
     #[test]
     fn invalid_function_names_round_trip() {

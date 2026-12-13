@@ -5,10 +5,10 @@ use strum::{AsRefStr, Display, EnumString};
 use serde_json::{Value, json};
 
 use crate::{
-    AdapterContext, ApiError, BlockDelta, ClientContext, ContentBlock, Extensions, Protocol,
-    Result, SseEvent, StopReason, StreamDecoder, StreamEncoder, StreamEvent, ToolExecutor, Usage,
+    ApiError, BlockDelta, ClientContext, CodecContext, ContentBlock, Extensions, Protocol, Result,
+    SseEvent, StopReason, StreamDecoder, StreamEncoder, StreamEvent, ToolExecutor, Usage,
     anthropic_messages::{
-        adapter, policy, signature,
+        codec, policy, signature,
         wire::{self, MessagesResponse, WireUsage},
     },
     response::normalize_tool_stop_reason,
@@ -113,7 +113,7 @@ impl StreamDecoder for MessagesStreamDecoder {
     fn decode(
         &mut self,
         frame: SseEvent,
-        cx: &AdapterContext,
+        cx: &CodecContext,
         out: &mut Vec<StreamEvent>,
     ) -> Result<()> {
         if crate::sse::is_done(&frame) {
@@ -149,7 +149,7 @@ impl StreamDecoder for MessagesStreamDecoder {
             }
             EventKind::ContentBlockStart => {
                 let index = event_index(&value)?;
-                let block = adapter::decode_block(take_field(&mut value, "content_block"), cx)?;
+                let block = codec::decode_block(take_field(&mut value, "content_block"), cx)?;
                 self.saw_tool_call |= block.tool_executor() == Some(ToolExecutor::Client);
                 if let ContentBlock::ToolCall { arguments, .. } = &block
                     && !arguments.is_trivial()
@@ -249,7 +249,7 @@ impl StreamDecoder for MessagesStreamDecoder {
         Ok(())
     }
 
-    fn finish(&mut self, _cx: &AdapterContext, _out: &mut Vec<StreamEvent>) -> Result<()> {
+    fn finish(&mut self, _cx: &CodecContext, _out: &mut Vec<StreamEvent>) -> Result<()> {
         if self.stopped {
             Ok(())
         } else {
@@ -267,7 +267,7 @@ fn push_usage(events: &mut Vec<StreamEvent>, mut usage: WireUsage) {
         events.push(StreamEvent::ServiceTier { service_tier });
     }
     events.push(StreamEvent::UsageUpdate {
-        usage: adapter::decode_usage(usage),
+        usage: codec::decode_usage(usage),
     });
 }
 
@@ -337,7 +337,7 @@ impl MessagesStreamEncoder {
             .pending_start
             .take()
             .unwrap_or_else(|| (String::new(), self.model.clone(), Extensions::new()));
-        let mut usage = adapter::encode_usage(&self.usage, self.service_tier.as_ref());
+        let mut usage = codec::encode_usage(&self.usage, self.service_tier.as_ref());
         // Messages clients require both opening counters. These placeholders
         // are only for the wire shape, not authoritative usage in message_delta.
         if let Value::Object(fields) = &mut usage {
@@ -359,7 +359,7 @@ impl MessagesStreamEncoder {
         vec![frame(EventKind::MessageStart, json!({"message":message}))]
     }
 
-    fn process(&mut self, event: StreamEvent, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn process(&mut self, event: StreamEvent, cx: &CodecContext) -> Result<Vec<SseEvent>> {
         if let StreamEvent::BlockStart { index, .. }
         | StreamEvent::BlockDelta { index, .. }
         | StreamEvent::BlockStop { index } = &event
@@ -379,7 +379,7 @@ impl MessagesStreamEncoder {
         self.encode_now(&event, cx)
     }
 
-    fn encode_now(&mut self, event: &StreamEvent, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn encode_now(&mut self, event: &StreamEvent, cx: &CodecContext) -> Result<Vec<SseEvent>> {
         match event {
             StreamEvent::MessageStart {
                 id,
@@ -403,11 +403,11 @@ impl MessagesStreamEncoder {
                         results,
                         extensions,
                     },
-            } if adapter::native_search_call_id(extensions).is_none() => {
+            } if codec::native_search_call_id(extensions).is_none() => {
                 // Anthropic pairs every search result with the call it answers.
                 let call_index = self.next_index;
                 self.next_index = self.next_index.saturating_add(1);
-                let id = adapter::server_tool_use_id();
+                let id = codec::server_tool_use_id();
                 let input = query
                     .as_ref()
                     .map_or_else(|| json!({}), |query| json!({"query": query}));
@@ -416,7 +416,7 @@ impl MessagesStreamEncoder {
                 Ok(vec![
                     frame(
                         EventKind::ContentBlockStart,
-                        json!({"index":call_index,"content_block":adapter::search_call_block(&id, None)}),
+                        json!({"index":call_index,"content_block":codec::search_call_block(&id, None)}),
                     ),
                     frame(
                         EventKind::ContentBlockDelta,
@@ -425,7 +425,7 @@ impl MessagesStreamEncoder {
                     frame(EventKind::ContentBlockStop, json!({"index":call_index})),
                     frame(
                         EventKind::ContentBlockStart,
-                        json!({"index":client_index,"content_block":adapter::search_result_block(&id, results)}),
+                        json!({"index":client_index,"content_block":codec::search_result_block(&id, results)}),
                     ),
                 ])
             }
@@ -442,7 +442,7 @@ impl MessagesStreamEncoder {
                         let executor = block.tool_executor().unwrap_or_default();
                         self.saw_tool_call |= executor == ToolExecutor::Client;
                         if arguments.as_str().is_empty() {
-                            Some(adapter::encode_tool_use(
+                            Some(codec::encode_tool_use(
                                 id,
                                 name,
                                 json!({}),
@@ -452,10 +452,10 @@ impl MessagesStreamEncoder {
                                 cx,
                             )?)
                         } else {
-                            adapter::encode_block(block, cx)?
+                            codec::encode_block(block, cx)?
                         }
                     }
-                    _ => adapter::encode_block(block, cx)?,
+                    _ => codec::encode_block(block, cx)?,
                 };
                 let Some(mut content) = content else {
                     return Ok(Vec::new());
@@ -466,7 +466,7 @@ impl MessagesStreamEncoder {
                 } = block
                     && signature::is_foreign_seal(seal)
                 {
-                    self.active_has_responses_seal = adapter::carries_reasoning(seal);
+                    self.active_has_responses_seal = codec::carries_reasoning(seal);
                     if let Some(Value::String(signature)) = content.get_mut("signature") {
                         self.foreign_signature = Some(std::mem::take(signature));
                     }
@@ -474,7 +474,7 @@ impl MessagesStreamEncoder {
                 if block.tool_executor() == Some(ToolExecutor::Client)
                     && std::mem::take(&mut self.expects_thinking)
                 {
-                    adapter::mark_thinking_replay(&mut content, cx)?;
+                    codec::mark_thinking_replay(&mut content, cx)?;
                 }
                 let client_index = self.client_index(*index);
                 self.active = Some(*index);
@@ -488,15 +488,6 @@ impl MessagesStreamEncoder {
                     return Ok(Vec::new());
                 };
                 let (kind, body) = match delta {
-                    BlockDelta::ScoredText { text, .. } => {
-                        cx.diagnose(
-                            crate::DiagnosticKind::Dropped,
-                            Protocol::Messages,
-                            "stream.logprobs",
-                            "Messages cannot represent token scores",
-                        )?;
-                        (DeltaKind::Text, json!({"text":text}))
-                    }
                     BlockDelta::Text(text) => (DeltaKind::Text, json!({"text":text})),
                     BlockDelta::Reasoning(text) | BlockDelta::ReasoningSummary(text) => {
                         (DeltaKind::Thinking, json!({"thinking":text}))
@@ -512,7 +503,7 @@ impl MessagesStreamEncoder {
                         (DeltaKind::Signature, json!({"signature":seal.value}))
                     }
                     BlockDelta::Seal(seal) if self.active_thinking => {
-                        self.active_has_responses_seal = adapter::carries_reasoning(seal);
+                        self.active_has_responses_seal = codec::carries_reasoning(seal);
                         self.foreign_signature = signature::is_foreign_seal(seal)
                             .then(|| signature::wrap_foreign_seal(seal, &Extensions::new()));
                         return Ok(Vec::new());
@@ -586,7 +577,7 @@ impl MessagesStreamEncoder {
                 frames.extend([
                     frame(
                         EventKind::MessageDelta,
-                        json!({"delta":self.final_delta(&reason),"usage":adapter::encode_usage(&self.usage, self.service_tier.as_ref())}),
+                        json!({"delta":self.final_delta(&reason),"usage":codec::encode_usage(&self.usage, self.service_tier.as_ref())}),
                     ),
                     frame(EventKind::MessageStop, json!({})),
                 ]);
@@ -607,6 +598,7 @@ impl MessagesStreamEncoder {
             // before it is an SSE comment.
             StreamEvent::Ping if !self.started => Ok(vec![crate::sse::comment("ping")]),
             StreamEvent::Ping => Ok(vec![frame(EventKind::Ping, json!({}))]),
+            StreamEvent::Citations { .. } => Ok(Vec::new()),
         }
     }
 
@@ -631,7 +623,7 @@ impl MessagesStreamEncoder {
         })
     }
 
-    fn close_open_and_pending(&mut self, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn close_open_and_pending(&mut self, cx: &CodecContext) -> Result<Vec<SseEvent>> {
         let mut frames = Vec::new();
         loop {
             if let Some(active) = self.active {
@@ -647,7 +639,7 @@ impl MessagesStreamEncoder {
         Ok(frames)
     }
 
-    fn drain_pending(&mut self, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn drain_pending(&mut self, cx: &CodecContext) -> Result<Vec<SseEvent>> {
         let mut frames = Vec::new();
         while self.active.is_none()
             && let Some((_, events)) = self.pending.pop_front()
@@ -665,7 +657,7 @@ impl MessagesStreamEncoder {
         vec![
             frame(
                 EventKind::MessageDelta,
-                json!({"delta":self.final_delta(&reason),"usage":adapter::encode_usage(&self.usage, self.service_tier.as_ref())}),
+                json!({"delta":self.final_delta(&reason),"usage":codec::encode_usage(&self.usage, self.service_tier.as_ref())}),
             ),
             frame(EventKind::MessageStop, json!({})),
         ]
@@ -676,7 +668,7 @@ impl StreamEncoder for MessagesStreamEncoder {
     fn encode(
         &mut self,
         mut event: StreamEvent,
-        cx: &AdapterContext,
+        cx: &CodecContext,
         out: &mut Vec<SseEvent>,
     ) -> Result<()> {
         if self.stopped {
@@ -705,7 +697,7 @@ impl StreamEncoder for MessagesStreamEncoder {
         Ok(())
     }
 
-    fn finish(&mut self, cx: &AdapterContext, out: &mut Vec<SseEvent>) -> Result<()> {
+    fn finish(&mut self, cx: &CodecContext, out: &mut Vec<SseEvent>) -> Result<()> {
         if !self.stopped {
             out.extend(self.ensure_started());
             out.extend(self.close_open_and_pending(cx)?);

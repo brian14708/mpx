@@ -17,10 +17,10 @@ use http_body_util::{
 use serde_json::value::RawValue;
 
 use mpx_protocol::{
-    ApiError, ClientContext, Diagnostics, Endpoint, Error, GenerationBody, ModelRequest,
-    ModelResponseBody, PreparedRequest, Protocol, ReplyTranslator, RequestContext, Result,
-    Translator, UpstreamScope, adapter::AdapterOptions, headers::passthrough_response_headers,
-    prelude::*,
+    ApiError, ClientContext, Diagnostics, Endpoint, Error, ModelRequest, ModelResponseBody,
+    PreparedRequest, Protocol, ReplyTranscoder, RequestContext, RequestExt as _, Result,
+    Transcoder, UpstreamScope, WireResponseBody, codec::CodecOptions,
+    headers::passthrough_response_headers,
 };
 
 pub use body::forward_body;
@@ -67,24 +67,24 @@ pub struct PreparedHttpRequest {
     /// Outbound request before the host applies its upstream origin.
     pub wire: Request<Bytes>,
     /// Translates a model reply or forwards a caller-owned passthrough reply.
-    pub reply: HttpReplyTranslator,
+    pub reply: HttpReplyTranscoder,
 }
 
 /// Reply handling paired with a prepared HTTP request.
 #[derive(Debug, Clone)]
-pub struct HttpReplyTranslator(Reply);
+pub struct HttpReplyTranscoder(Reply);
 
 #[derive(Debug, Clone)]
 enum Reply {
-    Model(ReplyTranslator),
+    Model(ReplyTranscoder),
     Native {
-        translator: Translator,
+        transcoder: Transcoder,
         client: Option<ClientContext>,
         diagnostics: Diagnostics,
     },
 }
 
-impl HttpReplyTranslator {
+impl HttpReplyTranscoder {
     /// The original client's protocol and response preferences, when identified.
     #[must_use]
     pub const fn client_context(&self) -> Option<&ClientContext> {
@@ -117,8 +117,8 @@ impl HttpReplyTranslator {
     }
 }
 
-/// HTTP transport integration for a parsed protocol translator.
-pub trait HttpTranslator {
+/// HTTP transport integration for a parsed protocol transcoder.
+pub trait HttpTranscoder {
     /// Parses the HTTP body and resolves the ingress endpoint.
     ///
     /// # Errors
@@ -173,7 +173,7 @@ pub trait HttpTranslator {
     fn encode_error(&self, protocol: Protocol, error: &ApiError) -> Response<Body>;
 }
 
-/// HTTP transport integration for a prepared request's paired reply translator.
+/// HTTP transport integration for a prepared request's paired reply transcoder.
 pub trait HttpReply: Sync {
     /// Decoded response body type.
     type Decoded: Send;
@@ -214,13 +214,13 @@ pub(crate) fn is_passthrough_request(request: &Request<ModelRequest>) -> bool {
 }
 
 pub(super) fn route_http_request(
-    translator: &Translator,
+    transcoder: &Transcoder,
     parts: &mut http::request::Parts,
 ) -> Result<Option<Endpoint>> {
     if parts.extensions.get::<Passthrough>().is_some() {
         return Ok(None);
     }
-    if let Some(endpoint) = translator.detect(parts) {
+    if let Some(endpoint) = transcoder.detect(parts) {
         if endpoint.is_passthrough() && parts.extensions.get::<NativeRoute>().is_none() {
             parts
                 .extensions
@@ -236,7 +236,7 @@ pub(super) fn route_http_request(
 }
 
 pub(crate) fn decode_request(
-    translator: &Translator,
+    transcoder: &Transcoder,
     mut parts: http::request::Parts,
     bytes: Bytes,
     endpoint: Option<Endpoint>,
@@ -244,17 +244,17 @@ pub(crate) fn decode_request(
     match endpoint {
         Some(endpoint) if endpoint.is_local() => {
             parts.extensions.insert(endpoint);
-            translator.decode_request_head(parts)
+            transcoder.decode_request_head(parts)
         }
         Some(endpoint) if !endpoint.is_passthrough() => {
-            translator.decode_request(parse_request(parts, &bytes, endpoint)?)
+            transcoder.decode_request(parse_request(parts, &bytes, endpoint)?)
         }
-        endpoint => decode_native_request(translator, parts, bytes, endpoint),
+        endpoint => decode_native_request(transcoder, parts, bytes, endpoint),
     }
 }
 
 fn decode_native_request(
-    translator: &Translator,
+    transcoder: &Transcoder,
     mut parts: http::request::Parts,
     bytes: Bytes,
     endpoint: Option<Endpoint>,
@@ -269,7 +269,7 @@ fn decode_native_request(
     } else {
         None
     };
-    let session = translator.session_id_from_headers(None, &parts.headers)?;
+    let session = transcoder.session_id_from_headers(None, &parts.headers)?;
     parts.extensions.remove::<Endpoint>();
     parts
         .extensions
@@ -285,7 +285,7 @@ fn decode_native_request(
     Ok(request)
 }
 
-impl HttpTranslator for Translator {
+impl HttpTranscoder for Transcoder {
     fn decode_http_request(&self, request: Request<Bytes>) -> Result<Request<ModelRequest>> {
         let (mut parts, bytes) = request.into_parts();
         let endpoint = route_http_request(self, &mut parts)?;
@@ -332,7 +332,8 @@ impl HttpTranslator for Translator {
             return self.encode_http_request(&request, protocol);
         }
         let request = parse_request(parts, &bytes, endpoint)?;
-        Ok(render_request(self.translate_request(request, protocol)?))
+        let decoded = self.decode_request(request)?;
+        Ok(render_request(self.encode_request(&decoded, protocol)?))
     }
 
     async fn decode_response<B: UpstreamBody>(
@@ -341,8 +342,8 @@ impl HttpTranslator for Translator {
         endpoint: impl Into<Endpoint> + Send,
     ) -> Result<Response<ModelResponseBody>> {
         let endpoint = endpoint.into();
-        decode_http_response(response, &endpoint, self.adapter_options(), |response| {
-            self.decode_generation(response, endpoint.clone())
+        decode_http_response(response, &endpoint, self.codec_options(), |response| {
+            self.decode_reply(response, endpoint.clone())
         })
         .await
     }
@@ -360,7 +361,7 @@ impl HttpTranslator for Translator {
     }
 }
 
-impl HttpReply for ReplyTranslator {
+impl HttpReply for ReplyTranscoder {
     type Decoded = ModelResponseBody;
 
     async fn decode<B: UpstreamBody>(
@@ -370,20 +371,20 @@ impl HttpReply for ReplyTranslator {
         decode_http_response(
             response,
             self.upstream_endpoint(),
-            self.adapter_options(),
-            |response| self.decode_generation(response),
+            self.codec_options(),
+            |response| self.decode_reply(response),
         )
         .await
     }
 
     async fn encode(&self, response: Response<ModelResponseBody>) -> Result<Response<Body>> {
         let response = self.buffer_stream(response).await?;
-        let encoded = self.encode_generation(response)?;
+        let encoded = self.encode_reply(response)?;
         Ok(render(encoded))
     }
 }
 
-impl HttpReply for HttpReplyTranslator {
+impl HttpReply for HttpReplyTranscoder {
     type Decoded = ResponseBody;
 
     async fn decode<B: UpstreamBody>(
@@ -409,14 +410,14 @@ impl HttpReply for HttpReplyTranslator {
                 reply.encode(Response::from_parts(parts, body)).await
             }
             Reply::Native {
-                translator,
+                transcoder,
                 client,
                 diagnostics,
             } => {
                 response.extensions_mut().insert(diagnostics.clone());
                 match client {
-                    Some(client) => encode_gateway_response(translator, response, client).await,
-                    None => encode_native_response(translator, response, None),
+                    Some(client) => encode_gateway_response(transcoder, response, client).await,
+                    None => encode_native_response(transcoder, response, None),
                 }
             }
         }
@@ -434,7 +435,7 @@ fn parse_request(
 }
 
 pub(crate) fn encode_native_request(
-    translator: &Translator,
+    transcoder: &Transcoder,
     request: &Request<ModelRequest>,
     protocol: Option<Protocol>,
 ) -> Result<PreparedHttpRequest> {
@@ -476,7 +477,7 @@ pub(crate) fn encode_native_request(
     )?;
     if let Some(native_client) = &native_client {
         let protocol = native_client.endpoint().protocol();
-        translator.forward_request_headers(
+        transcoder.forward_request_headers(
             protocol,
             protocol,
             client,
@@ -487,8 +488,8 @@ pub(crate) fn encode_native_request(
     let diagnostics = context
         .map(|context| context.diagnostics().clone())
         .unwrap_or_default();
-    let reply = HttpReplyTranslator(Reply::Native {
-        translator: translator.clone(),
+    let reply = HttpReplyTranscoder(Reply::Native {
+        transcoder: transcoder.clone(),
         client: native_client,
         diagnostics,
     });
@@ -500,7 +501,7 @@ fn render_request(prepared: PreparedRequest) -> PreparedHttpRequest {
     let wire = wire.map(json_bytes);
     PreparedHttpRequest {
         wire,
-        reply: HttpReplyTranslator(Reply::Model(reply)),
+        reply: HttpReplyTranscoder(Reply::Model(reply)),
     }
 }
 
@@ -511,8 +512,8 @@ fn native_response<B: UpstreamBody>(response: Response<B>) -> Response<ResponseB
 async fn decode_http_response<B: UpstreamBody>(
     response: Response<B>,
     endpoint: &Endpoint,
-    options: &AdapterOptions,
-    decode: impl FnOnce(Response<GenerationBody>) -> Result<Response<ModelResponseBody>>,
+    options: &CodecOptions,
+    decode: impl FnOnce(Response<WireResponseBody>) -> Result<Response<ModelResponseBody>>,
 ) -> Result<Response<ModelResponseBody>> {
     if endpoint.is_passthrough() {
         return Err(Error::InvalidRequest {
@@ -551,32 +552,32 @@ async fn decode_http_response<B: UpstreamBody>(
             serde_json::value::to_raw_value(&String::from_utf8_lossy(&bytes)).expect("JSON string")
         }
     };
-    decode(Response::from_parts(parts, GenerationBody::Json(raw)))
+    decode(Response::from_parts(parts, WireResponseBody::Json(raw)))
 }
 
 fn decode_sse_response(
     parts: http::response::Parts,
     data: impl Stream<Item = Result<Bytes>> + Send + 'static,
-    options: &AdapterOptions,
-    decode: impl FnOnce(Response<GenerationBody>) -> Result<Response<ModelResponseBody>>,
+    options: &CodecOptions,
+    decode: impl FnOnce(Response<WireResponseBody>) -> Result<Response<ModelResponseBody>>,
 ) -> Result<Response<ModelResponseBody>> {
     let framer = SseFramer::new(options.max_sse_event_bytes);
     let events = sse::frame_stream(data, framer).map_err(Error::from);
-    decode(Response::from_parts(parts, GenerationBody::sse(events)))
+    decode(Response::from_parts(parts, WireResponseBody::sse(events)))
 }
 
 async fn encode_http_response(
-    translator: &Translator,
+    transcoder: &Transcoder,
     response: Response<ModelResponseBody>,
     client: &ClientContext,
 ) -> Result<Response<Body>> {
-    let response = translator.buffer_stream(response, client).await?;
-    let encoded = translator.encode_generation(response, client)?;
+    let response = transcoder.buffer_stream(response, client).await?;
+    let encoded = transcoder.encode_reply(response, client)?;
     Ok(render(encoded))
 }
 
 pub(crate) async fn encode_gateway_response(
-    translator: &Translator,
+    transcoder: &Transcoder,
     response: Response<ResponseBody>,
     client: &ClientContext,
 ) -> Result<Response<Body>> {
@@ -586,7 +587,7 @@ pub(crate) async fn encode_gateway_response(
             ResponseBody::Passthrough(_) | ResponseBody::Model(ModelResponseBody::Error(_))
         )
     {
-        return encode_native_response(translator, response, Some(client.endpoint().protocol()));
+        return encode_native_response(transcoder, response, Some(client.endpoint().protocol()));
     }
     let (parts, body) = response.into_parts();
     let ResponseBody::Model(body) = body else {
@@ -595,11 +596,11 @@ pub(crate) async fn encode_gateway_response(
             message: "the caller handles passthrough responses".to_owned(),
         });
     };
-    encode_http_response(translator, Response::from_parts(parts, body), client).await
+    encode_http_response(transcoder, Response::from_parts(parts, body), client).await
 }
 
 pub(crate) fn encode_native_response(
-    translator: &Translator,
+    transcoder: &Transcoder,
     response: Response<ResponseBody>,
     protocol: Option<Protocol>,
 ) -> Result<Response<Body>> {
@@ -610,7 +611,7 @@ pub(crate) fn encode_native_response(
             Ok(Response::from_parts(parts, body))
         }
         ResponseBody::Model(ModelResponseBody::Error(error)) => {
-            let (mut encoded, body) = encode_http_error(translator, protocol, &error).into_parts();
+            let (mut encoded, body) = encode_http_error(transcoder, protocol, &error).into_parts();
             if !parts.status.is_success() {
                 encoded.status = parts.status;
             }
@@ -624,12 +625,12 @@ pub(crate) fn encode_native_response(
 }
 
 pub(crate) fn encode_http_error(
-    translator: &Translator,
+    transcoder: &Transcoder,
     protocol: Option<Protocol>,
     error: &ApiError,
 ) -> Response<Body> {
     if let Some(protocol) = protocol
-        && let Ok(response) = translator.encode_api_error(protocol, error)
+        && let Ok(response) = transcoder.encode_api_error(protocol, error)
     {
         return response.map(|json| bytes_body(json_bytes(json)));
     }
@@ -642,10 +643,10 @@ pub(crate) fn encode_http_error(
     response
 }
 
-fn render(response: Response<GenerationBody>) -> Response<Body> {
+fn render(response: Response<WireResponseBody>) -> Response<Body> {
     response.map(|body| match body {
-        GenerationBody::Json(raw) => bytes_body(json_bytes(raw)),
-        GenerationBody::Sse(events) => sse::encode_sse(events),
+        WireResponseBody::Json(raw) => bytes_body(json_bytes(raw)),
+        WireResponseBody::Sse(events) => sse::encode_sse(events),
     })
 }
 

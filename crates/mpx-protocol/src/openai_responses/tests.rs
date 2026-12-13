@@ -1,68 +1,77 @@
 use http::header;
+use rstest::rstest;
 use serde_json::{Value, json};
 
-use crate::adapter_test_support::json_frames;
+use crate::codec_test_support::json_frames;
 use crate::openai_responses::ToolAliases;
 use crate::openai_responses::stream::{ResponsesStreamDecoder, ResponsesStreamEncoder};
 use crate::test_support::{
-    body, collect_body, collect_json, request, sse_data, sse_frames, sse_json,
+    body, collect_body, collect_json, encode_request_json, request, sse_data, sse_frames, sse_json,
+    translate, wire_json,
 };
-use crate::test_transport::HttpTranslator as _;
+use crate::test_transport::HttpTranscoder as _;
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Endpoint,
+    ApiError, ApiErrorKind, BlockDelta, ClientContext, Codec, CodecContext, ContentBlock, Endpoint,
     Error, EventStream, Extensions, LossPolicy, Message, ModelResponse, ModelResponseBody,
-    Protocol, ProtocolAdapter, ReasoningSeal, Role, SseEvent, StopReason, StreamDecoder,
-    StreamEvent, Tool, ToolArguments, ToolCallId, Translator, UpstreamScope, Usage, prelude::*,
+    Protocol, ReasoningSeal, RequestExt as _, Role, SseEvent, StopReason, StreamDecoder,
+    StreamEvent, Tool, ToolArguments, ToolCallId, Transcoder, UpstreamScope, Usage,
 };
 
 #[test]
-fn responses_reasoning_repair_rebinds_valid_marks_but_not_stale_ones() {
-    let translator = Translator::default();
+fn responses_ignores_effort_suggestions_in_upstream_errors() {
+    let transcoder = Transcoder::default();
     let input = json!({"model":"gpt-5.6-sol","reasoning":{"effort":"high"},
         "prompt_cache_options":{"mode":"explicit"},
         "input":[{"role":"user","content":[
             {"type":"input_text","text":"prefix","prompt_cache_breakpoint":{"mode":"explicit"}},
             {"type":"input_text","text":"suffix"}]}]});
     let decode = || {
-        translator
+        let mut decoded = transcoder
             .decode_http_request(request("/v1/responses", &input))
-            .unwrap()
+            .unwrap();
+        "target-model".clone_into(&mut decoded.body_mut().model);
+        let mut profile = crate::capability::ModelCapabilities::for_protocol(Protocol::Responses);
+        profile
+            .reasoning_efforts
+            .insert(crate::ReasoningEffort::Medium);
+        decoded.context_mut().set_model_capabilities(Some(profile));
+        decoded
     };
     let upstream = UpstreamScope {
         protocol: Protocol::Responses,
         base_uri: "https://api.openai.com".parse().unwrap(),
         account_id: None,
     };
-    let mut error = ApiError::new(ApiErrorKind::InvalidRequest, "Supported values are: 'low'.");
-    error.param = Some("reasoning.effort".to_owned());
+    let error = ApiError::new(
+        ApiErrorKind::InvalidRequest,
+        "Unsupported value: 'medium' is not supported with the selected model. Supported values are: 'low'.",
+    );
     let mut retried = decode();
-    assert!(translator.prepare_adapter_retry(
+    let encoded = transcoder
+        .encode_http_request(&retried, Protocol::Responses)
+        .unwrap();
+    let original = wire_json(&encoded);
+    assert_eq!(original["reasoning"]["effort"], "medium");
+    assert!(!transcoder.prepare_codec_retry(
         &mut retried,
         &upstream,
         http::StatusCode::BAD_REQUEST,
         &error
     ));
     let mut cached = decode();
-    assert!(translator.apply_cached_repair(&mut cached, &upstream));
-    for repaired in [retried, cached] {
-        let encoded = translator
-            .encode_http_request(&repaired, Protocol::Responses)
+    assert!(!transcoder.apply_cached_repair(&mut cached, &upstream));
+    for unchanged in [retried, cached] {
+        let encoded = transcoder
+            .encode_http_request(&unchanged, Protocol::Responses)
             .unwrap();
-        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
-        assert_eq!(wire["reasoning"]["effort"], "low");
-        assert!(encoded.reply.diagnostics().entries().iter().any(|entry| {
-            entry.path == "reasoning.effort" && entry.severity == crate::DiagnosticSeverity::Warning
-        }));
-        let parts = &wire["input"][0]["content"];
-        assert_eq!(parts[0]["prompt_cache_breakpoint"]["mode"], "explicit");
-        assert!(parts[1].get("prompt_cache_breakpoint").is_none());
+        assert_eq!(wire_json(&encoded), original);
     }
 
     let mut stale = decode();
     stale.body_mut().messages[0].content[0] = ContentBlock::text("caller changed this prefix");
-    assert!(translator.apply_cached_repair(&mut stale, &upstream));
+    assert!(!transcoder.apply_cached_repair(&mut stale, &upstream));
     assert!(
-        translator
+        transcoder
             .encode_http_request(&stale, Protocol::Responses)
             .unwrap_err()
             .to_string()
@@ -70,85 +79,32 @@ fn responses_reasoning_repair_rebinds_valid_marks_but_not_stale_ones() {
     );
 }
 
-#[tokio::test]
-async fn foreign_response_headers_report_echo_as_info_and_unknown_fields_as_warnings() {
-    use crate::{DiagnosticSeverity, Diagnostics};
-
-    let translator = Translator::default();
-    for (extra, expected) in [
-        (
-            json!({"created_at": 1, "instructions": "be brief", "error": null}),
-            DiagnosticSeverity::Info,
-        ),
-        (
-            json!({"instructions": "be brief", "content_filters": [{"blocked": true}]}),
-            DiagnosticSeverity::Warning,
-        ),
-    ] {
-        let mut response = json!({"id":"resp_1", "object":"response", "model":"m", "status":"completed", "output":[
-            {"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"hi"}]}
-        ]});
-        response
-            .as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        let model = translator
-            .decode_response(
-                http::Response::new(body(response.to_string())),
-                Protocol::Responses,
-            )
-            .await
-            .unwrap();
-        let diagnostics = model.extensions().get::<Diagnostics>().unwrap().clone();
-        let reply = translator
-            .encode_response(model, &ClientContext::new(Protocol::Messages))
-            .await
-            .unwrap();
-        let wire: Value = collect_json(reply.into_body()).await;
-        assert_eq!(wire["content"][0]["text"], "hi");
-        assert!(wire.get("instructions").is_none());
-        let entries = diagnostics.entries();
-        let diagnostic = entries
-            .iter()
-            .find(|entry| entry.path == "response.extra")
-            .unwrap();
-        assert_eq!(diagnostic.severity, expected);
-        if expected == DiagnosticSeverity::Warning {
-            assert_eq!(
-                diagnostic.message,
-                r#"Omitted unknown fields ("content_filters", "instructions", "object") from responses while encoding messages"#
-            );
-        }
+#[rstest]
+fn responses_preserves_storage_preference_with_or_without_continuation(
+    #[values(None, Some("resp_previous"))] previous_response_id: Option<&str>,
+    #[values(false, true)] store: bool,
+) {
+    let transcoder = Transcoder::default();
+    let mut input = json!({"model":"gpt-5.6-sol", "input":"hello", "store":store});
+    if let Some(id) = previous_response_id {
+        input["previous_response_id"] = json!(id);
     }
-}
-
-#[test]
-fn responses_preserves_storage_preference_with_or_without_continuation() {
-    let translator = Translator::default();
-    for previous_response_id in [None, Some("resp_previous")] {
-        for store in [false, true] {
-            let mut input = json!({"model":"gpt-5.6-sol", "input":"hello", "store":store});
-            if let Some(id) = previous_response_id {
-                input["previous_response_id"] = json!(id);
-            }
-            let decoded = translator
-                .decode_http_request(request("/v1/responses", &input))
-                .expect("Responses request decodes");
-            let encoded = translator
-                .encode_http_request(&decoded, Protocol::Responses)
-                .expect("Responses request encodes");
-            let wire: Value =
-                serde_json::from_slice(&encoded.wire.into_body()).expect("encoded request is JSON");
-            assert_eq!(wire["store"], store);
-            assert_eq!(wire["previous_response_id"].as_str(), previous_response_id);
-        }
-    }
+    let decoded = transcoder
+        .decode_http_request(request("/v1/responses", &input))
+        .expect("Responses request decodes");
+    let encoded = transcoder
+        .encode_http_request(&decoded, Protocol::Responses)
+        .expect("Responses request encodes");
+    let wire: Value =
+        serde_json::from_slice(&encoded.wire.into_body()).expect("encoded request is JSON");
+    assert_eq!(wire["store"], store);
+    assert_eq!(wire["previous_response_id"].as_str(), previous_response_id);
 }
 
 #[test]
 fn responses_accepts_string_and_array_message_content() {
-    let translator = Translator::default();
-    let decoded = translator
+    let transcoder = Transcoder::default();
+    let decoded = transcoder
         .decode_http_request(request(
             "/v1/responses",
             &json!({
@@ -161,7 +117,7 @@ fn responses_accepts_string_and_array_message_content() {
             }),
         ))
         .expect("Responses request decodes");
-    let encoded = translator
+    let encoded = transcoder
         .encode_http_request(&decoded, Protocol::Responses)
         .expect("Responses request encodes");
     let wire: Value =
@@ -191,8 +147,8 @@ fn responses_accepts_string_and_array_message_content() {
 
 #[test]
 fn native_input_items_use_their_reported_role() {
-    let translator = Translator::default();
-    let decoded = translator
+    let transcoder = Transcoder::default();
+    let decoded = transcoder
         .decode_http_request(request(
             "/v1/responses",
             &json!({
@@ -227,7 +183,7 @@ fn native_input_items_use_their_reported_role() {
 
 #[test]
 fn agent_messages_preserve_message_boundaries_while_output_items_merge() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let input = json!([
         {"type":"message","role":"assistant","content":[
             {"type":"output_text","text":"before"}
@@ -242,7 +198,7 @@ fn agent_messages_preserve_message_boundaries_while_output_items_merge() {
         ]},
         {"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}
     ]);
-    let decoded = translator
+    let decoded = transcoder
         .decode_http_request(request(
             "/v1/responses",
             &json!({"model":"gpt-5.6-sol", "input":input}),
@@ -266,16 +222,13 @@ fn agent_messages_preserve_message_boundaries_while_output_items_merge() {
             if text == "after" && name == "lookup"
     ));
 
-    let encoded = translator
-        .encode_http_request(&decoded, Protocol::Responses)
-        .unwrap();
-    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    let wire = encode_request_json(&transcoder, &decoded, Protocol::Responses);
     assert_eq!(wire["input"], input);
 }
 
 #[test]
 fn chat_translation_uses_agent_message_fallback_and_skips_unknown_items() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let task = "Message Type: NEW_TASK\nPayload:\nReview the patch.";
     let body = json!({"model":"test", "input":[
         {"role":"user", "content":"Earlier prompt"},
@@ -284,13 +237,10 @@ fn chat_translation_uses_agent_message_fallback_and_skips_unknown_items() {
         {"type":"agent_message", "id":"amsg_1", "author":"/root", "recipient":"/root/worker",
          "content":[{"type":"input_text", "text":task}]}
     ]});
-    let decoded = translator
+    let decoded = transcoder
         .decode_http_request(request("/v1/responses", &body))
         .unwrap();
-    let translated = translator
-        .encode_http_request(&decoded, Protocol::ChatCompletions)
-        .unwrap();
-    let wire: Value = serde_json::from_slice(translated.wire.body()).unwrap();
+    let wire = encode_request_json(&transcoder, &decoded, Protocol::ChatCompletions);
     let messages = wire["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 3);
     assert_eq!(messages[2]["role"], "user");
@@ -309,8 +259,8 @@ fn leading_additional_tools_are_normalized_and_reencoded_as_the_first_input_item
         ]
     });
     let later = json!({"type":"additional_tools", "tools":[{"type":"custom", "name":"later"}]});
-    let translator = Translator::default();
-    let mut decoded = translator
+    let transcoder = Transcoder::default();
+    let mut decoded = transcoder
         .decode_http_request(request(
             "/v1/responses",
             &json!({
@@ -366,10 +316,7 @@ fn leading_additional_tools_are_normalized_and_reencoded_as_the_first_input_item
     *description = Some("Updated description".to_owned());
     *parameters = json!({"type":"object"});
     *strict = Some(false);
-    let encoded = translator
-        .encode_http_request(&decoded, Protocol::Responses)
-        .unwrap();
-    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    let wire = encode_request_json(&transcoder, &decoded, Protocol::Responses);
     let mut expected = leading;
     expected["tools"][0]["tools"][0] = json!({
         "type":"function", "name":"sleep", "description":"Updated description",
@@ -383,7 +330,7 @@ fn leading_additional_tools_are_normalized_and_reencoded_as_the_first_input_item
 
 #[test]
 fn namespaced_tools_keep_local_names_through_normalized_serialization() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let original = json!({
         "model": "m",
         "tools": [
@@ -398,7 +345,7 @@ fn namespaced_tools_keep_local_names_through_normalized_serialization() {
             {"type": "function_call_output", "call_id": "c", "output": "done"}
         ]
     });
-    let decoded = translator
+    let decoded = transcoder
         .decode_http_request(request("/v1/responses", &original))
         .unwrap();
     let normalized = serde_json::to_value(decoded.body()).unwrap();
@@ -421,17 +368,11 @@ fn namespaced_tools_keep_local_names_through_normalized_serialization() {
 
     let recorded = http::Request::new(serde_json::from_value(normalized).unwrap());
     assert_eq!(recorded.body(), decoded.body());
-    let encoded = translator
-        .encode_http_request(&recorded, Protocol::Responses)
-        .unwrap();
-    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    let wire = encode_request_json(&transcoder, &recorded, Protocol::Responses);
     for field in ["tools", "tool_choice", "input"] {
         assert_eq!(wire[field], original[field], "{field}");
     }
-    let encoded = translator
-        .encode_http_request(&recorded, Protocol::ChatCompletions)
-        .unwrap();
-    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    let wire = encode_request_json(&transcoder, &recorded, Protocol::ChatCompletions);
     assert_eq!(
         wire["tools"][0]["function"]["name"],
         "clock__clock__inspect"
@@ -444,7 +385,7 @@ fn namespaced_tools_keep_local_names_through_normalized_serialization() {
 
 #[test]
 fn additional_tools_round_trip_through_serialized_model_requests() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let original = json!({
         "model":"m", "stream":false, "input":[
             {"type":"additional_tools", "id":"at_1", "role":"developer", "tools":[
@@ -459,24 +400,21 @@ fn additional_tools_round_trip_through_serialized_model_requests() {
             {"type":"message", "role":"user", "content":[{"type":"input_text", "text":"hello"}]}
         ]
     });
-    let decoded = translator
+    let decoded = transcoder
         .decode_http_request(request("/v1/responses", &original))
         .unwrap();
     let serialized = serde_json::to_vec(decoded.body()).unwrap();
     // Start with a new HTTP request so the original wire body is unavailable.
     let restored = http::Request::new(serde_json::from_slice(&serialized).unwrap());
     assert_eq!(restored.body(), decoded.body());
-    let encoded = translator
-        .encode_http_request(&restored, Protocol::Responses)
-        .unwrap();
-    let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+    let wire = encode_request_json(&transcoder, &restored, Protocol::Responses);
     assert_eq!(wire, original);
 }
 
 #[test]
 fn responses_reports_unsupported_sampling_controls_in_warn_and_reject_modes() {
-    let translator = Translator::default();
-    let strict = Translator::builder()
+    let transcoder = Transcoder::default();
+    let strict = Transcoder::builder()
         .loss_policy(LossPolicy::Reject)
         .build();
     for (field, value, path) in [
@@ -492,10 +430,10 @@ fn responses_reports_unsupported_sampling_controls_in_warn_and_reject_modes() {
     ] {
         let mut input = json!({"model":"m","messages":[{"role":"user","content":"Hello"}]});
         input[field] = value;
-        let decoded = translator
+        let decoded = transcoder
             .decode_http_request(request("/v1/chat/completions", &input))
             .expect("Chat request decodes");
-        translator
+        transcoder
             .encode_http_request(&decoded, Protocol::Responses)
             .expect("warn mode permits translation");
         let diagnostics = decoded.context().unwrap().diagnostics();
@@ -514,8 +452,8 @@ fn responses_reports_unsupported_sampling_controls_in_warn_and_reject_modes() {
 
 #[tokio::test]
 async fn response_echo_preserves_request_configuration_and_response_extensions() {
-    let translator = Translator::default();
-    let decoded = translator
+    let transcoder = Transcoder::default();
+    let decoded = transcoder
         .decode_http_request(request(
             "/v1/responses",
             &json!({"model":"gpt-5.6-sol","instructions":"be concise","input":"hello",
@@ -536,7 +474,7 @@ async fn response_echo_preserves_request_configuration_and_response_extensions()
         ))
         .build();
     let response = || http::Response::new(ModelResponseBody::Complete(complete.clone()));
-    let encoded = translator
+    let encoded = transcoder
         .encode_response(response(), &client)
         .await
         .expect("response encodes");
@@ -557,7 +495,7 @@ async fn response_echo_preserves_request_configuration_and_response_extensions()
     }))
     .unwrap();
     let client = client.with_response_echo(echo);
-    let encoded = translator
+    let encoded = transcoder
         .encode_response(response(), &client)
         .await
         .unwrap();
@@ -569,7 +507,7 @@ async fn response_echo_preserves_request_configuration_and_response_extensions()
 
 #[tokio::test]
 async fn responses_sse_errors_survive_streaming_and_buffering() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     for value in [
         json!({"type":"error","code":"server_error","message":"oops"}),
         json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"oops"}}}),
@@ -581,7 +519,7 @@ async fn responses_sse_errors_survive_streaming_and_buffering() {
                 .body(body(format!("event: {kind}\ndata: {value}\n\n")))
                 .expect("test response is valid")
         };
-        let decoded = translator
+        let decoded = transcoder
             .decode_response(wire(), Protocol::Responses)
             .await
             .expect("upstream response decodes");
@@ -594,27 +532,26 @@ async fn responses_sse_errors_survive_streaming_and_buffering() {
             [StreamEvent::Error { error }] if error.message == "oops"
         ));
 
-        let decoded = translator
+        let decoded = transcoder
             .decode_response(wire(), Protocol::Responses)
             .await
             .expect("upstream response decodes");
         let client = ClientContext::new(Protocol::ChatCompletions);
-        let encoded = translator
+        let encoded = transcoder
             .encode_response(decoded, &client)
             .await
             .expect("response encodes");
         assert_eq!(encoded.status(), http::StatusCode::BAD_GATEWAY);
-        let output: Value = serde_json::from_slice(&collect_body(encoded.into_body()).await)
-            .expect("encoded error is JSON");
+        let output = collect_json(encoded.into_body()).await;
         assert_eq!(output["error"]["message"], "oops");
 
         for protocol in [Protocol::ChatCompletions, Protocol::Messages] {
-            let decoded = translator
+            let decoded = transcoder
                 .decode_response(wire(), Protocol::Responses)
                 .await
                 .expect("upstream response decodes");
             let client = ClientContext::new(Endpoint::from(protocol).with_stream(true));
-            let encoded = translator
+            let encoded = transcoder
                 .encode_response(decoded, &client)
                 .await
                 .expect("response encodes");
@@ -631,7 +568,7 @@ async fn responses_sse_errors_survive_streaming_and_buffering() {
 
 #[tokio::test]
 async fn responses_preserves_annotations_in_live_and_synthesized_streams() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let citation = json!({"type":"url_citation","start_index":0,"end_index":2,"url":"https://example.test","title":"Source"});
     let completed = json!({
         "id":"r","model":"m","status":"completed",
@@ -663,7 +600,7 @@ async fn responses_preserves_annotations_in_live_and_synthesized_streams() {
                 completed.to_string()
             }))
             .unwrap();
-        let mut decoded = translator
+        let mut decoded = transcoder
             .decode_response(upstream, Protocol::Responses)
             .await
             .unwrap();
@@ -685,7 +622,7 @@ async fn responses_preserves_annotations_in_live_and_synthesized_streams() {
         }
         let client =
             ClientContext::new(Endpoint::from(Protocol::Responses).with_stream(client_stream));
-        let encoded = translator.encode_response(decoded, &client).await.unwrap();
+        let encoded = transcoder.encode_response(decoded, &client).await.unwrap();
         let bytes = collect_body(encoded.into_body()).await;
         let output = if client_stream {
             let mut annotation = None;
@@ -716,19 +653,8 @@ async fn responses_preserves_annotations_in_live_and_synthesized_streams() {
 // Conformance regressions: each test pins one wire behavior Responses
 // clients and upstreams depend on.
 
-fn translate(path: &str, body: &Value, target: Protocol) -> Value {
-    let translator = Translator::default();
-    let decoded = translator
-        .decode_http_request(request(path, body))
-        .expect("request decodes");
-    let encoded = translator
-        .encode_http_request(&decoded, target)
-        .expect("request encodes");
-    serde_json::from_slice(&encoded.wire.into_body()).expect("JSON body")
-}
-
 fn encode_stream(client: ClientContext, events: Vec<StreamEvent>) -> Vec<SseEvent> {
-    crate::adapter_test_support::encode_stream(&mut ResponsesStreamEncoder::new(&client), events)
+    crate::codec_test_support::encode_stream(&mut ResponsesStreamEncoder::new(&client), events)
 }
 
 fn of_type<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
@@ -766,10 +692,8 @@ fn stop(reason: StopReason) -> StreamEvent {
 
 fn complete_output(response: &ModelResponse) -> Value {
     let client = ClientContext::new(Protocol::Responses);
-    let cx = AdapterContext::default();
-    Value::Object(
-        super::adapter::response_object(response, &client, &cx).expect("response encodes"),
-    )
+    let cx = CodecContext::default();
+    Value::Object(super::codec::response_object(response, &client, &cx).expect("response encodes"))
 }
 
 #[test]
@@ -850,8 +774,8 @@ fn custom_tools_translate_as_functions_taking_their_input() {
 }
 
 fn custom_namespaces() -> ToolAliases {
-    let translator = Translator::default();
-    let decoded = translator
+    let transcoder = Transcoder::default();
+    let decoded = transcoder
         .decode_http_request(request(
             "/v1/responses",
             &json!({"model":"m","input":"x","tools":[
@@ -1075,8 +999,8 @@ fn only_sealed_reasoning_is_replayed_to_a_responses_api() {
             .iter()
             .all(|item| item["type"] != "reasoning")
     );
-    let translator = Translator::default();
-    let decoded = translator
+    let transcoder = Transcoder::default();
+    let decoded = transcoder
         .decode_http_request(request(
             "/v1/responses",
             &json!({"model":"m","input":[
@@ -1093,8 +1017,8 @@ fn only_sealed_reasoning_is_replayed_to_a_responses_api() {
         redacted: false,
         extensions: Extensions::new(),
     });
-    let encoded = ResponsesAdapterRef::default()
-        .encode_request(&body, None, &AdapterContext::default())
+    let encoded = ResponsesCodecRef
+        .encode_request(&body, None, &CodecContext::default())
         .unwrap();
     let wire: Value = serde_json::from_str(encoded.body().get()).unwrap();
     let reasoning: Vec<_> = wire["input"]
@@ -1109,68 +1033,10 @@ fn only_sealed_reasoning_is_replayed_to_a_responses_api() {
     assert!(reasoning[0].get("content").is_none());
 }
 
-use super::adapter::ResponsesAdapter as ResponsesAdapterRef;
+use super::codec::ResponsesCodec as ResponsesCodecRef;
 
 #[test]
-fn text_parts_carry_logprobs_and_searches_use_ws_ids() {
-    let events = vec![
-        start("r"),
-        StreamEvent::BlockStart {
-            index: 0,
-            block: ContentBlock::text(""),
-        },
-        StreamEvent::BlockDelta {
-            index: 0,
-            delta: BlockDelta::Text("hi".to_owned()),
-        },
-        StreamEvent::BlockStop { index: 0 },
-        stop(StopReason::EndTurn),
-    ];
-    let events = json_frames(&encode_stream(
-        ClientContext::new(Protocol::Responses),
-        events,
-    ));
-    assert_eq!(
-        of_type(&events, "response.content_part.added")[0]["part"]["logprobs"],
-        json!([])
-    );
-    assert_eq!(
-        of_type(&events, "response.output_text.delta")[0]["logprobs"],
-        json!([])
-    );
-    assert_eq!(
-        of_type(&events, "response.output_text.done")[0]["logprobs"],
-        json!([])
-    );
-    let part = &of_type(&events, "response.content_part.done")[0]["part"];
-    assert_eq!(part["annotations"], json!([]));
-    assert_eq!(part["logprobs"], json!([]));
-
-    let response = ModelResponse {
-        id: "r".to_owned(),
-        content: vec![
-            ContentBlock::WebSearchResult {
-                query: Some("q".to_owned()),
-                results: Vec::new(),
-                extensions: Extensions::new(),
-            },
-            ContentBlock::text("found"),
-        ],
-        ..ModelResponse::default()
-    };
-    let output = complete_output(&response);
-    assert!(
-        output["output"][0]["id"]
-            .as_str()
-            .unwrap()
-            .starts_with("ws_")
-    );
-    assert_eq!(output["output"][1]["content"][0]["logprobs"], json!([]));
-    assert_eq!(output["output"][1]["content"][0]["annotations"], json!([]));
-}
-
-#[test]
-fn server_tool_calls_are_not_function_calls() {
+fn provider_web_search_emits_one_search_item() {
     let server =
         Extensions::from_wire_fields(Protocol::Messages, [("type", json!("server_tool_use"))]);
     let provider_call = |args: &str| ContentBlock::ToolCall {
@@ -1194,13 +1060,11 @@ fn server_tool_calls_are_not_function_calls() {
         ..ModelResponse::default()
     };
     let output = complete_output(&response);
-    let kinds: Vec<_> = output["output"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|item| item["type"].clone())
-        .collect();
-    assert_eq!(kinds, [json!("web_search_call")]);
+    let [search] = output["output"].as_array().unwrap().as_slice() else {
+        panic!("expected one search item, got {output}");
+    };
+    assert_eq!(search["type"], "web_search_call");
+    assert!(search["id"].as_str().unwrap().starts_with("ws_"));
     let events = json_frames(&encode_stream(
         ClientContext::new(Protocol::Responses),
         vec![
@@ -1231,13 +1095,13 @@ fn usage_reports_prompt_totals_and_details() {
         granular: Vec::new(),
         extensions: Extensions::new(),
     };
-    let value = super::adapter::encode_usage(&usage);
+    let value = super::codec::encode_usage(&usage);
     assert_eq!(value["input_tokens"], 18);
     assert_eq!(value["total_tokens"], 25);
     assert_eq!(value["input_tokens_details"]["cached_tokens"], 5);
     assert_eq!(value["input_tokens_details"]["cache_write_tokens"], 3);
     assert_eq!(value["output_tokens_details"]["reasoning_tokens"], 2);
-    let decoded = super::adapter::decode_usage(serde_json::from_value(value).unwrap());
+    let decoded = super::codec::decode_usage(serde_json::from_value(value).unwrap());
     assert_eq!(decoded.input_tokens, usage.input_tokens);
     assert_eq!(decoded.cache_writes, usage.cache_writes);
 }
@@ -1252,7 +1116,7 @@ fn responses_cache_writes_round_trip_by_lifetime() {
             "cache_write_tokens_details": {"ttl_30m_tokens": 3000, "ttl_12h_tokens": 4000}
         }
     });
-    let usage = super::adapter::decode_usage(serde_json::from_value(wire.clone()).unwrap());
+    let usage = super::codec::decode_usage(serde_json::from_value(wire.clone()).unwrap());
     assert_eq!(usage.input_tokens, Some(1000));
     assert_eq!(usage.cached_input_tokens, Some(4000));
     assert_eq!(
@@ -1262,7 +1126,7 @@ fn responses_cache_writes_round_trip_by_lifetime() {
             crate::CacheWrite::new(4000, Some(43200)),
         ]
     );
-    assert_eq!(super::adapter::encode_usage(&usage), wire);
+    assert_eq!(super::codec::encode_usage(&usage), wire);
 }
 
 #[test]
@@ -1290,7 +1154,7 @@ fn keepalives_are_in_progress_events() {
 
 #[test]
 fn errors_use_openai_types_and_codes() {
-    let adapter = ResponsesAdapterRef::default();
+    let codec = ResponsesCodecRef;
     for (kind, status, kind_name, code) in [
         (
             ApiErrorKind::ContextLengthExceeded,
@@ -1312,7 +1176,7 @@ fn errors_use_openai_types_and_codes() {
         ),
         (ApiErrorKind::Upstream, 502, "server_error", "server_error"),
     ] {
-        let response = adapter.encode_error(&ApiError::new(kind, "x"));
+        let response = codec.encode_error(&ApiError::new(kind, "x"));
         assert_eq!(response.status().as_u16(), status);
         let value: Value = serde_json::from_str(response.body().get()).unwrap();
         assert_eq!(value["error"]["type"], kind_name);
@@ -1343,7 +1207,7 @@ fn errors_use_openai_types_and_codes() {
                 data: json!({"type":"response.failed","response":{"error":{"code":"context_length_exceeded","message":"m"}}}).to_string(),
                 ..SseEvent::default()
             },
-            &AdapterContext::default(),
+            &CodecContext::default(),
             &mut failure,
         )
         .unwrap();
@@ -1437,14 +1301,28 @@ fn input_phase_is_preserved() {
 }
 
 #[test]
-fn translated_requests_keep_nothing_upstream_and_ask_for_sealed_reasoning() {
-    let wire = translate(
-        "/v1/chat/completions",
-        &json!({"model":"m","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}),
-        Protocol::Responses,
-    );
+fn translated_requests_default_to_stateless_and_preserve_explicit_includes() {
+    let transcoder = Transcoder::default();
+    let mut decoded = transcoder
+        .decode_http_request(request(
+            "/v1/chat/completions",
+            &json!({"model":"m","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}),
+        ))
+        .unwrap();
+    let wire = encode_request_json(&transcoder, &decoded, Protocol::Responses);
     assert_eq!(wire["store"], false);
-    assert_eq!(wire["include"], json!(["reasoning.encrypted_content"]));
+    assert!(wire.get("include").is_none());
+
+    let include = json!(["file_search_call.results", "reasoning.encrypted_content"]);
+    decoded.body_mut().extensions.insert_wire_field(
+        Protocol::Responses,
+        "include",
+        include.clone(),
+    );
+    let wire = encode_request_json(&transcoder, &decoded, Protocol::Responses);
+    assert_eq!(wire["store"], false);
+    assert_eq!(wire["include"], include);
+
     let native = translate(
         "/v1/responses",
         &json!({"model":"m","input":"hi","reasoning":{"effort":"high"}}),
@@ -1477,10 +1355,20 @@ fn anthropic_marks_do_not_disable_responses_implicit_caching() {
         let first = translated("First transcript");
         let second = translated("Second transcript");
         assert!(first.get("prompt_cache_options").is_none());
-        let policy = "First system block\nStable policy\nExtra instructions";
-        assert_eq!(first["instructions"], policy);
-        assert_eq!(first["instructions"], second["instructions"]);
-        assert_eq!(first["input"][0]["content"][0]["text"], "First transcript");
+        assert!(first.get("instructions").is_none());
+        let instructions = &first["input"][0];
+        assert_eq!(instructions["role"], "developer");
+        assert_eq!(instructions, &second["input"][0]);
+        let parts = instructions["content"].as_array().unwrap();
+        let texts: Vec<_> = parts
+            .iter()
+            .map(|part| part["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            ["First system block", "Stable policy", "Extra instructions"]
+        );
+        assert_eq!(first["input"][1]["content"][0]["text"], "First transcript");
     }
 
     let native = translate(
@@ -1499,62 +1387,57 @@ fn anthropic_marks_do_not_disable_responses_implicit_caching() {
 }
 
 #[test]
-fn responses_relay_preserves_instruction_roles_and_prompt_prefix() {
-    let translator = Translator::default();
-    let upstream = UpstreamScope {
-        protocol: Protocol::Responses,
-        base_uri: "https://relay.example".parse().unwrap(),
-        account_id: None,
-    };
-    let policy = "Stable policy. ".repeat(9000);
-    let encode =
-        |steer| {
-            let decoded = translator.decode_http_request(request("/v1/messages", &json!({
-            "model": "gpt-6.2-sol", "max_tokens": 64,
-            "system": [{"type":"text","text":policy,"cache_control":{"type":"ephemeral"}}],
-            "messages": [
-                {"role":"user", "content":"Initial request"},
-                {"role":"system", "content":"Workspace instructions"},
-                {"role":"developer", "content":"Formatting instructions"},
-                {"role":"user", "content":steer},
-            ],
-        }))).unwrap();
-            let encoded = translator
-                .encode_http_request_for_upstream(&decoded, &upstream)
-                .unwrap();
-            (
-                serde_json::from_slice::<Value>(encoded.wire.body()).unwrap(),
-                encoded.reply.diagnostics().entries(),
-            )
-        };
-    let (first, diagnostics) = encode("First task");
-    let (second, _) = encode("Updated task");
-    assert_eq!(first["instructions"], policy);
-    assert!(first.get("prompt_cache_options").is_none());
-    let input = first["input"].as_array().unwrap();
-    assert_eq!(input.len(), 4);
-    assert_eq!(input[..3], second["input"].as_array().unwrap()[..3]);
-    for (item, (role, text)) in input.iter().zip([
-        ("user", "Initial request"),
-        ("system", "Workspace instructions"),
-        ("developer", "Formatting instructions"),
-        ("user", "First task"),
-    ]) {
+fn responses_request_instructions_use_the_model_input_position() {
+    let transcoder = Transcoder::default();
+    for (model, index) in [
+        ("gpt-5.6-sol", 0),
+        ("gpt-6.1-sol", 0),
+        ("gpt-6.2-sol", 3),
+        ("openai/gpt-6.3-astra", 3),
+    ] {
+        let input = json!([
+            {"role":"developer", "content":[{"type":"input_text","text":"Stable policy"}]},
+            {"role":"user", "content":[{"type":"input_text","text":"Question"}]},
+            {"role":"developer", "content":[{"type":"input_text","text":"In-band update"}]}
+        ]);
+        let raw = request(
+            "/v1/responses",
+            &json!({"model":model,"instructions":"For this call","input":input}),
+        );
+        let decoded = transcoder.decode_http_request(raw).unwrap();
+        assert!(
+            decoded.body().messages[index].is_request_instruction(),
+            "{model}"
+        );
+        let stable = usize::from(index == 0);
         assert_eq!(
-            item,
-            &json!({"type":"message", "role":role,
-            "content":[{"type":"input_text", "text":text}]})
+            decoded.body().messages[stable].content,
+            [ContentBlock::text("Stable policy")]
+        );
+        let wire = encode_request_json(&transcoder, &decoded, Protocol::Responses);
+        assert_eq!(wire["instructions"], "For this call", "{model}");
+        assert_eq!(
+            wire["input"],
+            json!(
+                input
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .cloned()
+                    .map(|mut item| {
+                        item["type"] = json!("message");
+                        item
+                    })
+                    .collect::<Vec<_>>()
+            ),
+            "{model}"
         );
     }
-    assert!(diagnostics.iter().any(
-        |diagnostic| diagnostic.path == "prompt_cache.breakpoints[0]"
-            && diagnostic.kind == crate::DiagnosticKind::Dropped
-    ));
 }
 
 #[test]
 fn messages_thinking_modes_already_translated_to_responses_are_not_losses() {
-    let translator = Translator::builder()
+    let transcoder = Transcoder::builder()
         .loss_policy(LossPolicy::Reject)
         .build();
     for (thinking, output_config, expected) in [
@@ -1564,24 +1447,34 @@ fn messages_thinking_modes_already_translated_to_responses_are_not_losses() {
             json!({"effort":"medium", "summary":"auto"}),
         ),
         (
+            json!({"type":"adaptive"}),
+            json!({"effort":"medium"}),
+            json!({"effort":"medium"}),
+        ),
+        (
+            json!({"type":"adaptive", "display":"omitted"}),
+            json!({"effort":"medium"}),
+            json!({"effort":"medium"}),
+        ),
+        (
             json!({"type":"disabled"}),
             json!(null),
             json!({"effort":"none"}),
         ),
     ] {
-        let decoded = translator.decode_http_request(request("/v1/messages", &json!({
+        let decoded = transcoder.decode_http_request(request("/v1/messages", &json!({
             "model":"m", "max_tokens":64, "thinking":thinking, "output_config":output_config,
             "messages":[{"role":"user", "content":"hi"}],
         }))).unwrap();
-        let encoded = translator
+        let encoded = transcoder
             .encode_http_request(&decoded, Protocol::Responses)
             .unwrap();
-        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        let wire = wire_json(&encoded);
         assert_eq!(wire["reasoning"], expected);
         assert!(encoded.reply.diagnostics().is_empty());
     }
 
-    let decoded = translator
+    let decoded = transcoder
         .decode_http_request(request(
             "/v1/messages",
             &json!({
@@ -1591,34 +1484,21 @@ fn messages_thinking_modes_already_translated_to_responses_are_not_losses() {
         ))
         .unwrap();
     assert!(matches!(
-        translator.encode_http_request(&decoded, Protocol::Responses),
+        transcoder.encode_http_request(&decoded, Protocol::Responses),
         Err(Error::LossPolicy { message }) if message.starts_with("reasoning:")
     ));
 }
 
 #[test]
-fn translated_reasoning_is_summarized_unless_hidden() {
-    let wire = translate(
-        "/v1/chat/completions",
-        &json!({"model":"m","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}),
-        Protocol::Responses,
-    );
-    assert_eq!(wire["reasoning"], json!({"effort":"high","summary":"auto"}));
-    let off = translate(
-        "/v1/chat/completions",
-        &json!({"model":"m","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}),
-        Protocol::Responses,
-    );
-    assert!(off["reasoning"].get("summary").is_none());
-    let gemini = translate(
-        "/v1/chat/completions",
-        &json!({"model":"gemini-3-pro-preview","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}),
-        Protocol::GenerateContent,
-    );
-    assert_eq!(
-        gemini["generationConfig"]["thinkingConfig"]["includeThoughts"],
-        true
-    );
+fn chat_reasoning_effort_does_not_request_a_responses_summary() {
+    for effort in ["high", "none"] {
+        let wire = translate(
+            "/v1/chat/completions",
+            &json!({"model":"m","reasoning_effort":effort,"messages":[{"role":"user","content":"hi"}]}),
+            Protocol::Responses,
+        );
+        assert_eq!(wire["reasoning"], json!({"effort":effort}));
+    }
 }
 
 #[test]
@@ -1689,8 +1569,8 @@ fn tool_search_allowed_tools_and_additional_tools_translate() {
 
 #[test]
 fn restored_tool_search_calls_are_client_searches() {
-    let translator = Translator::default();
-    let decoded = translator
+    let transcoder = Transcoder::default();
+    let decoded = transcoder
         .decode_http_request(request(
             "/v1/responses",
             &json!({"model":"m","input":"x","tools":[{"type":"tool_search","execution":"client"}]}),
@@ -1714,7 +1594,7 @@ fn restored_tool_search_calls_are_client_searches() {
 }
 
 fn decode_frames(frames: &[Value]) -> Vec<StreamEvent> {
-    let cx = AdapterContext::default();
+    let cx = CodecContext::default();
     let mut decoder = ResponsesStreamDecoder::new();
     let mut events = Vec::new();
     for frame in frames {
@@ -1776,8 +1656,8 @@ fn encode_reasoning_for(
         .messages(vec![Message::text(Role::User, "hi")])
         .reasoning(reasoning)
         .build();
-    let cx = AdapterContext::default();
-    let encoded = super::ResponsesAdapter::default()
+    let cx = CodecContext::default();
+    let encoded = super::ResponsesCodec
         .encode_request(&request, Some(&ClientContext::new(client)), &cx)
         .expect("request encodes");
     let wire: Value = serde_json::from_str(encoded.body().get()).expect("JSON body");
@@ -1792,7 +1672,31 @@ fn translated_reasoning_effort_is_normalized() {
             .build(),
         Protocol::ChatCompletions,
     );
-    assert_eq!(reasoning["effort"], "xhigh");
+    assert_eq!(reasoning["effort"], "max");
+
+    // Constrained ModelCapabilities snaps translated effort to nearest supported level.
+    let mut profile = crate::capability::ModelCapabilities::for_protocol(Protocol::Responses);
+    profile.reasoning_efforts = crate::capability::ReasoningEfforts::EMPTY
+        .with(crate::ReasoningEffort::Low)
+        .with(crate::ReasoningEffort::Medium)
+        .with(crate::ReasoningEffort::High)
+        .with(crate::ReasoningEffort::XHigh);
+    let mut req = crate::ModelRequest::builder()
+        .model("m")
+        .messages(vec![Message::text(Role::User, "hi")])
+        .build();
+    req.reasoning = Some(
+        crate::ReasoningParams::builder()
+            .effort(crate::ReasoningEffort::Max)
+            .build(),
+    );
+    let client = ClientContext::new(Protocol::ChatCompletions);
+    let cx = CodecContext::default().with_model_capabilities(profile);
+    let encoded = super::ResponsesCodec
+        .encode_request(&req, Some(&client), &cx)
+        .expect("request encodes");
+    let wire: Value = serde_json::from_str(encoded.body().get()).expect("JSON body");
+    assert_eq!(wire["reasoning"]["effort"], "xhigh");
     let (reasoning, _) = encode_reasoning_for(
         crate::ReasoningParams::builder()
             .effort(crate::ReasoningEffort::Off)
@@ -1800,7 +1704,7 @@ fn translated_reasoning_effort_is_normalized() {
         Protocol::Messages,
     );
     assert_eq!(reasoning["effort"], "none");
-    let request = Translator::default()
+    let request = Transcoder::default()
         .decode_http_request(request(
             "/v1/responses",
             &json!({"model":"m", "input":"hi", "reasoning":{"effort":"bogus"}}),

@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bon::Builder;
-use mpx_graph::{CallOutcome, CallRecord, ThreadRole};
-use mpx_protocol::{ContentBlock, ErrorInfo, Extensions, Role};
+use mpx_graph::{CallOutcome, CallRecord, ErrorInfo, ThreadRole};
+use mpx_protocol::{ContentBlock, Extensions, Role};
 use serde_json::{Map, Value};
 
 use crate::Result;
@@ -91,7 +91,9 @@ pub fn project_call_record_events(
         .user_agent
         .as_deref()
         .and_then(parse_user_agent)
-        .map_or((None, None), |(n, v)| (Some(n.to_owned()), Some(v.to_owned())));
+        .map_or((None, None), |(n, v)| {
+            (Some(n.to_owned()), Some(v.to_owned()))
+        });
     let model_name = (!record.request.model.is_empty()).then(|| record.request.model.clone());
     let provider = enrichment.and_then(|e| e.provider.clone());
     let model = (model_name.is_some() || provider.is_some()).then(|| {
@@ -209,9 +211,8 @@ pub fn project_call_record_events(
                             .build();
                         if !is_known {
                             act.action_type = Some("tool".to_owned());
-                            act.name = Some(
-                                name.clone().unwrap_or_else(|| "observation".to_owned()),
-                            );
+                            act.name =
+                                Some(name.clone().unwrap_or_else(|| "observation".to_owned()));
                         }
                         raw_events.push(
                             TrajectoryEvent::builder()
@@ -283,9 +284,9 @@ pub fn project_call_record_events(
 
     let metrics = build_step_metrics(response.map(|r| &r.usage), response, enrichment);
     let stop_reason = forced_stop.map(str::to_owned).or_else(|| {
-        response.map(|r| map_stop_reason(&r.stop_reason)).or_else(|| {
-            (!reply_actions.is_empty()).then(|| "tools".to_owned())
-        })
+        response
+            .map(|r| map_stop_reason(&r.stop_reason))
+            .or_else(|| (!reply_actions.is_empty()).then(|| "tools".to_owned()))
     });
     let error_info = outcome_error.map(|e| {
         ErrorInfo::builder()

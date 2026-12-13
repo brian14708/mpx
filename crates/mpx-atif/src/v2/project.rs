@@ -116,7 +116,10 @@ pub fn project_sessions(
         }
         trajectories.extend(projected.trajectories);
         extensions.extend(input.extensions.iter().cloned());
-        projected.extensions.into_iter().for_each(|e| extensions.push(e));
+        projected
+            .extensions
+            .into_iter()
+            .for_each(|e| extensions.push(e));
     }
 
     let mut doc = AtifTrajectoriesDocument::builder()
@@ -454,10 +457,7 @@ fn project_thread_to_v2(
             .call_id
             .as_deref()
             .and_then(|id| call_by_id.get(id).copied());
-        let enrich = ir_step
-            .call_id
-            .as_deref()
-            .and_then(|id| enrichment.get(id));
+        let enrich = ir_step.call_id.as_deref().and_then(|id| enrichment.get(id));
 
         if default_model_name.is_none() && ir_step.model.is_some() {
             default_model_name.clone_from(&ir_step.model);
@@ -497,11 +497,9 @@ fn project_thread_to_v2(
                     content.push(ContentPart::action(action_id.clone()));
                 }
                 StepPart::Block(block) => {
-                    if let Some(cp) = project_content_block(
-                        block,
-                        options.truncation.offload_blobs,
-                        media_blobs,
-                    ) {
+                    if let Some(cp) =
+                        project_content_block(block, options.truncation.offload_blobs, media_blobs)
+                    {
                         content.push(cp);
                     }
                 }
@@ -701,7 +699,10 @@ fn project_thread_to_v2(
     let mut traj_ext = Extensions::new();
     if options.include_evidence_extensions {
         let mut ev = Map::new();
-        ev.insert("tip_call_id".to_owned(), Value::String(thread.tip().to_owned()));
+        ev.insert(
+            "tip_call_id".to_owned(),
+            Value::String(thread.tip().to_owned()),
+        );
         if let Some(tid) = thread.id() {
             ev.insert("thread_id".to_owned(), Value::String(tid.to_owned()));
         }
@@ -1164,21 +1165,10 @@ pub(crate) fn build_step_metrics(
             })
             .collect();
     }
-    if let Some(resp) = response {
-        if !resp.id.is_empty() {
-            m.response_id = Some(resp.id.clone());
-        }
-        if !resp.logprobs.is_empty() {
-            let scores: Vec<f64> = resp
-                .logprobs
-                .values()
-                .flatten()
-                .map(|s| s.logprob)
-                .collect();
-            if !scores.is_empty() && scores.iter().all(|s| s.is_finite()) {
-                m.logprobs = scores;
-            }
-        }
+    if let Some(resp) = response
+        && !resp.id.is_empty()
+    {
+        m.response_id = Some(resp.id.clone());
     }
     if let Some(e) = enrich {
         m.cost_usd = e.cost_usd.filter(|c| c.is_finite());
@@ -1188,9 +1178,7 @@ pub(crate) fn build_step_metrics(
         m.retry_count = e.retry_count.filter(|&r| r > 0);
         #[allow(clippy::cast_precision_loss)]
         {
-            m.time_to_first_token_ms = e
-                .time_to_first_token_ns
-                .map(|ns| (ns as f64) / 1_000_000.0);
+            m.time_to_first_token_ms = e.time_to_first_token_ns.map(|ns| (ns as f64) / 1_000_000.0);
             m.duration_ms = e.duration_ns.map(|ns| (ns as f64) / 1_000_000.0);
         }
     }
@@ -1208,11 +1196,8 @@ fn build_step_model(
     let effort = reasoning
         .and_then(|r| r.effort.as_ref())
         .map(|e| e.text().to_owned());
-    let budget = reasoning
-        .and_then(|r| r.budget)
-        .map(f64::from);
 
-    if different_model.is_none() && effort.is_none() && budget.is_none() {
+    if different_model.is_none() && effort.is_none() {
         return None;
     }
     Some(
@@ -1220,7 +1205,6 @@ fn build_step_model(
             .maybe_name(different_model.map(str::to_owned))
             .maybe_provider(enrich.and_then(|e| e.provider.clone()))
             .maybe_reasoning_effort(effort)
-            .maybe_reasoning_budget(budget)
             .build(),
     )
 }
@@ -1467,7 +1451,11 @@ fn attach_subagent_canonical(action: &mut Action, child_trajectory_id: &str) {
                 .subagent(new_sub)
                 .build();
             existing.action_type = Some("multi".to_owned());
-            existing.multi = Some(CanonicalMultiAction::builder().actions(vec![first, second]).build());
+            existing.multi = Some(
+                CanonicalMultiAction::builder()
+                    .actions(vec![first, second])
+                    .build(),
+            );
         }
         Some(existing) if existing.multi.is_some() => {
             if let Some(multi) = existing.multi.as_mut() {
@@ -1569,9 +1557,7 @@ fn collect_ancestors(
         }
         guard += 1;
         let p = delegation.parent;
-        let key = p
-            .id()
-            .map_or_else(|| p.root().id.to_owned(), str::to_owned);
+        let key = p.id().map_or_else(|| p.root().id.to_owned(), str::to_owned);
         let id = trunk_id_by_thread
             .get(&key)
             .cloned()

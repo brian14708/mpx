@@ -1,6 +1,5 @@
 use serde::Deserialize;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
-use std::time::{Duration, Instant};
 use strum::{AsRefStr, Display, EnumString};
 
 use http::StatusCode;
@@ -9,14 +8,11 @@ use serde_json::{Map, Value, json};
 
 use crate::json::{insert_option, take_array, take_object, take_str};
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, CacheWrite, ClientContext, ContentBlock, Continuation,
-    Diagnostic, DiagnosticKind, DiagnosticStage, Endpoint, Error, Extensions, MediaSource, Message,
-    ModelRequest, ModelResponse, OutputFormat, Protocol, ProtocolAdapter,
-    ReasoningEffort, ReasoningParams, ReasoningSeal, ReasoningSummary, RefusalCause,
-    RequestContext, RequestExt, ResponseId, Result, Role, SamplingParams, SearchResult, StopReason,
-    StreamDecoder, StreamEncoder, Tool, ToolArguments, ToolCallId, ToolChoice, UpstreamScope,
-    Usage,
-    prompt_cache::PromptBoundary,
+    ApiError, ApiErrorKind, CacheWrite, ClientContext, Codec, CodecContext, ContentBlock,
+    Continuation, DiagnosticKind, Endpoint, Error, Extensions, MediaSource, Message, ModelRequest,
+    ModelResponse, OutputFormat, Protocol, ReasoningDisplay, ReasoningParams, ReasoningSeal,
+    RefusalCause, ResponseId, Result, Role, SamplingParams, SearchResult, StopReason,
+    StreamDecoder, StreamEncoder, Tool, ToolArguments, ToolCallId, ToolChoice, Usage,
     openai_responses::{
         ResponseEcho, additional_tools,
         stream::{ResponsesStreamDecoder, ResponsesStreamEncoder},
@@ -25,13 +21,44 @@ use crate::{
             ToolCallKind,
         },
     },
-    reasoning::{parse_provider_effort, parse_provider_summary, provider_effort_label},
+    reasoning::{parse_provider_effort, parse_provider_summary},
     request::{session_id_field, take_session_id},
     response::{has_tool_calls, normalize_tool_stop_reason},
-    tool::{synthesized_tool_call_id, wants_visible_reasoning},
-    translator::{json_response, unix_now},
-    upstream_cache::UpstreamCache,
+    tool::synthesized_tool_call_id,
+    transcoder::{json_response, unix_now},
 };
+
+const COMPACTION_OBJECT: &str = "response.compaction";
+
+pub(crate) fn count_tokens_request(
+    generation: http::Request<Box<RawValue>>,
+) -> Result<http::Request<Box<RawValue>>> {
+    let (mut parts, body) = generation.into_parts();
+    let mut body: Map<String, Value> = crate::json::from_raw(Protocol::Responses, &body)?;
+    parts.uri = http::Uri::from_static("/v1/responses/input_tokens");
+    body.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "access_programs"
+                | "conversation"
+                | "input"
+                | "instructions"
+                | "model"
+                | "parallel_tool_calls"
+                | "personality"
+                | "previous_response_id"
+                | "reasoning"
+                | "text"
+                | "tool_choice"
+                | "tools"
+                | "truncation"
+        )
+    });
+    Ok(http::Request::from_parts(
+        parts,
+        crate::json::to_raw(Protocol::Responses, &Value::Object(body))?,
+    ))
+}
 
 /// Lists the session identifiers a decoded request carries in its extension
 /// fields: a top-level `session_id` and `client_metadata.session_id`.
@@ -50,60 +77,30 @@ pub(crate) fn body_session_ids(request: &ModelRequest) -> Vec<String> {
     top_level.into_iter().chain(client_metadata).collect()
 }
 
-/// Sans-IO adapter for `OpenAI` Responses.
+/// Sans-IO codec for `OpenAI` Responses.
 #[derive(Debug)]
-pub(crate) struct ResponsesAdapter {
-    // Each translator registers its own adapter. Its clones share this cache.
-    reasoning_efforts: UpstreamCache<String, SupportedEfforts>,
-}
+pub(crate) struct ResponsesCodec;
 
-impl Default for ResponsesAdapter {
-    fn default() -> Self {
-        Self {
-            reasoning_efforts: UpstreamCache::new(256, Duration::from_mins(15)),
-        }
-    }
-}
-
-impl ProtocolAdapter for ResponsesAdapter {
+impl Codec for ResponsesCodec {
     fn protocol(&self) -> Protocol {
         Protocol::Responses
     }
 
-    fn prepare_retry(
-        &self,
-        request: &mut http::Request<ModelRequest>,
-        upstream: &UpstreamScope,
-        error: &ApiError,
-    ) -> bool {
-        self.repair_rejection(request, error, Some(upstream))
-    }
-
-    fn apply_cached_repair(
-        &self,
-        request: &mut http::Request<ModelRequest>,
-        upstream: &UpstreamScope,
-    ) -> bool {
-        let key = (upstream.clone(), request.body().model.clone());
-        let Some(effort) = request_wire_effort(request) else {
-            return false;
-        };
-        if !EFFORTS.contains(&effort) {
-            return false;
-        }
-        self.reasoning_efforts
-            .get(&key, Instant::now())
-            .is_some_and(|allowed| repair_effort(request, allowed, RepairSource::Cache))
-    }
-
     fn decode_request(
         &self,
-        _endpoint: &Endpoint,
+        endpoint: &Endpoint,
         _parts: &http::request::Parts,
         body: &RawValue,
-        _cx: &AdapterContext,
+        _cx: &CodecContext,
     ) -> Result<ModelRequest> {
         let wire: ResponsesRequest = crate::json::from_raw(Protocol::Responses, body)?;
+        let compact = endpoint.is_compaction();
+        if compact && wire.stream == Some(true) {
+            return Err(Error::invalid_request(
+                Protocol::Responses,
+                "Responses compaction does not support streaming",
+            ));
+        }
         if wire.extra.contains_key("user") {
             return Err(Error::InvalidRequest {
                 protocol: Some(Protocol::Responses),
@@ -114,26 +111,11 @@ impl ProtocolAdapter for ResponsesAdapter {
         let (output_format, text_extra) = wire.text.map_or_else(|| (None, Map::new()), decode_text);
         let mut extra = wire.extra;
         let mut shared = ModelRequest::default();
-        shared.take_openai_shared(&mut extra);
-        let mut enabled = None;
-        if let Some(include) = extra.get_mut("include").and_then(Value::as_array_mut) {
-            let count = include.len();
-            include.retain(|value| value.as_str() != Some("message.output_text.logprobs"));
-            if include.len() != count {
-                enabled = Some(true);
-                if include.is_empty() {
-                    extra.remove("include");
-                }
-            }
-        }
-        let top = extra
-            .remove("top_logprobs")
-            .and_then(|value| value.as_u64())
-            .and_then(|value| u32::try_from(value).ok());
-        if wire.previous_response_id.is_none() {
+        crate::openai_shared::take_shared_fields(&mut shared, &mut extra);
+        if !compact && wire.previous_response_id.is_none() {
             insert_option(&mut extra, "store", wire.store.map(Value::Bool));
         }
-        if !text_extra.is_empty() {
+        if !compact && !text_extra.is_empty() {
             extra.insert("text".to_owned(), Value::Object(text_extra));
         }
         let mut metadata = wire.metadata.unwrap_or_default();
@@ -156,7 +138,7 @@ impl ProtocolAdapter for ResponsesAdapter {
             }],
             Value::Array(mut items) => {
                 additional_tools::lift(&mut items, &mut tools, &mut extensions);
-                decode_input_items(items)
+                decode_input_items(items, !compact)
             }
             Value::Null => Vec::new(),
             value => vec![Message {
@@ -171,20 +153,22 @@ impl ProtocolAdapter for ResponsesAdapter {
             if !content.is_empty() {
                 let mut msg_extensions = Extensions::new();
                 msg_extensions.wire_object_or_insert(Protocol::Responses, "instructions");
-                messages.insert(
-                    0,
-                    Message {
-                        protocol: Some(Protocol::Responses),
-                        role: Role::System.into(),
-                        content,
-                        extensions: msg_extensions,
-                    },
-                );
+                let instruction = Message {
+                    protocol: Some(Protocol::Responses),
+                    role: Role::System.into(),
+                    content,
+                    extensions: msg_extensions,
+                };
+                if instructions_follow_input(wire.model.as_deref()) {
+                    messages.push(instruction);
+                } else {
+                    messages.insert(0, instruction);
+                }
             }
         }
         Ok(ModelRequest {
             protocol: Some(Protocol::Responses),
-            model: wire.model,
+            model: wire.model.unwrap_or_default(),
             session_id,
             messages,
             tools,
@@ -197,7 +181,6 @@ impl ProtocolAdapter for ResponsesAdapter {
             },
             reasoning,
             output_format,
-            logprobs: crate::Logprobs::from_wire(enabled, top),
             parallel_tool_calls: wire.parallel_tool_calls,
             stream: wire.stream.unwrap_or(false),
             metadata,
@@ -214,7 +197,7 @@ impl ProtocolAdapter for ResponsesAdapter {
         &self,
         req: &ModelRequest,
         client: Option<&ClientContext>,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<http::Request<Box<RawValue>>> {
         let (parts, body) = encode_responses_request(req, client, cx)?.into_parts();
         Ok(http::Request::from_parts(
@@ -227,7 +210,7 @@ impl ProtocolAdapter for ResponsesAdapter {
         &self,
         _parts: &http::response::Parts,
         body: &RawValue,
-        _cx: &AdapterContext,
+        _cx: &CodecContext,
     ) -> Result<ModelResponse> {
         let Value::Object(mut map) = crate::json::from_raw(Protocol::Responses, body)? else {
             return Err(Error::Protocol {
@@ -257,17 +240,19 @@ impl ProtocolAdapter for ResponsesAdapter {
         let model = wire::take_string(&mut map, "model").unwrap_or_default();
         let service_tier = take_str(&mut map, "service_tier").map(crate::EnumToken::parse_text);
         let output = take_array(&mut map, "output");
-        let mut content = Vec::new();
-        let mut logprobs = std::collections::BTreeMap::new();
-        for item in output {
-            for mut block in decode_item(item).1 {
-                let tokens = take_logprobs(&mut block);
-                if !tokens.is_empty() {
-                    logprobs.insert(content.len(), tokens);
-                }
-                content.push(block);
-            }
-        }
+        let content: Vec<ContentBlock> =
+            if map.get("object").and_then(Value::as_str) == Some(COMPACTION_OBJECT) {
+                // The output is a replayable input window. Preserve each item, including its role.
+                output
+                    .into_iter()
+                    .map(|item| ContentBlock::native(Protocol::Responses, item, vec![]))
+                    .collect()
+            } else {
+                output
+                    .into_iter()
+                    .flat_map(|item| decode_item(item).1)
+                    .collect()
+            };
         let usage = map
             .remove("usage")
             .filter(|value| !value.is_null())
@@ -294,10 +279,7 @@ impl ProtocolAdapter for ResponsesAdapter {
             model,
             service_tier,
             content,
-            logprobs,
             citations: Vec::new(),
-            prompt_token_ids: Vec::new(),
-            completion_token_ids: Vec::new(),
             stop_reason,
             usage,
             extensions: wire::extra_fields(map),
@@ -312,9 +294,13 @@ impl ProtocolAdapter for ResponsesAdapter {
         &self,
         response: &ModelResponse,
         client: &ClientContext,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<http::Response<Box<RawValue>>> {
-        let object = response_object(response, client, cx)?;
+        let object = if client.endpoint().is_compaction() {
+            compaction_object(response, cx)?
+        } else {
+            response_object(response, client, cx)?
+        };
         Ok(json_response(
             StatusCode::OK,
             crate::json::to_raw(Protocol::Responses, &Value::Object(object))?,
@@ -350,18 +336,6 @@ impl ProtocolAdapter for ResponsesAdapter {
     }
 }
 
-pub(super) fn take_logprobs(block: &mut ContentBlock) -> Vec<crate::TokenLogprob> {
-    let (ContentBlock::Text { extensions, .. } | ContentBlock::Refusal { extensions, .. }) = block
-    else {
-        return Vec::new();
-    };
-    let tokens = crate::logprobs::scores(extensions.wire_field(Protocol::Responses, "logprobs"));
-    if !tokens.is_empty() {
-        extensions.remove_wire_field(Protocol::Responses, "logprobs");
-    }
-    tokens
-}
-
 #[derive(Debug)]
 pub(crate) struct DecodedItem(
     pub(crate) crate::EnumToken<Role>,
@@ -372,57 +346,47 @@ pub(crate) struct DecodedItem(
 fn encode_responses_request(
     req: &ModelRequest,
     client: Option<&ClientContext>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<http::Request<Value>> {
     let portable = crate::media::portable_files(req, Protocol::Responses, cx)?;
     let req = portable.as_ref().unwrap_or(req);
+    let compact = client.is_some_and(|client| client.endpoint().is_compaction());
     let mut object = extra_map(&req.extensions, cx, "request.extra")?;
-    if let Some(logprobs) = req.logprobs {
-        if logprobs.is_enabled() {
-            let include = object.entry("include").or_insert_with(|| json!([]));
-            if let Some(include) = include.as_array_mut()
-                && !include
-                    .iter()
-                    .any(|value| value.as_str() == Some("message.output_text.logprobs"))
-            {
-                include.push(json!("message.output_text.logprobs"));
-            }
-        }
-        if let Some(top) = logprobs.top() {
-            object.insert("top_logprobs".to_owned(), json!(top));
-        }
-    }
-    object.insert("model".to_owned(), Value::String(req.model.clone()));
-    req.put_openai_shared(&mut object);
-    object.insert("stream".to_owned(), Value::Bool(req.stream));
+    let model = if compact && req.model.is_empty() {
+        Value::Null
+    } else {
+        Value::String(req.model.clone())
+    };
+    object.insert("model".to_owned(), model);
+    crate::openai_shared::put_shared_fields(req, &mut object);
     let source = client.map(|client| client.endpoint().protocol());
     let translated = source.is_some_and(|protocol| protocol != Protocol::Responses);
     let mut input = encode_request_input(req, source, &mut object, cx)?;
     let (tools, additional_tools) = additional_tools::encode(req, cx)?;
-    let declared = tools
-        .iter()
-        .flatten()
-        .chain(
-            additional_tools
-                .iter()
-                .flat_map(|item| crate::json::array(item.get("tools"))),
-        )
-        .filter(|tool| tool.is_object());
-    let named_kind = match req.tool_choice() {
-        Some(ToolChoice::Named(_) | ToolChoice::AllowedFunctions { .. }) => Some("function"),
-        Some(ToolChoice::NamedCustom(_)) => Some("custom"),
-        _ => None,
-    };
-    ToolChoice::validate_callable(
-        req.tool_choice(),
-        declared
-            .clone()
-            .filter(|tool| named_kind.is_none_or(|kind| tool["type"] == kind))
-            .map(|tool| tool["name"].as_str()),
-        Protocol::Responses,
-        cx,
-    )?;
-    if let Some(choice) = &req.tool_choice {
+    if !compact && let Some(choice) = &req.tool_choice {
+        let declared = tools
+            .iter()
+            .flatten()
+            .chain(
+                additional_tools
+                    .iter()
+                    .flat_map(|item| crate::json::array(item.get("tools"))),
+            )
+            .filter(|tool| tool.is_object());
+        let named_kind = match choice.value() {
+            Some(ToolChoice::Named(_) | ToolChoice::AllowedFunctions { .. }) => Some("function"),
+            Some(ToolChoice::NamedCustom(_)) => Some("custom"),
+            _ => None,
+        };
+        ToolChoice::validate_callable(
+            choice.value(),
+            declared
+                .clone()
+                .filter(|tool| named_kind.is_none_or(|kind| tool["type"] == kind))
+                .map(|tool| tool["name"].as_str()),
+            Protocol::Responses,
+            cx,
+        )?;
         object.insert(
             "tool_choice".to_owned(),
             match choice.value() {
@@ -443,22 +407,61 @@ fn encode_responses_request(
     if let Some(item) = additional_tools {
         input.insert(0, item);
     }
-    object.insert("input".to_owned(), Value::Array(input));
+    if !compact || !input.is_empty() {
+        object.insert("input".to_owned(), Value::Array(input));
+    }
     if let Some(tools) = tools {
         object.insert("tools".to_owned(), Value::Array(tools));
     }
-    diagnose_unsupported_sampling(req, cx)?;
-    insert_option(
-        &mut object,
-        "max_output_tokens",
-        req.sampling.max_output_tokens.map(Value::from),
-    );
-    insert_option(
-        &mut object,
-        "temperature",
-        req.sampling.temperature.map(Value::from),
-    );
-    insert_option(&mut object, "top_p", req.sampling.top_p.map(Value::from));
+    if let Some(continuation) = &req.continuation {
+        object.insert(
+            "previous_response_id".to_owned(),
+            Value::String(continuation.previous_response_id.as_str().to_owned()),
+        );
+        if !compact {
+            insert_option(&mut object, "store", continuation.store.map(Value::Bool));
+        }
+    } else if translated && !compact {
+        object.entry("store").or_insert(Value::Bool(false));
+    }
+    if let Some(reasoning) = &req.reasoning {
+        object.insert(
+            "reasoning".to_owned(),
+            encode_reasoning(reasoning, source == Some(Protocol::Responses), cx)?,
+        );
+    }
+    if compact {
+        return crate::transcoder::json_request(
+            "/v1/responses/compact",
+            false,
+            Value::Object(object),
+        );
+    }
+    object.insert("stream".to_owned(), Value::Bool(req.stream));
+    let profile = cx.model_capabilities(Protocol::Responses);
+    if !cx.counts_tokens() {
+        diagnose_unsupported_sampling(req, cx)?;
+        insert_option(
+            &mut object,
+            "max_output_tokens",
+            req.sampling.max_output_tokens.map(Value::from),
+        );
+        if profile.sampling {
+            insert_option(
+                &mut object,
+                "temperature",
+                req.sampling.temperature.map(Value::from),
+            );
+            insert_option(&mut object, "top_p", req.sampling.top_p.map(Value::from));
+        } else if req.sampling.temperature.is_some() || req.sampling.top_p.is_some() {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::Responses,
+                "temperature",
+                "this model does not accept temperature or top_p",
+            )?;
+        }
+    }
     insert_option(
         &mut object,
         "parallel_tool_calls",
@@ -467,40 +470,23 @@ fn encode_responses_request(
     insert_option(
         &mut object,
         "metadata",
-        req.openai_metadata().map(Value::Object),
+        crate::openai_shared::metadata(req).map(Value::Object),
     );
-    if let Some(continuation) = &req.continuation {
-        object.insert(
-            "previous_response_id".to_owned(),
-            Value::String(continuation.previous_response_id.as_str().to_owned()),
-        );
-        insert_option(&mut object, "store", continuation.store.map(Value::Bool));
-    }
-    if let Some(reasoning) = &req.reasoning {
-        let native =
-            client.is_some_and(|client| client.endpoint().protocol() == Protocol::Responses);
-        object.insert(
-            "reasoning".to_owned(),
-            encode_reasoning(reasoning, native, cx)?,
-        );
-    }
     if let Some(format) = &req.output_format {
         let mut text = take_object(&mut object, "text");
         text.insert("format".to_owned(), encode_output_format(format, cx)?);
         object.insert("text".to_owned(), Value::Object(text));
     }
-    if translated {
-        translated_defaults(req, &mut object);
-    }
-    crate::translator::json_request("/v1/responses", req.stream, Value::Object(object))
+    crate::transcoder::json_request("/v1/responses", req.stream, Value::Object(object))
 }
 
-fn decode_input_items(items: Vec<Value>) -> Vec<Message> {
+fn decode_input_items(items: Vec<Value>, merge_adjacent: bool) -> Vec<Message> {
     // Keep system items as messages so Responses can restore their position in input.
     let mut messages: Vec<Message> = Vec::new();
     for item in items {
         let DecodedItem(role, blocks, extensions) = decode_item(item);
-        if matches!(role.value(), Some(Role::Assistant | Role::Tool))
+        if merge_adjacent
+            && matches!(role.value(), Some(Role::Assistant | Role::Tool))
             && let Some(last) = messages.last_mut()
             && last.role.value() == role.value()
         {
@@ -524,6 +510,20 @@ fn decode_instruction_content(value: Value) -> Vec<ContentBlock> {
         Value::Array(parts) => parts.into_iter().map(decode_content_part).collect(),
         other => vec![ContentBlock::native(Protocol::Responses, other, vec![])],
     }
+}
+
+// GPT-6.2 and later apply request-only instructions after the conversation input.
+fn instructions_follow_input(model: Option<&str>) -> bool {
+    let Some(version) = model
+        .and_then(|model| model.rsplit('/').next())
+        .and_then(|model| model.strip_prefix("gpt-"))
+    else {
+        return false;
+    };
+    let mut parts = version.split(['.', '-']);
+    let major = parts.next().and_then(|part| part.parse::<u16>().ok());
+    let minor = parts.next().and_then(|part| part.parse::<u16>().ok());
+    major.is_some_and(|major| major > 6 || (major == 6 && minor.is_some_and(|minor| minor >= 2)))
 }
 
 #[derive(
@@ -669,7 +669,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                     name: Some(super::namespace::TOOL_SEARCH.to_owned()),
                     content: vec![ContentBlock::text(text)],
                     discovered_tools,
-                    is_error: false,
+                    is_error: None,
                     extensions,
                 }],
                 Extensions::new(),
@@ -694,7 +694,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                     call_id: ToolCallId::new(call_id),
                     name: wire::take_string(&mut map, "name"),
                     content,
-                    is_error: wire::take_bool(&mut map, "is_error").unwrap_or(false),
+                    is_error: wire::take_bool(&mut map, "is_error"),
                     discovered_tools: None,
                     extensions: wire::extra_fields(map),
                 }],
@@ -712,7 +712,7 @@ pub(crate) fn decode_item(value: Value) -> DecodedItem {
                 .collect::<String>();
             let encrypted = wire::take_string(&mut map, "encrypted_content");
             if let Some(foreign) = encrypted.as_deref().and_then(open_foreign_seal) {
-                // A seal this adapter carried for another protocol: the block
+                // A seal this codec carried for another protocol: the block
                 // goes back as that provider wrote it.
                 return DecodedItem(
                     Role::Assistant.into(),
@@ -960,18 +960,22 @@ pub(crate) enum ItemTarget {
     Response,
 }
 
-pub(crate) fn encode_message_items(
-    message: &Message,
-    cx: &AdapterContext,
-    target: ItemTarget,
+fn encode_input<'a>(
+    messages: impl IntoIterator<Item = &'a Message>,
+    translated: bool,
+    cx: &CodecContext,
 ) -> Result<Vec<Value>> {
-    encode_message_items_with_scores(message, cx, target, None)
-}
-
-fn encode_input(messages: &[Message], input: &mut Vec<Value>, cx: &AdapterContext) -> Result<()> {
+    let mut input = Vec::new();
     let mut custom_calls = std::collections::HashSet::new();
     for message in messages {
-        for mut item in encode_message_items(message, cx, ItemTarget::Request)? {
+        let developer =
+            message.role.is_instruction() && (translated || message.is_request_instruction());
+        for mut item in encode_message_items_with_role(
+            message,
+            cx,
+            ItemTarget::Request,
+            developer.then_some("developer"),
+        )? {
             if let Some(id) = item.get("call_id").and_then(Value::as_str) {
                 match item["type"].as_str() {
                     Some("custom_tool_call") => {
@@ -989,26 +993,34 @@ fn encode_input(messages: &[Message], input: &mut Vec<Value>, cx: &AdapterContex
             input.push(item);
         }
     }
-    Ok(())
+    Ok(input)
 }
 
-fn encode_message_items_with_scores(
+pub(crate) fn encode_message_items(
     message: &Message,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     target: ItemTarget,
-    scores: Option<&std::collections::BTreeMap<usize, Vec<crate::TokenLogprob>>>,
+) -> Result<Vec<Value>> {
+    encode_message_items_with_role(message, cx, target, None)
+}
+
+fn encode_message_items_with_role(
+    message: &Message,
+    cx: &CodecContext,
+    target: ItemTarget,
+    role_override: Option<&str>,
 ) -> Result<Vec<Value>> {
     let mut items = Vec::new();
     let mut ordinary = Vec::new();
     let assistant = message.role.is(Role::Assistant);
     let flush =
-        |items: &mut Vec<Value>, ordinary: &mut Vec<Value>, cx: &AdapterContext| -> Result<()> {
+        |items: &mut Vec<Value>, ordinary: &mut Vec<Value>, cx: &CodecContext| -> Result<()> {
             if !ordinary.is_empty() {
-                let role = match message.role.value() {
+                let role = role_override.unwrap_or_else(|| match message.role.value() {
                     Some(Role::System) if message.role.text() == "developer" => "developer",
                     Some(role) => role.as_str(),
                     None => message.role.text(),
-                };
+                });
                 let mut value =
                     json!({"type":"message","role":role,"content":std::mem::take(ordinary)});
                 if !message.extensions.is_empty() {
@@ -1018,16 +1030,14 @@ fn encode_message_items_with_scores(
             }
             Ok(())
         };
-    for (index, block) in message.content.iter().enumerate() {
+    for block in &message.content {
         match block {
             ContentBlock::ToolCall { .. }
             | ContentBlock::Reasoning { .. }
             | ContentBlock::WebSearchResult { .. }
             | ContentBlock::Native { .. } => {
                 flush(&mut items, &mut ordinary, cx)?;
-                if let Some(item) =
-                    encode_standalone_item(block, message.protocol, cx, target)?
-                {
+                if let Some(item) = encode_standalone_item(block, message.protocol, cx, target)? {
                     items.push(item);
                 }
             }
@@ -1040,7 +1050,7 @@ fn encode_message_items_with_scores(
                 ..
             } => {
                 flush(&mut items, &mut ordinary, cx)?;
-                if *is_error {
+                if *is_error == Some(true) {
                     cx.diagnose(
                         DiagnosticKind::Dropped,
                         Protocol::Responses,
@@ -1084,14 +1094,7 @@ fn encode_message_items_with_scores(
                 )?);
             }
             _ => {
-                if let Some(mut part) =
-                    encode_content_part(block, message.protocol, cx, assistant)?
-                {
-                    if let Some(tokens) = scores.and_then(|scores| scores.get(&index))
-                        && part["type"] == "output_text"
-                    {
-                        part["logprobs"] = json!(tokens);
-                    }
+                if let Some(part) = encode_content_part(block, message.protocol, cx, assistant)? {
                     ordinary.push(part);
                 }
             }
@@ -1104,7 +1107,7 @@ fn encode_message_items_with_scores(
 fn encode_content_parts(
     blocks: &[ContentBlock],
     source: Option<Protocol>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Vec<Value>> {
     let mut output = Vec::new();
     for block in blocks {
@@ -1118,7 +1121,7 @@ fn encode_content_parts(
 fn encode_text_part(
     text: &str,
     extensions: &Extensions,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     assistant: bool,
 ) -> Result<Value> {
     let kind = if assistant {
@@ -1139,17 +1142,19 @@ fn encode_text_part(
 fn encode_content_part(
     block: &ContentBlock,
     source_protocol: Option<Protocol>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     assistant: bool,
 ) -> Result<Option<Value>> {
     match block {
         ContentBlock::Json { value, extensions } => {
             encode_text_part(&value.to_string(), extensions, cx, assistant).map(Some)
         }
-        ContentBlock::Text { text, extensions } => {
-            encode_text_part(text, extensions, cx, assistant).map(Some)
-        }
-        ContentBlock::Refusal { text, extensions } => Ok(Some(with_extra(
+        ContentBlock::Text {
+            text, extensions, ..
+        } => encode_text_part(text, extensions, cx, assistant).map(Some),
+        ContentBlock::Refusal {
+            text, extensions, ..
+        } => Ok(Some(with_extra(
             json!({"type":"refusal","refusal":text}),
             extensions,
             cx,
@@ -1191,7 +1196,10 @@ fn encode_content_part(
                 } else {
                     value["detail"] = json!(crate::ImageDetail::Auto.as_str());
                 }
-            } else if extensions.wire_field(Protocol::Responses, "detail").is_none() {
+            } else if extensions
+                .wire_field(Protocol::Responses, "detail")
+                .is_none()
+            {
                 value["detail"] = json!(crate::ImageDetail::Auto.as_str());
             }
             Ok(Some(with_extra(value, extensions, cx, "content.image")?))
@@ -1318,7 +1326,7 @@ fn encode_tool_call(
     name: &str,
     arguments: &ToolArguments,
     extensions: &Extensions,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Option<Value>> {
     let value = tool_call_item(
         call_kind(arguments, extensions),
@@ -1385,7 +1393,7 @@ pub(super) fn reasoning_output_item(
 fn encode_reasoning_item(
     block: &ContentBlock,
     source: Option<Protocol>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     target: ItemTarget,
 ) -> Result<Option<Value>> {
     let ContentBlock::Reasoning {
@@ -1439,14 +1447,13 @@ fn encode_reasoning_item(
                 value["id"] = Value::String(id.clone());
             }
         }
-        let mut extensions = extensions.clone();
-        extensions.remove_wire_field(Protocol::Responses, "content");
-        return Ok(Some(with_extra(
-            value,
-            &extensions,
-            cx,
-            "input.reasoning",
-        )?));
+        let mut extra = extra_map(extensions, cx, "input.reasoning")?;
+        extra.remove("content");
+        if let Value::Object(mut map) = value {
+            crate::json::merge_missing(&mut map, extra);
+            return Ok(Some(Value::Object(map)));
+        }
+        return Ok(Some(value));
     }
     // Another provider's thinking is shown as the item's summary, which
     // is what a Responses client displays.
@@ -1462,7 +1469,7 @@ fn encode_reasoning_item(
 pub(crate) fn encode_standalone_item(
     block: &ContentBlock,
     source: Option<Protocol>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     target: ItemTarget,
 ) -> Result<Option<Value>> {
     match block {
@@ -1615,7 +1622,7 @@ pub(super) fn decode_tool(value: Value) -> Tool {
     }
 }
 
-pub(super) fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
+pub(super) fn encode_tool(tool: &Tool, cx: &CodecContext) -> Result<Option<Value>> {
     match tool {
         Tool::Function {
             name,
@@ -1708,7 +1715,7 @@ fn decode_tool_choice(value: Value) -> crate::EnumToken<ToolChoice> {
 fn encode_tool_choice<'a>(
     choice: &ToolChoice,
     declared: impl Iterator<Item = &'a Value>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Value> {
     match choice {
         ToolChoice::Auto => Ok(Value::String("auto".to_owned())),
@@ -1755,7 +1762,6 @@ fn decode_reasoning(value: Value) -> Option<ReasoningParams> {
         effort: take_str(&mut map, "effort")
             .as_deref()
             .map(parse_provider_effort),
-        budget: None,
         summary: take_str(&mut map, "summary")
             .as_deref()
             .map(parse_provider_summary),
@@ -1765,13 +1771,9 @@ fn decode_reasoning(value: Value) -> Option<ReasoningParams> {
 
 /// Encodes `reasoning`.
 ///
-/// Native requests keep unknown labels. Translated requests use the levels
-/// accepted by the destination.
-fn encode_reasoning(
-    reasoning: &ReasoningParams,
-    native: bool,
-    cx: &AdapterContext,
-) -> Result<Value> {
+/// Native requests keep unknown labels. Known efforts use the destination's
+/// supported levels when a profile is available.
+fn encode_reasoning(reasoning: &ReasoningParams, native: bool, cx: &CodecContext) -> Result<Value> {
     let mut map = reasoning
         .extensions
         .wire(Protocol::Responses)
@@ -1795,22 +1797,19 @@ fn encode_reasoning(
             "reasoning extension belongs to another protocol",
         )?;
     }
-    let effort = wire_effort(reasoning, native, cx.retry_effort_as_is);
-    if let Some(label) = &reasoning.effort
-        && effort.is_none()
-    {
-        cx.diagnose(
-            DiagnosticKind::Dropped,
-            Protocol::Responses,
-            "reasoning.effort",
-            format!("extra effort `{}` was omitted", label.text()),
-        )?;
-    }
-    if let Some(effort) = effort {
-        map.insert(
-            "effort".to_owned(),
-            json!(crate::reasoning::provider_effort_text(&effort)),
-        );
+    if let Some(effort) = &reasoning.effort {
+        if let Some(label) =
+            crate::openai_shared::reasoning_effort(effort, native, Protocol::Responses, cx)?
+        {
+            map.insert("effort".to_owned(), Value::String(label));
+        } else {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::Responses,
+                "reasoning.effort",
+                format!("extra effort `{}` was omitted", effort.text()),
+            )?;
+        }
     }
     if let Some(summary) = &reasoning.summary {
         // Responses has no hidden mode: hiding is leaving the summary out.
@@ -1820,12 +1819,12 @@ fn encode_reasoning(
             | (
                 _,
                 Some(
-                    value @ (ReasoningSummary::Auto
-                    | ReasoningSummary::Concise
-                    | ReasoningSummary::Detailed),
+                    value @ (ReasoningDisplay::Auto
+                    | ReasoningDisplay::Concise
+                    | ReasoningDisplay::Detailed),
                 ),
             ) => Some(value.as_ref()),
-            (_, Some(ReasoningSummary::None)) => None,
+            (_, Some(ReasoningDisplay::None)) => None,
             _ => Some("auto"),
         };
         if let Some(summary) = summary {
@@ -1835,182 +1834,6 @@ fn encode_reasoning(
         }
     }
     Ok(Value::Object(map))
-}
-
-fn wire_effort(
-    reasoning: &ReasoningParams,
-    native: bool,
-    retry_as_is: bool,
-) -> Option<crate::EnumToken<ReasoningEffort>> {
-    let effort = reasoning.effort.as_ref()?;
-    if native || retry_as_is {
-        return Some(effort.clone());
-    }
-    match effort.value()? {
-        ReasoningEffort::Max => Some(ReasoningEffort::XHigh.into()),
-        _ => Some(effort.clone()),
-    }
-}
-
-const EFFORTS: [ReasoningEffort; 7] = [
-    ReasoningEffort::Off,
-    ReasoningEffort::Minimal,
-    ReasoningEffort::Low,
-    ReasoningEffort::Medium,
-    ReasoningEffort::High,
-    ReasoningEffort::XHigh,
-    ReasoningEffort::Max,
-];
-
-#[derive(Debug, Clone, Copy)]
-struct SupportedEfforts([bool; EFFORTS.len()]);
-
-impl SupportedEfforts {
-    fn replacement(self, effort: ReasoningEffort) -> Option<ReasoningEffort> {
-        let index = EFFORTS.iter().position(|candidate| *candidate == effort)?;
-        if self.0[index] {
-            return None;
-        }
-        EFFORTS
-            .into_iter()
-            .zip(self.0)
-            .find_map(|(effort, allowed)| allowed.then_some(effort))
-    }
-}
-
-impl ResponsesAdapter {
-    fn repair_rejection(
-        &self,
-        request: &mut http::Request<ModelRequest>,
-        error: &ApiError,
-        upstream: Option<&UpstreamScope>,
-    ) -> bool {
-        let Some(allowed) =
-            request_wire_effort(request).and_then(|rejected| supported_efforts(error, rejected))
-        else {
-            return false;
-        };
-        if let Some(upstream) = upstream {
-            let key = (upstream.clone(), request.body().model.clone());
-            self.reasoning_efforts.insert(key, allowed, Instant::now());
-        }
-        repair_effort(request, allowed, RepairSource::Rejection)
-    }
-}
-
-fn request_wire_effort(request: &http::Request<ModelRequest>) -> Option<ReasoningEffort> {
-    wire_effort(
-        request.body().reasoning.as_ref()?,
-        responses_source(request),
-        request
-            .context()
-            .is_some_and(RequestContext::retry_effort_as_is),
-    )?
-    .into_value()
-}
-
-fn responses_source(request: &http::Request<ModelRequest>) -> bool {
-    request
-        .context()
-        .and_then(RequestContext::endpoint)
-        .is_some_and(|endpoint| endpoint.protocol() == Protocol::Responses)
-}
-
-enum RepairSource {
-    Cache,
-    Rejection,
-}
-
-fn repair_effort(
-    request: &mut http::Request<ModelRequest>,
-    allowed: SupportedEfforts,
-    source: RepairSource,
-) -> bool {
-    let native = responses_source(request);
-    let Some(rejected) = request_wire_effort(request) else {
-        return false;
-    };
-    let Some(replacement) = allowed.replacement(rejected) else {
-        return false;
-    };
-    let rejected_label = provider_effort_label(&rejected);
-    let replacement_label = provider_effort_label(&replacement);
-    let message = match source {
-        RepairSource::Cache => format!(
-            "upstream previously reported effort `{rejected_label}` as unsupported, using `{replacement_label}`"
-        ),
-        RepairSource::Rejection => {
-            format!(
-                "upstream rejected effort `{rejected_label}`; retrying at `{replacement_label}`"
-            )
-        }
-    };
-    let preserve_visibility = !native && rejected == ReasoningEffort::Off;
-    let retry_as_is = replacement == ReasoningEffort::Max && !native;
-    PromptBoundary::edit_request(request.body_mut(), |request| {
-        let reasoning = request
-            .reasoning
-            .as_mut()
-            .expect("wire effort has reasoning");
-        if preserve_visibility && reasoning.summary.is_none() {
-            // Preserve the client's original visibility on the repaired turn.
-            reasoning.summary = Some(ReasoningSummary::None.into());
-        }
-        reasoning.effort = Some(replacement.into());
-    });
-    if retry_as_is {
-        // The provider explicitly advertised max, so retry it verbatim.
-        request.context_mut().retry_effort_as_is = true;
-    }
-    request.context_mut().diagnostics().push(
-        Diagnostic::builder()
-            .stage(DiagnosticStage::UpstreamRequestEncode)
-            .kind(DiagnosticKind::Approximated)
-            .protocol(Protocol::Responses)
-            .path("reasoning.effort")
-            .message(message)
-            .build(),
-    );
-    true
-}
-
-fn supported_efforts(error: &ApiError, rejected: ReasoningEffort) -> Option<SupportedEfforts> {
-    if error.kind != ApiErrorKind::InvalidRequest || !EFFORTS.contains(&rejected) {
-        return None;
-    }
-    let effort_param = match error.param.as_deref() {
-        Some("reasoning.effort" | "reasoning_effort") => true,
-        None | Some("None" | "null") => false,
-        Some(_) => return None,
-    };
-    let message = error.message.to_ascii_lowercase();
-    let (refusal, choices) = message
-        .split_once("supported values are:")
-        .or_else(|| message.split_once("expected one of"))?;
-    // Some OpenAI Responses errors report a placeholder param and identify
-    // the refused value in the message, followed by the allowed values.
-    if refusal.trim_start().starts_with("unsupported value:")
-        && refusal.contains("is not supported with the")
-    {
-        if refusal.split(['\'', '"', '`']).nth(1) != Some(provider_effort_label(&rejected)) {
-            return None;
-        }
-    } else if !effort_param {
-        return None;
-    }
-    let choices = choices.split(['.', '\n', ';', ']']).next()?;
-    let mut allowed = [false; EFFORTS.len()];
-    for word in choices.split(|ch: char| {
-        ch.is_ascii_whitespace() || matches!(ch, '[' | ',' | '\'' | '"' | '`' | ':' | '|')
-    }) {
-        if !matches!(word, "" | "and" | "or") {
-            allowed[EFFORTS
-                .iter()
-                .position(|effort| provider_effort_label(effort) == word)?] = true;
-        }
-    }
-    let allowed = SupportedEfforts(allowed);
-    allowed.replacement(rejected).map(|_| allowed)
 }
 
 fn decode_text(value: Value) -> (Option<OutputFormat>, Map<String, Value>) {
@@ -2023,10 +1846,11 @@ fn decode_text(value: Value) -> (Option<OutputFormat>, Map<String, Value>) {
     (format, map)
 }
 
-fn encode_output_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Value> {
-    let mut map = format
-        .extensions
-        .wire_fields_for(Protocol::Responses, cx, "text.format.extra")?;
+fn encode_output_format(format: &OutputFormat, cx: &CodecContext) -> Result<Value> {
+    let mut map =
+        format
+            .extensions
+            .wire_fields_for(Protocol::Responses, cx, "text.format.extra")?;
     map.insert("type".to_owned(), json!(format.kind.text()));
     if let Some(schema) = &format.schema {
         map.insert("schema".to_owned(), schema.clone());
@@ -2174,7 +1998,7 @@ pub(crate) fn encode_usage(usage: &Usage) -> Value {
 pub(crate) fn response_object(
     response: &ModelResponse,
     client: &ClientContext,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Map<String, Value>> {
     let mut object = response_header(response, client.responses_echo(), cx)?;
     let message = Message {
@@ -2184,12 +2008,7 @@ pub(crate) fn response_object(
         extensions: Extensions::new(),
     };
     let mut output = Vec::new();
-    let items = encode_message_items_with_scores(
-        &message,
-        cx,
-        ItemTarget::Response,
-        Some(&response.logprobs),
-    )?;
+    let items = encode_message_items(&message, cx, ItemTarget::Response)?;
     for (index, mut item) in items.into_iter().enumerate() {
         if item.get("type").and_then(Value::as_str) == Some("message") {
             if let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) {
@@ -2220,6 +2039,28 @@ pub(crate) fn response_object(
     object.insert("error".to_owned(), Value::Null);
     object.insert("usage".to_owned(), encode_usage(&response.usage));
     apply_incomplete_details(&response.stop_reason, &mut object);
+    Ok(object)
+}
+
+fn compaction_object(response: &ModelResponse, cx: &CodecContext) -> Result<Map<String, Value>> {
+    let mut object = extra_map(&response.extensions, cx, "response.extra")?;
+    object.insert("id".to_owned(), json!(response.id));
+    object.insert("object".to_owned(), json!(COMPACTION_OBJECT));
+    if !response.model.is_empty() {
+        object.insert("model".to_owned(), json!(response.model));
+    }
+    if let Some(tier) = &response.service_tier {
+        object.insert("service_tier".to_owned(), json!(tier.wire_text()));
+    }
+    let message = Message {
+        protocol: response.protocol,
+        role: Role::Assistant.into(),
+        content: response.content.clone(),
+        extensions: Extensions::new(),
+    };
+    let output = encode_message_items(&message, cx, ItemTarget::Response)?;
+    object.insert("output".to_owned(), Value::Array(output));
+    object.insert("usage".to_owned(), encode_usage(&response.usage));
     Ok(object)
 }
 
@@ -2279,16 +2120,36 @@ pub(crate) fn apply_incomplete_details(
 pub(crate) fn response_header(
     response: &ModelResponse,
     echo: Option<&ResponseEcho>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
+) -> Result<Map<String, Value>> {
+    response_header_parts(
+        &response.id,
+        &response.model,
+        response.service_tier.as_ref(),
+        &response.stop_reason,
+        &response.extensions,
+        echo,
+        cx,
+    )
+}
+
+pub(crate) fn response_header_parts(
+    id: &str,
+    model: &str,
+    service_tier: Option<&crate::EnumToken<crate::ServiceTier>>,
+    stop_reason: &crate::EnumToken<StopReason>,
+    extensions: &Extensions,
+    echo: Option<&ResponseEcho>,
+    cx: &CodecContext,
 ) -> Result<Map<String, Value>> {
     let mut object = echo.map_or_else(Map::new, ResponseEcho::fields);
-    for (key, value) in extra_map(&response.extensions, cx, "response.extra")? {
+    for (key, value) in extra_map(extensions, cx, "response.extra")? {
         object.insert(key, value);
     }
-    if let Some(tier) = &response.service_tier {
+    if let Some(tier) = service_tier {
         object.insert("service_tier".to_owned(), json!(tier.wire_text()));
     }
-    object.insert("id".to_owned(), Value::String(response.id.clone()));
+    object.insert("id".to_owned(), Value::String(id.to_owned()));
     object.insert("object".to_owned(), Value::String("response".to_owned()));
     object
         .entry("created_at".to_owned())
@@ -2301,7 +2162,7 @@ pub(crate) fn response_header(
         object.entry(field).or_insert(default);
     }
     let original_status = take_str(&mut object, "status");
-    let status = match (&response.stop_reason, original_status) {
+    let status = match (stop_reason, original_status) {
         (reason, Some(status)) if reason.value().is_none() && reason.text() == status => {
             status.parse().unwrap_or(ResponseStatus::Other(status))
         }
@@ -2309,7 +2170,7 @@ pub(crate) fn response_header(
         _ => ResponseStatus::Completed,
     };
     object.insert("status".to_owned(), json!(status));
-    object.insert("model".to_owned(), Value::String(response.model.clone()));
+    object.insert("model".to_owned(), Value::String(model.to_owned()));
     Ok(object)
 }
 
@@ -2326,7 +2187,7 @@ fn is_internal_extra_key(key: &str) -> bool {
 
 pub(crate) fn extra_map(
     extensions: &Extensions,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
 ) -> Result<Map<String, Value>> {
     let mut fields = extensions.wire_fields_for(Protocol::Responses, cx, path)?;
@@ -2337,25 +2198,21 @@ pub(crate) fn extra_map(
 pub(crate) fn with_extra(
     value: Value,
     extensions: &Extensions,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
 ) -> Result<Value> {
-    if extensions
-        .wire(Protocol::Responses)
-        .is_some_and(|wire| wire.keys().any(|key| is_internal_extra_key(key)))
-    {
-        let mut extensions = extensions.clone();
-        extensions.retain_wire_fields(Protocol::Responses, |key, _| !is_internal_extra_key(key));
-        return extensions.merge_wire_into(value, Protocol::Responses, cx, path);
-    }
-    extensions.merge_wire_into(value, Protocol::Responses, cx, path)
+    let Value::Object(mut map) = value else {
+        return Ok(value);
+    };
+    crate::json::merge_missing(&mut map, extra_map(extensions, cx, path)?);
+    Ok(Value::Object(map))
 }
 
 /// Removes `url_citation` annotations without both character offsets.
 ///
 /// `OpenAI` requires `start_index` and `end_index` and rejects a replayed
 /// citation lacking them; some compatible providers omit them.
-fn drop_offsetless_citations(part: &mut Value, cx: &AdapterContext) -> Result<()> {
+fn drop_offsetless_citations(part: &mut Value, cx: &CodecContext) -> Result<()> {
     let Some(annotations) = part.get_mut("annotations").and_then(Value::as_array_mut) else {
         return Ok(());
     };
@@ -2378,7 +2235,7 @@ fn is_offsetless_citation(annotation: &Value) -> bool {
             && annotation.get("end_index").is_some_and(Value::is_u64))
 }
 
-/// Prefix of extra fields this adapter keeps for itself.
+/// Prefix of extra fields this codec keeps for itself.
 pub(crate) const INTERNAL: &str = "_mpx_";
 
 /// Gives an `output_text` part the lists typed clients require.
@@ -2426,76 +2283,63 @@ pub(crate) fn unphased(item: &Value) -> bool {
             .is_none_or(str::is_empty)
 }
 
-// Responses applies the wire instructions field to the current request only.
-pub(crate) fn is_request_instruction(message: &Message) -> bool {
-    message.role.is(Role::System)
-        && message.protocol == Some(Protocol::Responses)
-        && message
-            .extensions
-            .wire_object(Protocol::Responses, "instructions")
-            .is_some()
-}
-
 fn encode_request_input(
     req: &ModelRequest,
     source: Option<Protocol>,
     body: &mut Map<String, Value>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Vec<Value>> {
-    let mut history = req.messages.as_slice();
+    let mut scoped = None;
     let mut instructions = None;
-    let mut input = Vec::new();
-    if let [first, rest @ ..] = history {
-        let native = is_request_instruction(first);
-        // Responses inputs and directly authored messages can have in-band cache marks.
-        let can_promote = source.is_some_and(|protocol| protocol != Protocol::Responses)
-            && req.continuation.is_none()
-            && first.role.is(Role::System)
-            && first.role.text() == "system"
-            && !first.extensions.has_wire_payload_fields();
-        if (native || can_promote) && !first.content.is_empty() {
-            instructions = first
-                .content
-                .iter()
-                .map(|block| match block {
-                    ContentBlock::Text { text, extensions }
-                        if !extensions.has_wire_payload_fields() =>
-                    {
-                        Some(text.as_str())
-                    }
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()
-                .map(|parts| parts.join("\n"));
-            if instructions.is_some() {
-                history = rest;
-            } else if native || source == Some(Protocol::ChatCompletions) {
-                cx.note(
-                    DiagnosticKind::Approximated,
-                    Protocol::Responses,
-                    "instructions",
-                    "instructions that cannot be represented as plain text were sent as a developer message",
-                )?;
-                let mut message = first.clone();
-                message.role = crate::EnumToken::with_text(Role::System, "developer");
-                input = encode_message_items(&message, cx, ItemTarget::Request)?;
-                history = rest;
-            }
+    if let Some((index, message)) = req
+        .messages
+        .iter()
+        .enumerate()
+        .find(|(_, message)| message.is_request_instruction())
+    {
+        instructions = message
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text {
+                    text, extensions, ..
+                } if !extensions.has_wire_payload_fields() => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|parts| parts.join("\n"));
+        if instructions.is_some() {
+            scoped = Some(index);
+        } else {
+            cx.note(
+                DiagnosticKind::Approximated,
+                Protocol::Responses,
+                "instructions",
+                "instructions that cannot be represented as plain text were sent as a developer message",
+            )?;
         }
     }
-    if source != Some(Protocol::Responses) && req.needs_json_hint() {
+    if source != Some(Protocol::Responses) && crate::openai_shared::needs_json_hint(req) {
         let text = instructions.get_or_insert_with(String::new);
         if !text.is_empty() {
             text.push('\n');
         }
-        text.push_str(crate::request::JSON_MODE_HINT);
+        text.push_str(crate::openai_shared::JSON_MODE_HINT);
     }
     insert_option(body, "instructions", instructions.map(Value::String));
-    encode_input(history, &mut input, cx)?;
-    Ok(input)
+    let history = req
+        .messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| (Some(index) != scoped).then_some(message));
+    encode_input(
+        history,
+        source.is_some_and(|source| source != Protocol::Responses),
+        cx,
+    )
 }
 
-fn diagnose_unsupported_sampling(req: &ModelRequest, cx: &AdapterContext) -> Result<()> {
+fn diagnose_unsupported_sampling(req: &ModelRequest, cx: &CodecContext) -> Result<()> {
     let sampling = &req.sampling;
     for (path, supplied) in [
         (
@@ -2565,45 +2409,5 @@ pub(crate) fn error_type_code(error: &ApiError) -> (&'static str, Option<String>
         ApiErrorKind::RateLimit => ("rate_limit_error", Some("rate_limit_exceeded".to_owned())),
         ApiErrorKind::Overloaded => ("server_error", Some("server_is_overloaded".to_owned())),
         _ => ("server_error", Some("server_error".to_owned())),
-    }
-}
-
-/// Fields a translated request needs for a Responses API.
-///
-/// The conversation is the gateway's to keep, so nothing is stored, and
-/// reasoning comes back sealed for the client to send in the next turn.
-/// Reasoning the client asked for without hiding it is summarized, as the
-/// client's own protocol would show it.
-fn translated_defaults(req: &ModelRequest, object: &mut Map<String, Value>) {
-    if let Some(reasoning) = &req.reasoning
-        && reasoning.summary.is_none()
-        && wants_visible_reasoning(reasoning)
-        && let Some(Value::Object(wire)) = object.get_mut("reasoning")
-    {
-        wire.entry("summary")
-            .or_insert_with(|| json!(ReasoningSummary::Auto));
-    }
-    if req.continuation.is_none() {
-        object.entry("store").or_insert(Value::Bool(false));
-    }
-    let reasoning = req
-        .reasoning
-        .as_ref()
-        .is_some_and(|reasoning| reasoning.effort() != Some(&ReasoningEffort::Off))
-        || req
-            .messages
-            .iter()
-            .flat_map(|message| &message.content)
-            .any(|block| matches!(block, ContentBlock::Reasoning { .. }));
-    if object.get("store") == Some(&Value::Bool(false)) || reasoning {
-        const SEALED: &str = "reasoning.encrypted_content";
-        let include = object
-            .entry("include")
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(include) = include.as_array_mut()
-            && !include.iter().any(|value| value == SEALED)
-        {
-            include.push(Value::String(SEALED.to_owned()));
-        }
     }
 }

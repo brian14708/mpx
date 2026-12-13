@@ -1,32 +1,24 @@
-//! Cross-protocol request content shapes: media, files, and citations.
+//! Cross-protocol request content shapes: media, files, and reasoning.
 
-use ::http::Response;
+mod reasoning;
+
+use crate::test_support::{encode_request_json, translate, wire_json};
 use mpx_protocol::{
-    ClientContext, ContentBlock, Diagnostic, DiagnosticKind, EnumToken, Error, Extensions, LossPolicy,
-    ModelRequest, ModelResponse, ModelResponseBody, Protocol, Result, ServiceTier, Translator,
-    UpstreamScope, prompt_cache::PromptCacheRetention,
+    Diagnostic, DiagnosticKind, EnumToken, Error, LossPolicy, ModelRequest, Protocol, Result,
+    ServiceTier, Transcoder, prompt_cache::PromptCacheRetention,
 };
-use mpx_tower::transport::HttpTranslator as _;
+use mpx_tower::transport::HttpTranscoder as _;
 use serde_json::{Value, json};
 
-use crate::{collect_json, request};
+use crate::request;
 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
 const PDF: &str = "JVBERi0xLjQK";
 
 fn try_translate(path: &str, body: &Value, target: Protocol) -> Result<(Value, Vec<Diagnostic>)> {
-    let translator = Translator::default();
-    let decoded = translator.decode_http_request(request(path, body))?;
-    let encoded = translator.encode_http_request(&decoded, target)?;
-    let diagnostics = encoded.reply.diagnostics().entries();
-    let wire = serde_json::from_slice(&encoded.wire.into_body()).expect("JSON body");
-    Ok((wire, diagnostics))
-}
-
-fn translate(path: &str, body: &Value, target: Protocol) -> Value {
-    try_translate(path, body, target)
-        .expect("request translates")
-        .0
+    let transcoder = Transcoder::default();
+    let encoded = transcoder.translate_http_request(request(path, body), target)?;
+    Ok((wire_json(&encoded), encoded.reply.diagnostics().entries()))
 }
 
 fn responses_user(content: &Value) -> Value {
@@ -218,13 +210,13 @@ fn unreadable_file_types_become_notes() {
 
 #[test]
 fn chat_rejects_legacy_relay_video_parts() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     for url in ["https://x.test/clip.mp4", "data:video/webm;base64,GkXfow=="] {
         let body = chat_user(&json!([
             {"type":"text","text":"what happens?"},
             {"type":"video_url","video_url":{"url":url}}
         ]));
-        let result = translator.decode_http_request(request("/v1/chat/completions", &body));
+        let result = transcoder.decode_http_request(request("/v1/chat/completions", &body));
         assert!(matches!(result, Err(Error::InvalidRequest { .. })), "{url}");
     }
 }
@@ -237,15 +229,12 @@ fn gemini_video_stays_native_and_falls_back_to_text_in_chat() {
         {"inlineData":{"mimeType":"video/webm","data":"GkXfow=="}}
     ]);
     let body = json!({"contents":[{"role":"user","parts":video}]});
-    let translator = Translator::default();
-    let mut decoded = translator
+    let transcoder = Transcoder::default();
+    let mut decoded = transcoder
         .decode_http_request(request(path, &body))
         .unwrap();
     decoded.body_mut().sampling.temperature = Some(0.5);
-    let native = translator
-        .encode_http_request(&decoded, Protocol::GenerateContent)
-        .unwrap();
-    let native: Value = serde_json::from_slice(native.wire.body()).unwrap();
+    let native = encode_request_json(&transcoder, &decoded, Protocol::GenerateContent);
     assert_eq!(native["contents"][0]["parts"], video);
 
     let (wire, diagnostics) = try_translate(path, &body, Protocol::ChatCompletions).unwrap();
@@ -265,7 +254,7 @@ fn gemini_video_stays_native_and_falls_back_to_text_in_chat() {
         );
     }
 
-    let strict = Translator::builder()
+    let strict = Transcoder::builder()
         .loss_policy(LossPolicy::Reject)
         .build();
     let decoded = strict.decode_http_request(request(path, &body)).unwrap();
@@ -299,123 +288,6 @@ fn missing_media_types_are_detected_from_bytes_and_urls() {
 }
 
 #[test]
-fn translated_responses_keeps_native_instruction_roles() {
-    let body = json!({"model":"gpt-5.6-sol","messages":[
-        {"role":"system","content":"You are a harness."},
-        {"role":"developer","content":"env: /home/me"},
-        {"role":"user","content":"hi"},
-        {"role":"assistant","content":"hello"},
-        {"role":"system","content":"the user switched rooms"},
-        {"role":"developer","content":"summarize the change"},
-        {"role":"user","content":"what happened?"}
-    ]});
-    let translator = Translator::builder()
-        .loss_policy(LossPolicy::Reject)
-        .build();
-    let decoded = translator
-        .decode_http_request(request("/v1/chat/completions", &body))
-        .unwrap();
-    let public_api = UpstreamScope {
-        protocol: Protocol::Responses,
-        base_uri: "https://api.openai.com".parse().unwrap(),
-        account_id: None,
-    };
-    let relay = UpstreamScope {
-        base_uri: "https://relay.example".parse().unwrap(),
-        ..public_api.clone()
-    };
-    let unscoped = translator
-        .encode_http_request(&decoded, Protocol::Responses)
-        .unwrap();
-    let public = translator
-        .encode_http_request_for_upstream(&decoded, &public_api)
-        .unwrap();
-    let relayed = translator
-        .encode_http_request_for_upstream(&decoded, &relay)
-        .unwrap();
-    for encoded in [unscoped, public, relayed] {
-        assert!(encoded.reply.diagnostics().is_empty());
-        let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
-        assert_eq!(wire["instructions"], "You are a harness.");
-        let input = wire["input"].as_array().unwrap();
-        let roles: Vec<_> = input
-            .iter()
-            .map(|item| item["role"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            roles,
-            [
-                "developer",
-                "user",
-                "assistant",
-                "system",
-                "developer",
-                "user"
-            ]
-        );
-        assert_eq!(input[0]["content"][0]["text"], "env: /home/me");
-        assert_eq!(input[3]["content"][0]["text"], "the user switched rooms");
-        assert_eq!(input[4]["content"][0]["text"], "summarize the change");
-    }
-}
-
-#[test]
-fn responses_relay_preserves_native_input() {
-    let translator = Translator::default();
-    let relay = UpstreamScope {
-        protocol: Protocol::Responses,
-        base_uri: "https://relay.example".parse().unwrap(),
-        account_id: None,
-    };
-    for instructions in [None, Some("Be brief.")] {
-        let mut native = json!({"model":"m","input":[
-            {"role":"system","content":[
-                {"type":"input_text","text":"Follow the plan."},
-                {"type":"input_text","text":"Ask before changing it."}
-            ]},
-            {"role":"developer","content":"Plan only."},
-            {"role":"user","content":"Plan."},
-            {"role":"system","content":"Now implement."}
-        ]});
-        if let Some(text) = instructions {
-            native["instructions"] = json!(text);
-        }
-        let decoded = translator
-            .decode_http_request(request("/v1/responses", &native))
-            .expect("decodes");
-        let normalized = serde_json::to_value(decoded.body()).unwrap();
-        assert!(normalized.get("instructions").is_none());
-        let encoded = translator
-            .encode_http_request_for_upstream(&decoded, &relay)
-            .expect("encodes");
-        let wire: Value = serde_json::from_slice(encoded.wire.body()).expect("JSON");
-        assert_eq!(wire["instructions"].as_str(), instructions);
-        assert_eq!(wire["input"][0]["role"], "system");
-        assert_eq!(wire["input"][0]["content"], native["input"][0]["content"]);
-        assert_eq!(wire["input"][1]["role"], "developer");
-        assert_eq!(wire["input"][2]["role"], "user");
-        assert_eq!(wire["input"][3]["role"], "system");
-    }
-}
-
-#[test]
-fn non_text_instructions_become_a_developer_message() {
-    let body = json!({"model":"m","messages":[
-        {"role":"system","content":[
-            {"type":"text","text":"Match this style."},
-            {"type":"image_url","image_url":{"url":"https://x.test/style.png"}}
-        ]},
-        {"role":"user","content":"hi"}
-    ]});
-    let wire = translate("/v1/chat/completions", &body, Protocol::Responses);
-    assert!(wire.get("instructions").is_none(), "{wire}");
-    let first = &wire["input"][0];
-    assert_eq!(first["role"], "developer");
-    assert_eq!(first["content"][0]["text"], "Match this style.");
-    assert_eq!(first["content"][1]["image_url"], "https://x.test/style.png");
-}
-
-#[test]
 fn shared_openai_fields_cross_between_chat_and_responses() {
     let fields = json!({
         "prompt_cache_key":"thread-7",
@@ -435,8 +307,8 @@ fn shared_openai_fields_cross_between_chat_and_responses() {
         assert_eq!(&wire[key], value, "{key} to Responses");
         assert_eq!(&back[key], value, "{key} to Chat");
     }
-    let translator = Translator::default();
-    let decoded = translator
+    let transcoder = Transcoder::default();
+    let decoded = transcoder
         .decode_http_request(request("/v1/responses", &responses))
         .expect("decodes");
     let cache = decoded.body().prompt_cache.as_ref().expect("prompt cache");
@@ -462,102 +334,4 @@ fn shared_openai_fields_cross_between_chat_and_responses() {
         cache.retention.as_ref()
     );
     assert_eq!(decoded.body().service_tier, Some(ServiceTier::Flex.into()));
-}
-
-#[test]
-fn anthropic_default_max_tokens_follow_the_model() {
-    for (model, expected) in [
-        ("claude-sonnet-4-8", 64_000),
-        ("anthropic.claude-haiku-5.5-v1", 64_000),
-        ("claude-opus-4-8", 64_000),
-        ("relay-model", 8192),
-    ] {
-        let wire = translate(
-            "/v1/chat/completions",
-            &json!({"model":model,"messages":[{"role":"user","content":"hi"}]}),
-            Protocol::Messages,
-        );
-        assert_eq!(wire["max_tokens"], expected, "{model}");
-    }
-    let translator = Translator::builder().default_max_tokens(100).build();
-    let decoded = translator
-        .decode_http_request(request(
-            "/v1/chat/completions",
-            &json!({"model":"claude-opus-4-8","messages":[{"role":"user","content":"hi"}]}),
-        ))
-        .expect("decodes");
-    let encoded = translator
-        .encode_http_request(&decoded, Protocol::Messages)
-        .expect("encodes");
-    let wire: Value = serde_json::from_slice(encoded.wire.body()).expect("JSON");
-    assert_eq!(wire["max_tokens"], 100);
-}
-
-#[tokio::test]
-async fn responses_drops_url_citations_without_offsets() {
-    let kept = json!({"type":"url_citation","url":"https://a.test","title":"A","start_index":0,"end_index":4});
-    let offsetless = json!({"type":"url_citation","url":"https://b.test","title":"B"});
-    let body = json!({"model":"m","input":[
-        {"role":"user","content":"search"},
-        {"role":"assistant","content":[{"type":"output_text","text":"Done","annotations":[offsetless, kept]}]},
-        {"role":"user","content":"thanks"}
-    ]});
-    let (wire, diagnostics) =
-        try_translate("/v1/responses", &body, Protocol::Responses).expect("translates");
-    assert_eq!(
-        wire["input"][1]["content"][0]["annotations"],
-        json!([&kept])
-    );
-    assert!(diagnostics.iter().any(|d| d.path.ends_with("annotations")));
-
-    let response = ModelResponse::builder()
-        .id("resp_1")
-        .model("m")
-        .protocol(Protocol::Responses)
-        .content(vec![ContentBlock::Text {
-            text: "Done".to_owned(),
-            extensions: Extensions::from_wire(
-                Protocol::Responses,
-                json!({"annotations":[offsetless, kept]})
-                    .as_object()
-                    .cloned()
-                    .expect("object"),
-            ),
-        }])
-        .build();
-    let encoded = Translator::default()
-        .encode_response(
-            Response::new(ModelResponseBody::Complete(response)),
-            &ClientContext::new(Protocol::Responses),
-        )
-        .await
-        .expect("response encodes");
-    let output = collect_json(encoded.into_body()).await;
-    assert_eq!(
-        output["output"][0]["content"][0]["annotations"],
-        json!([kept])
-    );
-}
-
-#[test]
-fn url_safe_inline_base64_is_normalized() {
-    let translator = Translator::default();
-    let decoded = translator
-        .decode_http_request(request(
-            "/v1/chat/completions",
-            &json!({"model":"m","messages":[{"role":"user","content":[
-                {"type":"image_url","image_url":{"url":"data:image/png;base64,ab-_cd"}}
-            ]}]}),
-        ))
-        .unwrap();
-    let encoded = translator
-        .encode_http_request(&decoded, Protocol::Messages)
-        .unwrap();
-    let body: Value = serde_json::from_slice(&encoded.wire.into_body()).unwrap();
-    let source = &body["messages"][0]["content"][0]["source"];
-    assert_eq!(source["data"], "ab+/cd==", "{body}");
-    assert!(encoded.reply.diagnostics().entries().iter().any(|entry| {
-        entry.path == "messages.content.source"
-            && entry.severity == mpx_protocol::DiagnosticSeverity::Info
-    }));
 }

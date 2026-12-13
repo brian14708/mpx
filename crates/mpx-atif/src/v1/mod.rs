@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use mpx_graph::{Error, MessageGraph, ThreadCall};
+use mpx_graph::{Error, MessageGraph};
 use serde_json::Value;
 
 mod media;
@@ -16,15 +16,6 @@ mod tests;
 pub const SCHEMA_VERSION: &str = "ATIF-v1.8";
 
 const ATIF_SCHEMA: &str = SCHEMA_VERSION;
-
-// Compacting calls render the full captured replacement context in the audit history.
-const fn projection_offset(call: &ThreadCall<'_>) -> usize {
-    if call.compaction.is_some() {
-        0
-    } else {
-        call.submitted_from
-    }
-}
 
 /// Projects a single thread ending at call `id` into an ATIF-v1.8 JSON document.
 ///

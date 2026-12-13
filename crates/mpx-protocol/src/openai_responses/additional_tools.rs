@@ -3,11 +3,11 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    AdapterContext, Extensions, ModelRequest, Protocol, Result, Tool,
+    CodecContext, Extensions, ModelRequest, Protocol, Result, Tool,
     json::{array, merge_missing, take_array},
 };
 
-use super::adapter::{decode_tool, encode_tool};
+use super::codec::{decode_tool, encode_tool};
 
 pub(super) const ADDITIONAL_TOOLS: &str = "additional_tools";
 pub(super) const TOOL_NAMESPACES: &str = "tool_namespaces";
@@ -152,7 +152,7 @@ fn restore_wire_fields(tool: &Tool, label: &Map<String, Value>, wire: &mut Value
 
 pub(super) fn encode(
     req: &ModelRequest,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<(Option<Vec<Value>>, Option<Value>)> {
     let extensions = &req.extensions;
     let source = label(extensions, ADDITIONAL_TOOLS);
@@ -197,7 +197,7 @@ pub(super) fn encode_declarations<'a>(
     tools: impl IntoIterator<Item = &'a Tool>,
     extensions: &Extensions,
     key: &str,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Vec<Value>> {
     let groups = array(label(extensions, key).and_then(|source| source.get("groups")));
     let mut encoded = Vec::new();

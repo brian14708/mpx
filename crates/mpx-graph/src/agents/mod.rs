@@ -68,9 +68,7 @@ impl ThreadGraph {
     }
 
     pub(crate) fn latest_observed_call(&self, id: &str) -> Option<&str> {
-        self.threads
-            .get(id)
-            .map(|thread| thread.latest.1.as_str())
+        self.threads.get(id).map(|thread| thread.latest.1.as_str())
     }
 
     pub(crate) fn inherit(&mut self, call: &ObservedCall<'_>, id: String) {

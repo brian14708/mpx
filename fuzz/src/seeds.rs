@@ -1,9 +1,10 @@
 //! Deterministic starting cases. Each target also accepts arbitrary mutations.
 
 use crate::{
-    flags::{SelectorFlags, TranslatorFlags},
+    flags::{SelectorFlags, TranscoderFlags},
     protocol_input::{
-        CaseKind, FIXTURES, GENERATE_RESPONSES_ITEMS, RESPONSES_INTERLEAVED, STREAM_PREFIXES,
+        COMPACTION_RESPONSE, CaseKind, FIXTURES, GENERATE_RESPONSES_ITEMS, RESPONSES_COMPACTION,
+        RESPONSES_INTERLEAVED, STREAM_PREFIXES,
     },
     selector, status_selector,
 };
@@ -48,10 +49,10 @@ pub fn catalog() -> Vec<Seed> {
         let next = (index + 1) % FIXTURES.len();
         let next_stream = selector(next, SelectorFlags::STREAM.bits());
         let upstream = status_selector(index, OK);
-        let translator_flags = if index % 2 == 0 {
+        let transcoder_flags = if index % 2 == 0 {
             0
         } else {
-            TranslatorFlags::REJECT_LOSS.bits()
+            TranscoderFlags::REJECT_LOSS.bits()
         };
         seeds.push(seed(
             "protocol_request",
@@ -62,7 +63,7 @@ pub fn catalog() -> Vec<Seed> {
         seeds.push(seed(
             "protocol_request",
             format!("{name}-cross"),
-            &[native, selector(next, 0), translator_flags],
+            &[native, selector(next, 0), transcoder_flags],
             fixture.request,
         ));
         for kind in CaseKind::ALL {
@@ -77,7 +78,7 @@ pub fn catalog() -> Vec<Seed> {
             seeds.push(seed(
                 "protocol_response",
                 &name,
-                &[mode, upstream, native, translator_flags],
+                &[mode, upstream, native, transcoder_flags],
                 payload(fixture.response),
             ));
             let stream_payload = match kind {
@@ -88,7 +89,7 @@ pub fn catalog() -> Vec<Seed> {
                 "protocol_stream",
                 &name,
                 &stream_header(
-                    [mode, native, next_stream, translator_flags],
+                    [mode, native, next_stream, transcoder_flags],
                     &[1, u16::MAX / 2],
                 ),
                 stream_payload,
@@ -98,7 +99,7 @@ pub fn catalog() -> Vec<Seed> {
             seeds.push(seed(
                 "protocol_roundtrip",
                 format!("{name}-{label}"),
-                &[native, selector(next, 0), translator_flags],
+                &[native, selector(next, 0), transcoder_flags],
                 text,
             ));
         }
@@ -110,7 +111,7 @@ pub fn catalog() -> Vec<Seed> {
                 FIXTURE,
                 upstream,
                 selector(next, translated),
-                translator_flags,
+                transcoder_flags,
             ],
             &[],
         ));
@@ -119,13 +120,13 @@ pub fn catalog() -> Vec<Seed> {
             seeds.push(seed(
                 "protocol_response",
                 format!("{name}-semantic-to-{}", target_fixture.name),
-                &[GENERATED, upstream, target, translator_flags],
+                &[GENERATED, upstream, target, transcoder_flags],
                 b"semantic \"\\\n\0".as_slice(),
             ));
             seeds.push(seed(
                 "protocol_roundtrip",
                 format!("{name}-semantic-to-{}", target_fixture.name),
-                &[native, target, translator_flags | 64],
+                &[native, target, transcoder_flags | 64],
                 ROUNDTRIP_TEXTS[0].1,
             ));
         }
@@ -159,7 +160,7 @@ pub fn catalog() -> Vec<Seed> {
     for (flags, name) in [
         (0, "gemini-missing-tool-id"),
         (
-            TranslatorFlags::REJECT_LOSS.bits(),
+            TranscoderFlags::REJECT_LOSS.bits(),
             "gemini-missing-tool-id-reject",
         ),
     ] {
@@ -192,6 +193,44 @@ pub fn catalog() -> Vec<Seed> {
         &[b"data: \xff\n\n".as_slice(), FIXTURES[3].stream].concat(),
     ));
     let responses = selector(1, 0);
+    let continuation = br#"{"model":null,"previous_response_id":"resp_previous"}"#;
+    for (name, upstream, request) in [
+        ("compact-input", responses, br#"{"model":"m","input":[{"role":"user","content":"hello"},{"type":"compaction","id":"cmp_1","encrypted_content":"opaque"}]}"#.as_slice()),
+        ("compact-continuation", responses, continuation.as_slice()),
+        ("compact-stream-rejected", responses, br#"{"model":"m","input":"hello","stream":true}"#.as_slice()),
+        ("compact-cross-rejected", chat, continuation.as_slice()),
+    ] {
+        seeds.push(seed(
+            "protocol_request",
+            name,
+            &[responses, upstream, RESPONSES_COMPACTION],
+            request,
+        ));
+    }
+    for kind in CaseKind::ALL {
+        let payload = match kind {
+            CaseKind::Raw => COMPACTION_RESPONSE,
+            CaseKind::Fixture => &[],
+            CaseKind::Generated => ROUNDTRIP_TEXTS[0].1,
+        };
+        seeds.push(seed(
+            "protocol_response",
+            format!("compact-{}", kind.label()),
+            &[
+                kind as u8,
+                status_selector(1, OK),
+                responses,
+                RESPONSES_COMPACTION,
+            ],
+            payload,
+        ));
+    }
+    seeds.push(seed(
+        "protocol_response",
+        "compact-stream-rejected",
+        &[RAW, status_selector(1, OK), responses, RESPONSES_COMPACTION],
+        FIXTURES[1].stream,
+    ));
     seeds.push(seed(
         "protocol_response",
         "float-roundtrip-in-extras",
@@ -199,7 +238,7 @@ pub fn catalog() -> Vec<Seed> {
         br#"{"":9696E63}"#,
     ));
     let responses_stream = selector(1, SelectorFlags::STREAM.bits());
-    let reject = TranslatorFlags::REJECT_LOSS.bits();
+    let reject = TranscoderFlags::REJECT_LOSS.bits();
     let cuts = [1, u16::MAX / 2, u16::MAX - 1];
     seeds.push(seed(
         "protocol_stream",
@@ -282,8 +321,6 @@ pub fn catalog() -> Vec<Seed> {
             "id":"resp_1",
             "model":"m",
             "citations":[{"uri":"https://example.com","title":"Docs"}],
-            "prompt_token_ids":[1,2,3],
-            "completion_token_ids":[4,5],
             "extensions":{
                 "mpx.wire.generate_content":{"vendor":[1,true,null],"candidate":{"safety":"unknown"}}
             }

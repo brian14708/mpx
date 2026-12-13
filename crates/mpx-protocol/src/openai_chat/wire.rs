@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, value::RawValue};
 use serde_with::{DefaultOnNull, DeserializeFromStr, OneOrMany, SerializeDisplay};
 use strum::{AsRefStr, Display, EnumString};
 
@@ -192,12 +192,31 @@ pub(crate) struct RequestWire {
     pub(crate) extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct StreamOptionsWire {
-    #[serde(default)]
-    pub(crate) include_usage: bool,
-    #[serde(flatten)]
-    pub(crate) extra: Map<String, Value>,
+// The untagged struct variant accepts an object only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum StreamOptionsWire {
+    Object {
+        #[serde(default)]
+        include_usage: bool,
+    },
+}
+
+pub(crate) fn include_usage(wire: &RawValue) -> bool {
+    #[derive(Deserialize)]
+    struct StreamOptionsProbe {
+        stream_options: Option<StreamOptionsWire>,
+    }
+
+    memchr::memmem::find(wire.get().as_bytes(), b"include_usage").is_some()
+        && matches!(
+            serde_json::from_str::<StreamOptionsProbe>(wire.get())
+                .ok()
+                .and_then(|wire| wire.stream_options),
+            Some(StreamOptionsWire::Object {
+                include_usage: true
+            })
+        )
 }
 
 #[serde_with::skip_serializing_none]

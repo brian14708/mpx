@@ -1,11 +1,10 @@
 use mpx_graph::{CallOutcome, MessageGraph, Result, snapshot::Snapshot};
 use mpx_protocol::{
-    ApiError, ApiErrorKind, CacheWrite, ContentBlock, Extensions, GenerationBody, MediaSource,
-    Message,
+    ApiError, ApiErrorKind, CacheWrite, ContentBlock, Extensions, MediaSource, Message,
     ModelResponse, ModelResponseBody, Protocol, ReasoningSeal, Role, SearchResult, StopReason,
-    Translator, Usage,
+    Transcoder, Usage, WireResponseBody,
 };
-use mpx_tower::transport::HttpTranslator as _;
+use mpx_tower::transport::HttpTranscoder as _;
 use serde_json::{Value, json};
 
 use super::support::{atif_branches, record, request, response};
@@ -125,8 +124,7 @@ fn atif_reemits_instructions_after_an_empty_instruction_request() -> Result<()> 
         ))?;
     }
 
-    let document =
-        crate::v1::at_tip(&MessageGraph::from_snapshot(transcript), "restored")?;
+    let document = crate::v1::at_tip(&MessageGraph::from_snapshot(transcript), "restored")?;
     assert_eq!(
         document["steps"]
             .as_array()
@@ -135,6 +133,65 @@ fn atif_reemits_instructions_after_an_empty_instruction_request() -> Result<()> 
             .filter(|step| step["message"] == "stable instructions")
             .count(),
         2
+    );
+    Ok(())
+}
+
+#[test]
+fn atif_moves_prepended_request_instructions_after_new_input() -> Result<()> {
+    let question = json!({"role": "user", "content": "First question"});
+    let transcoder = Transcoder::default();
+    let turn = |id, sequence, instructions, input, reply| {
+        let wire = json!({"model": "gpt-6.1", "instructions": instructions, "input": input});
+        let wire = http::Request::post("/v1/responses")
+            .body(wire.to_string().into())
+            .unwrap();
+        record(
+            id,
+            sequence,
+            transcoder.decode_http_request(wire).unwrap().into_body(),
+            CallOutcome::complete(response(id, reply)),
+        )
+    };
+    let first = turn(
+        "first",
+        1,
+        "First instruction",
+        json!([question]),
+        "First reply",
+    );
+    let second = turn(
+        "second",
+        2,
+        "New instruction",
+        json!([
+            question,
+            {"role": "assistant", "content": "First reply"},
+            {"role": "user", "content": "Next question"}
+        ]),
+        "Next reply",
+    );
+    let graph = MessageGraph::from_snapshot(Snapshot::from_calls("conversation", [first, second])?);
+    let document = crate::v1::at_tip(&graph, "second")?;
+    let steps = document["steps"].as_array().unwrap();
+    assert_eq!(
+        steps
+            .iter()
+            .map(|step| step["message"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "First question",
+            "First instruction",
+            "First reply",
+            "Next question",
+            "New instruction",
+            "Next reply"
+        ]
+    );
+    assert!(
+        steps
+            .iter()
+            .all(|step| !step["is_copied_context"].is_boolean())
     );
     Ok(())
 }
@@ -336,7 +393,20 @@ fn atif_renders_readable_and_opaque_provider_compaction() -> Result<()> {
             .role(Role::Assistant)
             .content(vec![ContentBlock::native(protocol, item, vec![])])
             .build();
-        let input = request(vec![context, Message::text(Role::User, "Continue")], None);
+        let next = if protocol == Protocol::Responses {
+            Message::builder()
+                .role(Role::System)
+                .protocol(protocol)
+                .extensions(Extensions::from_wire_fields(
+                    protocol,
+                    [("instructions", json!({}))],
+                ))
+                .content(vec![ContentBlock::text("Current instruction")])
+                .build()
+        } else {
+            Message::text(Role::User, "Continue")
+        };
+        let input = request(vec![context, next], None);
         snapshot.push(record(
             id,
             sequence,
@@ -351,6 +421,8 @@ fn atif_renders_readable_and_opaque_provider_compaction() -> Result<()> {
         );
         if id == "opaque" {
             assert_eq!(boundary["observation"]["results"], json!([]));
+            assert_eq!(view["steps"][1]["message"], "Current instruction");
+            assert_eq!(view["steps"][2]["message"], "answer");
             assert!(!view.to_string().contains("encrypted context"));
         } else {
             assert_eq!(
@@ -470,11 +542,11 @@ fn atif_exports_stored_tool_names_and_definitions() -> Result<()> {
             {"role": "user", "content": "Run it"}
         ]
     });
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let wire = ::http::Request::post("/v1/responses")
         .body(wire.to_string().into())
         .unwrap();
-    let input = translator.decode_http_request(wire).unwrap().into_body();
+    let input = transcoder.decode_http_request(wire).unwrap().into_body();
     let wire_response = json!({
         "id": "reply", "model": "model", "status": "completed", "output": [
             {"type": "function_call", "name": "lookup", "call_id": "lookup", "arguments": "{}"},
@@ -485,11 +557,11 @@ fn atif_exports_stored_tool_names_and_definitions() -> Result<()> {
             {"type": "custom_tool_call", "name": "edit", "namespace": "review", "call_id": "edit", "input": "x"}
         ]
     });
-    let upstream = http::Response::new(GenerationBody::Json(serde_json::value::to_raw_value(
+    let upstream = http::Response::new(WireResponseBody::Json(serde_json::value::to_raw_value(
         &wire_response,
     )?));
-    let ModelResponseBody::Complete(reply) = translator
-        .decode_generation(upstream, Protocol::Responses)
+    let ModelResponseBody::Complete(reply) = transcoder
+        .decode_reply(upstream, Protocol::Responses)
         .unwrap()
         .into_body()
     else {
@@ -550,7 +622,7 @@ fn atif_includes_definitions_from_tool_search_results() -> Result<()> {
     let wire = http::Request::post("/v1/responses")
         .body(wire.to_string().into())
         .unwrap();
-    let input = Translator::default()
+    let input = Transcoder::default()
         .decode_http_request(wire)
         .unwrap()
         .into_body();

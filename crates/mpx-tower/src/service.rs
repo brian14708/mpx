@@ -8,11 +8,7 @@ use mpx_protocol::ModelRequest;
 /// Timeout, concurrency-limit, retry, and continuation layers can use this
 /// blanket alias without depending on a concrete gateway error type.
 pub trait ModelService:
-    Service<
-        http::Request<ModelRequest>,
-        Response = http::Response<ResponseBody>,
-        Error: Into<BoxError>,
-    >
+    Service<http::Request<ModelRequest>, Response = http::Response<ResponseBody>, Error: Into<BoxError>>
 {
 }
 

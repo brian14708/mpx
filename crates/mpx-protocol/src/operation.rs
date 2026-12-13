@@ -8,7 +8,7 @@ use {
     serde_json::{json, value::RawValue},
 };
 
-use crate::{Endpoint, Protocol, Translator, translator::json_response};
+use crate::{Endpoint, Protocol, Transcoder, transcoder::json_response};
 
 /// Model entries authorized for the caller of a model discovery request.
 ///
@@ -67,15 +67,19 @@ impl Operation {
             Protocol::ChatCompletions
         };
         let (operation, protocol) = match (&parts.method, path) {
+            (&Method::POST, path) if path.ends_with("/responses/input_tokens") => {
+                (Self::CountTokens, Protocol::Responses)
+            }
             (&Method::POST, "/v1/messages/count_tokens" | "/messages/count_tokens") => {
                 (Self::CountTokens, Protocol::Messages)
             }
             (&Method::POST, path) if path.ends_with(":countTokens") => {
                 let model = crate::gemini::model_from_path(path, ":countTokens")?;
-                return Endpoint::from(Protocol::GenerateContent)
-                    .with_model_from_path(model)
-                    .with_operation(Self::CountTokens)
-                    .ok();
+                return Some(
+                    Endpoint::from(Protocol::GenerateContent)
+                        .with_model_from_path(model)
+                        .with_operation(Self::CountTokens),
+                );
             }
             (&Method::GET, "/v1beta/models" | "/v1beta/models/") => {
                 (Self::ListModels, Protocol::GenerateContent)
@@ -95,11 +99,11 @@ impl Operation {
             ),
             _ => return None,
         };
-        Endpoint::from(protocol).with_operation(operation).ok()
+        Some(Endpoint::from(protocol).with_operation(operation))
     }
 }
 
-impl Translator {
+impl Transcoder {
     /// Handles local model discovery operations.
     ///
     /// Returns `None` if the operation should be dispatched upstream.

@@ -4,11 +4,11 @@
 use libfuzzer_sys::fuzz_target;
 use mpx_fuzz::{
     block_on, clear_response_extra, flags, protocol, protocol_input::RoundtripInput,
-    translator_from_flags,
+    transcoder_from_flags,
 };
 use mpx_protocol::{
-    ClientContext, ContentBlock, Endpoint, GenerationBody, Message, ModelRequest, ModelResponse,
-    ModelResponseBody, Protocol, RequestContext, ResponseAccumulator, Role, StopReason, Usage,
+    ClientContext, ContentBlock, Endpoint, Message, ModelRequest, ModelResponse, ModelResponseBody,
+    Protocol, RequestContext, ResponseAccumulator, Role, StopReason, Usage, WireResponseBody,
 };
 use serde_json::{Value, json, value::to_raw_value};
 
@@ -96,7 +96,7 @@ fn assert_portable_request(actual: &ModelRequest, expected: &ModelRequest) {
 fuzz_target!(|input: RoundtripInput| {
     let origin = protocol(input.origin);
     let target = protocol(input.target);
-    let translator = translator_from_flags(input.flags);
+    let transcoder = transcoder_from_flags(input.flags);
     let roundtrip_flags = flags::RoundtripFlags::from_bits_retain(input.flags);
     let value = String::from_utf8_lossy(&input.text);
     let mut request = ModelRequest::builder()
@@ -115,7 +115,7 @@ fuzz_target!(|input: RoundtripInput| {
         .extension(RequestContext::new(ClientContext::new(origin)))
         .body(request.clone())
         .unwrap();
-    let encoded = translator
+    let encoded = transcoder
         .encode_request(&source, origin)
         .expect("model request encodes");
     let (mut parts, body) = encoded.wire.into_parts();
@@ -124,32 +124,32 @@ fuzz_target!(|input: RoundtripInput| {
     let mut vendor_wire = wire.clone();
     vendor_wire["fuzz_vendor_field"] = json!({"text": value});
     let vendor_wire = to_raw_value(&vendor_wire).unwrap();
-    let vendor_decoded = translator
+    let vendor_decoded = transcoder
         .decode_request(http::Request::from_parts(parts.clone(), vendor_wire))
         .expect("generated request with vendor fields decodes");
     assert_eq!(vendor_decoded.body().protocol, Some(origin));
     assert!(!vendor_decoded.body().extensions.is_empty());
     let wire = to_raw_value(&wire).unwrap();
-    let mut decoded = translator
+    let mut decoded = transcoder
         .decode_request(http::Request::from_parts(parts, wire))
         .expect("generated wire request decodes");
     let expected = decoded.body().clone();
-    let reencoded = translator
+    let reencoded = transcoder
         .encode_request(&decoded, origin)
         .expect("native request reencodes");
-    let actual = translator
+    let actual = transcoder
         .decode_request(reencoded.wire)
         .expect("re-encoded native request decodes");
     assert_eq!(expected, *actual.body());
     // Unknown native fields are intentionally omitted from this supported-subset test.
     decoded.body_mut().extensions = mpx_protocol::Extensions::new();
     decoded.body_mut().metadata.clear();
-    let encoded = translator
+    let encoded = transcoder
         .encode_request(&decoded, target)
         .expect("supported request translates");
     let (mut parts, body) = encoded.wire.into_parts();
     parts.extensions.clear();
-    let decoded = translator
+    let decoded = transcoder
         .decode_request(http::Request::from_parts(parts, body))
         .expect("translated request decodes");
     assert_portable_request(decoded.body(), &request);
@@ -191,19 +191,19 @@ fuzz_target!(|input: RoundtripInput| {
     accumulator.extend(response.to_stream_events());
     assert_eq!(accumulator.finish(), response);
 
-    let native = translator
-        .encode_generation(
+    let native = transcoder
+        .encode_reply(
             http::Response::new(ModelResponseBody::Complete(response.clone())),
             &ClientContext::new(origin),
         )
         .expect("supported response encodes");
-    let (parts, GenerationBody::Json(raw)) = native.into_parts() else {
+    let (parts, WireResponseBody::Json(raw)) = native.into_parts() else {
         panic!("expected JSON for a buffered response");
     };
     for streaming in [false, true] {
-        let mut decoded = translator
-            .decode_generation(
-                http::Response::from_parts(parts.clone(), GenerationBody::Json(raw.clone())),
+        let mut decoded = transcoder
+            .decode_reply(
+                http::Response::from_parts(parts.clone(), WireResponseBody::Json(raw.clone())),
                 origin,
             )
             .expect("generated response decodes");
@@ -217,11 +217,11 @@ fuzz_target!(|input: RoundtripInput| {
         }
         let client = ClientContext::new(Endpoint::from(target).with_stream(streaming))
             .with_include_usage(true);
-        let encoded = translator
-            .encode_generation(decoded, &client)
+        let encoded = transcoder
+            .encode_reply(decoded, &client)
             .expect("supported response translates");
-        let decoded = translator
-            .decode_generation(encoded, target)
+        let decoded = transcoder
+            .decode_reply(encoded, target)
             .expect("translated response decodes");
         let actual = match decoded.into_body() {
             ModelResponseBody::Complete(response) => response,

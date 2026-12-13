@@ -1,11 +1,12 @@
 use std::{convert::Infallible, fmt::Write as _};
 
-use crate::Body;
+use crate::test_transport::{Body, HttpTranscoder as _, PreparedHttpRequest};
 use bytes::Bytes;
 use eventsource_stream::Eventsource;
 use futures_util::{TryStreamExt, stream};
 use http::{Request, header};
 use http_body_util::{BodyExt, Full};
+use mpx_protocol::{ModelRequest, Protocol, Transcoder};
 use serde_json::Value;
 
 pub(crate) fn request(path: &str, value: &Value) -> Request<Bytes> {
@@ -13,6 +14,31 @@ pub(crate) fn request(path: &str, value: &Value) -> Request<Bytes> {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Bytes::from(value.to_string()))
         .expect("test request is valid")
+}
+
+#[track_caller]
+pub(crate) fn wire_json(prepared: &PreparedHttpRequest) -> Value {
+    serde_json::from_slice(prepared.wire.body()).expect("encoded request is JSON")
+}
+
+#[track_caller]
+pub(crate) fn encode_request_json(
+    transcoder: &Transcoder,
+    request: &Request<ModelRequest>,
+    target: Protocol,
+) -> Value {
+    let prepared = transcoder
+        .encode_http_request(request, target)
+        .unwrap_or_else(|error| panic!("cannot encode {target} request: {error}"));
+    wire_json(&prepared)
+}
+
+#[track_caller]
+pub(crate) fn translate(path: &str, input: &Value, target: Protocol) -> Value {
+    let prepared = Transcoder::default()
+        .translate_http_request(request(path, input), target)
+        .unwrap_or_else(|error| panic!("cannot translate {path} to {target}: {error}"));
+    wire_json(&prepared)
 }
 
 pub(crate) fn body(bytes: impl Into<Bytes>) -> Body {

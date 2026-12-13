@@ -5,7 +5,7 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::{AsRefStr, Display, EnumString, IntoStaticStr};
 
 use crate::{
-    AdapterContext, EnumToken, Error, Extensions, Protocol, Result as ProtocolResult, ToolExecutor,
+    CodecContext, EnumToken, Error, Extensions, Protocol, Result as ProtocolResult, ToolExecutor,
 };
 
 pub(crate) fn synthesized_tool_call_id(index: impl std::fmt::Display) -> String {
@@ -83,6 +83,30 @@ impl From<&str> for EnumToken<ReasoningEffort> {
     }
 }
 
+impl From<String> for EnumToken<ReasoningDisplay> {
+    fn from(text: String) -> Self {
+        Self::parse_text(text)
+    }
+}
+
+impl From<&str> for EnumToken<ReasoningDisplay> {
+    fn from(text: &str) -> Self {
+        Self::parse_text(text.to_owned())
+    }
+}
+
+impl From<String> for EnumToken<OutputFormatKind> {
+    fn from(text: String) -> Self {
+        Self::parse_text(text)
+    }
+}
+
+impl From<&str> for EnumToken<OutputFormatKind> {
+    fn from(text: &str) -> Self {
+        Self::parse_text(text.to_owned())
+    }
+}
+
 /// Requested presentation of model reasoning.
 #[non_exhaustive]
 #[derive(
@@ -99,7 +123,7 @@ impl From<&str> for EnumToken<ReasoningEffort> {
     DeserializeFromStr,
 )]
 #[strum(serialize_all = "snake_case")]
-pub enum ReasoningSummary {
+pub enum ReasoningDisplay {
     /// Let the provider choose the presentation.
     Auto,
     /// Request a concise summary.
@@ -114,31 +138,12 @@ pub enum ReasoningSummary {
     None,
 }
 
-impl From<String> for EnumToken<ReasoningSummary> {
-    fn from(text: String) -> Self {
-        Self::parse_text(text)
-    }
-}
-
-impl From<&str> for EnumToken<ReasoningSummary> {
-    fn from(text: &str) -> Self {
-        Self::parse_text(text.to_owned())
-    }
-}
-
-impl ReasoningSummary {
+impl ReasoningDisplay {
     /// Whether this setting asks to show reasoning.
     #[must_use]
-    pub const fn is_visible(&self) -> bool {
+    pub(crate) const fn is_visible(self) -> bool {
         !matches!(self, Self::None)
     }
-}
-
-/// Whether a request asks for reasoning without hiding it, so a translated
-/// request should ask the target to show it.
-pub(crate) fn wants_visible_reasoning(reasoning: &ReasoningParams) -> bool {
-    reasoning.effort() != Some(&ReasoningEffort::Off)
-        && reasoning.summary().is_none_or(ReasoningSummary::is_visible)
 }
 
 /// Optional MCP-aligned metadata for a tool declaration.
@@ -161,10 +166,6 @@ pub struct ToolMetadata {
     /// Optional canonical resource identifier (for example an ARD URN `"urn:air:..."`).
     #[builder(into)]
     pub identifier: Option<String>,
-    /// Namespaced tool metadata extensions.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
-    pub extensions: Extensions,
 }
 
 /// A client- or provider-hosted tool declaration.
@@ -419,7 +420,7 @@ impl ToolChoice {
         choice: Option<&Self>,
         offered: impl IntoIterator<Item = Option<&'a str>>,
         protocol: Protocol,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> ProtocolResult<()> {
         if cx.counts_tokens() {
             return Ok(());
@@ -488,8 +489,6 @@ pub struct ReasoningParams {
     /// How much reasoning to request from the model.
     #[builder(into)]
     pub effort: Option<EnumToken<ReasoningEffort>>,
-    /// Numeric thinking token budget when explicitly configured.
-    pub budget: Option<u32>,
     /// Requested reasoning visibility, the portable display intent.
     ///
     /// Responses `reasoning.summary` (`auto`, `concise`, `detailed`),
@@ -497,7 +496,7 @@ pub struct ReasoningParams {
     /// `includeThoughts` (`auto` or `none`) all decode here. `none` and
     /// `omitted` hide reasoning; other values show it.
     #[builder(into)]
-    pub summary: Option<EnumToken<ReasoningSummary>>,
+    pub summary: Option<EnumToken<ReasoningDisplay>>,
     /// Namespaced reasoning extensions (including `mpx.wire.<protocol>`).
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Extensions::is_empty")]
@@ -511,9 +510,9 @@ impl ReasoningParams {
         self.effort.as_ref().and_then(EnumToken::value)
     }
 
-    /// Returns the recognized reasoning summary mode, if any.
+    /// Returns the recognized reasoning display mode, if any.
     #[must_use]
-    pub fn summary(&self) -> Option<&ReasoningSummary> {
+    pub fn summary(&self) -> Option<&ReasoningDisplay> {
         self.summary.as_ref().and_then(EnumToken::value)
     }
 }
@@ -530,18 +529,6 @@ pub enum OutputFormatKind {
     JsonObject,
     /// JSON constrained by a schema.
     JsonSchema,
-}
-
-impl From<String> for EnumToken<OutputFormatKind> {
-    fn from(text: String) -> Self {
-        Self::parse_text(text)
-    }
-}
-
-impl From<&str> for EnumToken<OutputFormatKind> {
-    fn from(text: &str) -> Self {
-        Self::parse_text(text.to_owned())
-    }
 }
 
 /// Structured-output requirements.

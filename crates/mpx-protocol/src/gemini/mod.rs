@@ -2,7 +2,8 @@
 
 mod compat;
 pub(crate) use compat::{
-    bare_function_name, model_reasoning_levels, restore_function_name, wire_function_name,
+    bare_function_name, restore_function_name, thinking_level, validates_all_functions,
+    wire_function_name,
 };
 mod conversion;
 mod stream;
@@ -13,11 +14,10 @@ use http::StatusCode;
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde_json::Value;
 use serde_json::value::RawValue;
-pub(crate) use wire::ThinkingLevel;
 
 use crate::{
-    AdapterContext, ApiError, ClientContext, Endpoint, Error, ModelRequest, ModelResponse,
-    Protocol, ProtocolAdapter, Result, StreamDecoder, StreamEncoder,
+    ApiError, ClientContext, Codec, CodecContext, Endpoint, Error, ModelRequest, ModelResponse,
+    Protocol, Result, StreamDecoder, StreamEncoder,
 };
 
 pub(crate) fn has_cached_content(request: &ModelRequest) -> bool {
@@ -48,15 +48,15 @@ const PATH_SEGMENT: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
-/// A synchronous, sans-IO adapter for Gemini's `generateContent` API.
+/// A synchronous, sans-IO codec for Gemini's `generateContent` API.
 ///
-/// The adapter recognizes both the standard `/models/{model}` routes and Vertex
+/// The codec recognizes both the standard `/models/{model}` routes and Vertex
 /// AI's longer publisher-model routes. It translates requests, complete
 /// responses, errors, and Gemini JSON SSE chunks to and from the model types.
 #[derive(Debug, Clone)]
-pub(crate) struct GenerateContentAdapter;
+pub(crate) struct GenerateContentCodec;
 
-impl ProtocolAdapter for GenerateContentAdapter {
+impl Codec for GenerateContentCodec {
     fn protocol(&self) -> Protocol {
         Protocol::GenerateContent
     }
@@ -75,7 +75,7 @@ impl ProtocolAdapter for GenerateContentAdapter {
         endpoint: &Endpoint,
         _parts: &http::request::Parts,
         body: &RawValue,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<ModelRequest> {
         conversion::decode_request(endpoint, body, cx)
     }
@@ -84,7 +84,7 @@ impl ProtocolAdapter for GenerateContentAdapter {
         &self,
         req: &ModelRequest,
         client: Option<&ClientContext>,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<http::Request<Box<RawValue>>> {
         require_model(req)?;
         let portable = crate::media::portable_files(req, Protocol::GenerateContent, cx)?;
@@ -101,7 +101,7 @@ impl ProtocolAdapter for GenerateContentAdapter {
         &self,
         _parts: &http::response::Parts,
         body: &RawValue,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<ModelResponse> {
         conversion::decode_response(body, cx)
     }
@@ -114,11 +114,11 @@ impl ProtocolAdapter for GenerateContentAdapter {
         &self,
         response: &ModelResponse,
         _client: &ClientContext,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<http::Response<Box<RawValue>>> {
         let body = conversion::encode_response(response, cx)?;
         let body = crate::json::to_raw(Protocol::GenerateContent, &body)?;
-        Ok(crate::translator::json_response(StatusCode::OK, body))
+        Ok(crate::transcoder::json_response(StatusCode::OK, body))
     }
 
     fn encode_error(&self, error: &ApiError) -> http::Response<Box<RawValue>> {
@@ -130,7 +130,7 @@ impl ProtocolAdapter for GenerateContentAdapter {
                 )
                 .expect("static JSON")
             });
-        crate::translator::json_response(error.http_status(), body)
+        crate::transcoder::json_response(error.http_status(), body)
     }
 
     fn stream_decoder(&self) -> Box<dyn StreamDecoder> {
@@ -234,5 +234,5 @@ fn generate_content_request<B>(req: &ModelRequest, body: B) -> Result<http::Requ
         "generateContent"
     };
     let uri = format!("/v1beta/models/{model}:{operation}");
-    crate::translator::json_request(&uri, req.stream, body)
+    crate::transcoder::json_request(&uri, req.stream, body)
 }

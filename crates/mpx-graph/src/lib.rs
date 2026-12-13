@@ -20,7 +20,8 @@ pub use record::{CallKind, CallOutcome, CallRecord, Locator, ThreadMetadata, Thr
 pub(crate) use record::{THREAD_NAME_LABEL, ThreadLabels};
 pub use trajectory::{
     Action, AgentMetadata, ApprovalAuthority, ApprovalDecision, ApprovalInfo, BranchLineage,
-    CanonicalAction, EnvironmentDefinition, LineageReason, McpServerDefinition, Principal,
-    Provenance, SandboxInfo, SkillDefinition, Step, StepPart, StepSource, SubagentDefinition,
-    Trajectory, TrajectoryStatus, VcsInfo,
+    CanonicalAction, EnvironmentDefinition, ErrorInfo, LineageReason, McpServerDefinition,
+    Principal, Provenance, SandboxInfo, SkillDefinition, Step, StepPart, StepSource,
+    SubagentDefinition, Trajectory, TrajectoryStatus, TruncatedFields, TruncationInfo,
+    TruncationStrategy, VcsInfo, truncate_utf8_preview,
 };

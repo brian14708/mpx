@@ -1,15 +1,15 @@
 use std::{borrow::Cow, collections::HashMap};
 
 use crate::{
-    AdapterContext, BlockDelta, ContentBlock, DiagnosticKind, ModelRequest, ModelResponse,
-    Protocol, Result, StreamEvent,
+    BlockDelta, CodecContext, ContentBlock, DiagnosticKind, ModelRequest, ModelResponse, Protocol,
+    Result, StreamEvent,
     response::{has_tool_calls, into_stream_block, normalize_tool_stop_reason},
 };
 
 pub(crate) fn project_request(
     request: &mut Cow<'_, ModelRequest>,
     target: Protocol,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<()> {
     let projection = Projection { target, cx };
     if !request
@@ -41,32 +41,18 @@ pub(crate) fn project_request(
 pub(crate) fn project_response(
     response: &mut ModelResponse,
     target: Protocol,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<()> {
     let projection = Projection { target, cx };
     if !projection.has_foreign(&response.content) {
         return Ok(());
     }
-    let mut scores = std::mem::take(&mut response.logprobs);
     for (index, block) in std::mem::take(&mut response.content)
         .into_iter()
         .enumerate()
     {
-        let position = response.content.len();
         let projected = projection.project(block, || format!("response.content[{index}]"))?;
-        let replaced = append(&mut response.content, projected);
-        if let Some(scores) = scores.remove(&index) {
-            if replaced {
-                cx.diagnose(
-                    DiagnosticKind::Dropped,
-                    target,
-                    format!("response.logprobs[{index}]"),
-                    "token scores belong to the original native block",
-                )?;
-            } else {
-                response.logprobs.insert(position, scores);
-            }
-        }
+        let _ = append(&mut response.content, projected);
     }
     response.stop_reason = normalize_tool_stop_reason(
         std::mem::take(&mut response.stop_reason),
@@ -100,7 +86,7 @@ fn append(content: &mut Vec<ContentBlock>, projected: Projected) -> bool {
 
 struct Projection<'a> {
     target: Protocol,
-    cx: &'a AdapterContext,
+    cx: &'a CodecContext,
 }
 
 impl Projection<'_> {
@@ -204,13 +190,13 @@ impl StreamProjection {
     pub(crate) fn push(
         &mut self,
         event: StreamEvent,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<impl Iterator<Item = StreamEvent> + '_> {
         self.queue(event, cx)?;
         Ok(self.pending.drain(..))
     }
 
-    fn queue(&mut self, event: StreamEvent, cx: &AdapterContext) -> Result<()> {
+    fn queue(&mut self, event: StreamEvent, cx: &CodecContext) -> Result<()> {
         match event {
             StreamEvent::MessageStart { .. } => {
                 self.indices.clear();
@@ -258,7 +244,7 @@ impl StreamProjection {
         Ok(())
     }
 
-    fn start(&mut self, index: u32, block: ContentBlock, cx: &AdapterContext) -> Result<()> {
+    fn start(&mut self, index: u32, block: ContentBlock, cx: &CodecContext) -> Result<()> {
         let projection = Projection {
             target: self.target,
             cx,
@@ -317,11 +303,11 @@ impl StreamProjection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AdapterContext;
+    use crate::CodecContext;
 
     #[test]
     fn foreign_native_delta_does_not_poison_open_block() {
-        let cx = AdapterContext::default();
+        let cx = CodecContext::default();
         let mut projection = StreamProjection::new(Protocol::ChatCompletions);
 
         let started = projection

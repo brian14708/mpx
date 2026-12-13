@@ -4,8 +4,8 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::{AsRefStr, Display, EnumString};
 
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, ContentBlock, DiagnosticKind, Extensions,
-    ModelResponse, Result, StopReason, Usage,
+    ApiError, ApiErrorKind, CodecContext, ContentBlock, DiagnosticKind, Extensions, ModelResponse,
+    Result, StopReason, Usage,
 };
 
 use super::{
@@ -73,7 +73,7 @@ pub(super) fn decode_output(output: Value) -> Result<Vec<ContentBlock>> {
 pub(super) fn encode(
     response: &ModelResponse,
     request_model: &str,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Value> {
     let mut wire = response
         .extensions
@@ -104,7 +104,7 @@ pub(super) fn encode(
     Ok(Value::Object(wire))
 }
 
-fn encode_steps(content: &[ContentBlock], cx: &AdapterContext) -> Result<Vec<Value>> {
+fn encode_steps(content: &[ContentBlock], cx: &CodecContext) -> Result<Vec<Value>> {
     let mut steps = Vec::new();
     let mut output = Vec::new();
     for block in content {
@@ -159,7 +159,7 @@ pub(super) fn stop_from_status(status: &str) -> crate::EnumToken<StopReason> {
 pub(super) fn status_from_stop(
     reason: &crate::EnumToken<StopReason>,
     extensions: &Extensions,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<InteractionStatus> {
     Ok(match reason.value() {
         Some(StopReason::EndTurn | StopReason::StopSequence) => InteractionStatus::Completed,
@@ -174,7 +174,10 @@ pub(super) fn status_from_stop(
                 .parse()
                 .unwrap_or_else(|_| InteractionStatus::Other(raw.to_owned()));
             if matches!(status, InteractionStatus::Other(_))
-                && extensions.wire_field(PROTOCOL, "status").and_then(Value::as_str) != Some(raw)
+                && extensions
+                    .wire_field(PROTOCOL, "status")
+                    .and_then(Value::as_str)
+                    != Some(raw)
             {
                 cx.diagnose(
                     DiagnosticKind::Approximated,
@@ -209,7 +212,7 @@ pub(super) fn decode_usage(mut wire: Map<String, Value>) -> Usage {
     }
 }
 
-pub(super) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<Value> {
+pub(super) fn encode_usage(usage: &Usage, cx: &CodecContext) -> Result<Value> {
     let mut wire = fields(&usage.extensions, cx, "usage")?;
     // An unreported count is left out rather than reported as zero.
     for (key, count) in [

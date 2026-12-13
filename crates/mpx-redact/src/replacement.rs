@@ -57,10 +57,7 @@ impl Replacement {
     ///
     /// # Errors
     /// Returns an error for malformed templates or invalid slots.
-    pub fn template(
-        pattern: &str,
-        slots: impl IntoIterator<Item = Slot>,
-    ) -> Result<Self, Error> {
+    pub fn template(pattern: &str, slots: impl IntoIterator<Item = Slot>) -> Result<Self, Error> {
         ReplacementTemplate::compile(pattern, slots)
             .map(|template| Self::from_template(template, true))
     }

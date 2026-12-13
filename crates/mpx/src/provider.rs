@@ -154,6 +154,20 @@ impl Target {
             credential,
         })
     }
+
+    pub(crate) fn catalog_provider(&self) -> Option<&'static str> {
+        let host = self.upstream.base_uri.host()?;
+        if host.eq_ignore_ascii_case("openrouter.ai") {
+            return Some("openrouter");
+        }
+        let (domain, provider) = match self.provider {
+            "anthropic" => ("api.anthropic.com", "anthropic"),
+            "openai" => ("api.openai.com", "openai"),
+            "gemini" => ("generativelanguage.googleapis.com", "google"),
+            _ => return None,
+        };
+        host.eq_ignore_ascii_case(domain).then_some(provider)
+    }
 }
 
 fn base_uri(base: &str, provider: Provider) -> Result<Uri, BoxError> {
@@ -316,12 +330,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(translated.provider, "openai");
+        assert_eq!(translated.catalog_provider(), None);
         assert_eq!(translated.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(translated.credential.0, AUTHORIZATION);
         assert_eq!(
             translated.credential.1.to_str().unwrap(),
             format!("Bearer {expected_key}")
         );
+
+        let mut translated = translated;
+        translated.upstream.base_uri = Provider::OpenAi.base().parse().unwrap();
+        assert_eq!(translated.catalog_provider(), Some("openai"));
+        translated.upstream.base_uri = "https://OpenRouter.ai/api".parse().unwrap();
+        assert_eq!(translated.catalog_provider(), Some("openrouter"));
         assert!(translated.credential.1.is_sensitive());
 
         let gemini = Target::resolve(
@@ -332,6 +353,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gemini.provider, "gemini");
+        assert_eq!(gemini.catalog_provider(), None);
         assert_eq!(gemini.credential.0, "x-goog-api-key");
         assert_eq!(gemini.credential.1.to_str().unwrap(), expected_key);
 

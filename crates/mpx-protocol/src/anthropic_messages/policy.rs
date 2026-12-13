@@ -1,86 +1,12 @@
-//! Model-specific Anthropic request policy and wire-shape helpers.
+//! Anthropic Messages wire-shape helpers.
 
 use serde_json::{Map, Value, json};
 
 use crate::{ApiErrorKind, tool::unique_tool_call_id};
 
-/// Model families whose versions select Anthropic request rules.
-const FAMILIES: [&str; 5] = ["opus", "sonnet", "haiku", "fable", "mythos"];
-
 /// Description given to tools declared only because history calls them.
 pub(super) const STUB_TOOL_DESCRIPTION: &str =
     "Called earlier in this conversation; not available now.";
-
-/// Returns the Claude family and version a model identifier names.
-///
-/// Reads relay spellings such as `claude-opus-4-8`, `anthropic.claude-sonnet-4.8-v1`,
-/// and `opus-5.5`; a dated suffix is not read as a minor version.
-fn claude_line(model: &str) -> Option<(&'static str, u32, u32)> {
-    let model = model.to_ascii_lowercase();
-    let bytes = model.as_bytes();
-    for family in FAMILIES {
-        let mut from = 0;
-        while let Some(offset) = model[from..].find(family) {
-            let start = from + offset;
-            from = start + 1;
-            if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
-                continue;
-            }
-            let dash = start + family.len();
-            if bytes.get(dash) != Some(&b'-') {
-                continue;
-            }
-            let Some((major, after)) = short_number(bytes, dash + 1) else {
-                continue;
-            };
-            if matches!(bytes.get(after), Some(b'-' | b'.'))
-                && let Some((minor, _)) = short_number(bytes, after + 1)
-            {
-                return Some((family, major, minor));
-            }
-            if bytes.get(after).is_none_or(|byte| !byte.is_ascii_digit()) {
-                return Some((family, major, 0));
-            }
-        }
-    }
-    None
-}
-
-/// Reads a one- or two-digit number that is not part of a longer digit run.
-fn short_number(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
-    let digits = bytes
-        .get(start..)?
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count();
-    if !(1..=2).contains(&digits) {
-        return None;
-    }
-    let value = std::str::from_utf8(&bytes[start..start + digits])
-        .ok()?
-        .parse()
-        .ok()?;
-    Some((value, start + digits))
-}
-
-/// Selects Messages wire defaults from the Claude model family and version.
-pub(crate) fn configure_model(profile: &mut crate::capability::ModelCapabilities, model: &str) {
-    let Some((family, major, minor)) = claude_line(model) else {
-        return;
-    };
-    profile.default_max_output_tokens = if matches!(family, "fable" | "mythos") {
-        32_000
-    } else {
-        64_000
-    };
-    profile.sampling = !matches!(
-        (family, major, minor),
-        ("opus", 4, _)
-            | ("opus" | "sonnet", 5, 0 | 5)
-            | ("haiku", 5, 5)
-            | ("fable" | "mythos", 5, _)
-    );
-}
 
 /// Whether a tool name is accepted by Anthropic.
 pub(super) fn valid_tool_name(name: &str) -> bool {

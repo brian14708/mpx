@@ -5,12 +5,12 @@ use strum::{AsRefStr, Display, EnumString};
 use serde_json::{Value, json};
 
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock, Extensions,
+    ApiError, ApiErrorKind, BlockDelta, ClientContext, CodecContext, ContentBlock, Extensions,
     ModelResponse, Protocol, ReasoningSeal, Result, SseEvent, StopReason, StreamDecoder,
     StreamEncoder, StreamEvent, Usage,
     openai_responses::{
         ResponseEcho,
-        adapter::{self, DecodedItem},
+        codec::{self, DecodedItem},
         decode_text_annotation,
         wire::{self, ResponsesUsage},
     },
@@ -115,7 +115,6 @@ pub(crate) struct ResponsesStreamDecoder {
     started: HashSet<u32>,
     closed: HashSet<u32>,
     text: HashMap<u32, String>,
-    score_counts: HashMap<u32, usize>,
     response_started: bool,
     service_tier: Option<crate::EnumToken<crate::ServiceTier>>,
     message_ids: HashMap<u32, String>,
@@ -157,7 +156,7 @@ impl ResponsesStreamDecoder {
         index: u32,
         done: &str,
         custom: bool,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<Vec<StreamEvent>> {
         let mut sent = self.arguments.remove(&index).unwrap_or_default();
         let held = self
@@ -230,7 +229,7 @@ impl ResponsesStreamDecoder {
     }
 
     fn decode_part(&self, output: u32, content: u32, part: Value) -> ContentBlock {
-        let mut block = adapter::decode_content_part(part);
+        let mut block = codec::decode_content_part(part);
         if let (
             Some(id),
             ContentBlock::Text { extensions, .. } | ContentBlock::Refusal { extensions, .. },
@@ -250,16 +249,15 @@ impl ResponsesStreamDecoder {
         output: u32,
         content: u32,
         part: Value,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<Vec<StreamEvent>> {
         let index = self.index(output, Some(content));
         if !self.closed.insert(index) {
-            return Ok(self.score_delta(index, part.get("logprobs")));
+            return Ok(Vec::new());
         }
         let mut events = Vec::new();
         if part.is_object() {
-            let mut block = self.decode_part(output, content, part);
-            let scores = self.unreported_scores(index, adapter::take_logprobs(&mut block));
+            let block = self.decode_part(output, content, part);
             let (start, delta) = crate::response::stream_block(&block);
             if self.started.insert(index) {
                 events.push(StreamEvent::BlockStart {
@@ -287,16 +285,13 @@ impl ResponsesStreamDecoder {
             if let Some(BlockDelta::Text(text) | BlockDelta::Refusal(text)) = delta {
                 let prefix = self.text.remove(&index).unwrap_or_default();
                 if let Some(suffix) = text.strip_prefix(&prefix) {
-                    if !suffix.is_empty() || !scores.is_empty() {
+                    if !suffix.is_empty() {
                         let delta = if matches!(block, ContentBlock::Refusal { .. }) {
                             BlockDelta::Refusal(suffix.to_owned())
                         } else {
                             BlockDelta::Text(suffix.to_owned())
                         };
-                        events.push(StreamEvent::BlockDelta {
-                            index,
-                            delta: delta.with_scores(scores),
-                        });
+                        events.push(StreamEvent::BlockDelta { index, delta });
                     }
                 } else {
                     cx.diagnose(
@@ -312,39 +307,11 @@ impl ResponsesStreamDecoder {
         Ok(events)
     }
 
-    fn unreported_scores(
-        &mut self,
-        index: u32,
-        mut scores: Vec<crate::TokenLogprob>,
-    ) -> Vec<crate::TokenLogprob> {
-        if !scores.is_empty() {
-            let sent = self.score_counts.entry(index).or_default();
-            scores.drain(..(*sent).min(scores.len()));
-            *sent += scores.len();
-        }
-        scores
-    }
-
-    fn score_delta(&mut self, index: u32, scores: Option<&Value>) -> Vec<StreamEvent> {
-        let logprobs = self.unreported_scores(index, crate::logprobs::scores(scores));
-        if logprobs.is_empty() {
-            return Vec::new();
-        }
-        vec![StreamEvent::BlockDelta {
-            index,
-            delta: BlockDelta::ScoredText {
-                text: String::new(),
-                refusal: false,
-                logprobs,
-            },
-        }]
-    }
-
     fn finish_output_item(
         &mut self,
         output: u32,
         mut item: Value,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<Vec<StreamEvent>> {
         let mut events = Vec::new();
         if item.get("type").and_then(Value::as_str) == Some("message") {
@@ -373,7 +340,7 @@ impl ResponsesStreamDecoder {
         if !self.closed.insert(index) {
             return Ok(events);
         }
-        let DecodedItem(_, blocks, _) = adapter::decode_item(item);
+        let DecodedItem(_, blocks, _) = codec::decode_item(item);
         for block in blocks {
             self.saw_tool_call |= block.tool_executor() == Some(crate::ToolExecutor::Client);
             if self.started.insert(index) {
@@ -412,7 +379,7 @@ impl ResponsesStreamDecoder {
     }
 
     fn item_start(item: Value, index: u32) -> Vec<StreamEvent> {
-        let DecodedItem(_, blocks, _) = adapter::decode_item(item);
+        let DecodedItem(_, blocks, _) = codec::decode_item(item);
         blocks
             .into_iter()
             .map(|block| StreamEvent::BlockStart { index, block })
@@ -421,7 +388,7 @@ impl ResponsesStreamDecoder {
 }
 
 impl ResponsesStreamDecoder {
-    fn decode_frame(&mut self, frame: SseEvent, cx: &AdapterContext) -> Result<Vec<StreamEvent>> {
+    fn decode_frame(&mut self, frame: SseEvent, cx: &CodecContext) -> Result<Vec<StreamEvent>> {
         if self.stopped || crate::sse::is_done(&frame) {
             return Ok(Vec::new());
         }
@@ -515,23 +482,9 @@ impl ResponsesStreamDecoder {
                 } else {
                     BlockDelta::Text(text.to_owned())
                 };
-                let scores = crate::logprobs::scores(value.get("logprobs"));
-                if !scores.is_empty() {
-                    *self.score_counts.entry(index).or_default() += scores.len();
-                }
-                Ok(vec![StreamEvent::BlockDelta {
-                    index,
-                    delta: delta.with_scores(scores),
-                }])
+                Ok(vec![StreamEvent::BlockDelta { index, delta }])
             }
-            EventKind::OutputTextDone => {
-                let index = self.index(output, Some(content.unwrap_or_default()));
-                if self.started.contains(&index) {
-                    Ok(self.score_delta(index, value.get("logprobs")))
-                } else {
-                    Ok(Vec::new())
-                }
-            }
+            EventKind::OutputTextDone => Ok(Vec::new()),
             EventKind::AnnotationAdded => {
                 let index = self.index(output, Some(content.unwrap_or_default()));
                 Ok(decode_text_annotation(&value)
@@ -621,7 +574,7 @@ impl ResponsesStreamDecoder {
                         serde_json::from_value::<ResponsesUsage>(usage).map_err(wire::json_error)
                     })
                     .transpose()?
-                    .map(adapter::decode_usage)
+                    .map(codec::decode_usage)
                     .unwrap_or_default();
                 let mut events = Vec::new();
                 if !self.response_started
@@ -677,7 +630,7 @@ impl ResponsesStreamDecoder {
                 {
                     crate::EnumToken::with_text(StopReason::EndTurn, "completed")
                 } else {
-                    adapter::stop_reason(incomplete, response.get("incomplete_details"))
+                    codec::stop_reason(incomplete, response.get("incomplete_details"))
                 };
                 let reason = normalize_tool_stop_reason(reason, self.saw_tool_call);
                 self.stopped = true;
@@ -730,14 +683,14 @@ impl StreamDecoder for ResponsesStreamDecoder {
     fn decode(
         &mut self,
         frame: SseEvent,
-        cx: &AdapterContext,
+        cx: &CodecContext,
         out: &mut Vec<StreamEvent>,
     ) -> Result<()> {
         out.extend(self.decode_frame(frame, cx)?);
         Ok(())
     }
 
-    fn finish(&mut self, _cx: &AdapterContext, _out: &mut Vec<StreamEvent>) -> Result<()> {
+    fn finish(&mut self, _cx: &CodecContext, _out: &mut Vec<StreamEvent>) -> Result<()> {
         if self.stopped {
             Ok(())
         } else {
@@ -861,7 +814,6 @@ struct OpenItem {
     name: Option<String>,
     extensions: Extensions,
     part_extra: serde_json::Map<String, Value>,
-    logprobs: Vec<crate::TokenLogprob>,
     other: Option<Value>,
 }
 
@@ -895,7 +847,6 @@ pub(crate) struct ResponsesStreamEncoder {
     started: bool,
     next_output: u32,
     open: HashMap<u32, OpenItem>,
-    closed_text: HashMap<u32, (u32, u32, String)>,
     completed_items: BTreeMap<u32, Value>,
     messages: BTreeMap<String, MessageItem>,
     /// A message's done event, and what followed it, until its phase is known.
@@ -917,7 +868,6 @@ impl ResponsesStreamEncoder {
             started: false,
             next_output: 0,
             open: HashMap::new(),
-            closed_text: HashMap::new(),
             completed_items: BTreeMap::new(),
             messages: BTreeMap::new(),
             held: None,
@@ -949,7 +899,7 @@ impl ResponsesStreamEncoder {
 
     fn route(&mut self, frame: Frame, output: &mut Vec<Frame>) {
         let Some(held) = &mut self.held else {
-            if frame.kind == EventKind::OutputItemDone && adapter::unphased(&frame.value["item"]) {
+            if frame.kind == EventKind::OutputItemDone && codec::unphased(&frame.value["item"]) {
                 self.held = Some(vec![frame]);
             } else {
                 output.push(frame);
@@ -1003,38 +953,25 @@ impl ResponsesStreamEncoder {
         output.append(&mut held);
     }
 
-    fn in_progress(&self, cx: &AdapterContext) -> Result<serde_json::Map<String, Value>> {
-        let response = ModelResponse {
-            protocol: self.source_protocol,
-            id: self.response_id.clone(),
-            model: self.model.clone(),
-            service_tier: self.service_tier.clone(),
-            extensions: self.extensions.clone(),
-            ..ModelResponse::default()
-        };
-        let mut created = adapter::response_header(&response, self.echo.as_ref(), cx)?;
+    fn in_progress(&self, cx: &CodecContext) -> Result<serde_json::Map<String, Value>> {
+        let stop_reason = StopReason::EndTurn.into();
+        let mut created = codec::response_header_parts(
+            &self.response_id,
+            &self.model,
+            self.service_tier.as_ref(),
+            &stop_reason,
+            &self.extensions,
+            self.echo.as_ref(),
+            cx,
+        )?;
         created.insert("status".to_owned(), Value::String("in_progress".to_owned()));
         created.insert("output".to_owned(), Value::Array(Vec::new()));
         created.insert("usage".to_owned(), Value::Null);
         Ok(created)
     }
 
-    fn created_frames(
-        &mut self,
-        protocol: Option<Protocol>,
-        id: String,
-        model: String,
-        extensions: Extensions,
-        cx: &AdapterContext,
-    ) -> Result<Vec<Frame>> {
-        if self.started {
-            return Ok(Vec::new());
-        }
+    fn emit_created(&mut self, cx: &CodecContext) -> Result<Vec<Frame>> {
         self.started = true;
-        self.source_protocol = protocol;
-        self.response_id = id;
-        self.model = model;
-        self.extensions = extensions;
         let created = self.in_progress(cx)?;
         Ok(vec![
             Self::event(
@@ -1048,18 +985,32 @@ impl ResponsesStreamEncoder {
         ])
     }
 
-    fn ensure_started(&mut self, cx: &AdapterContext) -> Result<Vec<Frame>> {
+    fn created_frames(
+        &mut self,
+        protocol: Option<Protocol>,
+        id: String,
+        model: String,
+        extensions: Extensions,
+        cx: &CodecContext,
+    ) -> Result<Vec<Frame>> {
         if self.started {
             return Ok(Vec::new());
         }
-        let protocol = self.source_protocol;
-        let id = self.response_id.clone();
-        let model = self.model.clone();
-        let extensions = self.extensions.clone();
-        self.created_frames(protocol, id, model, extensions, cx)
+        self.source_protocol = protocol;
+        self.response_id = id;
+        self.model = model;
+        self.extensions = extensions;
+        self.emit_created(cx)
     }
 
-    fn stop_open_items(&mut self, cx: &AdapterContext) -> Result<Vec<Frame>> {
+    fn ensure_started(&mut self, cx: &CodecContext) -> Result<Vec<Frame>> {
+        if self.started {
+            return Ok(Vec::new());
+        }
+        self.emit_created(cx)
+    }
+
+    fn stop_open_items(&mut self, cx: &CodecContext) -> Result<Vec<Frame>> {
         let mut indices: Vec<(u32, u32)> = self
             .open
             .iter()
@@ -1078,7 +1029,7 @@ impl ResponsesStreamEncoder {
         &mut self,
         index: u32,
         block: &ContentBlock,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<Vec<Frame>> {
         if block.tool_executor() == Some(crate::ToolExecutor::Provider) {
             // A provider-run search shows as its web_search_call result.
@@ -1110,7 +1061,7 @@ impl ResponsesStreamEncoder {
                 arguments,
                 extensions,
                 ..
-            } => match adapter::call_kind(arguments, extensions) {
+            } => match codec::call_kind(arguments, extensions) {
                 wire::ToolCallKind::Custom => (ItemKind::Custom, "ctc"),
                 wire::ToolCallKind::Search => (ItemKind::Search, "tsc"),
                 wire::ToolCallKind::Function => (ItemKind::Function, "fc"),
@@ -1123,7 +1074,7 @@ impl ResponsesStreamEncoder {
         let item_id = parent_id
             .map(str::to_owned)
             .or(original_id)
-            .unwrap_or_else(|| adapter::output_id(&self.response_id, prefix, output_index));
+            .unwrap_or_else(|| codec::output_id(&self.response_id, prefix, output_index));
         if let Some(id) = parent_id {
             self.messages
                 .entry(id.to_owned())
@@ -1133,11 +1084,11 @@ impl ResponsesStreamEncoder {
                 });
         }
         let other = if kind == ItemKind::Other {
-            let Some(mut item) = adapter::encode_standalone_item(
+            let Some(mut item) = codec::encode_standalone_item(
                 block,
                 self.source_protocol,
                 cx,
-                adapter::ItemTarget::Response,
+                codec::ItemTarget::Response,
             )?
             else {
                 cx.diagnose(
@@ -1198,11 +1149,10 @@ impl ResponsesStreamEncoder {
             call_id,
             name,
             extensions: tool_extensions.clone(),
-            logprobs: Vec::new(),
             part_extra: if matches!(kind, ItemKind::Text | ItemKind::Refusal) {
                 block.extensions().map_or_else(
                     || Ok(serde_json::Map::new()),
-                    |ext| adapter::extra_map(ext, cx, "stream.content"),
+                    |ext| codec::extra_map(ext, cx, "stream.content"),
                 )?
             } else {
                 serde_json::Map::new()
@@ -1220,11 +1170,10 @@ impl ResponsesStreamEncoder {
                     return Ok(frames);
                 };
                 let mut item =
-                    adapter::tool_call_item(kind.tool_call_type(), id.as_str(), name, None);
+                    codec::tool_call_item(kind.tool_call_type(), id.as_str(), name, None);
                 item["id"] = json!(item_id);
                 item["status"] = json!("in_progress");
-                let item =
-                    adapter::with_extra(item, &tool_extensions, cx, "stream.function_call")?;
+                let item = codec::with_extra(item, &tool_extensions, cx, "stream.function_call")?;
                 frames.push(Self::event(
                     EventKind::OutputItemAdded,
                     json!({"output_index":output_index,"item":item}),
@@ -1285,38 +1234,11 @@ impl ResponsesStreamEncoder {
 
     fn delta_item(&mut self, index: u32, delta: &BlockDelta) -> Vec<Frame> {
         let Some(item) = self.open.get_mut(&index) else {
-            if let BlockDelta::ScoredText { logprobs, .. } = delta
-                && let Some((output, content, id)) = self.closed_text.get(&index)
-            {
-                let part = if let Some(message) = self.messages.get_mut(id) {
-                    message.parts.get_mut(content)
-                } else {
-                    self.completed_items
-                        .get_mut(output)
-                        .and_then(|item| item["content"].get_mut(*content as usize))
-                };
-                if let Some(part) = part {
-                    if !part["logprobs"].is_array() {
-                        part["logprobs"] = json!([]);
-                    }
-                    if let Some(scores) = part["logprobs"].as_array_mut() {
-                        scores.extend(logprobs.iter().map(|score| json!(score)));
-                    }
-                }
-            }
             return Vec::new();
         };
         let output_index = item.output_index;
         let content_index = item.content_index;
-        let mut scores = &[][..];
         let text = match delta {
-            BlockDelta::ScoredText { text, logprobs, .. } => {
-                if item.kind == ItemKind::Text {
-                    item.logprobs.extend_from_slice(logprobs);
-                    scores = logprobs;
-                }
-                text
-            }
             BlockDelta::Text(text)
             | BlockDelta::Reasoning(text)
             | BlockDelta::ReasoningSummary(text)
@@ -1340,7 +1262,7 @@ impl ResponsesStreamEncoder {
                 return Vec::new();
             }
         };
-        if text.is_empty() && scores.is_empty() {
+        if text.is_empty() {
             return Vec::new();
         }
         let summarized = item.kind == ItemKind::Reasoning
@@ -1359,12 +1281,9 @@ impl ResponsesStreamEncoder {
             return frames;
         }
         let (kind, value) = match (item.kind, delta) {
-            (
-                ItemKind::Text | ItemKind::Other,
-                BlockDelta::Text(_) | BlockDelta::ScoredText { .. },
-            ) => (
+            (ItemKind::Text | ItemKind::Other, BlockDelta::Text(_)) => (
                 EventKind::OutputTextDelta,
-                json!({"item_id":item.item_id,"output_index":output_index,"content_index":content_index,"delta":text,"logprobs":scores}),
+                json!({"item_id":item.item_id,"output_index":output_index,"content_index":content_index,"delta":text,"logprobs":[]}),
             ),
             (ItemKind::Refusal, _) => (
                 EventKind::RefusalDelta,
@@ -1389,17 +1308,13 @@ impl ResponsesStreamEncoder {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn stop_item(&mut self, index: u32, cx: &AdapterContext) -> Result<Vec<Frame>> {
+    fn stop_item(&mut self, index: u32, cx: &CodecContext) -> Result<Vec<Frame>> {
         let Some(item) = self.open.remove(&index) else {
             return Ok(Vec::new());
         };
         let output_index = item.output_index;
         let item_id = item.item_id.clone();
         let content_index = item.content_index;
-        if item.kind == ItemKind::Text {
-            self.closed_text
-                .insert(index, (output_index, content_index, item_id.clone()));
-        }
         let mut frames = Vec::new();
         let complete_item = match item.kind {
             ItemKind::Other => {
@@ -1421,10 +1336,7 @@ impl ResponsesStreamEncoder {
                 };
                 part.insert("type".to_owned(), Value::String(part_type.to_owned()));
                 part.insert(text_field.to_owned(), Value::String(item.text.clone()));
-                if !item.logprobs.is_empty() {
-                    part.insert("logprobs".to_owned(), json!(item.logprobs));
-                }
-                adapter::output_text_shape(&mut part);
+                codec::output_text_shape(&mut part);
                 if item.kind == ItemKind::Text
                     && let Some(annotations) = part.get("annotations").and_then(Value::as_array)
                 {
@@ -1464,7 +1376,7 @@ impl ResponsesStreamEncoder {
                 } else {
                     std::slice::from_ref(&item.shown)
                 };
-                let mut value = adapter::reasoning_output_item(
+                let mut value = codec::reasoning_output_item(
                     summary,
                     &item.text,
                     !item.foreign,
@@ -1482,7 +1394,7 @@ impl ResponsesStreamEncoder {
                     .call_id
                     .map_or_else(String::new, crate::ToolCallId::into_string);
                 let name = item.name.unwrap_or_default();
-                let mut value = adapter::tool_call_item(
+                let mut value = codec::tool_call_item(
                     item.kind.tool_call_type(),
                     &call_id,
                     &name,
@@ -1497,11 +1409,11 @@ impl ResponsesStreamEncoder {
                     )),
                     ItemKind::Function => frames.push(Self::event(
                         EventKind::FunctionCallArgumentsDone,
-                        json!({"item_id":item_id,"output_index":output_index,"arguments":adapter::whole_arguments(&item.text)}),
+                        json!({"item_id":item_id,"output_index":output_index,"arguments":codec::whole_arguments(&item.text)}),
                     )),
                     _ => {}
                 }
-                adapter::with_extra(value, &item.extensions, cx, "stream.function_call")?
+                codec::with_extra(value, &item.extensions, cx, "stream.function_call")?
             }
         };
         frames.push(Self::event(
@@ -1545,29 +1457,27 @@ impl ResponsesStreamEncoder {
     fn final_frame(
         &mut self,
         reason: crate::EnumToken<StopReason>,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<Frame> {
         self.stopped = true;
-        let response = ModelResponse {
-            protocol: self.source_protocol,
-            id: self.response_id.clone(),
-            model: self.model.clone(),
-            service_tier: self.service_tier.clone(),
-            stop_reason: reason.clone(),
-            usage: self.usage.clone(),
-            extensions: self.extensions.clone(),
-            ..ModelResponse::default()
-        };
-        let mut object = adapter::response_header(&response, self.echo.as_ref(), cx)?;
+        let mut object = codec::response_header_parts(
+            &self.response_id,
+            &self.model,
+            self.service_tier.as_ref(),
+            &reason,
+            &self.extensions,
+            self.echo.as_ref(),
+            cx,
+        )?;
         let mut output: Vec<Value> = std::mem::take(&mut self.completed_items)
             .into_values()
             .collect();
-        let completed = !adapter::is_incomplete(&reason);
-        adapter::phase_output(&mut output, completed);
+        let completed = !codec::is_incomplete(&reason);
+        codec::phase_output(&mut output, completed);
         object.insert("output".to_owned(), Value::Array(output));
         object.insert("error".to_owned(), Value::Null);
-        object.insert("usage".to_owned(), adapter::encode_usage(&self.usage));
-        adapter::apply_incomplete_details(&reason, &mut object);
+        object.insert("usage".to_owned(), codec::encode_usage(&self.usage));
+        codec::apply_incomplete_details(&reason, &mut object);
         let kind = if completed {
             EventKind::Completed
         } else {
@@ -1579,7 +1489,7 @@ impl ResponsesStreamEncoder {
         ))
     }
 
-    fn encode_frames(&mut self, event: StreamEvent, cx: &AdapterContext) -> Result<Vec<Frame>> {
+    fn encode_frames(&mut self, event: StreamEvent, cx: &CodecContext) -> Result<Vec<Frame>> {
         match event {
             StreamEvent::MessageStart {
                 protocol,
@@ -1626,6 +1536,7 @@ impl ResponsesStreamEncoder {
                 self.extensions.extend_from(extensions);
                 Ok(Vec::new())
             }
+            StreamEvent::Citations { .. } => Ok(Vec::new()),
             StreamEvent::Ping => {
                 // Codex's idle timeout counts events, not SSE comments.
                 let response = self.in_progress(cx)?;
@@ -1650,7 +1561,7 @@ impl ResponsesStreamEncoder {
                     service_tier: self.service_tier.clone(),
                     ..ModelResponse::default()
                 };
-                let mut object = adapter::response_header(&response, self.echo.as_ref(), cx)?;
+                let mut object = codec::response_header(&response, self.echo.as_ref(), cx)?;
                 object.insert("status".to_owned(), Value::String("failed".to_owned()));
                 object.insert(
                     "output".to_owned(),
@@ -1660,7 +1571,7 @@ impl ResponsesStreamEncoder {
                             .collect(),
                     ),
                 );
-                let (_, code) = adapter::error_type_code(&error);
+                let (_, code) = codec::error_type_code(&error);
                 object.insert(
                     "error".to_owned(),
                     json!({"code":code,"message":error.message}),
@@ -1679,7 +1590,7 @@ impl StreamEncoder for ResponsesStreamEncoder {
     fn encode(
         &mut self,
         event: StreamEvent,
-        cx: &AdapterContext,
+        cx: &CodecContext,
         out: &mut Vec<SseEvent>,
     ) -> Result<()> {
         if self.stopped {
@@ -1694,7 +1605,7 @@ impl StreamEncoder for ResponsesStreamEncoder {
         Ok(())
     }
 
-    fn finish(&mut self, cx: &AdapterContext, out: &mut Vec<SseEvent>) -> Result<()> {
+    fn finish(&mut self, cx: &CodecContext, out: &mut Vec<SseEvent>) -> Result<()> {
         if !self.stopped {
             let mut frames = self.ensure_started(cx)?;
             frames.extend(self.stop_open_items(cx)?);

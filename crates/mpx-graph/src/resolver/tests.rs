@@ -118,122 +118,72 @@ fn agent_message() -> Message {
         .build()
 }
 
-fn responses_extra<const N: usize>(fields: [(&str, serde_json::Value); N]) -> Extensions {
-    Extensions::from_wire_fields(Protocol::Responses, fields)
-}
-
-fn responses_message(replayed: bool) -> Message {
-    let metadata = serde_json::json!({"turn_id":"turn"});
-    let reasoning = if replayed {
-        responses_extra([("id", serde_json::json!("reasoning-item"))])
-    } else {
-        responses_extra([
-            (
-                "internal_chat_message_metadata_passthrough",
-                metadata.clone(),
-            ),
-            ("metadata", metadata),
-        ])
-    };
-    let (reasoning_text, reasoning_summary, reasoning_seal) = if replayed {
-        (
-            String::new(),
-            vec!["thinking".to_owned()],
-            Some(
-                ReasoningSeal::builder()
-                    .protocol(Protocol::Responses)
-                    .value("null")
-                    .item_id("reasoning-item".to_owned())
-                    .build(),
-            ),
-        )
-    } else {
-        ("thinking".to_owned(), vec![], None)
-    };
-    let text = if replayed {
-        responses_extra([
-            ("annotations", serde_json::json!([])),
-            ("logprobs", serde_json::json!([])),
-        ])
-    } else {
-        responses_extra([
-            (
-                "_mpx_message_part",
-                serde_json::json!({"id":"message","index":0}),
-            ),
-            ("annotations", serde_json::json!([])),
-            ("logprobs", serde_json::json!([])),
-        ])
-    };
-    let tool_call = if replayed {
-        responses_extra([
-            ("id", serde_json::json!("call-item")),
-            ("status", serde_json::json!("completed")),
-        ])
-    } else {
-        responses_extra([
-            ("id", serde_json::json!("call-item")),
-            (
-                "internal_chat_message_metadata_passthrough",
-                serde_json::json!({"turn_id":"turn"}),
-            ),
-            ("metadata", serde_json::json!({"turn_id":"turn"})),
-            ("status", serde_json::json!("in_progress")),
-        ])
-    };
-    Message::builder()
-        .role(Role::Assistant)
-        .content(vec![
-            ContentBlock::Reasoning {
-                text: reasoning_text,
-                summary: reasoning_summary,
-                seal: reasoning_seal.map(Box::new),
-                redacted: false,
-                extensions: reasoning,
-            },
-            ContentBlock::Text {
-                text: "answer".into(),
-                extensions: text,
-            },
-            ContentBlock::ToolCall {
-                id: "tool".into(),
-                name: "exec".into(),
-                arguments: ToolArguments::json(r#"{"cmd":"true"}"#),
-                executor: mpx_protocol::ToolExecutor::Client,
-                seal: None,
-                extensions: tool_call,
-            },
-        ])
-        .protocol(Protocol::Responses)
-        .build()
-}
-
 #[test]
-fn responses_stream_bookkeeping_does_not_prevent_replay_links() {
-    let question = Message::text(Role::User, "question");
-    let response = responses_message(false);
-    let submitted = responses_message(true);
+fn responses_wire_metadata_does_not_prevent_replay_links() {
+    let assistant = |content| {
+        Message::builder()
+            .role(Role::Assistant)
+            .protocol(Protocol::Responses)
+            .content(content)
+            .build()
+    };
+    let tool_call = ContentBlock::tool_call("tool", "lookup", r#"{"query":"weather"}"#);
+    let mut captured_tool_call = tool_call.clone();
+    captured_tool_call
+        .extensions_mut()
+        .unwrap()
+        .insert_wire_field(
+            Protocol::Responses,
+            "encrypted_function_args",
+            serde_json::json!(["opaque"]),
+        );
+    let reply = assistant(vec![ContentBlock::text("I'll check."), captured_tool_call]);
+    let echoed_reply = assistant(vec![
+        ContentBlock::Reasoning {
+            text: String::new(),
+            summary: vec!["checking".to_owned()],
+            seal: Some(Box::new(ReasoningSeal::new(Protocol::Responses, "opaque"))),
+            redacted: false,
+            extensions: Extensions::new(),
+        },
+        ContentBlock::text("I'll check."),
+        tool_call,
+    ]);
+    let tool_result = Message::builder()
+        .role(Role::Tool)
+        .content(vec![ContentBlock::tool_result(
+            "tool",
+            vec![ContentBlock::text("Sunny")],
+        )])
+        .build();
     let nodes = BTreeMap::from([
-        ("question", node(None, question)),
-        ("replay", node(Some("question"), submitted)),
+        (
+            "question",
+            node(None, Message::text(Role::User, "What's the weather?")),
+        ),
+        ("echo", node(Some("question"), echoed_reply)),
+        ("result", node(Some("echo"), tool_result)),
     ]);
     let calls = [
         ObservedCall {
             tip: Some("question"),
             length: 1,
-            reply: Some(Cow::Borrowed(&response)),
+            reply: Some(Cow::Borrowed(&reply)),
             ..call("first", 1)
         },
         ObservedCall {
-            tip: Some("replay"),
-            length: 2,
+            tip: Some("result"),
+            length: 3,
             ..call("second", 2)
         },
     ];
 
     let graph = resolve("session", &calls, &nodes).unwrap();
-    let branch = graph.branch("second").unwrap();
-    assert_eq!(submitted_offsets(branch), [("first", 0), ("second", 2)]);
+    assert_eq!(graph.tips().collect::<Vec<_>>(), ["second"]);
+    assert_eq!(
+        submitted_offsets(graph.branch("second").unwrap()),
+        [("first", 0), ("second", 2)]
+    );
 }
 
 #[test]
@@ -364,7 +314,10 @@ fn gemini_replay_links_trailing_reasoning_seal_moved_onto_text() {
         ),
     };
     let nodes = BTreeMap::from([
-        ("question", node(None, Message::text(Role::User, "question"))),
+        (
+            "question",
+            node(None, Message::text(Role::User, "question")),
+        ),
         (
             "echoed",
             node(
@@ -432,7 +385,10 @@ fn replay_links_when_client_drops_unsigned_reasoning_on_any_protocol() {
         extensions: Extensions::new(),
     };
     let nodes = BTreeMap::from([
-        ("question", node(None, Message::text(Role::User, "question"))),
+        (
+            "question",
+            node(None, Message::text(Role::User, "question")),
+        ),
         (
             "answer",
             node(
@@ -856,54 +812,6 @@ fn interrupted_tail_does_not_hide_the_last_completed_tip() {
 
     let graph = resolve("session", &calls, &nodes).unwrap();
     assert_eq!(graph.tips().collect::<Vec<_>>(), ["complete"]);
-}
-
-#[test]
-fn replay_matching_keeps_extension_fields_significant() {
-    let question = Message::text(Role::User, "question");
-    let first_extra = Extensions::from_wire_fields(
-        Protocol::Messages,
-        [("cache", serde_json::json!("first"))],
-    );
-    let second_extra = Extensions::from_wire_fields(
-        Protocol::Messages,
-        [("cache", serde_json::json!("second"))],
-    );
-    let first_reply = Message::builder()
-        .role(Role::Assistant)
-        .content(vec![ContentBlock::Text {
-            text: "same visible reply".into(),
-            extensions: first_extra,
-        }])
-        .build();
-    let echoed_reply = Message::builder()
-        .role(Role::Assistant)
-        .content(vec![ContentBlock::Text {
-            text: "same visible reply".into(),
-            extensions: second_extra,
-        }])
-        .build();
-    let nodes = BTreeMap::from([
-        ("question", node(None, question)),
-        ("echo", node(Some("question"), echoed_reply)),
-    ]);
-    let calls = [
-        ObservedCall {
-            tip: Some("question"),
-            length: 1,
-            reply: Some(Cow::Owned(first_reply)),
-            ..call("first", 1)
-        },
-        ObservedCall {
-            tip: Some("echo"),
-            length: 2,
-            ..call("echo", 2)
-        },
-    ];
-
-    let graph = resolve("session", &calls, &nodes).unwrap();
-    assert_eq!(graph.tips().collect::<Vec<_>>(), ["echo", "first"]);
-    assert_eq!(graph.branch("echo").unwrap().calls.len(), 1);
 }
 
 #[test]

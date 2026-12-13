@@ -1,14 +1,14 @@
 //! Reverse-DNS/URI-namespaced extensions, including `mpx.wire.<protocol>`
 //! wire-fidelity bags.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::{AdapterContext, DiagnosticKind, Protocol, Result as ProtocolResult, json};
+use crate::{CodecContext, DiagnosticKind, Protocol, Result as ProtocolResult, json};
 
-static EMPTY_EXTENSIONS: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+type Entry = (Cow<'static, str>, Map<String, Value>);
 
 /// Namespace prefix for protocol-owned wire-fidelity fields stored inside [`Extensions`].
 pub const WIRE_NAMESPACE_PREFIX: &str = "mpx.wire.";
@@ -24,14 +24,16 @@ pub const WIRE_NAMESPACE_PREFIX: &str = "mpx.wire.";
 /// fields from other `"mpx.wire.*"` namespaces, and leave non-wire namespaces
 /// untouched without diagnostics.
 ///
-/// Wraps an `Option<Arc<...>>` so an empty `Extensions` is pointer-sized,
-/// zero-allocation on [`Default`], and O(1) to clone with copy-on-write edits.
+/// Wraps an `Option<Arc<[(Cow<'static, str>, Map<String, Value>)]>>` kept sorted
+/// by namespace so empty extensions collapse to `None` (same size as `Arc<[_]>`
+/// via niche optimization), [`Default`] allocates nothing, clones are O(1), and
+/// populated extensions live in a single contiguous heap allocation.
 #[derive(Debug, Clone, Default)]
-pub struct Extensions(Option<Arc<BTreeMap<String, Map<String, Value>>>>);
+pub struct Extensions(Option<Arc<[Entry]>>);
 
 impl Serialize for Extensions {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.as_map().serialize(serializer)
+        serializer.collect_map(self.iter())
     }
 }
 
@@ -54,14 +56,36 @@ impl PartialEq for Extensions {
 impl Eq for Extensions {}
 
 impl From<BTreeMap<String, Map<String, Value>>> for Extensions {
-    fn from(mut map: BTreeMap<String, Map<String, Value>>) -> Self {
-        map.retain(|_, fields| !fields.is_empty());
-        if map.is_empty() {
-            Self(None)
-        } else {
-            Self(Some(Arc::new(map)))
-        }
+    fn from(map: BTreeMap<String, Map<String, Value>>) -> Self {
+        let entries: Vec<Entry> = map
+            .into_iter()
+            .filter(|(_, fields)| !fields.is_empty())
+            .map(|(ns, fields)| (intern_namespace(ns), fields))
+            .collect();
+        Self::from_entries(entries)
     }
+}
+
+fn intern_namespace(ns: String) -> Cow<'static, str> {
+    match ns.as_str() {
+        "mpx.wire.chat_completions" => Cow::Borrowed("mpx.wire.chat_completions"),
+        "mpx.wire.responses" => Cow::Borrowed("mpx.wire.responses"),
+        "mpx.wire.messages" => Cow::Borrowed("mpx.wire.messages"),
+        "mpx.wire.generate_content" => Cow::Borrowed("mpx.wire.generate_content"),
+        "mpx.wire.interactions" => Cow::Borrowed("mpx.wire.interactions"),
+        _ => Cow::Owned(ns),
+    }
+}
+
+fn find_index(entries: &[Entry], namespace: &str) -> Result<usize, usize> {
+    entries.binary_search_by(|(ns, _)| ns.as_ref().cmp(namespace))
+}
+
+fn make_slice_mut(arc: &mut Arc<[Entry]>) -> &mut [Entry] {
+    if Arc::get_mut(arc).is_none() {
+        *arc = Arc::from(arc.to_vec());
+    }
+    Arc::get_mut(arc).expect("unique Arc after clone")
 }
 
 impl Extensions {
@@ -90,6 +114,28 @@ impl Extensions {
         Self(None)
     }
 
+    fn from_entries(entries: Vec<Entry>) -> Self {
+        if entries.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Arc::from(entries)))
+        }
+    }
+
+    fn take_entries(&mut self) -> Vec<Entry> {
+        let Some(mut arc) = self.0.take() else {
+            return Vec::new();
+        };
+        if let Some(slice) = Arc::get_mut(&mut arc) {
+            slice
+                .iter_mut()
+                .map(|(ns, map)| (std::mem::take(ns), std::mem::take(map)))
+                .collect()
+        } else {
+            arc.to_vec()
+        }
+    }
+
     /// Creates extensions populated with wire-fidelity fields for `protocol`.
     /// Returns an empty [`Extensions`] when `fields` is empty.
     #[must_use]
@@ -97,9 +143,10 @@ impl Extensions {
         if fields.is_empty() {
             return Self::new();
         }
-        let mut ext = Self::new();
-        ext.insert_namespace(Self::wire_namespace(protocol), fields);
-        ext
+        Self(Some(Arc::from([(
+            Cow::Borrowed(Self::wire_namespace(protocol)),
+            fields,
+        )])))
     }
 
     /// Creates extensions populated with wire-fidelity fields from an iterator.
@@ -120,32 +167,24 @@ impl Extensions {
     /// Returns whether no namespaces are present.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.as_ref().is_none_or(|map| map.is_empty())
+        self.0.as_ref().is_none_or(|entries| entries.is_empty())
     }
 
     /// Returns the number of populated namespaces.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.as_ref().map_or(0, |map| map.len())
+        self.0.as_ref().map_or(0, |entries| entries.len())
     }
 
-    /// Returns the underlying namespace map.
-    #[must_use]
-    pub fn as_map(&self) -> &BTreeMap<String, Map<String, Value>> {
-        self.0.as_deref().unwrap_or(&EMPTY_EXTENSIONS)
-    }
-
-    /// Consumes this container and returns the underlying namespace map.
-    #[must_use]
-    pub fn into_map(self) -> BTreeMap<String, Map<String, Value>> {
-        self.0.map_or_else(BTreeMap::new, Arc::unwrap_or_clone)
+    fn as_slice(&self) -> &[Entry] {
+        self.0.as_deref().unwrap_or(&[])
     }
 
     /// Iterates over `(namespace, data)` entries in sorted namespace order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Map<String, Value>)> {
-        self.as_map()
+        self.as_slice()
             .iter()
-            .map(|(namespace, data)| (namespace.as_str(), data))
+            .map(|(namespace, data)| (namespace.as_ref(), data))
     }
 
     /// Iterates mutably over every top-level value in every namespace.
@@ -153,45 +192,78 @@ impl Extensions {
         self.0
             .as_mut()
             .into_iter()
-            .flat_map(|arc| Arc::make_mut(arc).values_mut())
-            .flat_map(Map::values_mut)
+            .flat_map(|arc| make_slice_mut(arc).iter_mut())
+            .flat_map(|(_, map)| map.values_mut())
     }
 
-    fn as_map_mut(&mut self) -> &mut BTreeMap<String, Map<String, Value>> {
-        let arc = self.0.get_or_insert_with(|| Arc::new(BTreeMap::new()));
-        Arc::make_mut(arc)
-    }
-
-    fn prune_empty_namespace(&mut self, namespace: &str) {
-        if let Some(arc) = self.0.as_mut() {
-            let map = Arc::make_mut(arc);
-            if map.get(namespace).is_some_and(Map::is_empty) {
-                map.remove(namespace);
-            }
-            if map.is_empty() {
-                self.0 = None;
-            }
+    fn entry_or_insert(&mut self, namespace: Cow<'static, str>) -> &mut Map<String, Value> {
+        if let Some(arc) = self.0.as_mut()
+            && let Ok(idx) = find_index(arc, &namespace)
+        {
+            return &mut make_slice_mut(arc)[idx].1;
         }
+        let idx = if self.0.is_none() {
+            self.0 = Some(Arc::from([(namespace, Map::new())]));
+            0
+        } else {
+            let mut entries = self.take_entries();
+            let idx = match find_index(&entries, &namespace) {
+                Ok(idx) => idx,
+                Err(idx) => {
+                    entries.insert(idx, (namespace, Map::new()));
+                    idx
+                }
+            };
+            self.0 = Some(Arc::from(entries));
+            idx
+        };
+        let arc = self.0.as_mut().expect("just inserted");
+        &mut Arc::get_mut(arc).expect("unique after insert")[idx].1
+    }
+
+    fn remove_at(&mut self, idx: usize) -> Map<String, Value> {
+        let mut entries = self.take_entries();
+        let (_, removed) = entries.remove(idx);
+        *self = Self::from_entries(entries);
+        removed
     }
 
     /// Inserts or replaces a whole namespace payload. Empty maps remove the namespace.
     pub fn insert_namespace(
         &mut self,
-        namespace: impl Into<String>,
+        namespace: impl Into<Cow<'static, str>>,
         data: Map<String, Value>,
     ) -> Option<Map<String, Value>> {
         let namespace = namespace.into();
         if data.is_empty() {
             return self.remove_namespace(&namespace);
         }
-        self.as_map_mut().insert(namespace, data)
+        if let Some(arc) = self.0.as_mut()
+            && let Ok(idx) = find_index(arc, &namespace)
+        {
+            return Some(std::mem::replace(&mut make_slice_mut(arc)[idx].1, data));
+        }
+        if self.0.is_none() {
+            self.0 = Some(Arc::from([(namespace, data)]));
+            return None;
+        }
+        let mut entries = self.take_entries();
+        let replaced = match find_index(&entries, &namespace) {
+            Ok(idx) => Some(std::mem::replace(&mut entries[idx].1, data)),
+            Err(idx) => {
+                entries.insert(idx, (namespace, data));
+                None
+            }
+        };
+        *self = Self::from_entries(entries);
+        replaced
     }
 
     /// Builder-style helper to insert or replace a whole namespace payload.
     #[must_use]
     pub fn with_namespace(
         mut self,
-        namespace: impl Into<String>,
+        namespace: impl Into<Cow<'static, str>>,
         data: Map<String, Value>,
     ) -> Self {
         self.insert_namespace(namespace, data);
@@ -200,18 +272,16 @@ impl Extensions {
 
     /// Removes and returns a namespace payload.
     pub fn remove_namespace(&mut self, namespace: &str) -> Option<Map<String, Value>> {
-        let map = self.0.as_mut().map(Arc::make_mut)?;
-        let removed = map.remove(namespace);
-        if map.is_empty() {
-            self.0 = None;
-        }
-        removed
+        let idx = find_index(self.as_slice(), namespace).ok()?;
+        Some(self.remove_at(idx))
     }
 
     /// Returns the payload object for `namespace`, if present.
     #[must_use]
     pub fn namespace(&self, namespace: &str) -> Option<&Map<String, Value>> {
-        self.as_map().get(namespace)
+        let entries = self.as_slice();
+        let idx = find_index(entries, namespace).ok()?;
+        Some(&entries[idx].1)
     }
 
     /// Returns the wire-fidelity field map for `protocol`, if present.
@@ -222,9 +292,7 @@ impl Extensions {
 
     /// Returns mutable access to the wire-fidelity field map for `protocol`.
     pub fn wire_mut(&mut self, protocol: Protocol) -> &mut Map<String, Value> {
-        self.as_map_mut()
-            .entry(Self::wire_namespace(protocol).to_owned())
-            .or_default()
+        self.entry_or_insert(Cow::Borrowed(Self::wire_namespace(protocol)))
     }
 
     /// Returns a single wire field for `protocol`, if present.
@@ -258,15 +326,16 @@ impl Extensions {
     /// Removes a single wire field for `protocol`, pruning the namespace if empty.
     pub fn remove_wire_field(&mut self, protocol: Protocol, key: &str) -> Option<Value> {
         let ns = Self::wire_namespace(protocol);
-        let removed = self
-            .0
-            .as_mut()
-            .and_then(|arc| Arc::make_mut(arc).get_mut(ns))
-            .and_then(|map| map.remove(key));
-        if removed.is_some() {
-            self.prune_empty_namespace(ns);
+        let idx = find_index(self.as_slice(), ns).ok()?;
+        let (removed, empty) = {
+            let slice = make_slice_mut(self.0.as_mut()?);
+            let removed = slice[idx].1.remove(key)?;
+            (removed, slice[idx].1.is_empty())
+        };
+        if empty {
+            self.remove_at(idx);
         }
-        removed
+        Some(removed)
     }
 
     /// Retains only wire fields matching `predicate` in `protocol`'s wire namespace.
@@ -276,13 +345,19 @@ impl Extensions {
         predicate: impl FnMut(&String, &mut Value) -> bool,
     ) {
         let ns = Self::wire_namespace(protocol);
-        if let Some(map) = self
-            .0
-            .as_mut()
-            .and_then(|arc| Arc::make_mut(arc).get_mut(ns))
-        {
-            map.retain(predicate);
-            self.prune_empty_namespace(ns);
+        let Ok(idx) = find_index(self.as_slice(), ns) else {
+            return;
+        };
+        let empty = {
+            let Some(arc) = self.0.as_mut() else {
+                return;
+            };
+            let slice = make_slice_mut(arc);
+            slice[idx].1.retain(predicate);
+            slice[idx].1.is_empty()
+        };
+        if empty {
+            self.remove_at(idx);
         }
     }
 
@@ -344,18 +419,18 @@ impl Extensions {
 
     /// Removes a key from the first `mpx.wire.*` namespace that contains it.
     pub(crate) fn take_any_wire_field(&mut self, key: &str) -> Option<Value> {
-        let ns = self
-            .as_map()
-            .iter()
-            .find(|(ns, fields)| ns.starts_with(WIRE_NAMESPACE_PREFIX) && fields.contains_key(key))
-            .map(|(ns, _)| ns.clone())?;
-        let removed = self
-            .0
-            .as_mut()
-            .and_then(|arc| Arc::make_mut(arc).get_mut(&ns))
-            .and_then(|map| map.remove(key));
-        self.prune_empty_namespace(&ns);
-        removed
+        let idx = self.as_slice().iter().position(|(ns, fields)| {
+            ns.starts_with(WIRE_NAMESPACE_PREFIX) && fields.contains_key(key)
+        })?;
+        let (removed, empty) = {
+            let slice = make_slice_mut(self.0.as_mut()?);
+            let removed = slice[idx].1.remove(key)?;
+            (removed, slice[idx].1.is_empty())
+        };
+        if empty {
+            self.remove_at(idx);
+        }
+        Some(removed)
     }
 
     /// Merges `other` into `self` using per-namespace top-level replacement.
@@ -367,15 +442,19 @@ impl Extensions {
             *self = other.clone();
             return;
         }
-        let target = self.as_map_mut();
-        for (namespace, data) in other.as_map() {
-            target.insert(namespace.clone(), data.clone());
+        let mut entries = self.take_entries();
+        for (namespace, data) in other.as_slice() {
+            match find_index(&entries, namespace) {
+                Ok(idx) => entries[idx].1.clone_from(data),
+                Err(idx) => entries.insert(idx, (namespace.clone(), data.clone())),
+            }
         }
+        *self = Self::from_entries(entries);
     }
 
     /// Extends `self` with `other`, merging fields (and one level of nested objects)
     /// inside `mpx.wire.*` namespaces and replacing non-wire namespaces.
-    pub(crate) fn extend_from(&mut self, other: Self) {
+    pub(crate) fn extend_from(&mut self, mut other: Self) {
         if other.is_empty() {
             return;
         }
@@ -383,49 +462,60 @@ impl Extensions {
             *self = other;
             return;
         }
-        let target = self.as_map_mut();
-        for (namespace, incoming_map) in other.into_map() {
-            if namespace.starts_with(WIRE_NAMESPACE_PREFIX)
-                && let Some(existing_map) = target.get_mut(&namespace)
-            {
-                for (key, value) in incoming_map {
-                    match (existing_map.get_mut(&key), value) {
-                        (Some(Value::Object(existing)), Value::Object(incoming)) => {
-                            existing.extend(incoming);
-                        }
-                        (_, value) => {
-                            existing_map.insert(key, value);
+        let mut entries = self.take_entries();
+        for (namespace, incoming_map) in other.take_entries() {
+            match find_index(&entries, &namespace) {
+                Ok(idx) if namespace.starts_with(WIRE_NAMESPACE_PREFIX) => {
+                    let existing_map = &mut entries[idx].1;
+                    for (key, value) in incoming_map {
+                        match (existing_map.get_mut(&key), value) {
+                            (Some(Value::Object(existing)), Value::Object(incoming)) => {
+                                existing.extend(incoming);
+                            }
+                            (_, value) => {
+                                existing_map.insert(key, value);
+                            }
                         }
                     }
                 }
-            } else {
-                target.insert(namespace, incoming_map);
+                Ok(idx) => {
+                    entries[idx].1 = incoming_map;
+                }
+                Err(idx) => {
+                    entries.insert(idx, (namespace, incoming_map));
+                }
             }
         }
+        *self = Self::from_entries(entries);
     }
 
     /// Extracts message-level wire fields (`Self::MESSAGE` sub-object) from each
     /// `mpx.wire.*` namespace, discarding response-envelope wire fields.
     #[must_use]
     pub(crate) fn extract_wire_message(&self) -> Self {
-        let mut out = BTreeMap::new();
-        for (namespace, fields) in self.as_map() {
-            if namespace.starts_with(WIRE_NAMESPACE_PREFIX)
-                && let Some(Value::Object(message_fields)) = fields.get(Self::MESSAGE)
-                && !message_fields.is_empty()
-            {
-                out.insert(namespace.clone(), message_fields.clone());
-            }
-        }
-        Self::from(out)
+        let entries: Vec<Entry> = self
+            .as_slice()
+            .iter()
+            .filter_map(|(namespace, fields)| {
+                if namespace.starts_with(WIRE_NAMESPACE_PREFIX)
+                    && let Some(Value::Object(message_fields)) = fields.get(Self::MESSAGE)
+                    && !message_fields.is_empty()
+                {
+                    Some((namespace.clone(), message_fields.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Self::from_entries(entries)
     }
 
     /// Returns whether any `mpx.wire.*` namespace has non-empty payload fields.
     #[must_use]
     pub(crate) fn has_wire_payload_fields(&self) -> bool {
-        self.as_map().iter().any(|(ns, fields)| {
-            ns.starts_with(WIRE_NAMESPACE_PREFIX) && has_payload_fields(fields)
-        })
+        self.as_slice()
+            .iter()
+            .any(|(ns, fields)| ns.starts_with(WIRE_NAMESPACE_PREFIX) && has_payload_fields(fields))
     }
 
     /// Returns wire fields to emit for `target`, diagnosing any non-empty fields
@@ -433,12 +523,12 @@ impl Extensions {
     pub(crate) fn wire_fields_for(
         &self,
         target: Protocol,
-        cx: &AdapterContext,
+        cx: &CodecContext,
         path: &str,
     ) -> ProtocolResult<Map<String, Value>> {
         let target_ns = Self::wire_namespace(target);
         let mut matched = Map::new();
-        for (namespace, fields) in self.as_map() {
+        for (namespace, fields) in self.as_slice() {
             let Some(origin) = namespace.strip_prefix(WIRE_NAMESPACE_PREFIX) else {
                 continue;
             };
@@ -473,14 +563,15 @@ impl Extensions {
     pub(crate) fn response_header_wire_for(
         &self,
         target: Protocol,
-        cx: &AdapterContext,
+        cx: &CodecContext,
         path: &str,
     ) -> ProtocolResult<Map<String, Value>> {
         let responses_ns = Self::wire_namespace(Protocol::Responses);
         if target != Protocol::Responses
-            && self.as_map().iter().all(|(ns, _)| {
-                !ns.starts_with(WIRE_NAMESPACE_PREFIX) || ns == responses_ns
-            })
+            && self
+                .as_slice()
+                .iter()
+                .all(|(ns, _)| !ns.starts_with(WIRE_NAMESPACE_PREFIX) || ns == responses_ns)
             && let Some(fields) = self.namespace(responses_ns)
             && has_payload_fields(fields)
             && fields.iter().all(|(key, value)| {
@@ -504,7 +595,7 @@ impl Extensions {
         &self,
         value: Value,
         target: Protocol,
-        cx: &AdapterContext,
+        cx: &CodecContext,
         path: &str,
     ) -> ProtocolResult<Value> {
         let Value::Object(mut map) = value else {
@@ -559,8 +650,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn extensions_is_pointer_sized_and_replaces_top_level_namespaces() {
-        assert_eq!(size_of::<Extensions>(), size_of::<usize>());
+    fn extensions_collapses_empty_slice_niche_and_replaces_top_level_namespaces() {
+        assert_eq!(size_of::<Extensions>(), size_of::<Arc<[Entry]>>());
         assert!(Extensions::default().is_empty());
         let mut base = Extensions::new().with_namespace(
             "mpx.eval",
@@ -606,7 +697,7 @@ mod tests {
                 json!({"vendor": "value"}),
             );
         ext.insert_wire_object(Protocol::ChatCompletions, "marker", Map::new());
-        let cx = AdapterContext::default();
+        let cx = CodecContext::default();
         let encoded = ext
             .wire_fields_for(Protocol::Messages, &cx, "extensions")
             .unwrap();

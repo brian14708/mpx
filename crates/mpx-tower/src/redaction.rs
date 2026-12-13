@@ -12,8 +12,8 @@ use std::{
 use futures_util::StreamExt;
 use mpx_protocol::{
     ApiError, ApiErrorKind, BlockDelta, ContentBlock, EnumToken, Error, EventStream, Extensions,
-    ModelRequest, ModelResponseBody, prompt_cache::PromptBoundary, RequestContext, StreamEvent, Tool,
-    ToolArguments, ToolChoice, prelude::*,
+    ModelRequest, ModelResponseBody, RequestContext, RequestExt as _, StreamEvent, Tool,
+    ToolArguments, ToolChoice, prompt_cache::PromptBoundary,
 };
 use serde_json::Value;
 use tower_layer::Layer;
@@ -42,19 +42,19 @@ const DEFAULT_HMAC_KEY: &str = "mpx-redact-static-key-v1";
 /// [`mpx_redact::ReplacementMap`] to each response's Rust extensions.
 ///
 /// ```
-/// use mpx_protocol::Translator;
+/// use mpx_protocol::Transcoder;
 /// use mpx_redact::{Matcher, Replacement, Rules};
 /// use mpx_tower::{IngressLayer, RedactionLayer};
 /// use tower::ServiceBuilder;
 ///
-/// let translator = Translator::default();
+/// let transcoder = Transcoder::default();
 /// let rule = (
 ///     Matcher::regex(r"\bID-[0-9]+\b")?,
 ///     Replacement::marker("SECRET")?,
 /// );
 /// let rules = Rules::new([rule]);
 /// let layers = ServiceBuilder::new()
-///     .layer(IngressLayer::new(translator))
+///     .layer(IngressLayer::new(transcoder))
 ///     .layer(RedactionLayer::new(rules));
 /// // Compose with `.service(upstream)` to wrap an UpstreamService.
 /// # let _ = layers;
@@ -195,10 +195,11 @@ fn mask_request(
             .context()
             .and_then(RequestContext::endpoint)
             .map(mpx_protocol::Endpoint::protocol);
-        return Err(
-            Error::invalid_request(protocol, "redaction requires a normalized model endpoint")
-                .into(),
-        );
+        return Err(Error::invalid_request(
+            protocol,
+            "redaction requires a normalized model endpoint",
+        )
+        .into());
     }
     let mut redactor = Redactor::new(&layer.rules).with_hmac_key(layer.hmac_key.as_ref());
     if let Some(session_id) = request.body().session_id.as_deref()
@@ -589,7 +590,6 @@ fn restore_response(
             restore.enum_text(&mut response.service_tier)?;
             restore.extensions(&mut response.extensions)?;
             restore.extensions(&mut response.usage.extensions)?;
-            response.logprobs.clear();
             crate::ResponseBody::Model(ModelResponseBody::Complete(response))
         }
         crate::ResponseBody::Model(ModelResponseBody::Stream(events)) if has_replacements => {
@@ -758,14 +758,8 @@ enum StreamFieldKind {
 impl StreamFieldKind {
     const fn of_delta(delta: &BlockDelta) -> Option<Self> {
         match delta {
-            // Scored text is restored as plain text or refusal text, so it
-            // must flush a field of another kind first.
-            BlockDelta::Text(_) | BlockDelta::ScoredText { refusal: false, .. } => {
-                Some(Self::Text(TextKind::Text))
-            }
-            BlockDelta::Refusal(_) | BlockDelta::ScoredText { refusal: true, .. } => {
-                Some(Self::Text(TextKind::Refusal))
-            }
+            BlockDelta::Text(_) => Some(Self::Text(TextKind::Text)),
+            BlockDelta::Refusal(_) => Some(Self::Text(TextKind::Refusal)),
             BlockDelta::Reasoning(_) => Some(Self::Text(TextKind::Reasoning)),
             BlockDelta::ReasoningSummary(_) => Some(Self::Text(TextKind::ReasoningSummary)),
             BlockDelta::ToolArguments(_) => Some(Self::Arguments),
@@ -867,17 +861,6 @@ fn restore_event(
             restoring(replacements).json_value(json)?;
         }
         StreamEvent::BlockDelta { index, delta } => {
-            if let BlockDelta::ScoredText { text, refusal, .. } = delta {
-                if text.is_empty() {
-                    return Ok(false);
-                }
-                let text = std::mem::take(text);
-                *delta = if *refusal {
-                    BlockDelta::Refusal(text)
-                } else {
-                    BlockDelta::Text(text)
-                };
-            }
             let Some(kind) = StreamFieldKind::of_delta(delta) else {
                 return Ok(true);
             };
@@ -964,7 +947,7 @@ fn restore_stream(replacements: ReplacementMap, mut events: EventStream) -> Even
 
 #[cfg(test)]
 mod tests {
-    use crate::transport::HttpTranslator as _;
+    use crate::transport::HttpTranscoder as _;
     use futures_util::FutureExt;
 
     use super::*;
@@ -976,7 +959,7 @@ mod tests {
 
     #[test]
     fn masks_namespaced_tool_identifiers_in_the_responses_request() {
-        let translator = mpx_protocol::Translator::default();
+        let transcoder = mpx_protocol::Transcoder::default();
         let named = serde_json::json!({"type": "function", "namespace": "hidden_ns", "name": "hidden_tool"});
         for choice in [
             named.clone(),
@@ -996,7 +979,7 @@ mod tests {
             let request = http::Request::post("/v1/responses")
                 .body(wire.to_string().into())
                 .unwrap();
-            let mut request = translator.decode_http_request(request).unwrap();
+            let mut request = transcoder.decode_http_request(request).unwrap();
             let layer = RedactionLayer::new(Rules::new([
                 (Matcher::literal("hidden_ns"), Replacement::mask("safe_ns")),
                 (
@@ -1009,7 +992,7 @@ mod tests {
             assert_eq!(tool.name(), Some("safe_tool"));
             assert_eq!(tool.namespace(), Some("safe_ns"));
 
-            let encoded = translator
+            let encoded = transcoder
                 .encode_http_request(&request, mpx_protocol::Protocol::Responses)
                 .unwrap();
             let wire: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
@@ -1043,10 +1026,7 @@ mod tests {
             },
             StreamEvent::BlockStart {
                 index: 2,
-                block: ContentBlock::Refusal {
-                    text: second[..second_split].to_owned(),
-                    extensions: Extensions::new(),
-                },
+                block: ContentBlock::refusal(&second[..second_split]),
             },
             StreamEvent::BlockDelta {
                 index: 1,
@@ -1059,7 +1039,10 @@ mod tests {
             StreamEvent::BlockStop { index: 2 },
             StreamEvent::BlockStop { index: 1 },
         ]);
-        let actual = restore_stream(replacements, events).into_events().await.unwrap();
+        let actual = restore_stream(replacements, events)
+            .into_events()
+            .await
+            .unwrap();
         assert_eq!(
             actual,
             [
@@ -1069,10 +1052,7 @@ mod tests {
                 },
                 StreamEvent::BlockStart {
                     index: 2,
-                    block: ContentBlock::Refusal {
-                        text: String::new(),
-                        extensions: Extensions::new(),
-                    }
+                    block: ContentBlock::refusal(""),
                 },
                 StreamEvent::BlockDelta {
                     index: 1,
@@ -1202,7 +1182,10 @@ mod tests {
             },
             StreamEvent::BlockStop { index: 0 },
         ]);
-        let actual = restore_stream(replacements, events).into_events().await.unwrap();
+        let actual = restore_stream(replacements, events)
+            .into_events()
+            .await
+            .unwrap();
         let mut reasoning = String::new();
         let mut summary = String::new();
         for event in &actual {

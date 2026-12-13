@@ -106,7 +106,8 @@ impl<T> EnumToken<T> {
 
     /// Consumes the token and returns its recognized value, if any.
     #[must_use]
-    pub fn into_value(self) -> Option<T> {
+    #[cfg(test)]
+    pub(crate) fn into_value(self) -> Option<T> {
         self.value
     }
 

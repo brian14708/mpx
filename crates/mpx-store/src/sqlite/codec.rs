@@ -1,7 +1,6 @@
-use mpx_graph::{CallOutcome, snapshot::CallPath};
+use mpx_graph::snapshot::CallPath;
 use mpx_protocol::{ContentBlock, EnumToken, Extensions, Message, Protocol, Role};
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
 
 use crate::{Error, Result};
 
@@ -132,62 +131,13 @@ pub(super) fn decode_message(payload: &[u8]) -> Result<Message> {
 }
 
 pub(super) fn encode_call(call: &CallPath) -> Result<Vec<u8>> {
-    let scores = match &call.envelope.outcome {
-        CallOutcome::Complete { response, .. }
-        | CallOutcome::Interrupted {
-            partial: Some(response),
-            ..
-        } => !response.logprobs.is_empty(),
-        _ => false,
-    };
-    let has_tools = !call.envelope.request.tools.is_empty();
-    if !scores && !has_tools {
+    if call.envelope.request.tools.is_empty() {
         return Ok(serde_json::to_vec(call)?);
     }
     let mut payload = serde_json::to_value(call)?;
-    if has_tools {
-        let request = payload["envelope"]["request"]
-            .as_object_mut()
-            .ok_or(Error::Invalid("call request payload"))?;
-        request.remove("tools");
-    }
-    if scores && let Some(outcome) = payload["envelope"]["outcome"].as_object_mut() {
-        let response_key = if outcome.contains_key("response") {
-            "response"
-        } else {
-            "partial"
-        };
-        if let Some(Value::Object(blocks)) = outcome
-            .get_mut(response_key)
-            .and_then(|response| response.get_mut("logprobs"))
-        {
-            for token in blocks
-                .values_mut()
-                .filter_map(Value::as_array_mut)
-                .flatten()
-            {
-                compact_token(token);
-            }
-        }
-    }
+    let request = payload["envelope"]["request"]
+        .as_object_mut()
+        .ok_or(Error::Invalid("call request payload"))?;
+    request.remove("tools");
     Ok(serde_json::to_vec(&payload)?)
-}
-
-fn compact_token(token: &mut Value) {
-    if let Some(token) = token.as_object_mut() {
-        if token.get("bytes").is_some_and(Value::is_null) {
-            token.remove("bytes");
-        }
-        if let Some(alternatives) = token.get_mut("top_logprobs").and_then(Value::as_array_mut) {
-            if alternatives.is_empty() {
-                token.remove("top_logprobs");
-            } else {
-                for alternative in alternatives.iter_mut().filter_map(Value::as_object_mut) {
-                    if alternative.get("bytes").is_some_and(Value::is_null) {
-                        alternative.remove("bytes");
-                    }
-                }
-            }
-        }
-    }
 }

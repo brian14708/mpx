@@ -15,10 +15,12 @@ use tower_service::Service;
 
 use mpx_protocol::{
     ApiError, ApiErrorKind, EventStream, ModelRequest, ModelResponse, ModelResponseBody,
-    ResponseAccumulator, StreamEvent, Translator, Usage, adapter::ProtocolAdapter,
+    ResponseAccumulator, StreamEvent, Transcoder, Usage, codec::Codec,
 };
 
-use crate::{BoxError, ResponseBody, ServiceError, Upstream, UpstreamService, upstream::ResponseFuture};
+use crate::{
+    BoxError, ResponseBody, ServiceError, Upstream, UpstreamService, upstream::ResponseFuture,
+};
 
 const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
@@ -83,26 +85,26 @@ pub struct Client<C> {
 /// Tower layer that constructs a [`Client`] around an HTTP transport.
 #[derive(Debug, Clone)]
 pub struct ClientLayer {
-    translator: Translator,
+    transcoder: Transcoder,
     default_upstream: Option<Upstream>,
     config: ClientConfig,
 }
 
 impl ClientLayer {
-    /// Creates a layer with the default translator, two retries, and four continuations.
+    /// Creates a layer with the default transcoder, two retries, and four continuations.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            translator: Translator::default(),
+            transcoder: Transcoder::default(),
             default_upstream: None,
             config: ClientConfig::default(),
         }
     }
 
-    /// Sets the translator used to encode upstream requests and decode responses.
+    /// Sets the transcoder used to encode upstream requests and decode responses.
     #[must_use]
-    pub fn with_translator(mut self, translator: Translator) -> Self {
-        self.translator = translator;
+    pub fn with_transcoder(mut self, transcoder: Transcoder) -> Self {
+        self.transcoder = transcoder;
         self
     }
 
@@ -131,7 +133,7 @@ impl<C> Layer<C> for ClientLayer {
     type Service = Client<C>;
 
     fn layer(&self, transport: C) -> Self::Service {
-        let mut upstream = UpstreamService::new(transport, self.translator.clone());
+        let mut upstream = UpstreamService::new(transport, self.transcoder.clone());
         if let Some(default) = &self.default_upstream {
             upstream = upstream.default_upstream(default.clone());
         }
@@ -143,7 +145,7 @@ impl<C> Layer<C> for ClientLayer {
 }
 
 impl<C> Client<C> {
-    /// Creates a client with the built-in adapters, two retries, and four continuations.
+    /// Creates a client with the built-in codecs, two retries, and four continuations.
     ///
     /// Requests must carry an [`Upstream`] extension. Use [`ClientLayer`] to configure
     /// a default upstream or customize translation and recovery.
@@ -178,10 +180,10 @@ where
             return self.upstream.call(request);
         }
         let config = self.config;
-        let continuation_adapter = (config.continuation_limit > 0)
-            .then(|| self.upstream.continuation_adapter(&request))
+        let continuation_codec = (config.continuation_limit > 0)
+            .then(|| self.upstream.continuation_codec(&request))
             .flatten();
-        if config.retry_limit == 0 && continuation_adapter.is_none() {
+        if config.retry_limit == 0 && continuation_codec.is_none() {
             return self.upstream.call(request);
         }
         if config.retry_limit > 0 {
@@ -193,7 +195,7 @@ where
             request,
             retries: config.retry_limit,
             repaired_request: false,
-            continuation_adapter,
+            continuation_codec,
             continuations: config.continuation_limit,
             retry_delay: INITIAL_RETRY_DELAY,
             first_event_timeout: config.first_event_timeout,
@@ -201,7 +203,7 @@ where
         };
         Box::pin(async move {
             let response = exchange.receive(first).await?;
-            if exchange.continuation_adapter.is_none() {
+            if exchange.continuation_codec.is_none() {
                 return Ok(response);
             }
             let (parts, body) = response.into_parts();
@@ -232,7 +234,7 @@ struct Exchange<C> {
     request: HttpRequest<ModelRequest>,
     retries: usize,
     repaired_request: bool,
-    continuation_adapter: Option<Arc<dyn ProtocolAdapter>>,
+    continuation_codec: Option<Arc<dyn Codec>>,
     continuations: usize,
     retry_delay: Duration,
     first_event_timeout: Duration,
@@ -282,7 +284,8 @@ where
                 continue;
             }
             let retry = match response.body_mut() {
-                ResponseBody::Model(ModelResponseBody::Error(error)) => ((status.is_server_error()
+                ResponseBody::Model(ModelResponseBody::Error(error)) => ((status
+                    .is_server_error()
                     || matches!(
                         status,
                         StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
@@ -325,8 +328,8 @@ where
 
     fn prepare_continuation(&mut self, paused: &ModelResponse) -> bool {
         if self.continuations > 0
-            && let Some(adapter) = &self.continuation_adapter
-            && adapter.prepare_continuation(self.request.body_mut(), paused)
+            && let Some(codec) = &self.continuation_codec
+            && codec.prepare_continuation(self.request.body_mut(), paused)
         {
             self.continuations -= 1;
             return true;
@@ -345,9 +348,9 @@ where
     ) -> Result<HttpResponse<ResponseBody>, ServiceError> {
         let mut merged: Option<ModelResponse> = None;
         let use_final_id = self
-            .continuation_adapter
+            .continuation_codec
             .as_deref()
-            .is_some_and(ProtocolAdapter::continuation_uses_final_id);
+            .is_some_and(Codec::continuation_uses_final_id);
         loop {
             let (parts, body) = response.into_parts();
             let current = match body {
@@ -384,13 +387,6 @@ where
                     if use_final_id && !current.id.is_empty() {
                         combined.id = current.id;
                     }
-                    let offset = combined.content.len();
-                    combined.logprobs.extend(
-                        current
-                            .logprobs
-                            .into_iter()
-                            .map(|(index, scores)| (offset + index, scores)),
-                    );
                     combined.content.extend(current.content);
                     combined.usage.add_segment(&current.usage);
                     combined.service_tier = current.service_tier;
@@ -435,9 +431,9 @@ where
             let mut started = false;
             let mut has_service_tier = false;
             let mut usage = Usage::default();
-            let adapter = self.continuation_adapter.as_deref();
-            let token_field = adapter.and_then(ProtocolAdapter::continuation_token_field);
-            let use_final_id = adapter.is_some_and(ProtocolAdapter::continuation_uses_final_id);
+            let codec = self.continuation_codec.as_deref();
+            let token_field = codec.and_then(Codec::continuation_token_field);
+            let use_final_id = codec.is_some_and(Codec::continuation_uses_final_id);
             let rewrite_metadata = token_field.is_some() || use_final_id;
             let mut response_id = String::new();
             loop {

@@ -11,17 +11,17 @@ use libfuzzer_sys::fuzz_target;
 use mpx_fuzz::{
     block_on, client_context, collect, data_ok, find, protocol,
     protocol_input::{CaseKind, ResponsesItems, StreamInput},
-    split_offsets, translator_from_flags,
+    split_offsets, transcoder_from_flags,
 };
 use mpx_protocol::{
-    ClientContext, ContentBlock, Endpoint, EventStream, GenerationBody, ModelResponseBody,
-    Protocol, ResponseAccumulator, StopReason, StreamEvent, ToolCallId, Translator,
+    ClientContext, ContentBlock, Endpoint, EventStream, ModelResponseBody, Protocol,
+    ResponseAccumulator, StopReason, StreamEvent, ToolCallId, Transcoder, WireResponseBody,
 };
-use mpx_tower::transport::{HttpTranslator as _, SseFramer};
+use mpx_tower::transport::{HttpTranscoder as _, SseFramer};
 use serde_json::Value;
 
 fn decode_http(
-    translator: &Translator,
+    transcoder: &Transcoder,
     upstream: Protocol,
     chunks: Vec<Result<Bytes, io::Error>>,
 ) -> Vec<StreamEvent> {
@@ -31,16 +31,16 @@ fn decode_http(
         .body(StreamBody::new(stream::iter(frames)))
         .unwrap();
     let decoded =
-        block_on(translator.decode_response(raw, upstream)).expect("SSE headers are valid");
+        block_on(transcoder.decode_response(raw, upstream)).expect("SSE headers are valid");
     into_events(decoded)
 }
 
 fn decode_parsed(
-    translator: &Translator,
+    transcoder: &Transcoder,
     upstream: Protocol,
     chunks: impl IntoIterator<Item = Bytes>,
 ) -> Vec<StreamEvent> {
-    let mut framer = SseFramer::new(translator.adapter_options().max_sse_event_bytes);
+    let mut framer = SseFramer::new(transcoder.codec_options().max_sse_event_bytes);
     let mut frames = Vec::new();
     let mut observe = |event| {
         frames.push(Ok(event));
@@ -53,10 +53,10 @@ fn decode_parsed(
     if let Err(error) = result {
         frames.push(Err(error.into()));
     }
-    let payload = GenerationBody::sse(stream::iter(frames));
+    let payload = WireResponseBody::sse(stream::iter(frames));
     into_events(
-        translator
-            .decode_generation(http::Response::new(payload), upstream)
+        transcoder
+            .decode_reply(http::Response::new(payload), upstream)
             .expect("parsed SSE headers are valid"),
     )
 }
@@ -109,7 +109,7 @@ fn normalize_synthesized_ids(events: &mut [StreamEvent], wire: &[u8]) {
 }
 
 fn assert_responses_items(
-    translator: &Translator,
+    transcoder: &Transcoder,
     events: Vec<StreamEvent>,
     expected: ResponsesItems,
 ) {
@@ -145,7 +145,7 @@ fn assert_responses_items(
     let client = ClientContext::new(Endpoint::from(Protocol::Responses).with_stream(true));
     let response = http::Response::new(ModelResponseBody::Stream(EventStream::from_events(events)));
     let wire =
-        block_on(translator.encode_response(response, &client)).expect("Responses stream encodes");
+        block_on(transcoder.encode_response(response, &client)).expect("Responses stream encodes");
     let wire = collect(wire.into_body()).expect("Responses stream writes");
     let terminal: Value = std::str::from_utf8(&wire)
         .unwrap()
@@ -188,13 +188,13 @@ fuzz_target!(|input: StreamInput| {
         body.len().saturating_sub(1),
         body.len(),
     ]);
-    let translator = translator_from_flags(input.flags);
+    let transcoder = transcoder_from_flags(input.flags);
     let upstream = protocol(input.upstream);
-    let expected = decode_http(&translator, upstream, vec![Ok(bytes.clone())]);
+    let expected = decode_http(&transcoder, upstream, vec![Ok(bytes.clone())]);
     let chunks = split_offsets(body, &offsets)
         .into_iter()
         .map(|chunk| bytes.slice_ref(chunk));
-    let mut partitioned = decode_parsed(&translator, upstream, chunks);
+    let mut partitioned = decode_parsed(&transcoder, upstream, chunks);
     if partitioned != expected {
         // Missing provider IDs are synthesized independently for each decode.
         let mut expected = expected.clone();
@@ -209,9 +209,9 @@ fuzz_target!(|input: StreamInput| {
     let cut = first_event_end(body).filter(|end| *end < body.len());
     for at in [Some(body.len() / 2), cut].into_iter().flatten() {
         let prefix = bytes.slice(..at);
-        let truncated = decode_http(&translator, upstream, vec![Ok(prefix.clone())]);
+        let truncated = decode_http(&transcoder, upstream, vec![Ok(prefix.clone())]);
         let failed = decode_http(
-            &translator,
+            &transcoder,
             upstream,
             vec![Ok(prefix), Err(io::Error::other("fuzz transport failure"))],
         );
@@ -223,7 +223,7 @@ fuzz_target!(|input: StreamInput| {
     }
 
     if let Some(items) = input.responses_items {
-        assert_responses_items(&translator, expected, items);
+        assert_responses_items(&transcoder, expected, items);
         return;
     }
 
@@ -233,7 +233,7 @@ fuzz_target!(|input: StreamInput| {
     let client = client_context(input.client);
     // Malformed wire events can have an invalid lifecycle or tool JSON, and
     // Reject policy can fail lazily while collecting. Inspect those failures.
-    if let Some(encoded) = data_ok(block_on(translator.encode_response(decoded, &client))) {
+    if let Some(encoded) = data_ok(block_on(transcoder.encode_response(decoded, &client))) {
         data_ok(collect(encoded.into_body()));
     }
 });

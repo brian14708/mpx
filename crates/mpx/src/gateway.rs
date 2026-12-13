@@ -1,4 +1,4 @@
-use mpx_tower::transport::{Body, HttpTranslator as _};
+use mpx_tower::transport::{Body, HttpTranscoder as _};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use http::{HeaderValue, Method, Request, Response, Uri, header, uri::Scheme};
@@ -9,9 +9,10 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::graceful::GracefulShutdown,
 };
+use mpx_catalog::{Catalog, Pricing};
 use mpx_protocol::{
     ApiError, ApiErrorKind, Endpoint, ModelCatalog, ModelRequest, Operation, Protocol,
-    TokenCountPolicy, Translator,
+    RequestExt as _, TokenCountPolicy, Transcoder,
 };
 use mpx_store::Recorder;
 use mpx_tower::{
@@ -28,7 +29,7 @@ use tokio::{
 };
 use tower::{Layer, ServiceExt, service_fn, util::BoxCloneSyncService};
 
-use crate::{OWNER, provider::Target};
+use crate::{OWNER, provider::Target, trace::price_bundle};
 
 type Gateway = BoxCloneSyncService<Request<Incoming>, Response<Body>, Infallible>;
 
@@ -38,13 +39,19 @@ pub(crate) fn build(
     token: &str,
     session: String,
     recorder: Recorder,
-    pricing: watch::Receiver<crate::pricing::Pricing>,
+    catalog: watch::Receiver<Catalog>,
+    pricing: watch::Receiver<Pricing>,
 ) -> Result<Gateway, BoxError> {
     let mut token = HeaderValue::from_str(token)?;
     token.set_sensitive(true);
     let session = Arc::<str>::from(session);
-    let translator = Translator::builder()
+    let catalog_provider = target.catalog_provider();
+    let transcoder = Transcoder::builder()
         .token_count_policy(TokenCountPolicy::AllowEstimate)
+        .messages_automatic_cache(
+            target.upstream.protocol == Some(Protocol::Messages)
+                && catalog_provider == Some("anthropic"),
+        )
         .build();
     let mut connector = HttpConnector::new();
     connector.enforce_http(false);
@@ -56,6 +63,10 @@ pub(crate) fn build(
         .enable_http2()
         .wrap_connector(connector);
     let http = Client::builder(TokioExecutor::new()).build::<_, Body>(connector);
+    let catalog_route = catalog_provider
+        .map(Arc::<str>::from)
+        .zip(target.upstream.protocol);
+    let provider = target.provider;
     let (name, value) = target.credential;
     let transport = service_fn(move |mut request: Request<Body>| {
         request.headers_mut().insert(name.clone(), value.clone());
@@ -63,14 +74,14 @@ pub(crate) fn build(
         http.request(request)
     });
     let client = ClientLayer::new()
-        .with_translator(translator.clone())
+        .with_transcoder(transcoder.clone())
         .default_upstream(target.upstream)
         .layer(transport);
     let model = target.model.map(Arc::<str>::from);
     let translated = model.is_some();
-    let catalog = model.as_ref().map(|model| {
+    let discovery = model.as_ref().map(|model| {
         ModelCatalog(vec![json!({"id": model.as_ref(), "object": "model",
-            "owned_by": target.provider, "display_name": model.as_ref()})])
+            "owned_by": provider, "display_name": model.as_ref()})])
     });
     let redirect_session = Arc::clone(&session);
     let model_service = service_fn(move |mut request: Request<ModelRequest>| {
@@ -78,6 +89,13 @@ pub(crate) fn build(
             && request.body().model != **model
         {
             model.as_ref().clone_into(&mut request.body_mut().model);
+        }
+        if let Some((provider, protocol)) = &catalog_route {
+            let model = &request.body().model;
+            let profile = catalog
+                .borrow()
+                .model_capabilities(provider, model, *protocol);
+            request.context_mut().set_model_capabilities(profile);
         }
         let response = client.clone().oneshot(request);
         let session = Arc::clone(&redirect_session);
@@ -90,34 +108,31 @@ pub(crate) fn build(
         }
     });
     let capture = store_capture(&session, recorder, pricing);
-    let ingress = IngressLayer::new(translator.clone())
+    let ingress = IngressLayer::new(transcoder.clone())
         .stream_passthrough_requests()
         .with_store_capture(capture)
         .layer(model_service);
     Ok(BoxCloneSyncService::new(service_fn(move |request| {
+        let prepared = prepare(
+            request,
+            &transcoder,
+            protocol,
+            &token,
+            &session,
+            discovery.clone(),
+            provider,
+        );
         let ingress = ingress.clone();
-        let translator = translator.clone();
-        let catalog = catalog.clone();
-        let token = token.clone();
-        let session = Arc::clone(&session);
+        let transcoder = transcoder.clone();
         async move {
-            let prepared = prepare(
-                request,
-                &translator,
-                protocol,
-                &token,
-                &session,
-                catalog,
-                target.provider,
-            );
             let response = match prepared {
                 Ok(request) => ingress.oneshot(request).await.unwrap_or_else(|_| {
-                    translator.encode_error(
+                    transcoder.encode_error(
                         protocol,
                         &ApiError::new(ApiErrorKind::Internal, "gateway request failed"),
                     )
                 }),
-                Err(error) => translator.encode_error(protocol, &error),
+                Err(error) => transcoder.encode_error(protocol, &error),
             };
             Ok(response)
         }
@@ -151,10 +166,10 @@ fn rewrite_native_redirect<B>(response: &mut Response<B>, session: &str) {
 fn store_capture(
     session: &Arc<str>,
     recorder: Recorder,
-    pricing: watch::Receiver<crate::pricing::Pricing>,
+    pricing: watch::Receiver<Pricing>,
 ) -> StoreCapture {
     StoreCapture::from_sink(move |mut bundle| {
-        pricing.borrow().price_bundle(&mut bundle);
+        price_bundle(&pricing.borrow(), &mut bundle);
         let _ = recorder.try_record(bundle);
     })
     .with_gateway_scheme(Scheme::HTTP)
@@ -163,11 +178,11 @@ fn store_capture(
 
 fn prepare<B>(
     request: Request<B>,
-    translator: &Translator,
+    transcoder: &Transcoder,
     protocol: Protocol,
     token: &HeaderValue,
     session: &str,
-    catalog: Option<ModelCatalog>,
+    discovery: Option<ModelCatalog>,
     provider: &str,
 ) -> Result<Request<B>, ApiError> {
     let (mut parts, body) = request.into_parts();
@@ -219,14 +234,12 @@ fn prepare<B>(
     parts
         .extensions
         .insert(CaptureProvider(provider.to_owned()));
-    if let Some(catalog) = catalog {
-        let endpoint = translator.detect(&parts).ok_or_else(unsupported_route)?;
+    if let Some(discovery) = discovery {
+        let endpoint = transcoder.detect(&parts).ok_or_else(unsupported_route)?;
         let endpoint = match endpoint.operation() {
             Some(operation @ (Operation::ListModels | Operation::GetModel { .. })) => {
-                parts.extensions.insert(catalog);
-                Endpoint::from(protocol)
-                    .with_operation(operation.clone())
-                    .map_err(|error| error.to_api_error())?
+                parts.extensions.insert(discovery);
+                Endpoint::from(protocol).with_operation(operation.clone())
             }
             Some(Operation::Generate | Operation::CountTokens)
                 if endpoint.protocol() == protocol =>
@@ -361,7 +374,8 @@ mod tests {
         let db_dir = tempfile::tempdir().unwrap();
         let database = Sqlite::open(db_dir.path().join("traces.db")).await.unwrap();
         let recorder = Recorder::new(database.clone(), RecorderConfig::default()).unwrap();
-        let (_pricing, prices) = watch::channel(crate::pricing::Pricing::default());
+        let (_pricing, prices) = watch::channel(Pricing::default());
+        let (_catalog, capabilities) = watch::channel(Catalog::default());
         let gateway = build(
             Target {
                 upstream: Upstream::passthrough(
@@ -379,6 +393,7 @@ mod tests {
             "test",
             "session".to_owned(),
             recorder.clone(),
+            capabilities,
             prices,
         )
         .unwrap();
@@ -435,8 +450,8 @@ mod tests {
     }
 
     #[test]
-    fn compact_paths_are_available_only_via_native_passthrough() {
-        let translator = Translator::default();
+    fn compact_paths_use_responses_generation_in_model_mode() {
+        let transcoder = Transcoder::default();
         let token = HeaderValue::from_static("test");
         for path in ["/v1/responses/compact", "/responses/compact"] {
             let request = || {
@@ -445,20 +460,23 @@ mod tests {
                     .body(())
                     .unwrap()
             };
-            let error = prepare(
+            let routed = prepare(
                 request(),
-                &translator,
+                &transcoder,
                 Protocol::Responses,
                 &token,
                 "session",
                 Some(ModelCatalog(vec![])),
                 "openai",
             )
-            .unwrap_err();
-            assert_eq!(error, unsupported_route());
+            .unwrap();
+            let endpoint = routed.extensions().get::<Endpoint>().unwrap();
+            assert!(endpoint.is_generation());
+            assert!(endpoint.is_compaction());
+            assert_eq!(routed.uri().path(), path);
             let request = prepare(
                 request(),
-                &translator,
+                &transcoder,
                 Protocol::Responses,
                 &token,
                 "session",
@@ -473,7 +491,7 @@ mod tests {
 
     #[test]
     fn gemini_gateway_authenticates_api_key_requests() {
-        let translator = Translator::default();
+        let transcoder = Transcoder::default();
         let token = HeaderValue::from_static("test");
         let path = "/v1beta/models/gemini:streamGenerateContent?alt=sse";
         let request = |path: &str, key: &str| {
@@ -485,7 +503,7 @@ mod tests {
         let prepare = |request| {
             prepare(
                 request,
-                &translator,
+                &transcoder,
                 Protocol::GenerateContent,
                 &token,
                 "session",

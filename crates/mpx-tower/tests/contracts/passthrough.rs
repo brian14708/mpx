@@ -11,11 +11,11 @@ use futures_util::stream;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, header};
 use http_body::Frame;
 use http_body_util::{BodyExt, Full, StreamBody};
-use mpx_protocol::{Endpoint, Protocol, Route, Translator, prelude::*};
+use mpx_protocol::{Endpoint, Protocol, RequestExt as _, RouteMatcher, Transcoder};
 use mpx_tower::{
     BoxError, Client, ClientLayer, IngressLayer, NativeRoute, Passthrough, Upstream,
     UpstreamService,
-    transport::{Body, HttpTranslator as _},
+    transport::{Body, HttpTranscoder as _},
 };
 use tower::{Layer, ServiceExt, service_fn};
 
@@ -83,7 +83,7 @@ async fn unmatched_routes_forward_raw_http_to_the_selected_upstream() {
         .header("x-tag", "b")
         .body(Full::new(Bytes::from_static(&[0, 255])))
         .unwrap();
-    let response = IngressLayer::new(Translator::default())
+    let response = IngressLayer::new(Transcoder::default())
         .stream_passthrough_requests()
         .layer(client)
         .oneshot(request)
@@ -105,48 +105,62 @@ async fn unmatched_routes_forward_raw_http_to_the_selected_upstream() {
 }
 
 #[tokio::test]
-async fn native_upload_can_receive_a_response_before_the_client_finishes_sending() {
-    let transport = service_fn(|mut request: Request<Body>| async move {
-        assert_eq!(request.uri().path(), "/v1/chat/completions");
-        let first = request.body_mut().frame().await.unwrap().unwrap();
-        assert_eq!(first.into_data().unwrap(), "upload prefix");
-        Ok::<_, BoxError>(
-            Response::builder()
-                .status(StatusCode::UNPROCESSABLE_ENTITY)
-                .body(Full::new(Bytes::from_static(b"provider response")))
-                .unwrap(),
-        )
-    });
-    let client = ClientLayer::new()
-        .default_upstream(Upstream::passthrough(Uri::from_static(
-            "https://upstream.example",
-        )))
-        .layer(transport);
-    let frames = futures_util::StreamExt::chain(
-        stream::iter([Ok::<_, BoxError>(Frame::data(Bytes::from_static(
-            b"upload prefix",
-        )))]),
-        stream::pending(),
-    );
-    let request = Request::post("/v1/chat/completions")
-        .extension(Passthrough)
-        .body(StreamBody::new(frames))
+async fn native_upload_forwards_provider_replies_before_upload_ends() {
+    const PATH: &str = "/v1/chat/completions";
+    const INPUT: &[u8] = br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"logprobs":true,"top_logprobs":1}"#;
+    const OUTPUT: &[u8] = concat!(
+        "data: ",
+        r#"{"id":"c","object":"chat.completion.chunk","model":"m","created":1,"choices":[{"index":0,"delta":{"content":"hi"},"logprobs":{"content":[{"token":"hi","logprob":-0.25,"bytes":[104,105],"top_logprobs":[]}]},"finish_reason":"stop"}]}"#,
+        "\n\ndata: [DONE]\n\n",
+    ).as_bytes();
+    for (status, content_type, output) in [
+        (StatusCode::OK, "text/event-stream", OUTPUT),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "text/plain",
+            b"provider response",
+        ),
+    ] {
+        let transport = service_fn(move |mut request: Request<Body>| async move {
+            assert_eq!(request.uri().path(), PATH);
+            let first = request.body_mut().frame().await.unwrap().unwrap();
+            assert_eq!(first.into_data().unwrap(), INPUT);
+            Ok::<_, BoxError>(
+                Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(Full::new(Bytes::from_static(output)))
+                    .unwrap(),
+            )
+        });
+        let client = ClientLayer::new()
+            .default_upstream(Upstream::passthrough(Uri::from_static(
+                "https://upstream.example",
+            )))
+            .layer(transport);
+        let frames = futures_util::StreamExt::chain(
+            stream::iter([Ok::<_, BoxError>(Frame::data(Bytes::from_static(INPUT)))]),
+            stream::pending(),
+        );
+        let request = Request::post(PATH)
+            .extension(Passthrough)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(StreamBody::new(frames))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let response = IngressLayer::new(Transcoder::default())
+                .stream_passthrough_requests()
+                .layer(client)
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], content_type);
+            assert_eq!(collect_body(response.into_body()).await, output);
+        })
+        .await
         .unwrap();
-    let response = tokio::time::timeout(
-        Duration::from_secs(2),
-        IngressLayer::new(Translator::default())
-            .stream_passthrough_requests()
-            .layer(client)
-            .oneshot(request),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        collect_body(response.into_body()).await,
-        "provider response"
-    );
+    }
 }
 
 #[tokio::test]
@@ -158,7 +172,7 @@ async fn unmatched_routes_use_http_errors_for_gateway_failures() {
     let request = Request::get("/files")
         .body(Full::new(Bytes::new()))
         .unwrap();
-    let response = IngressLayer::new(Translator::default())
+    let response = IngressLayer::new(Transcoder::default())
         .layer(client)
         .oneshot(request)
         .await
@@ -176,8 +190,8 @@ async fn unmatched_routes_use_http_errors_for_gateway_failures() {
 
 #[tokio::test]
 async fn passthrough_only_upstream_requires_an_opaque_request() {
-    let translator = Translator::default();
-    let client = UpstreamService::new(service_fn(unexpected_dispatch), translator.clone())
+    let transcoder = Transcoder::default();
+    let client = UpstreamService::new(service_fn(unexpected_dispatch), transcoder.clone())
         .default_upstream(Upstream::passthrough(Uri::from_static(
             "https://upstream.example",
         )));
@@ -186,7 +200,7 @@ async fn passthrough_only_upstream_requires_an_opaque_request() {
             br#"{"model":"m","messages":[{"role":"user","content":"hello"}]}"#,
         )))
         .unwrap();
-    let response = IngressLayer::new(translator)
+    let response = IngressLayer::new(transcoder)
         .layer(client)
         .oneshot(request)
         .await
@@ -197,8 +211,8 @@ async fn passthrough_only_upstream_requires_an_opaque_request() {
 
 #[tokio::test]
 async fn custom_route_forwards_native_http_through_ingress_and_client() {
-    let translator = Translator::builder()
-        .routes(vec![Route::new(|parts| {
+    let transcoder = Transcoder::builder()
+        .routes(vec![RouteMatcher::new(|parts| {
             (parts.method == Method::PUT && parts.uri.path() == "/files")
                 .then(|| Endpoint::passthrough(Protocol::Messages))
         })])
@@ -224,11 +238,11 @@ async fn custom_route_forwards_native_http_through_ingress_and_client() {
         )
     });
     let client =
-        UpstreamService::new(transport, translator.clone()).default_upstream(Upstream::new(
+        UpstreamService::new(transport, transcoder.clone()).default_upstream(Upstream::new(
             Protocol::Messages,
             Uri::from_static("https://upstream.example"),
         ));
-    let service = IngressLayer::new(translator).layer(client);
+    let service = IngressLayer::new(transcoder).layer(client);
     let request = Request::put("/files?key=hidden")
         .extension(
             NativeRoute::new(
@@ -275,19 +289,19 @@ async fn interaction_retrieval_preserves_resumed_events_through_transport() {
             )
         }
     });
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let client =
-        UpstreamService::new(transport, translator.clone()).default_upstream(Upstream::new(
+        UpstreamService::new(transport, transcoder.clone()).default_upstream(Upstream::new(
             Protocol::Interactions,
             Uri::from_static("https://gemini.example"),
         ));
-    let service = IngressLayer::new(translator.clone()).layer(client);
+    let service = IngressLayer::new(transcoder.clone()).layer(client);
     let request = Request::get(PATH)
         .header(header::ACCEPT, "text/event-stream")
         .header("x-goog-api-key", "hidden")
         .body(Bytes::new())
         .expect("resource request is valid");
-    let decoded = translator
+    let decoded = transcoder
         .decode_http_request(request.clone())
         .expect("resource is detected");
     let endpoint = decoded.context().unwrap().endpoint().unwrap();
@@ -295,11 +309,11 @@ async fn interaction_retrieval_preserves_resumed_events_through_transport() {
     assert!(endpoint.is_passthrough());
     assert!(endpoint.stream());
     assert!(
-        translator
+        transcoder
             .encode_http_request(&decoded, Protocol::Messages)
             .is_err()
     );
-    let encoded = translator
+    let encoded = transcoder
         .encode_http_request(&decoded, Protocol::Interactions)
         .expect("resource request encodes");
     assert_eq!(encoded.wire.uri(), UPSTREAM_PATH);
@@ -318,7 +332,7 @@ async fn interaction_retrieval_preserves_resumed_events_through_transport() {
 
 #[tokio::test]
 async fn interaction_cancel_and_delete_preserve_upstream_status_and_body() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let transport = service_fn(|request: Request<Body>| async move {
         let (status, text) = match (request.method(), request.uri().path()) {
             (&Method::DELETE, "/v1/interactions/int1") => (StatusCode::NO_CONTENT, ""),
@@ -335,11 +349,11 @@ async fn interaction_cancel_and_delete_preserve_upstream_status_and_body() {
         )
     });
     let client =
-        UpstreamService::new(transport, translator.clone()).default_upstream(Upstream::new(
+        UpstreamService::new(transport, transcoder.clone()).default_upstream(Upstream::new(
             Protocol::Interactions,
             Uri::from_static("https://gemini.example"),
         ));
-    let service = IngressLayer::new(translator).layer(client);
+    let service = IngressLayer::new(transcoder).layer(client);
     for (method, path, status, body) in [
         (
             Method::DELETE,

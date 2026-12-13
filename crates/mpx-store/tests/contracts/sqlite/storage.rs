@@ -1,9 +1,7 @@
 //! SQLite storage layout, compression, deduplication, GC, compaction, and schema version contracts.
 
-use mpx_graph::{CallOutcome, ThreadMetadata, ThreadRole};
-use mpx_protocol::{
-    ContentBlock, EnumToken, Extensions, Message, Protocol, Role, TokenAlternative, TokenLogprob,
-};
+use mpx_graph::{ThreadMetadata, ThreadRole};
+use mpx_protocol::{ContentBlock, EnumToken, Extensions, Message, Protocol, Role};
 use mpx_store::{ConversationKey, Error, RequestQuery, Sqlite, StoreBackend};
 use sqlx::AssertSqlSafe;
 
@@ -213,23 +211,6 @@ async fn sqlite_shares_instruction_prefixes_and_tool_catalogs() -> mpx_store::Re
         let mut bundle = bundle(scope, id, sequence, input);
         let call = bundle.call.as_mut().unwrap();
         call.request.tools = vec![transcript_tool()];
-        let CallOutcome::Complete { response, .. } = &mut call.outcome else {
-            unreachable!();
-        };
-        response.logprobs.insert(
-            0,
-            vec![
-                TokenLogprob::builder().token("o").logprob(-0.25).build(),
-                TokenLogprob::builder()
-                    .token("k")
-                    .logprob(-0.5)
-                    .bytes(vec![])
-                    .top_logprobs(vec![
-                        TokenAlternative::builder().token("c").logprob(-1.0).build(),
-                    ])
-                    .build(),
-            ],
-        );
         bundle
     };
     let other_scope = key("other");
@@ -264,14 +245,6 @@ async fn sqlite_shares_instruction_prefixes_and_tool_catalogs() -> mpx_store::Re
     let request = &call["envelope"]["request"];
     assert!(request.get("messages").is_none());
     assert!(request.get("tools").is_none());
-    let tokens = &call["envelope"]["outcome"]["response"]["logprobs"]["0"];
-    assert_eq!(
-        tokens,
-        &serde_json::json!([
-            {"token":"o", "logprob":-0.25},
-            {"token":"k", "logprob":-0.5, "bytes":[], "top_logprobs":[{"token":"c", "logprob":-1.0}]}
-        ])
-    );
 
     let node = read_zstd_json(
         &mut inspector,

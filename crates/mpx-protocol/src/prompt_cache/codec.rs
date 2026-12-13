@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 
 use super::{
-    AutomaticCache, Breakpoint, Lifetime, PromptBoundary, PromptCache, PromptGap,
+    AutomaticCache, Breakpoint, Lifetime, PromptBoundary, PromptCachePolicy, PromptGap,
     dialect::{
         CACHE_CONTROL, CacheDialect, CacheMode, PROMPT_CACHE_BREAKPOINT, PROMPT_CACHE_OPTIONS,
         idle_lifetime,
     },
+    supports_breakpoints,
 };
 use crate::{
-    AdapterContext, CacheWriteHint, ContentBlock, DiagnosticKind, Error, Extensions, ModelRequest,
+    CacheWriteHint, CodecContext, ContentBlock, DiagnosticKind, Error, Extensions, ModelRequest,
     Protocol, Result, Tool,
 };
 
@@ -168,57 +169,7 @@ fn cacheable_content_kind(kind: &str) -> bool {
     )
 }
 
-pub(super) fn strip_cache_markers(
-    protocol: Protocol,
-    section: super::WirePromptSection,
-    block: &mut Value,
-) {
-    use super::WirePromptSection::{Instructions, Messages, Settings, Tools};
-    if !supports_cache_controls(protocol) {
-        return;
-    }
-    let fields = match section {
-        Tools => block.as_object_mut(),
-        Instructions if protocol == Protocol::Messages => block.as_object_mut(),
-        Messages => {
-            let (message, result) = if protocol == Protocol::Responses {
-                match block["type"].as_str() {
-                    None | Some("message") => (true, false),
-                    Some("function_call_output" | "custom_tool_call_output") => (false, true),
-                    Some(_) => (false, false),
-                }
-            } else {
-                (true, false)
-            };
-            for site in message_sites(block, 0, list_key(protocol)) {
-                let value = match site {
-                    CacheSite::Part(_, index) if message => block["content"].get_mut(index),
-                    CacheSite::ResultPart(_, index) if result => block["output"]
-                        .get_mut(index)
-                        .filter(|part| part["type"].as_str().is_some_and(cacheable_content_kind)),
-                    CacheSite::Message(_) if message => Some(&mut *block),
-                    _ => None,
-                };
-                if let Some(fields) = value.and_then(Value::as_object_mut) {
-                    fields.remove(CACHE_CONTROL);
-                    fields.remove(PROMPT_CACHE_BREAKPOINT);
-                }
-            }
-            return;
-        }
-        Instructions | Settings => None,
-    };
-    if let Some(fields) = fields {
-        fields.remove(CACHE_CONTROL);
-        fields.remove(PROMPT_CACHE_BREAKPOINT);
-    }
-}
-
-pub(crate) const fn supports_cache_controls(protocol: Protocol) -> bool {
-    CacheDialect::from_protocol(protocol).supports_breakpoints()
-}
-
-pub(super) fn is_cache_control_field(key: &str) -> bool {
+fn is_cache_control_field(key: &str) -> bool {
     matches!(
         key,
         CACHE_CONTROL | PROMPT_CACHE_BREAKPOINT | PROMPT_CACHE_OPTIONS
@@ -335,7 +286,7 @@ pub(crate) fn decode_request_cache(
     body: &RawValue,
     run: impl FnOnce(&RawValue) -> Result<ModelRequest>,
 ) -> Result<(ModelRequest, DecodedCache)> {
-    let Some(mut value) = (supports_cache_controls(protocol)
+    let Some(mut value) = (supports_breakpoints(protocol)
         && has_cache_field(body.get().as_bytes()))
     .then(|| serde_json::from_str::<Value>(body.get()).ok())
     .flatten()
@@ -463,7 +414,7 @@ pub(crate) fn decode_request_cache(
     if automatic.is_some() || !breakpoints.is_empty() {
         let cache = request
             .prompt_cache
-            .get_or_insert_with(PromptCache::default);
+            .get_or_insert_with(PromptCachePolicy::default);
         cache.automatic = automatic;
         cache.breakpoints = breakpoints;
     }
@@ -723,13 +674,13 @@ pub(crate) fn encode_request_cache(
     encode_context: CacheEncodeContext<'_>,
     request: &ModelRequest,
     wire: &mut http::Request<Box<RawValue>>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     run: impl FnOnce(&RawValue) -> Result<ModelRequest>,
 ) -> Result<()> {
     let CacheEncodeContext {
         protocol, decoded, ..
     } = encode_context;
-    if !supports_cache_controls(protocol) {
+    if !supports_breakpoints(protocol) {
         if decoded.options.values().any(prewarms) {
             return Err(prewarm_error(protocol));
         }
@@ -786,7 +737,7 @@ pub(crate) fn encode_request_cache(
     )? {
         *wire.body_mut() = crate::json::to_raw(protocol, &body)?;
     }
-    if supports_cache_controls(protocol)
+    if supports_breakpoints(protocol)
         && has_cache_field(wire.body().get().as_bytes())
         && let Some(sent) = SentCacheFields::from_encoded_body(protocol, &body)
     {
@@ -798,7 +749,7 @@ pub(crate) fn encode_request_cache(
 /// Usage evidence supplied by the Chat encoder after checking its typed fields.
 #[derive(Clone)]
 pub(crate) struct UnmarkedChatHints {
-    // A wrapping adapter can edit the bytes after delegating to the built-in.
+    // A wrapping codec can edit the bytes after delegating to the built-in.
     body_len: usize,
     body_hash: u64,
     pub(crate) usage: crate::RequestUsageHints,
@@ -845,7 +796,7 @@ fn encode_value(
     request: &ModelRequest,
     wire_body: &mut Value,
     extensions: &mut http::Extensions,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     run: impl FnOnce(&RawValue) -> Result<ModelRequest>,
 ) -> Result<bool> {
     let CacheEncodeContext {
@@ -862,7 +813,7 @@ fn encode_value(
     }
     let dialect = CacheDialect::from_protocol(protocol);
     let cache = request.prompt_cache.as_ref();
-    let automatic = cache.and_then(|cache| cache.automatic);
+    let mut automatic = cache.and_then(|cache| cache.automatic);
     let marks = cache.map_or(&[][..], |cache| cache.breakpoints.as_slice());
     let same_dialect =
         origin_matches && decoded.dialect == Some(dialect) && dialect != CacheDialect::Unsupported;
@@ -935,14 +886,17 @@ fn encode_value(
         && !has_opaque
         && dialect == CacheDialect::AnthropicMessages
         && translated
-        && !rejected_fields.marks
     {
         let hour = cx
             .options
             .default_prompt_cache_duration
             .is_some_and(|duration| duration.as_secs() >= 3600);
         let lifetime = Some(idle_lifetime(if hour { 3600 } else { 300 }));
-        planned.extend(default_claude_sites(wire_body).map(|site| (site, lifetime)));
+        if cx.options.messages_automatic_cache && !rejected_fields.options {
+            automatic = Some(AutomaticCache::LastEligible { lifetime });
+        } else if !rejected_fields.marks {
+            planned.extend(default_claude_sites(wire_body).map(|site| (site, lifetime)));
+        }
     }
     let mut option = encode_automatic(
         dialect,
@@ -1102,7 +1056,7 @@ fn default_claude_sites(body: &Value) -> impl Iterator<Item = CacheSite> {
     preamble.into_iter().chain(user)
 }
 
-// Project the final adapter layout back through its decoder. Probe tags record
+// Project the final codec layout back through its decoder. Probe tags record
 // which exact emitted objects survive grouping, splitting, and role handling.
 type Candidates = BTreeMap<[u8; 32], Vec<(CacheSite, Option<[u8; 32]>)>>;
 
@@ -1220,7 +1174,7 @@ fn expand_text(body: &mut Value, protocol: Protocol, list: &str) -> Vec<(usize, 
 }
 
 fn dropped(
-    cx: &AdapterContext,
+    cx: &CodecContext,
     protocol: Protocol,
     path: impl Into<String>,
     message: &str,
@@ -1295,7 +1249,7 @@ fn encode_automatic(
     automatic: Option<AutomaticCache>,
     rejected_fields: RejectedCacheFields,
     protocol: Protocol,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Option<Value>> {
     let Some(automatic) = automatic else {
         return Ok(None);
@@ -1355,7 +1309,7 @@ fn enforce_limits(
     automatic: Option<AutomaticCache>,
     option: &mut Option<Value>,
     protocol: Protocol,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<()> {
     let mut remaining = match dialect {
         CacheDialect::AnthropicMessages => 4,
@@ -1494,7 +1448,7 @@ fn unmarked_write_hint(dialect: CacheDialect) -> CacheWriteHint {
     }
 }
 
-// Retain grouping and phase information that a canonical adapter may flatten.
+// Retain grouping and phase information that a canonical codec may flatten.
 fn prefixes(
     request: &ModelRequest,
     gaps: &BTreeMap<usize, PromptGap>,

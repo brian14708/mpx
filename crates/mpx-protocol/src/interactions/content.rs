@@ -3,7 +3,7 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::{AsRefStr, Display, EnumString};
 
 use crate::{
-    AdapterContext, ContentBlock, DiagnosticKind, Error, Extensions, MediaSource, Protocol,
+    CodecContext, ContentBlock, DiagnosticKind, Error, Extensions, MediaSource, Protocol,
     ReasoningSeal, Result, ToolArguments, json::insert_option,
 };
 
@@ -198,10 +198,7 @@ pub(super) fn decode_step(value: Value) -> Result<Vec<ContentBlock>> {
     Ok(vec![block])
 }
 
-pub(super) fn encode_content(
-    block: &ContentBlock,
-    cx: &AdapterContext,
-) -> Result<Option<Value>> {
+pub(super) fn encode_content(block: &ContentBlock, cx: &CodecContext) -> Result<Option<Value>> {
     let (kind, source, extension) = match block {
         ContentBlock::Json { value, extensions } => {
             cx.diagnose(
@@ -218,7 +215,9 @@ pub(super) fn encode_content(
             )
             .map(Some);
         }
-        ContentBlock::Text { text, extensions } => {
+        ContentBlock::Text {
+            text, extensions, ..
+        } => {
             return merge(
                 json!({"type": "text", "text": text}),
                 extensions,
@@ -227,7 +226,9 @@ pub(super) fn encode_content(
             )
             .map(Some);
         }
-        ContentBlock::Refusal { text, extensions } => {
+        ContentBlock::Refusal {
+            text, extensions, ..
+        } => {
             cx.diagnose(
                 DiagnosticKind::Approximated,
                 PROTOCOL,
@@ -340,7 +341,7 @@ pub(super) fn encode_content(
     merge(value, extension, cx, "content").map(Some)
 }
 
-pub(super) fn encode_step(block: &ContentBlock, cx: &AdapterContext) -> Result<Option<Value>> {
+pub(super) fn encode_step(block: &ContentBlock, cx: &CodecContext) -> Result<Option<Value>> {
     let (mut value, extension, seal) = match block {
         ContentBlock::ToolCall { .. }
             if block.tool_executor() == Some(crate::ToolExecutor::Provider) =>
@@ -463,7 +464,7 @@ pub(super) fn is_step(block: &ContentBlock) -> bool {
     }
 }
 
-pub(super) fn encode_contents(blocks: &[ContentBlock], cx: &AdapterContext) -> Result<Vec<Value>> {
+pub(super) fn encode_contents(blocks: &[ContentBlock], cx: &CodecContext) -> Result<Vec<Value>> {
     blocks
         .iter()
         .filter_map(|block| encode_content(block, cx).transpose())
@@ -476,7 +477,7 @@ pub(super) fn extra(fields: Map<String, Value>) -> Extensions {
 
 pub(super) fn fields(
     extensions: &Extensions,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
 ) -> Result<Map<String, Value>> {
     extensions.wire_fields_for(PROTOCOL, cx, path)
@@ -485,7 +486,7 @@ pub(super) fn fields(
 pub(super) fn merge(
     value: Value,
     extensions: &Extensions,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
 ) -> Result<Value> {
     extensions.merge_wire_into(value, PROTOCOL, cx, path)

@@ -16,6 +16,7 @@ impl fmt::Debug for ResponseEcho {
 }
 
 impl ResponseEcho {
+    #[cfg(test)]
     pub(crate) fn from_fields(mut fields: Fields) -> Self {
         fields.retain(|key, _| ECHOED.contains(&key.as_str()));
         Self(Arc::new(fields))

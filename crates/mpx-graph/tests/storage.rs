@@ -2,11 +2,12 @@
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use mpx_graph::{
-    CallOutcome, CallRecord, Error, MessageGraph, Result, Thread, ThreadMetadata, ThreadRole,
+    CallOutcome, CallRecord, Error, MessageGraph, Result, StepPart, Thread, ThreadMetadata,
+    ThreadRole,
     snapshot::{CallPath, MessageNode, Snapshot},
 };
 use mpx_protocol::{
-    ContentBlock, Continuation, Message, ModelRequest, ModelResponse, Role, StopReason, Translator,
+    ContentBlock, Continuation, Message, ModelRequest, ModelResponse, Role, StopReason, Transcoder,
 };
 use proptest::prelude::*;
 use serde_json::json;
@@ -89,6 +90,134 @@ fn snapshots_recover_exact_calls_and_resolve_thread_tips() -> Result<()> {
             [("first", 0), (id, from)],
         );
     }
+    Ok(())
+}
+
+#[test]
+fn request_only_instructions_finish_each_call_when_history_is_replayed() -> Result<()> {
+    for (first_model, next_model, previous) in [
+        ("gpt-6.1", "gpt-6.1", None),
+        ("gpt-6.1", "gpt-6.2", None),
+        ("gpt-6.2", "gpt-6.2", None),
+        ("gpt-6.2", "gpt-6.1", Some("resp_1")),
+        ("gpt-6.2", "gpt-6.2", Some("resp_1")),
+    ] {
+        let first = responses_request(&json!({
+            "model": first_model,
+            "instructions": "X",
+            "input": [{"role": "user", "content": "A"}]
+        }));
+        let second = responses_request(&json!({
+            "model": next_model,
+            "instructions": "Y",
+            "input": [
+                {"role": "user", "content": "A"},
+                {"role": "assistant", "content": "B"},
+                {"role": "user", "content": "C"}
+            ],
+            "previous_response_id": previous
+        }));
+        let snapshot = Snapshot::from_calls(
+            "conversation",
+            [
+                record(
+                    "first",
+                    1,
+                    first,
+                    CallOutcome::complete(response("resp_1", "B")),
+                ),
+                record(
+                    "second",
+                    2,
+                    second.clone(),
+                    CallOutcome::complete(response("resp_2", "D")),
+                ),
+            ],
+        )?;
+        let restored = Snapshot::new(
+            "conversation",
+            snapshot.nodes().cloned(),
+            snapshot.calls().cloned(),
+        )?;
+        assert_eq!(restored.call("second").unwrap().request, second);
+
+        let graph = MessageGraph::from_snapshot(restored);
+        assert_eq!(
+            graph.tips().map(Thread::tip).collect::<Vec<_>>(),
+            ["second"]
+        );
+        let thread = graph.thread("second").unwrap();
+        let calls = thread.calls();
+        assert_eq!(
+            calls.iter().map(|call| call.id).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        let (offset, indices) = if next_model == "gpt-6.1" {
+            (3, [3, 0])
+        } else {
+            (2, [2, 3])
+        };
+        assert_eq!(calls[1].submitted_from, offset);
+        assert_eq!(
+            calls[1]
+                .projected_input(offset)?
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>(),
+            indices
+        );
+        let expected = ["A", "X", "B", "C", "Y", "D"];
+        let messages = thread.messages();
+        let steps = thread.steps();
+        assert_eq!(messages.len(), expected.len());
+        assert_eq!(steps.len(), expected.len());
+        for ((message, step), text) in messages.into_iter().zip(steps).zip(expected) {
+            let block = ContentBlock::text(text);
+            assert_eq!(message.content.as_slice(), std::slice::from_ref(&block));
+            assert_eq!(step.content, [StepPart::Block(block)]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn changed_developer_input_still_prevents_a_replay_match() -> Result<()> {
+    let first = responses_request(&json!({
+        "model": "gpt-6.2",
+        "instructions": "X",
+        "input": [
+            {"role": "developer", "content": "Policy A"},
+            {"role": "user", "content": "A"}
+        ]
+    }));
+    let second = responses_request(&json!({
+        "model": "gpt-6.2",
+        "instructions": "Y",
+        "input": [
+            {"role": "developer", "content": "Policy B"},
+            {"role": "user", "content": "A"},
+            {"role": "assistant", "content": "B"},
+            {"role": "user", "content": "C"}
+        ]
+    }));
+    let snapshot = Snapshot::from_calls(
+        "conversation",
+        [
+            record(
+                "first",
+                1,
+                first,
+                CallOutcome::complete(response("resp_1", "B")),
+            ),
+            record(
+                "second",
+                2,
+                second,
+                CallOutcome::complete(response("resp_2", "D")),
+            ),
+        ],
+    )?;
+    let graph = MessageGraph::from_snapshot(snapshot);
+    assert_eq!(graph.thread("second").unwrap().root().id, "second");
     Ok(())
 }
 
@@ -269,7 +398,7 @@ fn call_serde_retains_decoded_request_flags_and_partial_outcomes() {
     let wire = ::http::Request::post("/v1/chat/completions")
         .body(raw)
         .unwrap();
-    let request = Translator::default()
+    let request = Transcoder::default()
         .decode_request(wire)
         .unwrap()
         .into_body();
@@ -371,6 +500,15 @@ fn request(messages: Vec<Message>, previous: Option<&str>) -> ModelRequest {
             .build()
     });
     request
+}
+
+fn responses_request(body: &serde_json::Value) -> ModelRequest {
+    let raw = serde_json::value::RawValue::from_string(body.to_string()).unwrap();
+    let wire = ::http::Request::post("/v1/responses").body(raw).unwrap();
+    Transcoder::default()
+        .decode_request(wire)
+        .unwrap()
+        .into_body()
 }
 
 fn response(id: &str, text: &str) -> ModelResponse {

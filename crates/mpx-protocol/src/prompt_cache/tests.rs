@@ -1,33 +1,20 @@
-use crate::test_transport::HttpTranslator as _;
+use crate::test_support::wire_json;
+use crate::test_transport::HttpTranscoder as _;
 use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    CacheWriteHint, ContentBlock, LossPolicy, Message, Protocol, RequestUsageHints, Role, Tool,
-    Translator, prelude::*, test_support::request,
+    CacheWriteHint, ContentBlock, LossPolicy, Message, Protocol, RequestExt as _,
+    RequestUsageHints, Role, Tool, Transcoder,
+    test_support::{encode_request_json as wire, request},
 };
 
 const CHAT: &str = "/v1/chat/completions";
 const MESSAGES: &str = "/v1/messages";
 const RESPONSES: &str = "/v1/responses";
 
-fn decoded(translator: &Translator, path: &str, body: &Value) -> http::Request<ModelRequest> {
-    translator.decode_http_request(request(path, body)).unwrap()
-}
-
-fn wire(
-    translator: &Translator,
-    request: &http::Request<ModelRequest>,
-    protocol: Protocol,
-) -> Value {
-    serde_json::from_slice(
-        &translator
-            .encode_http_request(request, protocol)
-            .unwrap()
-            .wire
-            .into_body(),
-    )
-    .unwrap()
+fn decoded(transcoder: &Transcoder, path: &str, body: &Value) -> http::Request<ModelRequest> {
+    transcoder.decode_http_request(request(path, body)).unwrap()
 }
 
 fn minimum(seconds: u64) -> Lifetime {
@@ -36,19 +23,19 @@ fn minimum(seconds: u64) -> Lifetime {
 
 #[test]
 fn openai_cache_dialect_comes_from_the_protocol() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     for model in ["gpt-6.2-sol", "provider/chat-model"] {
         let body = json!({"model":model,
             "prompt_cache_options":{"mode":"explicit"},
             "messages":[{"role":"user","content":[
                 {"type":"text","text":"prefix",
                  "prompt_cache_breakpoint":{"mode":"explicit","ttl":"30m"}}]}]});
-        let decoded = decoded(&translator, CHAT, &body);
+        let decoded = decoded(&transcoder, CHAT, &body);
         let cache = decoded.body().prompt_cache.as_ref().unwrap();
         assert_eq!(cache.automatic, Some(AutomaticCache::Off));
         assert_eq!(cache.breakpoints.len(), 1);
         assert_eq!(cache.breakpoints[0].lifetime, Some(minimum(1_800)));
-        let encoded = wire(&translator, &decoded, Protocol::ChatCompletions);
+        let encoded = wire(&transcoder, &decoded, Protocol::ChatCompletions);
         assert_eq!(
             encoded["messages"][0]["content"][0]["prompt_cache_breakpoint"]["mode"],
             "explicit"
@@ -63,7 +50,7 @@ fn openai_cache_dialect_comes_from_the_protocol() {
 
 #[test]
 fn escaped_cache_keys_keep_their_meaning_beside_escaped_prompt_text() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let body = r#"{
         "model":"gpt-6.2-sol",
         "input":[{"role":"user","content":[{"type":"input_text",
@@ -75,7 +62,7 @@ fn escaped_cache_keys_keep_their_meaning_beside_escaped_prompt_text() {
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(bytes::Bytes::from_static(body.as_bytes()))
         .unwrap();
-    let mut request = translator.decode_http_request(raw).unwrap();
+    let mut request = transcoder.decode_http_request(raw).unwrap();
     let cache = request.body().prompt_cache.as_ref().unwrap();
     assert_eq!(cache.automatic, Some(AutomaticCache::Off));
     assert_eq!(cache.breakpoints.len(), 1);
@@ -84,7 +71,7 @@ fn escaped_cache_keys_keep_their_meaning_beside_escaped_prompt_text() {
         .body_mut()
         .messages
         .push(Message::text(Role::User, "suffix"));
-    let outgoing = wire(&translator, &request, Protocol::Responses);
+    let outgoing = wire(&transcoder, &request, Protocol::Responses);
     assert_eq!(outgoing["prompt_cache_options"]["mode"], "explicit");
     assert_eq!(
         outgoing["input"][0]["content"][0]["prompt_cache_breakpoint"]["mode"],
@@ -98,7 +85,7 @@ fn escaped_cache_keys_keep_their_meaning_beside_escaped_prompt_text() {
 
 #[test]
 fn responses_applies_inheritance_and_preserves_historical_declarations() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let mut input = (0..6)
         .map(|index| {
             json!({"type":"input_text","text":format!("part {index}"),
@@ -109,7 +96,7 @@ fn responses_applies_inheritance_and_preserves_historical_declarations() {
     let body = json!({"model":"gpt-6.2-sol","instructions":"per-turn",
         "prompt_cache_options":{"mode":"explicit","ttl":"12h"},
         "input":[{"role":"user","content":input}]});
-    let mut decoded = decoded(&translator, RESPONSES, &body);
+    let mut decoded = decoded(&transcoder, RESPONSES, &body);
     let request = decoded.body_mut();
     let marks = &request.prompt_cache.as_ref().unwrap().breakpoints;
     assert_eq!(marks.len(), 6);
@@ -118,12 +105,12 @@ fn responses_applies_inheritance_and_preserves_historical_declarations() {
     assert_eq!(
         marks[0].after.gap(),
         PromptGap::Part {
-            message: 1,
+            message: 0,
             part: 0
         }
     );
     request.messages.push(Message::text(Role::User, "suffix"));
-    let prepared = translator
+    let prepared = transcoder
         .encode_http_request(&decoded, Protocol::Responses)
         .unwrap();
     assert_eq!(
@@ -135,9 +122,9 @@ fn responses_applies_inheritance_and_preserves_historical_declarations() {
             .cache_write,
         CacheWriteHint::Mixed
     );
-    let encoded: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+    let encoded = wire_json(&prepared);
     let reparsed = decoded.body().prompt_cache.as_ref().unwrap();
-    let decoded_again = translator
+    let decoded_again = transcoder
         .decode_http_request(crate::test_support::request(RESPONSES, &encoded))
         .unwrap();
     assert_eq!(
@@ -148,15 +135,15 @@ fn responses_applies_inheritance_and_preserves_historical_declarations() {
 
 #[test]
 fn responses_emits_literal_default_mark_ttl_under_longer_inheritance() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let body = json!({"model":"gpt-6.2-sol", "prompt_cache_options":{"mode":"implicit","ttl":"12h"},
         "input":[{"role":"user","content":[{"type":"input_text","text":"prefix",
             "prompt_cache_breakpoint":{"mode":"explicit","ttl":"30m"}}]}]});
-    let decoded = decoded(&translator, RESPONSES, &body);
-    let prepared = translator
+    let decoded = decoded(&transcoder, RESPONSES, &body);
+    let prepared = transcoder
         .encode_http_request(&decoded, Protocol::Responses)
         .unwrap();
-    let encoded: Value = serde_json::from_slice(prepared.wire.body()).unwrap();
+    let encoded = wire_json(&prepared);
     assert_eq!(encoded["prompt_cache_options"]["ttl"], "12h");
     assert_eq!(
         encoded["input"][0]["content"][0]["prompt_cache_breakpoint"]["ttl"],
@@ -180,14 +167,51 @@ fn responses_emits_literal_default_mark_ttl_under_longer_inheritance() {
 }
 
 #[test]
+fn translated_messages_use_the_selected_route_cache_placement_and_lifetime() {
+    use std::time::Duration;
+
+    let transcoder = Transcoder::default();
+    let request = decoded(
+        &transcoder,
+        "/v1/chat/completions",
+        &json!({
+            "model":"m", "max_completion_tokens":64,
+            "messages":[{"role":"system","content":"policy"},{"role":"user","content":"hello"}]
+        }),
+    );
+    let prepared = transcoder
+        .encode_http_request(&request, Protocol::Messages)
+        .unwrap();
+    let wire = wire_json(&prepared);
+    assert_eq!(
+        wire["system"][0]["cache_control"],
+        json!({"type":"ephemeral"})
+    );
+
+    let route = Transcoder::builder()
+        .messages_automatic_cache(true)
+        .default_prompt_cache_duration(Duration::from_hours(1))
+        .build();
+    let prepared = route
+        .encode_http_request(&request, Protocol::Messages)
+        .unwrap();
+    let wire = wire_json(&prepared);
+    assert_eq!(
+        wire["cache_control"],
+        json!({"type":"ephemeral","ttl":"1h"})
+    );
+    assert!(wire["system"][0].get("cache_control").is_none());
+}
+
+#[test]
 fn claude_round_trips_tool_instruction_and_moving_marks() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let body = json!({"model":"claude-sonnet-4-8","max_tokens":32,
         "tools":[{"name":"lookup","input_schema":{"type":"object"},
             "cache_control":{"type":"ephemeral","ttl":"1h"}}],
         "system":[{"type":"text","text":"policy","cache_control":{"type":"ephemeral"}}],
         "messages":[{"role":"user","content":"question"}], "cache_control":{"type":"ephemeral"}});
-    let mut decoded = decoded(&translator, MESSAGES, &body);
+    let mut decoded = decoded(&transcoder, MESSAGES, &body);
     let cache = decoded.body().prompt_cache.as_ref().unwrap();
     assert_eq!(cache.breakpoints[0].after.gap(), PromptGap::Tool(0));
     assert_eq!(
@@ -205,7 +229,7 @@ fn claude_round_trips_tool_instruction_and_moving_marks() {
         .body_mut()
         .messages
         .push(Message::text(Role::User, "suffix"));
-    let body = wire(&translator, &decoded, Protocol::Messages);
+    let body = wire(&transcoder, &decoded, Protocol::Messages);
     assert_eq!(body["tools"][0]["cache_control"]["ttl"], "1h");
     assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(body["cache_control"]["type"], "ephemeral");
@@ -213,10 +237,10 @@ fn claude_round_trips_tool_instruction_and_moving_marks() {
 
 #[test]
 fn appends_preserve_marks_and_prefix_edits_require_rebinding() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let body = json!({"model":"claude-sonnet-4-8","max_tokens":32,
         "messages":[{"role":"user","content":[{"type":"text","text":"prefix","cache_control":{"type":"ephemeral"}}]}]});
-    let mut decoded = decoded(&translator, MESSAGES, &body);
+    let mut decoded = decoded(&transcoder, MESSAGES, &body);
     let after = decoded.body().prompt_cache.as_ref().unwrap().breakpoints[0]
         .after
         .clone();
@@ -224,13 +248,13 @@ fn appends_preserve_marks_and_prefix_edits_require_rebinding() {
         .content
         .push(ContentBlock::text("suffix"));
     assert!(after.matches(decoded.body()));
-    assert!(wire(&translator, &decoded, Protocol::Messages)["messages"][0]["content"][0]["cache_control"].is_object());
+    assert!(wire(&transcoder, &decoded, Protocol::Messages)["messages"][0]["content"][0]["cache_control"].is_object());
     decoded
         .body_mut()
         .tools
         .push(Tool::function("new", "Tool", json!({"type":"object"})));
     assert!(
-        translator
+        transcoder
             .encode_http_request(&decoded, Protocol::Messages)
             .unwrap_err()
             .to_string()
@@ -244,7 +268,7 @@ fn appends_preserve_marks_and_prefix_edits_require_rebinding() {
         .unwrap()
         .breakpoints[0]
         .after = rebound;
-    let body = wire(&translator, &decoded, Protocol::Messages);
+    let body = wire(&transcoder, &decoded, Protocol::Messages);
     assert_eq!(
         body["messages"][0]["content"][0]["cache_control"]["type"],
         "ephemeral"
@@ -258,12 +282,12 @@ fn chat_instruction_boundaries_preserve_cache_breakpoints() {
             {"role":"system","content":[{"type":"text","text":"second","prompt_cache_breakpoint":{"mode":"explicit"}}]},
             {"role":"user","content":"question"}]});
     for policy in [LossPolicy::Warn, LossPolicy::Reject] {
-        let translator = Translator::builder().loss_policy(policy).build();
-        let decoded = decoded(&translator, CHAT, &body);
-        let encoded = translator
+        let transcoder = Transcoder::builder().loss_policy(policy).build();
+        let decoded = decoded(&transcoder, CHAT, &body);
+        let encoded = transcoder
             .encode_http_request(&decoded, Protocol::ChatCompletions)
             .unwrap();
-        let value: Value = serde_json::from_slice(encoded.wire.body()).unwrap();
+        let value = wire_json(&encoded);
         assert_eq!(value["prompt_cache_options"]["mode"], "explicit");
         assert_eq!(value["messages"][0]["role"], "system");
         assert_eq!(value["messages"][1]["role"], "system");
@@ -277,22 +301,22 @@ fn chat_instruction_boundaries_preserve_cache_breakpoints() {
 
 #[test]
 fn claude_automatic_checkpoint_shares_its_declaration_budget() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let mark = json!({"type":"ephemeral"});
     let system = (0..3)
         .map(|index| json!({"type":"text","text":format!("policy {index}"), "cache_control":mark}))
         .collect::<Vec<_>>();
     let body = json!({"model":"claude-sonnet-4-8","max_tokens":32,"system":system,"cache_control":mark,
         "messages":[{"role":"user","content":[{"type":"text","text":"question","cache_control":mark}]}]});
-    let mut decoded = decoded(&translator, MESSAGES, &body);
+    let mut decoded = decoded(&transcoder, MESSAGES, &body);
     assert_eq!(
-        wire(&translator, &decoded, Protocol::Messages)["cache_control"],
+        wire(&transcoder, &decoded, Protocol::Messages)["cache_control"],
         mark
     );
     decoded.body_mut().messages[1]
         .content
         .push(ContentBlock::text("new last block"));
-    let encoded = wire(&translator, &decoded, Protocol::Messages);
+    let encoded = wire(&transcoder, &decoded, Protocol::Messages);
     assert!(encoded.get("cache_control").is_none());
     assert_eq!(encoded["messages"][0]["content"][0]["cache_control"], mark);
     assert!(
@@ -308,7 +332,7 @@ fn claude_automatic_checkpoint_shares_its_declaration_budget() {
 
 #[test]
 fn responses_tool_result_parts_use_the_openai_default_mode() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let body = json!({"model":"gpt-6.2-sol","prompt_cache_options":{"mode":"explicit"},"input":[
         {"role":"user","content":"question"},
         {"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},
@@ -316,7 +340,7 @@ fn responses_tool_result_parts_use_the_openai_default_mode() {
             {"type":"input_text","text":"result prefix","prompt_cache_breakpoint":{"ttl":"12h"}},
             {"type":"input_text","text":"result tail"}]},
         {"role":"user","content":"finish the task"}]});
-    let decoded = decoded(&translator, RESPONSES, &body);
+    let decoded = decoded(&transcoder, RESPONSES, &body);
     let mark = &decoded.body().prompt_cache.as_ref().unwrap().breakpoints[0];
     assert_eq!(
         mark.after.gap(),
@@ -327,7 +351,7 @@ fn responses_tool_result_parts_use_the_openai_default_mode() {
         }
     );
     assert_eq!(mark.lifetime, Some(minimum(43_200)));
-    let body = wire(&translator, &decoded, Protocol::Responses);
+    let body = wire(&transcoder, &decoded, Protocol::Responses);
     assert_eq!(
         body["input"][2]["output"][0]["prompt_cache_breakpoint"]["ttl"],
         "12h"
@@ -336,7 +360,7 @@ fn responses_tool_result_parts_use_the_openai_default_mode() {
 
 #[test]
 fn opaque_options_reencode_only_on_the_verified_origin_account() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let scope = crate::UpstreamScope {
         protocol: Protocol::Responses,
         base_uri: "https://relay.test".parse().unwrap(),
@@ -347,9 +371,9 @@ fn opaque_options_reencode_only_on_the_verified_origin_account() {
     let mut raw = request(RESPONSES, &body);
     raw.context_mut()
         .set_source_prompt_cache_scope(scope.clone());
-    let decoded = translator.decode_http_request(raw).unwrap();
+    let decoded = transcoder.decode_http_request(raw).unwrap();
     let send = |scope: &crate::UpstreamScope| -> Value {
-        let wire = translator
+        let wire = transcoder
             .encode_http_request_for_upstream(&decoded, scope)
             .unwrap()
             .wire;

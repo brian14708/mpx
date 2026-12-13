@@ -4,7 +4,7 @@ use bon::Builder;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AdapterContext, BlobReference, DiagnosticKind, EnumToken, Extensions, Protocol, ReasoningSeal,
+    BlobReference, CodecContext, DiagnosticKind, EnumToken, Extensions, Protocol, ReasoningSeal,
 };
 
 /// A stable identifier joining a tool call to its result.
@@ -26,7 +26,7 @@ impl ToolCallId {
 
     /// Consumes the newtype and returns its text.
     #[must_use]
-    pub fn into_string(self) -> String {
+    pub(crate) fn into_string(self) -> String {
         self.0
     }
 }
@@ -133,7 +133,7 @@ impl ToolArguments {
 
     /// Consumes the newtype and returns the exact argument text.
     #[must_use]
-    pub fn into_string(self) -> String {
+    pub(crate) fn into_string(self) -> String {
         match self {
             Self::Json(text) | Self::Text(text) => text,
         }
@@ -216,6 +216,30 @@ impl From<String> for EnumToken<Role> {
 }
 
 impl From<&str> for EnumToken<Role> {
+    fn from(text: &str) -> Self {
+        Self::parse_text(text.to_owned())
+    }
+}
+
+impl From<String> for EnumToken<ImageDetail> {
+    fn from(text: String) -> Self {
+        Self::parse_text(text)
+    }
+}
+
+impl From<&str> for EnumToken<ImageDetail> {
+    fn from(text: &str) -> Self {
+        Self::parse_text(text.to_owned())
+    }
+}
+
+impl From<String> for EnumToken<AudioFormat> {
+    fn from(text: String) -> Self {
+        Self::parse_text(text)
+    }
+}
+
+impl From<&str> for EnumToken<AudioFormat> {
     fn from(text: &str) -> Self {
         Self::parse_text(text.to_owned())
     }
@@ -341,30 +365,6 @@ pub enum AudioFormat {
     Pcm16,
 }
 
-impl From<String> for EnumToken<ImageDetail> {
-    fn from(text: String) -> Self {
-        Self::parse_text(text)
-    }
-}
-
-impl From<&str> for EnumToken<ImageDetail> {
-    fn from(text: &str) -> Self {
-        Self::parse_text(text.to_owned())
-    }
-}
-
-impl From<String> for EnumToken<AudioFormat> {
-    fn from(text: String) -> Self {
-        Self::parse_text(text)
-    }
-}
-
-impl From<&str> for EnumToken<AudioFormat> {
-    fn from(text: &str) -> Self {
-        Self::parse_text(text.to_owned())
-    }
-}
-
 impl MediaSource {
     /// Returns the supplied media type or infers it from the source when possible.
     #[must_use]
@@ -485,13 +485,6 @@ impl ToolExecutor {
     #[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes the field by reference.
     const fn is_client(&self) -> bool {
         matches!(self, Self::Client)
-    }
-
-    /// Whether the tool result is supplied by the caller/harness in a subsequent turn
-    /// rather than executed server-side by the model provider.
-    #[must_use]
-    pub const fn is_caller_supplied(self) -> bool {
-        !matches!(self, Self::Provider)
     }
 }
 
@@ -633,19 +626,6 @@ pub enum ContentBlock {
 }
 
 impl ContentBlock {
-    /// Remove stream bookkeeping that is not part of a replayed conversation item.
-    pub fn strip_replay_bookkeeping(&mut self, protocol: Option<Protocol>) {
-        crate::openai_responses::strip_block_bookkeeping(self);
-        if protocol == Some(Protocol::Responses)
-            && matches!(self, Self::Reasoning { .. })
-            && let Some(ext) = self.extensions_mut()
-        {
-            ext.retain_wire_fields(Protocol::Responses, |key, value| {
-                key != "id" || !value.is_string()
-            });
-        }
-    }
-
     /// A provider-native context-compaction item, with its content when exposed.
     #[must_use]
     pub fn native_compaction(&self) -> Option<NativeCompaction<'_>> {
@@ -717,11 +697,6 @@ impl ContentBlock {
         }
     }
 
-    /// Visits this block and every nested tool-result block.
-    pub fn visit_mut(&mut self, mut visitor: impl FnMut(&mut Self)) {
-        crate::request::visit_slice(std::slice::from_mut(self), &mut visitor);
-    }
-
     /// Whether this block is model output rather than submitted input.
     #[must_use]
     pub const fn is_assistant_output(&self, role: Role) -> bool {
@@ -738,6 +713,14 @@ impl ContentBlock {
     /// Creates a text block with no extensions.
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text {
+            text: text.into(),
+            extensions: Extensions::new(),
+        }
+    }
+
+    /// Creates a refusal block with no extensions.
+    pub fn refusal(text: impl Into<String>) -> Self {
+        Self::Refusal {
             text: text.into(),
             extensions: Extensions::new(),
         }
@@ -802,15 +785,12 @@ impl ContentBlock {
         else {
             return None;
         };
-        Some((
-            crate::openai_responses::call_namespace(extensions)?,
-            name,
-        ))
+        Some((crate::openai_responses::call_namespace(extensions)?, name))
     }
 
     /// Returns the executor of a tool call.
     #[must_use]
-    pub const fn tool_executor(&self) -> Option<ToolExecutor> {
+    pub(crate) const fn tool_executor(&self) -> Option<ToolExecutor> {
         match self {
             Self::ToolCall { executor, .. } => Some(*executor),
             _ => None,
@@ -868,11 +848,15 @@ pub struct Message {
 }
 
 impl Message {
-    /// Remove stream bookkeeping that is not part of a replayed conversation item.
-    pub fn strip_replay_bookkeeping(&mut self) {
-        for block in &mut self.content {
-            block.strip_replay_bookkeeping(self.protocol);
-        }
+    /// Whether this instruction applies to the current request only.
+    #[must_use]
+    pub fn is_request_instruction(&self) -> bool {
+        self.role.is(Role::System)
+            && self.protocol == Some(Protocol::Responses)
+            && self
+                .extensions
+                .wire_object(Protocol::Responses, "instructions")
+                .is_some()
     }
 
     pub(crate) fn has_extensions(&self) -> bool {
@@ -887,9 +871,7 @@ impl Message {
                 ContentBlock::WebSearchResult { results, .. } => {
                     results.iter().any(|result| !result.extensions.is_empty())
                 }
-                ContentBlock::Native { fallback, .. } => {
-                    fallback.iter().any(block_has_extensions)
-                }
+                ContentBlock::Native { fallback, .. } => fallback.iter().any(block_has_extensions),
                 _ => false,
             }
         }
@@ -917,7 +899,7 @@ impl Message {
         &self,
         protocol: Protocol,
         path: impl Into<String>,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> crate::Result<Self> {
         cx.diagnose(
             DiagnosticKind::Approximated,

@@ -1,9 +1,6 @@
-use crate::{
-    ContentBlock, EnumToken, Extensions, Message, Role, ServiceTier, StreamEvent, Usage,
-};
+use crate::{ContentBlock, EnumToken, Extensions, Message, Role, ServiceTier, StreamEvent, Usage};
 use bon::Builder;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// A cited source or grounding reference attached to model output.
 #[non_exhaustive]
@@ -113,7 +110,6 @@ pub(crate) fn normalize_tool_stop_reason(
 }
 
 /// A complete model response.
-#[serde_with::serde_as]
 #[non_exhaustive]
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
@@ -133,23 +129,10 @@ pub struct ModelResponse {
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub content: Vec<ContentBlock>,
-    /// Token scores keyed by the position of the scored content block.
-    #[builder(default)]
-    #[serde_as(as = "BTreeMap<serde_with::DisplayFromStr, _>")]
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub logprobs: BTreeMap<usize, Vec<crate::TokenLogprob>>,
     /// Cited sources or grounding references returned with this response.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub citations: Vec<Citation>,
-    /// Prompt token IDs when supplied by an inference engine or harness.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub prompt_token_ids: Vec<u32>,
-    /// Completion token IDs when supplied by an inference engine or harness.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub completion_token_ids: Vec<u32>,
     /// Terminal generation reason.
     #[builder(default, into)]
     pub stop_reason: EnumToken<StopReason>,
@@ -229,17 +212,14 @@ impl ModelResponse {
             model,
             service_tier,
             content,
-            mut logprobs,
-            citations: _,
-            prompt_token_ids: _,
-            completion_token_ids: _,
+            citations,
             stop_reason,
             usage,
             protocol,
             extensions,
         } = self;
         let mut events =
-            Vec::with_capacity(content.len() * 3 + 4 + usize::from(opening_usage.is_some()));
+            Vec::with_capacity(content.len() * 3 + 6 + usize::from(opening_usage.is_some()));
         events.push(StreamEvent::MessageStart {
             id,
             model,
@@ -259,16 +239,13 @@ impl ModelResponse {
                 index,
                 block: start,
             });
-            if let Some(mut delta) = delta {
-                if let Some(scores) = logprobs
-                    .remove(&position)
-                    .filter(|scores| !scores.is_empty())
-                {
-                    delta = delta.with_scores(scores);
-                }
+            if let Some(delta) = delta {
                 events.push(StreamEvent::BlockDelta { index, delta });
             }
             events.push(StreamEvent::BlockStop { index });
+        }
+        if !citations.is_empty() {
+            events.push(StreamEvent::Citations { citations });
         }
         events.push(StreamEvent::Usage { usage });
         events.push(StreamEvent::MessageStop { stop_reason });
@@ -354,11 +331,12 @@ pub enum ModelResponseBody {
 }
 
 /// An upstream token count or a local approximation of one.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenCount {
     /// Count reported by a native upstream counting endpoint.
-    Exact(u64),
-    /// Count produced by the translator's local estimator.
+    Upstream(u64),
+    /// Count produced by the transcoder's local estimator.
     Estimated(u64),
 }
 
@@ -367,7 +345,7 @@ impl TokenCount {
     #[must_use]
     pub const fn value(self) -> u64 {
         match self {
-            Self::Exact(count) | Self::Estimated(count) => count,
+            Self::Upstream(count) | Self::Estimated(count) => count,
         }
     }
 }

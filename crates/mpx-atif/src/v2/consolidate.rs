@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bon::Builder;
+use mpx_graph::ErrorInfo;
 use serde_json::Value;
 
 use crate::Result;
@@ -127,7 +128,8 @@ pub fn consolidate_events(
         // Winning trunk event chain.
         let trunk_chain = state.extract_chain(state.head.as_deref(), None);
         let mut trunk_machine = TurnMachine::new();
-        let mut trunk_event_snaps: Vec<(String, TurnMachine)> = Vec::with_capacity(trunk_chain.len());
+        let mut trunk_event_snaps: Vec<(String, TurnMachine)> =
+            Vec::with_capacity(trunk_chain.len());
 
         for eid in &trunk_chain {
             if let Some(ev) = state.events.get(eid) {
@@ -211,7 +213,8 @@ pub fn consolidate_events(
             populate_discriminators(&mut full_branch_steps);
 
             // Determine parent_reason: explicit or "retry" (single replaced agent step) vs "rewind".
-            let diverged_slice = &full_branch_steps[prefix_step_count.min(full_branch_steps.len())..];
+            let diverged_slice =
+                &full_branch_steps[prefix_step_count.min(full_branch_steps.len())..];
             let reason = branch_reason.clone().unwrap_or_else(|| {
                 if diverged_slice.len() == 1 && diverged_slice[0].source == "agent" {
                     "retry".to_owned()
@@ -750,11 +753,9 @@ impl TurnMachine {
             && let Some(incoming_step) = &ev.step
             && is_metrics_or_stop_only(incoming_step)
         {
-            let target = self.current_step.or_else(|| {
-                self.steps
-                    .iter()
-                    .rposition(|s| s.source == "agent")
-            });
+            let target = self
+                .current_step
+                .or_else(|| self.steps.iter().rposition(|s| s.source == "agent"));
             if let Some(step_idx) = target {
                 self.merge_into_step(step_idx, ev);
             }
@@ -770,8 +771,8 @@ impl TurnMachine {
                 .metrics
                 .as_ref()
                 .and_then(|m| m.response_id.as_deref());
-            let resp_matches = ev.response_id.is_some()
-                && current_resp_id == ev.response_id.as_deref();
+            let resp_matches =
+                ev.response_id.is_some() && current_resp_id == ev.response_id.as_deref();
             let unkeyed_open =
                 ev.response_id.is_none() && self.steps[step_idx].stop_reason.is_none();
             if resp_matches || unkeyed_open {
@@ -869,8 +870,11 @@ impl TurnMachine {
                 let target = step.metrics.get_or_insert_with(StepMetrics::default);
                 merge_step_metrics_snapshot(target, metrics);
             }
-            step.truncated_fields
-                .extend(inc.truncated_fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+            step.truncated_fields.extend(
+                inc.truncated_fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
             step.extensions.merge_from(&inc.extensions);
         }
 
@@ -958,12 +962,7 @@ fn append_output_part(target: &mut Vec<OutputContentPart>, next: OutputContentPa
     target.push(next);
 }
 
-fn merge_action_in_place(
-    target: &mut Action,
-    incoming: &Action,
-    event_id: &str,
-    event_ts: &str,
-) {
+fn merge_action_in_place(target: &mut Action, incoming: &Action, event_id: &str, event_ts: &str) {
     if !target.event_ids.iter().any(|id| id == event_id) {
         target.event_ids.push(event_id.to_owned());
     }
@@ -1205,7 +1204,9 @@ fn merge_step_metrics_snapshot(target: &mut StepMetrics, incoming: &StepMetrics)
         target.response_id.clone_from(&incoming.response_id);
     }
     if !incoming.prompt_token_ids.is_empty() {
-        target.prompt_token_ids.clone_from(&incoming.prompt_token_ids);
+        target
+            .prompt_token_ids
+            .clone_from(&incoming.prompt_token_ids);
     }
     if !incoming.completion_token_ids.is_empty() {
         target
@@ -1248,7 +1249,10 @@ fn merge_trajectory_base_patch(target: &mut TrajectoryPatch, incoming: &Trajecto
         merge_principal(target.principal.get_or_insert_with(Principal::default), p);
     }
     if let Some(agent) = &incoming.agent {
-        merge_agent_metadata(target.agent.get_or_insert_with(AgentMetadata::default), agent);
+        merge_agent_metadata(
+            target.agent.get_or_insert_with(AgentMetadata::default),
+            agent,
+        );
     }
     if !incoming.environments.is_empty() {
         upsert_environments(&mut target.environments, &incoming.environments);
@@ -1471,7 +1475,7 @@ fn merge_principal(target: &mut Principal, incoming: &Principal) {
     target.extensions.merge_from(&incoming.extensions);
 }
 
-fn merge_error_info(target: &mut mpx_protocol::ErrorInfo, incoming: &mpx_protocol::ErrorInfo) {
+fn merge_error_info(target: &mut ErrorInfo, incoming: &ErrorInfo) {
     if incoming.code.is_some() {
         target.code.clone_from(&incoming.code);
     }
@@ -1778,7 +1782,9 @@ fn build_trajectory_from_patch(
 
     let final_metrics = trunk
         .and_then(|t| t.final_metrics.clone())
-        .unwrap_or_else(|| compute_final_metrics(steps, start_time.as_deref(), end_time.as_deref()));
+        .unwrap_or_else(|| {
+            compute_final_metrics(steps, start_time.as_deref(), end_time.as_deref())
+        });
 
     Trajectory::builder()
         .maybe_parent_trajectory_id(trunk.and_then(|t| t.parent_trajectory_id.clone()))
@@ -1896,11 +1902,7 @@ fn resolve_lineage_and_compaction(
                     comp.step_id_start = event_to_step
                         .get(&(tws.trajectory_id.clone(), eid.clone()))
                         .copied()
-                        .or_else(|| {
-                            pre_events
-                                .is_some_and(|s| s.contains(eid))
-                                .then_some(1)
-                        });
+                        .or_else(|| pre_events.is_some_and(|s| s.contains(eid)).then_some(1));
                 }
                 if comp.step_id_end.is_none()
                     && let Some(eid) = &comp.event_id_end
@@ -1908,11 +1910,7 @@ fn resolve_lineage_and_compaction(
                     comp.step_id_end = event_to_step
                         .get(&(tws.trajectory_id.clone(), eid.clone()))
                         .copied()
-                        .or_else(|| {
-                            pre_events
-                                .is_some_and(|s| s.contains(eid))
-                                .then_some(1)
-                        });
+                        .or_else(|| pre_events.is_some_and(|s| s.contains(eid)).then_some(1));
                 }
             }
         }

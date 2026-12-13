@@ -27,23 +27,20 @@ pub enum Protocol {
 pub struct InvalidProtocolName;
 
 impl Protocol {
-    /// Returns family defaults. [`crate::Translator::capabilities`] reports
-    /// the registered adapter, which may override them.
+    /// Returns family defaults. [`crate::Transcoder::capabilities`] reports
+    /// the registered codec, which may override them.
     #[must_use]
-    pub(crate) const fn capabilities(self) -> crate::adapter::AdapterCapabilities {
-        let logprobs = matches!(self, Self::ChatCompletions | Self::Responses);
-        crate::adapter::AdapterCapabilities {
+    pub(crate) const fn capabilities(self) -> crate::codec::CodecCapabilities {
+        crate::codec::CodecCapabilities {
             server_continuation: matches!(self, Self::Responses | Self::Interactions),
             pause_turn: matches!(
                 self,
                 Self::Messages | Self::GenerateContent | Self::Interactions
             ),
-            count_tokens: matches!(self, Self::Messages | Self::GenerateContent),
-            streaming: true,
-            tool_calls: true,
-            reasoning: true,
-            logprob_requests: logprobs,
-            buffered_logprobs: logprobs,
+            count_tokens: matches!(
+                self,
+                Self::Responses | Self::Messages | Self::GenerateContent
+            ),
         }
     }
 
@@ -157,6 +154,9 @@ impl Protocol {
             Self::ChatCompletions => return crate::openai_chat::detect(path),
             Self::GenerateContent => return crate::gemini::detect(path),
             Self::Messages => "/messages",
+            Self::Responses if path.ends_with("/responses/compact") => {
+                return Some(crate::Endpoint::responses_compaction());
+            }
             Self::Responses => "/responses",
             Self::Interactions => "/interactions",
         };
@@ -259,6 +259,7 @@ impl Protocol {
         request: &crate::ModelRequest,
     ) -> crate::Result<http::Request<Box<serde_json::value::RawValue>>> {
         match self {
+            Self::Responses => crate::openai_responses::count_tokens_request(generation),
             Self::Messages => crate::anthropic_messages::count_tokens_request(generation),
             Self::GenerateContent => {
                 crate::gemini::count_tokens_request(generation, &request.model)

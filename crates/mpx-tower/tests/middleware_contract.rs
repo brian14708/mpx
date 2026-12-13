@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Full};
-use mpx_protocol::{Endpoint, Protocol, Translator, UpstreamScope, prelude::*};
+use mpx_protocol::{Endpoint, Protocol, RequestExt as _, Transcoder, UpstreamScope};
 use mpx_redact::{Matcher, Redactor, Replacement, ReplacementMap, Rules, Slot};
 use mpx_tower::{Ingress, IngressLayer, Upstream, UpstreamService};
 use mpx_tower::{Redaction, RedactionLayer};
@@ -24,18 +24,18 @@ fn replacement() -> Replacement {
     Replacement::marker("SECRET").unwrap()
 }
 
-/// Builds ingress → redaction → upstream with the default translator.
+/// Builds ingress → redaction → upstream with the default transcoder.
 fn gateway<T>(
     transport: T,
     layer: RedactionLayer,
     protocol: Protocol,
 ) -> Ingress<Redaction<UpstreamService<T>>> {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     ServiceBuilder::new()
-        .layer(IngressLayer::new(translator.clone()))
+        .layer(IngressLayer::new(transcoder.clone()))
         .layer(layer)
         .service(
-            UpstreamService::new(transport, translator).default_upstream(Upstream::new(
+            UpstreamService::new(transport, transcoder).default_upstream(Upstream::new(
                 protocol,
                 Uri::from_static("https://upstream.example"),
             )),

@@ -12,14 +12,14 @@ and archive I/O. The MPX CLI projects histories to ATIF.
 Enable `mpx-tower/store` and attach `StoreCapture` to the ingress layer.
 
 ```rust
-use mpx_protocol::Translator;
+use mpx_protocol::Transcoder;
 use mpx_store::{Recorder, RecorderConfig, Sqlite};
 use mpx_tower::{IngressLayer, StoreCapture};
 
 async fn setup_capture() -> mpx_store::Result<(Sqlite, Recorder, IngressLayer)> {
     let db = Sqlite::open("requests.sqlite3").await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
-    let ingress = IngressLayer::new(Translator::default())
+    let ingress = IngressLayer::new(Transcoder::default())
         .with_store_capture(StoreCapture::new(recorder.clone()));
     Ok((db, recorder, ingress))
 }

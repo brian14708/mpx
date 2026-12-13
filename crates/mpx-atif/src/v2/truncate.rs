@@ -2,9 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use mpx_protocol::{
-    BlobReference, TruncatedFields, TruncationInfo, TruncationStrategy, truncate_utf8_preview,
-};
+use mpx_graph::{TruncatedFields, TruncationInfo, TruncationStrategy, truncate_utf8_preview};
+use mpx_protocol::BlobReference;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 
@@ -152,7 +151,14 @@ fn truncate_content_part(
         );
     }
     if let Some(data) = part.data.as_mut() {
-        truncate_json_object_fields(data, "data", &mut part.truncated_fields, limit, config, blobs);
+        truncate_json_object_fields(
+            data,
+            "data",
+            &mut part.truncated_fields,
+            limit,
+            config,
+            blobs,
+        );
     }
 }
 
@@ -185,7 +191,14 @@ fn truncate_output_part(
         );
     }
     if let Some(data) = part.data.as_mut() {
-        truncate_json_object_fields(data, "data", &mut part.truncated_fields, limit, config, blobs);
+        truncate_json_object_fields(
+            data,
+            "data",
+            &mut part.truncated_fields,
+            limit,
+            config,
+            blobs,
+        );
     }
 }
 
@@ -296,10 +309,7 @@ pub(crate) fn offload_bytes(
 ) -> BlobReference {
     let digest: [u8; 32] = Sha256::digest(bytes).into();
     let urn = BlobReference::sha256_urn(&digest);
-    let digest_hex = urn
-        .strip_prefix("urn:sha256:")
-        .unwrap_or(&urn)
-        .to_owned();
+    let digest_hex = urn.strip_prefix("urn:sha256:").unwrap_or(&urn).to_owned();
     let prefix = &digest_hex[..2];
     let archive_path = format!("blobs/sha256/{prefix}/{digest_hex}");
     let reference = BlobReference::builder()

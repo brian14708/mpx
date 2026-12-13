@@ -18,7 +18,7 @@ pub struct UpstreamScope {
     pub base_uri: Uri,
     /// A stable account identifier supplied by the host, when available.
     ///
-    /// Supply distinct identities when sharing a translator across accounts on
+    /// Supply distinct identities when sharing a transcoder across accounts on
     /// the same upstream. Use an identifier from routing rather than credentials.
     pub account_id: Option<String>,
 }
@@ -70,11 +70,6 @@ impl<K: Eq + Hash, V: Copy> UpstreamCache<K, V> {
         }
     }
 
-    pub(crate) fn insert(&self, key: (UpstreamScope, K), value: V, now: Instant) {
-        if let Ok(mut entries) = self.entries.lock() {
-            self.write(&mut entries, key, value, now);
-        }
-    }
     fn write(&self, entries: &mut Entries<K, V>, key: (UpstreamScope, K), value: V, now: Instant) {
         entries.insert(key, (now, value));
         if entries.len() > self.capacity {

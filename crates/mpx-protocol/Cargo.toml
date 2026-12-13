@@ -32,6 +32,7 @@ http-body.workspace = true
 http-body-util.workspace = true
 mpx-tower.workspace = true
 proptest = { workspace = true, features = ["std"] }
+rstest.workspace = true
 sync_wrapper.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 

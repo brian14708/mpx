@@ -2,13 +2,13 @@ mod echo;
 mod namespace;
 pub(crate) use echo::ResponseEcho;
 pub(crate) use namespace::{ToolAliases, ToolCallRestorer, call_namespace, flat_call_name};
-mod adapter;
 mod additional_tools;
+mod codec;
 mod stream;
 mod wire;
 
-pub(crate) use adapter::{ResponsesAdapter, body_session_ids};
 pub(crate) use additional_tools::declaration_namespace;
+pub(crate) use codec::{ResponsesCodec, body_session_ids, count_tokens_request};
 pub(crate) use stream::strip_block_bookkeeping;
 
 pub(crate) fn decode_text_annotation(event: &serde_json::Value) -> Option<crate::TextAnnotation> {

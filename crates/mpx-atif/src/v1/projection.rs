@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{ATIF_SCHEMA, AtifExporter, agent_from_user_agent, media, projection_offset};
+use super::{ATIF_SCHEMA, AtifExporter, agent_from_user_agent, media};
 
 impl AtifExporter<'_> {
     pub(super) fn project_atif(&self, thread: Thread<'_>) -> Result<ProjectedBranch> {
@@ -24,16 +24,30 @@ impl AtifExporter<'_> {
                 agent = Some((name, version));
             }
             project.define_tools(&record.request.tools);
-            let submitted = entry.submitted(projection_offset(&entry))?;
             let timestamp = self
                 .timestamps
                 .and_then(|timestamps| timestamps.get(entry.id))
                 .map(String::as_str);
-            project.submitted(
-                submitted.into_iter().map(|node| &node.message),
-                entry.compaction.map(|context| context.context_end),
-                timestamp,
-            )?;
+            // Render the full captured replacement context in the audit history.
+            let from = if entry.compaction.is_some() {
+                0
+            } else {
+                entry.submitted_from
+            };
+            let mut submitted = entry.projected_input(from)?.peekable();
+            if let Some(compaction) = entry.compaction {
+                let end = compaction.context_end;
+                if end >= entry.path().length {
+                    return Err(Error::Invalid("ATIF compaction positions"));
+                }
+                let replacement = std::iter::from_fn(|| {
+                    submitted.next_if(|(index, node)| {
+                        *index <= end && !node.message.is_request_instruction()
+                    })
+                });
+                project.compaction(replacement.map(|(_, node)| &node.message), timestamp);
+            }
+            project.submitted(submitted.map(|(_, node)| &node.message));
             if let Some(index) = project.outcome(record)
                 && let Some(timestamp) = timestamp
             {
@@ -148,19 +162,7 @@ impl Projection {
         }
     }
 
-    fn submitted<'a>(
-        &mut self,
-        mut submitted: impl ExactSizeIterator<Item = &'a Message>,
-        context_end: Option<usize>,
-        timestamp: Option<&str>,
-    ) -> Result<()> {
-        if let Some(end) = context_end {
-            let count = end
-                .checked_add(1)
-                .filter(|&count| count <= submitted.len())
-                .ok_or(Error::Invalid("ATIF compaction positions"))?;
-            self.compaction(submitted.by_ref().take(count), timestamp);
-        }
+    fn submitted<'a>(&mut self, submitted: impl Iterator<Item = &'a Message>) {
         for message in submitted {
             let role = message.role.value().copied().unwrap_or(Role::User);
             if let Some(step) = self.message(role, &message.content)
@@ -171,7 +173,6 @@ impl Projection {
                 self.steps[step]["is_copied_context"] = json!(true);
             }
         }
-        Ok(())
     }
 
     fn compaction<'a>(
@@ -456,20 +457,6 @@ fn response_metrics(response: &ModelResponse) -> Option<Value> {
     ] {
         if let Some(count) = count {
             metrics[field] = json!(count);
-        }
-    }
-    if !response.logprobs.is_empty() {
-        let scores: Vec<_> = response
-            .logprobs
-            .values()
-            .flatten()
-            .map(|score| score.logprob)
-            .collect();
-        if !scores.is_empty()
-            && u64::try_from(scores.len()).ok() == usage.output_tokens
-            && scores.iter().all(|score| score.is_finite())
-        {
-            metrics["logprobs"] = json!(scores);
         }
     }
     (!metrics.is_null()).then_some(metrics)

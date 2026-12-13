@@ -5,7 +5,7 @@ use std::ops::Range;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use mpx_protocol::{
-    ClientContext, Endpoint, Extensions, LossPolicy, ModelResponse, Protocol, Translator,
+    ClientContext, Endpoint, Extensions, LossPolicy, ModelResponse, Protocol, Transcoder,
 };
 use mpx_tower::transport::Body;
 
@@ -28,7 +28,7 @@ pub mod flags {
 
     bitflags! {
         #[derive(Clone, Copy)]
-        pub struct TranslatorFlags: u8 {
+        pub struct TranscoderFlags: u8 {
             const REJECT_LOSS = 1;
             const DISABLE_HISTORY_REPAIR = 2;
             const DISABLE_REASONING_SEALS = 4;
@@ -98,23 +98,23 @@ pub const fn status_selector(index: usize, status: usize) -> u8 {
     selector(index, (status as u8) << 5)
 }
 
-/// Builds a translator whose options are selected by the bits of `flags`.
+/// Builds a transcoder whose options are selected by the bits of `flags`.
 #[must_use]
-pub fn translator_from_flags(flags: u8) -> Translator {
-    let flags = flags::TranslatorFlags::from_bits_retain(flags);
-    Translator::builder()
-        .loss_policy(if flags.contains(flags::TranslatorFlags::REJECT_LOSS) {
+pub fn transcoder_from_flags(flags: u8) -> Transcoder {
+    let flags = flags::TranscoderFlags::from_bits_retain(flags);
+    Transcoder::builder()
+        .loss_policy(if flags.contains(flags::TranscoderFlags::REJECT_LOSS) {
             LossPolicy::Reject
         } else {
             LossPolicy::Warn
         })
-        .repair_history(!flags.contains(flags::TranslatorFlags::DISABLE_HISTORY_REPAIR))
+        .repair_history(!flags.contains(flags::TranscoderFlags::DISABLE_HISTORY_REPAIR))
         .seal_reasoning_in_tool_ids(
-            !flags.contains(flags::TranslatorFlags::DISABLE_REASONING_SEALS),
+            !flags.contains(flags::TranscoderFlags::DISABLE_REASONING_SEALS),
         )
-        .content_fallbacks(!flags.contains(flags::TranslatorFlags::DISABLE_CONTENT_FALLBACKS))
+        .content_fallbacks(!flags.contains(flags::TranscoderFlags::DISABLE_CONTENT_FALLBACKS))
         .max_sealed_id_bytes(
-            if flags.contains(flags::TranslatorFlags::SMALL_SEALED_IDS) {
+            if flags.contains(flags::TranscoderFlags::SMALL_SEALED_IDS) {
                 64
             } else {
                 2048

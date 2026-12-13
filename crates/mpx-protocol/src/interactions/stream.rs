@@ -6,7 +6,7 @@ use http::StatusCode;
 use serde_json::{Value, json};
 
 use crate::{
-    AdapterContext, BlockDelta, ContentBlock, DiagnosticKind, Extensions, Protocol, ReasoningSeal,
+    BlockDelta, CodecContext, ContentBlock, DiagnosticKind, Extensions, Protocol, ReasoningSeal,
     Result, SseEvent, StreamDecoder, StreamEncoder, StreamEvent, Usage,
 };
 
@@ -232,7 +232,7 @@ impl StreamDecoder for Decoder {
     fn decode(
         &mut self,
         frame: SseEvent,
-        cx: &AdapterContext,
+        cx: &CodecContext,
         out: &mut Vec<StreamEvent>,
     ) -> Result<()> {
         if self.finished {
@@ -305,7 +305,7 @@ impl StreamDecoder for Decoder {
         Ok(())
     }
 
-    fn finish(&mut self, _cx: &AdapterContext, _out: &mut Vec<StreamEvent>) -> Result<()> {
+    fn finish(&mut self, _cx: &CodecContext, _out: &mut Vec<StreamEvent>) -> Result<()> {
         if self.finished {
             return Ok(());
         }
@@ -372,7 +372,7 @@ impl Encoder {
         }
     }
 
-    fn interaction(&self, status: InteractionStatus, cx: &AdapterContext) -> Result<Value> {
+    fn interaction(&self, status: InteractionStatus, cx: &CodecContext) -> Result<Value> {
         let mut fields = self
             .metadata
             .response_header_wire_for(PROTOCOL, cx, "interaction")?;
@@ -384,7 +384,7 @@ impl Encoder {
         Ok(Value::Object(fields))
     }
 
-    fn start(&mut self, cx: &AdapterContext) -> Result<Vec<SseEvent>> {
+    fn start(&mut self, cx: &CodecContext) -> Result<Vec<SseEvent>> {
         if self.started {
             return Ok(Vec::new());
         }
@@ -399,7 +399,7 @@ impl Encoder {
         &mut self,
         index: u32,
         block: &ContentBlock,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<Vec<SseEvent>> {
         let mut frames = self.start(cx)?;
         let (step, delta) = if is_step(block) {
@@ -440,7 +440,7 @@ impl StreamEncoder for Encoder {
     fn encode(
         &mut self,
         event: StreamEvent,
-        cx: &AdapterContext,
+        cx: &CodecContext,
         out: &mut Vec<SseEvent>,
     ) -> Result<()> {
         if self.finished {
@@ -472,15 +472,6 @@ impl StreamEncoder for Encoder {
                     return Ok(());
                 };
                 let value = match delta {
-                    BlockDelta::ScoredText { text, .. } => {
-                        cx.diagnose(
-                            DiagnosticKind::Dropped,
-                            PROTOCOL,
-                            "stream.logprobs",
-                            "Interactions cannot represent token scores",
-                        )?;
-                        json!({"type": DeltaKind::Text, "text": text})
-                    }
                     BlockDelta::Text(text) | BlockDelta::Refusal(text) => {
                         json!({"type": DeltaKind::Text, "text": text})
                     }
@@ -528,7 +519,8 @@ impl StreamEncoder for Encoder {
             StreamEvent::ResponseId { id } => {
                 self.id = id;
             }
-            StreamEvent::ServiceTier { .. } | StreamEvent::Ping => {}
+            StreamEvent::ServiceTier { .. } | StreamEvent::Citations { .. } | StreamEvent::Ping => {
+            }
             StreamEvent::ResponseMetadata { extensions } => {
                 self.metadata.extend_from(extensions);
             }
@@ -549,7 +541,7 @@ impl StreamEncoder for Encoder {
         Ok(())
     }
 
-    fn finish(&mut self, cx: &AdapterContext, out: &mut Vec<SseEvent>) -> Result<()> {
+    fn finish(&mut self, cx: &CodecContext, out: &mut Vec<SseEvent>) -> Result<()> {
         if self.finished {
             return Ok(());
         }
@@ -563,7 +555,7 @@ impl Encoder {
     fn finish_stream(
         &mut self,
         stop_reason: &crate::EnumToken<crate::StopReason>,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<Vec<SseEvent>> {
         let mut frames = self.start(cx)?;
         for index in core::mem::take(&mut self.blocks).into_values() {

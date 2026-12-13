@@ -1,15 +1,15 @@
-//! Translator throughput: request encode, whole replies, and streamed replies.
+//! Transcoder throughput: request encode, whole replies, and streamed replies.
 //!
 //! Covers same-protocol and cross-protocol routes so same-protocol normalization
 //! and cross-protocol per-token encoding costs show up separately.
 
-use mpx_tower::transport::{HttpReply as _, HttpTranslator as _, PreparedHttpRequest};
+use mpx_tower::transport::{HttpReply as _, HttpTranscoder as _, PreparedHttpRequest};
 use std::fmt::Write as _;
 
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use http_body_util::{BodyExt, Full};
-use mpx_protocol::{Protocol, RequestExt as _, Translator};
+use mpx_protocol::{Protocol, RequestExt as _, Transcoder};
 use serde_json::json;
 
 const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -61,16 +61,16 @@ fn chat_request(stream: bool, history: usize, image_bytes: usize) -> Bytes {
     )
 }
 
-fn decoded(translator: &Translator, body: &Bytes) -> http::Request<mpx_protocol::ModelRequest> {
+fn decoded(transcoder: &Transcoder, body: &Bytes) -> http::Request<mpx_protocol::ModelRequest> {
     let raw = http::Request::post("/v1/chat/completions")
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(body.clone())
         .unwrap();
-    translator.decode_http_request(raw).unwrap()
+    transcoder.decode_http_request(raw).unwrap()
 }
 
 fn request_cases(criterion: &mut Criterion) {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let mut group = criterion.benchmark_group("translate/request");
     for (name, body) in [
         ("long_history", chat_request(false, 200, 0)),
@@ -85,8 +85,8 @@ fn request_cases(criterion: &mut Criterion) {
         ] {
             group.bench_function(format!("{name}/chat_to_{target}"), |bencher| {
                 bencher.iter(|| {
-                    let request = decoded(&translator, &body);
-                    translator.encode_http_request(&request, target).unwrap()
+                    let request = decoded(&transcoder, &body);
+                    transcoder.encode_http_request(&request, target).unwrap()
                 });
             });
         }
@@ -95,7 +95,7 @@ fn request_cases(criterion: &mut Criterion) {
 }
 
 fn request_stages(criterion: &mut Criterion) {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let mut group = criterion.benchmark_group("translate/request_stage");
     for (name, body) in [
         ("short", chat_request(false, 0, 0)),
@@ -104,12 +104,12 @@ fn request_stages(criterion: &mut Criterion) {
     ] {
         group.throughput(Throughput::Bytes(body.len() as u64));
         group.bench_function(format!("{name}/decode_chat"), |bencher| {
-            bencher.iter(|| decoded(&translator, &body));
+            bencher.iter(|| decoded(&transcoder, &body));
         });
-        let request = decoded(&translator, &body);
+        let request = decoded(&transcoder, &body);
         for target in [Protocol::ChatCompletions, Protocol::Messages] {
             group.bench_function(format!("{name}/encode_{target}"), |bencher| {
-                bencher.iter(|| translator.encode_http_request(&request, target).unwrap());
+                bencher.iter(|| transcoder.encode_http_request(&request, target).unwrap());
             });
             assert!(request.context().unwrap().diagnostics().is_empty());
         }
@@ -187,7 +187,7 @@ fn reply_cases(criterion: &mut Criterion) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let tokens = 2000;
     let mut group = criterion.benchmark_group("translate/reply");
     for stream in [true, false] {
@@ -206,11 +206,11 @@ fn reply_cases(criterion: &mut Criterion) {
                 .header(http::header::CONTENT_TYPE, "application/json")
                 .body(client_body(client, stream))
                 .unwrap();
-            let request = translator.decode_http_request(raw).unwrap();
+            let request = transcoder.decode_http_request(raw).unwrap();
             let kind = if stream { "sse" } else { "whole" };
             group.bench_function(format!("{kind}/chat_to_{client}"), |bencher| {
                 bencher.to_async(&runtime).iter(|| async {
-                    let PreparedHttpRequest { reply, .. } = translator
+                    let PreparedHttpRequest { reply, .. } = transcoder
                         .encode_http_request(&request, Protocol::ChatCompletions)
                         .unwrap();
                     let mut response = http::Response::new(Full::new(upstream.clone()));

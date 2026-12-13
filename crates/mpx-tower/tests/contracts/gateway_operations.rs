@@ -3,7 +3,7 @@ use std::convert::Infallible;
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
-use mpx_protocol::{ModelCatalog, Protocol, TokenCountPolicy, Translator, prelude::*};
+use mpx_protocol::{ModelCatalog, Protocol, RequestExt as _, TokenCountPolicy, Transcoder};
 use mpx_tower::{IngressLayer, transport::Body};
 use serde_json::{Value, json};
 use tower::{Layer, ServiceExt, service_fn};
@@ -12,7 +12,7 @@ use super::{collect_json, model_ingress, post_json, unexpected_dispatch};
 
 #[tokio::test]
 async fn model_discovery_returns_the_authorized_catalog() {
-    let ingress = IngressLayer::new(Translator::default()).layer(service_fn(
+    let ingress = IngressLayer::new(Transcoder::default()).layer(service_fn(
         async |_: Request<mpx_protocol::ModelRequest>| -> Result<Response<mpx_tower::ResponseBody>, Infallible> {
             panic!("model discovery must not call the upstream service");
         },
@@ -31,19 +31,67 @@ async fn model_discovery_returns_the_authorized_catalog() {
 }
 
 #[tokio::test]
-async fn responses_compaction_paths_are_regular_passthrough() {
+async fn responses_compaction_paths_dispatch_buffered_generation() {
+    let reply = json!({
+        "id":"resp_compact", "object":"response.compaction", "created_at":123,
+        "output":[
+            {"id":"msg_1", "type":"message", "role":"user", "status":"completed",
+             "content":[{"type":"input_text", "text":"hello"}]},
+            {"id":"cmp_1", "type":"compaction", "encrypted_content":"opaque"}
+        ],
+        "usage":{"input_tokens":12,"output_tokens":4,"total_tokens":16,
+                 "input_tokens_details":{"cached_tokens":3},
+                 "output_tokens_details":{"reasoning_tokens":2}}
+    });
+    let wire_reply = Bytes::from(reply.to_string());
     for path in ["/v1/responses/compact", "/responses/compact"] {
-        let transport = service_fn(move |request: Request<Body>| async move {
-            assert_eq!(request.uri().path(), path);
-            assert_eq!(collect_json(request.into_body()).await["model"], "m");
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"upstream"))))
+        let wire_reply = wire_reply.clone();
+        let transport = service_fn(move |request: Request<Body>| {
+            let wire_reply = wire_reply.clone();
+            async move {
+                assert_eq!(request.uri().path(), "/v1/responses/compact");
+                assert_eq!(request.headers()[http::header::ACCEPT], "application/json");
+                let body = collect_json(request.into_body()).await;
+                assert_eq!(body["model"], "m");
+                assert_eq!(body["instructions"], "Preserve decisions.");
+                assert_eq!(body["image"]["context_compression"], "enabled");
+                assert_eq!(body["input"][0]["content"][0]["text"], "hello");
+                assert!(body.get("stream").is_none());
+                assert!(body.get("metadata").is_none());
+                Ok::<_, Infallible>(Response::new(Full::new(wire_reply)))
+            }
         });
-        let response = model_ingress(Translator::default(), transport, Protocol::ChatCompletions)
-            .oneshot(post_json(path, &json!({"model":"m","input":"hello"})))
+        let mut request = post_json(
+            path,
+            &json!({"model":"m","input":"hello",
+            "instructions":"Preserve decisions.","image":{"context_compression":"enabled"}}),
+        );
+        request
+            .headers_mut()
+            .insert("session_id", "session-1".parse().unwrap());
+        let response = model_ingress(Transcoder::default(), transport, Protocol::Responses)
+            .oneshot(request)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(collect_json(response.into_body()).await, reply);
     }
+}
+
+#[tokio::test]
+async fn responses_compaction_requires_a_responses_upstream() {
+    let response = model_ingress(
+        Transcoder::default(),
+        service_fn(unexpected_dispatch),
+        Protocol::ChatCompletions,
+    )
+    .oneshot(post_json(
+        "/v1/responses/compact",
+        &json!({"model":"m","input":"hello"}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 fn token_count_requests() -> [(Protocol, &'static str, Value, &'static str); 2] {
@@ -72,7 +120,7 @@ async fn token_counting_dispatches_to_native_upstreams() {
                 json!({count_key: 17}).to_string(),
             ))))
         });
-        let response = model_ingress(Translator::default(), transport, protocol)
+        let response = model_ingress(Transcoder::default(), transport, protocol)
             .oneshot(post_json(path, &input))
             .await
             .unwrap();
@@ -88,11 +136,11 @@ async fn token_counting_dispatches_to_native_upstreams() {
 #[tokio::test]
 async fn token_counting_estimates_for_a_chat_upstream() {
     let transport = service_fn(unexpected_dispatch);
-    let translator = Translator::builder()
+    let transcoder = Transcoder::builder()
         .token_count_policy(TokenCountPolicy::AllowEstimate)
         .build();
     for (_, path, input, count_key) in token_count_requests() {
-        let response = model_ingress(translator.clone(), transport, Protocol::ChatCompletions)
+        let response = model_ingress(transcoder.clone(), transport, Protocol::ChatCompletions)
             .oneshot(post_json(path, &input))
             .await
             .unwrap();
@@ -111,18 +159,18 @@ async fn token_counting_estimates_for_a_chat_upstream() {
 #[tokio::test]
 async fn chat_token_counting_needs_both_estimate_policy_and_route_support() {
     let transport = service_fn(unexpected_dispatch);
-    let strict = Translator::default();
-    let opted_in = Translator::builder()
+    let strict = Transcoder::default();
+    let opted_in = Transcoder::builder()
         .token_count_policy(TokenCountPolicy::AllowEstimate)
         .build();
-    for (translator, capabilities) in [
+    for (transcoder, capabilities) in [
         (strict, None),
         (
             opted_in,
             Some(mpx_protocol::capability::RouteCapabilities::default()),
         ),
     ] {
-        let ingress = model_ingress(translator, transport, Protocol::ChatCompletions);
+        let ingress = model_ingress(transcoder, transport, Protocol::ChatCompletions);
         let mut request = post_json(
             "/v1/messages/count_tokens",
             &json!({"model":"m","messages":[{"role":"user","content":"hello"}]}),

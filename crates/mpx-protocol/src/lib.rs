@@ -1,4 +1,4 @@
-//! Model requests, model responses, and sans-IO adapters for LLM gateways.
+//! Model requests, model responses, and sans-IO codecs for LLM gateways.
 //!
 //! MPX is the canonical request and response format defined by this crate.
 //! It represents model messages, tools, sampling controls, streamed events, and
@@ -7,7 +7,7 @@
 //! The crate translates `OpenAI` Chat Completions, `OpenAI` Responses,
 //! Anthropic Messages, Gemini `generateContent`, and Gemini Interactions without choosing an async
 //! runtime.
-//! [`Translator`] accepts parsed request and response heads and provider payloads.
+//! [`Transcoder`] accepts parsed request and response heads and provider payloads.
 //! The caller collects HTTP bodies, parses JSON envelopes, and frames SSE events.
 //! The workspace's Tower gateway does this in `mpx_tower::transport`.
 //!
@@ -15,59 +15,104 @@
 //!
 //! | Upstream API | Compatibility baseline |
 //! | --- | --- |
-//! | Anthropic Messages | General-purpose Claude 4.8 or later with mid-conversation system messages |
-//! | `OpenAI` Responses and Chat Completions | General-purpose GPT-5.6 or later |
-//! | Gemini `generateContent` and Interactions | General-purpose Gemini 3 or later |
+//! | Anthropic Messages | Modern Claude (4.8+ / 5.x) with adaptive thinking and mid-conversation system messages |
+//! | `OpenAI` Responses and Chat Completions | Modern GPT (5.6+ / 6.x) with `max_completion_tokens` and `tools` |
+//! | Gemini `generateContent` and Interactions | Modern Gemini (3.5+ / 4.x) with `thinkingLevel` |
 //!
-//! Callers select upstreams that meet these baselines. Use [`capability::ModelCapabilities`]
-//! to override model-specific wire defaults and [`capability::RouteCapabilities`] to describe
-//! end-to-end feature support.
+//! Callers select upstreams that meet these baselines.
 //!
 //! # Request classification
 //!
-//! Call [`Translator::classify_request`] with the parsed request head before
-//! decoding a body. `None` means the protocol is unidentified.
-//! `Some((protocol, None))` identifies the API family and leaves the operation
-//! to the caller. `Some((protocol, Some(operation)))` identifies a supported
-//! [`Operation`]. The caller decides whether to forward or reject requests
-//! without a supported operation.
-//! Explicit [`Endpoint`] extensions and configured [`Route`]s take precedence
-//! over built-in detection.
+//! [`Transcoder::classify`] returns an [`Endpoint`] or `None` for an unknown
+//! protocol. The caller decides whether to forward or reject endpoints where
+//! [`Endpoint::is_passthrough`] is true. Use [`Transcoder::detect`] to match
+//! routes without falling back to protocol hints.
+//! Explicit [`Endpoint`] extensions and configured route matchers
+//! ([`RouteMatcher`]) take precedence over built-in detection.
 //!
 //! Generation and token counting take JSON as `Box<serde_json::value::RawValue>`.
-//! Model discovery and retained Responses operations use [`Translator::local_response`].
+//! Model discovery uses [`Transcoder::local_response`].
+//!
+//! # Translate a request and reply
+//!
+//! The host selects the destination model, resolves the prepared URI against
+//! the upstream origin, and supplies credentials. This example uses a local
+//! fixture for the upstream reply.
 //!
 //! ```
-//! use mpx_protocol::{Operation, Protocol, Translator};
-//! use serde_json::value::RawValue;
+//! use mpx_protocol::{Protocol, Transcoder, WireResponseBody};
+//! use serde_json::{Value, value::RawValue};
 //!
-//! # fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let translator = Translator::default();
-//! let (parts, ()) = http::Request::post("/v1/chat/completions").body(())?.into_parts();
-//! let Some((_, Some(Operation::Generate))) = translator.classify_request(&parts) else {
-//!     return Ok(()); // Leave other operations to the caller's routing policy.
-//! };
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let transcoder = Transcoder::default();
 //! let body: Box<RawValue> = serde_json::from_str(
-//!     r#"{"model":"m","messages":[{"role":"user","content":"Hello"}]}"#,
+//!     r#"{"model":"client-alias","max_completion_tokens":64,"messages":[{"role":"user","content":"Hello"}]}"#,
 //! )?;
-//! let request = http::Request::from_parts(parts, body);
-//! let prepared = translator.translate_request(request, Protocol::Messages)?;
+//! let request = http::Request::post("/v1/chat/completions").body(body)?;
+//! let mut decoded = transcoder.decode_request(request)?;
+//! decoded.body_mut().model = "target-model".into();
+//! let prepared = transcoder.encode_request(&decoded, Protocol::Messages)?;
 //! assert_eq!(prepared.wire.uri().path(), "/v1/messages");
+//! let outbound: Value = serde_json::from_str(prepared.wire.body().get())?;
+//! assert_eq!(outbound["model"], "target-model");
+//!
+//! let upstream = serde_json::from_str(r#"{
+//!     "id":"msg_1","type":"message","role":"assistant","model":"target-model",
+//!     "content":[{"type":"text","text":"Hello"}],"stop_reason":"end_turn",
+//!     "usage":{"input_tokens":1,"output_tokens":1}
+//! }"#)?;
+//! let decoded = prepared.reply.decode_reply(http::Response::new(WireResponseBody::Json(upstream)))?;
+//! let reply = prepared.reply.encode_reply(decoded)?;
+//! let WireResponseBody::Json(body) = reply.into_body() else {
+//!     panic!("expected a buffered reply");
+//! };
+//! let reply: Value = serde_json::from_str(body.get())?;
+//! assert_eq!(reply["choices"][0]["message"]["content"], "Hello");
 //! # Ok(())
 //! # }
 //! ```
 //!
 //! # Replies and middleware
 //!
-//! [`ReplyTranslator::decode_generation`] and [`ReplyTranslator::encode_generation`]
-//! accept and return [`GenerationBody`] with raw JSON or a stream of parsed
-//! [`SseEvent`] values. [`ResponseStreamDecoder`] handles one event at a time.
-//! Import [`prelude`] to read request context and diagnostics in middleware.
+//! [`ReplyTranscoder::decode_reply`] converts a [`WireResponseBody`] with raw
+//! JSON or parsed [`SseEvent`] values into a [`ModelResponseBody`]. If the
+//! upstream sends a stream and the original client expects JSON, call
+//! [`ReplyTranscoder::buffer_stream`] before [`ReplyTranscoder::encode_reply`].
+//! [`ResponseStreamDecoder`] handles one event at a time.
+//! Import [`RequestExt`] to read request context and diagnostics in middleware.
 //!
 //! MPX model JSON omits unset fields and default collections.
 //! Reported zero token counts and explicit boolean preferences survive serialization.
+//!
+//! # Responses reasoning and replay
+//!
+//! When translating to `OpenAI` Responses, the codec uses the request's
+//! reasoning display setting to choose a summary. Reasoning effort controls
+//! how much reasoning the model does.
+//!
+//! Translated requests with local conversation history default to `store: false`.
+//! For an upstream that requires an explicit `reasoning.encrypted_content`
+//! include for replay, set the Responses `include` field on the
+//! [`ModelRequest`]'s [`Extensions`] with [`Extensions::insert_wire_field`].
+//!
+//! System and developer messages retain their positions in [`ModelRequest`].
+//! Responses encodes translated instructions as `developer` input messages.
+//! Native request-only `instructions` appear after the input in the model
+//! request for GPT-6.2 and later. The Responses encoder restores the wire field.
+//!
+//! # Destination model metadata
+//!
+//! After selecting the upstream, resolve [`capability::ModelCapabilities`] for
+//! its provider, final model ID, and protocol. Attach the profile with
+//! [`RequestContext::set_model_capabilities`] through [`RequestExt::context_mut`]
+//! before encoding. Resolve it again when the destination changes. Pass `None`
+//! to clear the previous profile and use codec defaults.
+//! Use [`capability::RouteCapabilities`] for end-to-end features such as tools
+//! and streaming.
+//! Configure backend defaults through [`Transcoder::builder`]. Use
+//! [`ModelRequest::prompt_cache`] to set cache policy for an individual request.
 
-// Provider wire adapters intentionally use broad dispatch tables and
+// Provider wire codecs intentionally use broad dispatch tables and
 // open-ended extra fields. Keep those translations readable while the
 // workspace's Rust and API lints remain enabled.
 #![allow(
@@ -90,21 +135,22 @@ mod enum_token;
 mod error;
 mod extensions;
 mod gemini;
+#[doc(hidden)]
 pub mod headers;
 mod interactions;
+#[doc(hidden)]
 pub mod json;
-mod logprobs;
 mod media;
 mod message;
 mod native_content;
 mod openai_chat;
 mod openai_responses;
+mod openai_shared;
 mod operation;
 pub mod prompt_cache;
 mod protocol;
-pub use prompt_cache::PromptCache;
-mod generation;
-mod protocol_adapter;
+pub use prompt_cache::PromptCachePolicy;
+mod protocol_codec;
 mod reasoning;
 mod request;
 mod request_context;
@@ -113,80 +159,68 @@ mod route;
 mod sse;
 mod stream;
 mod tool;
-mod translator;
+mod transcoder;
 mod upstream_cache;
 mod usage;
 mod validate;
+mod wire;
 
 #[cfg(test)]
-mod adapter_test_support;
+mod codec_test_support;
 #[cfg(test)]
 mod test_support;
 
-/// Traits and context for registering protocol adapters through [`crate::TranslatorBuilder::adapters`].
-pub mod adapter {
-    pub use crate::protocol_adapter::{
-        AdapterCapabilities, AdapterContext, AdapterOptions, ProtocolAdapter,
-    };
+/// Traits and context for registering protocol codecs through [`crate::TranscoderBuilder::codecs`].
+pub mod codec {
+    pub use crate::protocol_codec::{Codec, CodecCapabilities, CodecContext, CodecOptions};
     pub use crate::sse::{StreamDecoder, StreamEncoder};
 }
 
-/// Extension traits for model requests and responses carried in `http` types.
-///
-/// ```
-/// use mpx_protocol::prelude::*;
-/// ```
-pub mod prelude {
-    pub use crate::request_context::RequestExt as _;
-}
-
 pub use accumulator::ResponseAccumulator;
-pub use blob::{
-    BlobReference, TruncatedFields, TruncationInfo, TruncationStrategy, truncate_utf8_preview,
-};
+pub use blob::BlobReference;
+pub use codec::Codec;
 pub use diagnostic::{
     Diagnostic, DiagnosticKind, DiagnosticSeverity, DiagnosticStage, Diagnostics, LossPolicy,
 };
 pub use enum_token::EnumToken;
-pub use error::{ApiError, ApiErrorKind, Error, ErrorInfo, Result};
+pub use error::{ApiError, ApiErrorKind, Error, Result};
 pub use extensions::{Extensions, WIRE_NAMESPACE_PREFIX};
-pub use generation::GenerationBody;
-pub use logprobs::{Logprobs, TokenAlternative, TokenLogprob};
 pub use message::{
     AudioFormat, ContentBlock, ImageDetail, MediaSource, Message, NativeCompaction, Role,
     SearchResult, ToolArguments, ToolCallId, ToolExecutor,
 };
 pub use operation::{ModelCatalog, Operation};
 pub use protocol::{InvalidProtocolName, Protocol};
-pub use protocol_adapter::ClientContext;
+pub use protocol_codec::ClientContext;
 pub use reasoning::ReasoningSeal;
 pub use request::{Continuation, ModelRequest, ResponseId};
 pub use request_context::{RequestContext, RequestExt};
-pub use response::{Citation, ModelResponse, ModelResponseBody, RefusalCause, StopReason, TokenCount};
-pub use route::{Endpoint, Route};
+pub use response::{
+    Citation, ModelResponse, ModelResponseBody, RefusalCause, StopReason, TokenCount,
+};
+pub use route::{Endpoint, RouteMatcher};
 pub use sse::{ResponseStreamDecoder, SseEvent, SseEvents, StreamStatus};
 pub use stream::EventStream;
 pub use stream::{BlockDelta, StreamEvent, TextAnnotation};
 pub use tool::{
-    OutputFormat, OutputFormatKind, ReasoningEffort, ReasoningParams, ReasoningSummary,
+    OutputFormat, OutputFormatKind, ReasoningDisplay, ReasoningEffort, ReasoningParams,
     SamplingParams, Tool, ToolChoice, ToolMetadata,
 };
-pub use translator::{
-    PreparedRequest, ReplyTranslator, TokenCountPolicy, Translator, TranslatorBuilder,
+pub use transcoder::{
+    PreparedRequest, ReplyTranscoder, TokenCountPolicy, Transcoder, TranscoderBuilder,
 };
 pub use upstream_cache::UpstreamScope;
 pub use usage::{
     CacheWrite, CacheWriteHint, GranularTokenUsage, Modality, RequestUsageHints, ServiceTier, Usage,
 };
+pub use wire::WireResponseBody;
 
-pub(crate) use adapter::{AdapterContext, ProtocolAdapter, StreamDecoder, StreamEncoder};
+pub(crate) use codec::{CodecContext, StreamDecoder, StreamEncoder};
 
 #[cfg(test)]
 extern crate self as mpx_protocol;
-// Adapter unit tests use the gateway codec with this crate's local model types.
+// Codec unit tests use the gateway codec with this crate's local model types.
 #[cfg(test)]
 #[doc(hidden)]
 #[path = "../../mpx-tower/src/transport/mod.rs"]
 pub mod test_transport;
-#[cfg(test)]
-pub(crate) use test_transport::Body;

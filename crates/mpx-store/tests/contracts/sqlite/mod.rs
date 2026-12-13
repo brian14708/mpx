@@ -8,7 +8,7 @@ mod storage;
 use std::{collections::BTreeMap, path::Path};
 
 use mpx_graph::{CallKind, CallOutcome, CallRecord, snapshot::Snapshot};
-use mpx_protocol::{ContentBlock, Message, ModelRequest, ModelResponse, Role, TokenLogprob, Tool};
+use mpx_protocol::{ContentBlock, Message, ModelRequest, ModelResponse, Role, Tool};
 use mpx_store::{
     AttemptLog, Bundle, ConversationKey, Cursor, Error, Event, HttpMetadata, Outcome, RawBody,
     RawExchange, Recorder, RecorderConfig, RequestLog, RequestQuery, Sqlite, StoreBackend,
@@ -125,13 +125,9 @@ async fn scored_transcripts_round_trip_through_store() -> mpx_store::Result<()> 
     let mut interrupted = bundle(&scope, "interrupted", 2, vec![]);
     let complete_call = complete.call.as_mut().unwrap();
     complete_call.request.sampling.temperature = Some(0.999_396_034_805_241_1);
-    let CallOutcome::Complete { response, .. } = &mut complete_call.outcome else {
+    let CallOutcome::Complete { response, .. } = &complete_call.outcome else {
         unreachable!()
     };
-    response.logprobs.insert(
-        0,
-        vec![TokenLogprob::builder().token("ok").logprob(-0.125).build()],
-    );
     interrupted.call.as_mut().unwrap().outcome = CallOutcome::Interrupted {
         partial: Some(response.clone()),
         error: None,

@@ -32,6 +32,9 @@ pub(crate) fn replacement<'a>(
     message: &'a Message,
     message_index: usize,
 ) -> Option<Marker<'a>> {
+    if message.is_request_instruction() {
+        return previous;
+    }
     let evidence = message
         .content
         .iter()

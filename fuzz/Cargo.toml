@@ -19,6 +19,7 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 libfuzzer-sys = "0.4"
+mpx-graph = { path = "../crates/mpx-graph" }
 mpx-protocol = { path = "../crates/mpx-protocol" }
 mpx-redact = { path = "../crates/mpx-redact" }
 mpx-tower = { path = "../crates/mpx-tower" }
@@ -116,6 +117,7 @@ http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
 libfuzzer-sys = { workspace = true }
+mpx-graph.workspace = true
 mpx-protocol.workspace = true
 mpx-redact = { workspace = true }
 mpx-tower = { workspace = true }

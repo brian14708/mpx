@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use mpx_protocol::{ContentBlock, Extensions, Message, Protocol, Role};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::{Error, ObservedCall, ObservedMessageNode, Result, agents::Builtin};
@@ -32,6 +32,8 @@ pub(crate) struct PathNode<'a, 'nodes> {
     prefix: Prefix,
     path_length: usize,
     message: Option<Fingerprint>,
+    // Index instructions even in older captures where they precede the input.
+    last_instruction: Option<&'a str>,
 }
 
 pub(crate) fn index_paths<'a, 'nodes>(
@@ -46,12 +48,14 @@ pub(crate) fn index_paths<'a, 'nodes>(
         let mut path_length = 0;
         let mut replacement = None;
         let mut contexts = std::rc::Rc::default();
+        let mut last_instruction = None;
         while let Some(id) = next {
             if let Some(node) = paths.get(id) {
                 prefix = node.prefix;
                 path_length = node.path_length;
                 replacement = node.replacement;
                 contexts = std::rc::Rc::clone(&node.contexts);
+                last_instruction = node.last_instruction;
                 break;
             }
             if pending.len() >= call.length.min(nodes.len()) {
@@ -73,7 +77,10 @@ pub(crate) fn index_paths<'a, 'nodes>(
                     std::rc::Rc::make_mut(&mut contexts).insert(client.namespace(), context);
                 }
             }
-            let message = if replay_message(&node.message) {
+            let message = if node.message.is_request_instruction() {
+                last_instruction = Some(id);
+                None
+            } else if replay_message(&node.message) {
                 let instructions = (path_length == 0)
                     .then(|| replay_instructions(&node.message))
                     .flatten();
@@ -94,6 +101,7 @@ pub(crate) fn index_paths<'a, 'nodes>(
                     prefix,
                     path_length,
                     message,
+                    last_instruction,
                 },
             );
         }
@@ -101,19 +109,42 @@ pub(crate) fn index_paths<'a, 'nodes>(
     Ok(paths)
 }
 
+/// Recover the request-only instructions in submission order.
+pub(super) fn request_instructions<'a>(
+    tip: Option<&'a str>,
+    paths: &HashMap<&'a str, PathNode<'a, '_>>,
+) -> Vec<(usize, String)> {
+    let mut instructions = Vec::new();
+    let mut next = tip.and_then(|id| paths[id].last_instruction);
+    while let Some(id) = next {
+        let node = &paths[id];
+        instructions.push((node.path_length - 1, id.to_owned()));
+        next = node
+            .parent
+            .and_then(|parent| paths[parent].last_instruction);
+    }
+    instructions.reverse();
+    instructions
+}
+
 fn replay_instructions(message: &Message) -> Option<Message> {
-    let [ContentBlock::Text { text, extensions }] = message.content.as_slice() else {
+    let [
+        ContentBlock::Text {
+            text, extensions, ..
+        },
+    ] = message.content.as_slice()
+    else {
         return None;
     };
-    if !extensions.is_empty() {
-        return None;
-    }
     if !message.role.is(Role::System) {
         return None;
     }
     let rewritten = Builtin::all().find_map(|client| client.replay_instructions(text))?;
     let mut normalized = message.clone();
-    normalized.content = vec![ContentBlock::text(rewritten)];
+    normalized.content = vec![ContentBlock::Text {
+        text: rewritten,
+        extensions: extensions.clone(),
+    }];
     Some(normalized)
 }
 
@@ -331,10 +362,12 @@ fn message_fingerprint(message: &Message, replay: Option<(Builtin, &str)>) -> Re
     let blocks = replay_content(message);
     let role = message.role.value();
     let blocks = if role == Some(&Role::Assistant) {
-        assistant_replay_blocks(blocks, message.protocol, replay)?
+        assistant_replay_blocks(blocks, replay)?
     } else {
-        comparable_blocks(blocks, message.protocol, replay)?
+        semantic_blocks(blocks, replay)?
     };
+    let mut blocks = Value::Array(blocks);
+    blocks.sort_all_objects();
     Ok(mpx_protocol::json::digest_counted(&(
         role.map_or_else(|| message.role.text(), |role| role.as_str()),
         blocks,
@@ -344,93 +377,72 @@ fn message_fingerprint(message: &Message, replay: Option<(Builtin, &str)>) -> Re
 
 fn assistant_replay_blocks(
     blocks: &[ContentBlock],
-    protocol: Option<Protocol>,
     replay: Option<(Builtin, &str)>,
 ) -> Result<Vec<Value>> {
-    const SIGNATURE: &str = "thoughtSignature";
-    fn trailing_seal(block: &ContentBlock) -> Option<&str> {
-        match block {
-            ContentBlock::Reasoning {
-                text,
-                summary,
-                seal: Some(seal),
-                redacted: false,
-                extensions,
-            } if text.is_empty()
-                && summary.is_empty()
-                && extensions.is_empty()
-                && seal.protocol == Protocol::GenerateContent =>
-            {
-                Some(seal.value.as_str())
-            }
-            _ => None,
-        }
-    }
-    let signed_text = |extensions: &Extensions| {
-        extensions
-            .wire_field(Protocol::GenerateContent, SIGNATURE)
-            .is_some_and(Value::is_string)
-    };
-
     // Clients across protocols can omit unsigned reasoning and empty text on replay.
     // On Gemini, a text signature can also move from its own stream part onto the echoed text.
     let mut normalized = Vec::with_capacity(blocks.len());
     let mut blocks = blocks.iter().peekable();
     while let Some(block) = blocks.next() {
-        let folded;
-        let block = match block {
-            ContentBlock::Text { text, extensions }
-                if extensions.is_empty()
-                    && let Some(ContentBlock::Text {
-                        text: suffix,
-                        extensions: suffix_ext,
-                    }) = blocks.peek()
-                    && suffix.is_empty()
-                    && signed_text(suffix_ext) =>
-            {
-                let _ = blocks.next();
-                folded = ContentBlock::Text {
-                    text: text.clone(),
-                    extensions: suffix_ext.clone(),
-                };
-                &folded
+        match block {
+            ContentBlock::Text {
+                text, extensions, ..
+            } => {
+                let signature = text_signature(extensions).or_else(|| {
+                    let signature = trailing_text_signature(blocks.peek().copied()?)?;
+                    let _ = blocks.next();
+                    Some(signature)
+                });
+                if !text.is_empty() || signature.is_some() {
+                    normalized.push(semantic_text(text, signature));
+                }
             }
-            ContentBlock::Text { text, extensions }
-                if extensions.is_empty()
-                    && let Some(signature) = blocks.peek().copied().and_then(trailing_seal) =>
-            {
-                let _ = blocks.next();
-                folded = ContentBlock::Text {
-                    text: text.clone(),
-                    extensions: Extensions::from_wire_fields(
-                        Protocol::GenerateContent,
-                        [(SIGNATURE, signature)],
-                    ),
-                };
-                &folded
-            }
-            other => other,
-        };
-        let mut prepared = block.clone();
-        prepared.strip_replay_bookkeeping(protocol);
-        normalize_replay_reasoning(&mut prepared);
-        match &prepared {
             ContentBlock::Reasoning {
-                seal: None,
-                extensions,
+                seal,
                 redacted: false,
                 ..
-            } if extensions.is_empty() => continue,
-            ContentBlock::Text { text, extensions }
-                if text.is_empty() && extensions.is_empty() =>
-            {
-                continue;
-            }
-            _ => {}
+            } if seal
+                .as_ref()
+                .is_none_or(|seal| seal.protocol == Protocol::Responses) => {}
+            _ => normalized.push(semantic_block(block, replay)?),
         }
-        normalized.push(comparable_prepared(&prepared, protocol, replay)?);
     }
     Ok(normalized)
+}
+
+fn text_signature(extensions: &Extensions) -> Option<&str> {
+    extensions
+        .wire_field(Protocol::GenerateContent, "thoughtSignature")?
+        .as_str()
+}
+
+fn trailing_text_signature(block: &ContentBlock) -> Option<&str> {
+    match block {
+        ContentBlock::Text {
+            text, extensions, ..
+        } if text.is_empty() => text_signature(extensions),
+        ContentBlock::Reasoning {
+            text,
+            summary,
+            seal: Some(seal),
+            redacted: false,
+            ..
+        } if text.is_empty()
+            && summary.is_empty()
+            && seal.protocol == Protocol::GenerateContent =>
+        {
+            Some(seal.value.as_str())
+        }
+        _ => None,
+    }
+}
+
+fn semantic_text(text: &str, signature: Option<&str>) -> Value {
+    let mut value = json!({"type": "text", "text": text});
+    if let Some(signature) = signature {
+        value["thought_signature"] = Value::String(signature.to_owned());
+    }
+    value
 }
 
 /// The final assistant-origin segment is model output available for replay.
@@ -458,43 +470,33 @@ fn replay_message(message: &Message) -> bool {
     !replay_content(message).is_empty()
 }
 
-fn comparable_blocks(
-    blocks: &[ContentBlock],
-    protocol: Option<Protocol>,
-    replay: Option<(Builtin, &str)>,
-) -> Result<Vec<Value>> {
+fn semantic_blocks(blocks: &[ContentBlock], replay: Option<(Builtin, &str)>) -> Result<Vec<Value>> {
     blocks
         .iter()
-        .map(|block| comparable(block, protocol, replay))
+        .map(|block| semantic_block(block, replay))
         .collect()
 }
 
-fn comparable(
-    block: &ContentBlock,
-    protocol: Option<Protocol>,
-    replay: Option<(Builtin, &str)>,
-) -> Result<Value> {
-    let mut block = block.clone();
-    block.strip_replay_bookkeeping(protocol);
-    normalize_replay_reasoning(&mut block);
-    comparable_prepared(&block, protocol, replay)
-}
-
-fn comparable_prepared(
-    block: &ContentBlock,
-    protocol: Option<Protocol>,
-    replay: Option<(Builtin, &str)>,
-) -> Result<Value> {
+fn semantic_block(block: &ContentBlock, replay: Option<(Builtin, &str)>) -> Result<Value> {
+    if let ContentBlock::Text {
+        text, extensions, ..
+    } = block
+    {
+        return Ok(semantic_text(text, text_signature(extensions)));
+    }
     let mut value = serde_json::to_value(block)?;
-    let fields = value
-        .as_object_mut()
-        .ok_or(Error::Invalid("content block shape"))?;
+    let fields = semantic_fields(&mut value)?;
     match block {
         ContentBlock::ToolCall {
             name, arguments, ..
-        } if !arguments.is_text() => {
+        } => {
+            if let Some((namespace, _)) = block.native_tool_call_name() {
+                fields.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
+            }
             // Compare the parsed arguments because replay can change JSON whitespace.
-            if let Ok(mut parsed) = arguments.value() {
+            if !arguments.is_text()
+                && let Ok(mut parsed) = arguments.value()
+            {
                 if let Some((format, context)) = replay
                     && let Some(candidate) = format.replay_candidate(name, &parsed, context)
                 {
@@ -503,62 +505,133 @@ fn comparable_prepared(
                 fields.insert("arguments".to_owned(), parsed);
             }
         }
-        ContentBlock::ToolResult { content, .. } => {
+        ContentBlock::ToolResult {
+            content,
+            discovered_tools,
+            ..
+        } => {
             fields.insert(
                 "content".to_owned(),
-                Value::Array(comparable_blocks(content, protocol, None)?),
+                Value::Array(semantic_blocks(content, None)?),
             );
+            if let Some((tools, Value::Array(values))) = discovered_tools
+                .as_ref()
+                .zip(fields.get_mut("discovered_tools"))
+            {
+                for (tool, value) in tools.iter().zip(values) {
+                    let fields = semantic_fields(value)?;
+                    if let Some(namespace) = tool.namespace() {
+                        fields.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
+                    }
+                }
+            }
+        }
+        ContentBlock::WebSearchResult { .. } => {
+            if let Some(Value::Array(results)) = fields.get_mut("results") {
+                for result in results {
+                    semantic_fields(result)?;
+                }
+            }
+        }
+        ContentBlock::Native { fallback, .. } if !fallback.is_empty() => {
+            fields.insert(
+                "fallback".to_owned(),
+                Value::Array(semantic_blocks(fallback, None)?),
+            );
+        }
+        ContentBlock::Reasoning {
+            text,
+            summary,
+            seal,
+            ..
+        } => {
+            fields.remove("summary");
+            if seal
+                .as_ref()
+                .is_some_and(|seal| seal.protocol == Protocol::Responses)
+            {
+                fields.remove("seal");
+            }
+            let text = replay_reasoning_text(text, summary);
+            if !text.is_empty() {
+                fields.insert("text".to_owned(), Value::String(text));
+            }
         }
         _ => {}
     }
-    value.sort_all_objects();
     Ok(value)
 }
 
+fn semantic_fields(value: &mut Value) -> Result<&mut Map<String, Value>> {
+    let fields = value
+        .as_object_mut()
+        .ok_or(Error::Invalid("replay content shape"))?;
+    fields.remove("extensions");
+    Ok(fields)
+}
+
 // Responses streams expose reasoning text, while replayed conversation items
-// carry the same content as summaries with response-specific seals.
-fn normalize_replay_reasoning(block: &mut ContentBlock) {
-    let ContentBlock::Reasoning {
-        text,
-        summary,
-        seal,
-        ..
-    } = block
-    else {
-        return;
-    };
+// can carry the same content as summaries.
+fn replay_reasoning_text(text: &str, summary: &[String]) -> String {
     let mut combined = Vec::new();
-    for part in std::iter::once(text.as_str()).chain(summary.iter().map(String::as_str)) {
-        if !part.is_empty() && !combined.iter().any(|existing| existing == part) {
-            combined.push(part.to_owned());
+    for part in std::iter::once(text).chain(summary.iter().map(String::as_str)) {
+        if !part.is_empty() && !combined.contains(&part) {
+            combined.push(part);
         }
     }
-    *text = combined.join("\n");
-    summary.clear();
-    if seal
-        .as_ref()
-        .is_some_and(|seal| seal.protocol == Protocol::Responses)
-    {
-        *seal = None;
-    }
+    combined.join("\n")
 }
 
 #[cfg(test)]
 mod tests {
-    use mpx_protocol::{Role, ToolCallId};
+    use super::{
+        ContentBlock, Fingerprint, Message, Protocol, Role, json, message_fingerprint,
+        replay_content,
+    };
 
-    use super::{ContentBlock, Message, replay_content};
+    fn assistant_fingerprint(block: ContentBlock) -> Fingerprint {
+        let message = Message::builder()
+            .role(Role::Assistant)
+            .content(vec![block])
+            .build();
+        message_fingerprint(&message, None).unwrap()
+    }
+
+    #[test]
+    fn replay_matching_ignores_unmodeled_text_extensions() {
+        let text = ContentBlock::text("answer");
+        let mut annotated = text.clone();
+        annotated.extensions_mut().unwrap().insert_wire_field(
+            Protocol::Messages,
+            "cache",
+            json!("transient"),
+        );
+        assert_eq!(
+            assistant_fingerprint(text),
+            assistant_fingerprint(annotated)
+        );
+    }
+
+    #[test]
+    fn replay_matching_uses_tool_namespaces_and_parsed_arguments() {
+        let tool = |namespace: &str, arguments| {
+            let mut call = ContentBlock::tool_call("call", "lookup", arguments);
+            call.extensions_mut().unwrap().insert_wire_field(
+                Protocol::Responses,
+                "namespace",
+                json!(namespace),
+            );
+            assistant_fingerprint(call)
+        };
+        let original = tool("first", r#"{"extensions":{"key":1}}"#);
+        assert_eq!(original, tool("first", r#"{ "extensions": { "key": 1 } }"#));
+        assert_ne!(original, tool("second", r#"{"extensions":{"key":1}}"#));
+        assert_ne!(original, tool("first", r#"{"extensions":{"key":2}}"#));
+    }
 
     #[test]
     fn replay_content_is_the_final_assistant_origin_segment() {
-        let tool_result = |text: &str| ContentBlock::ToolResult {
-            call_id: ToolCallId::new("call"),
-            name: None,
-            content: vec![ContentBlock::text(text)],
-            discovered_tools: None,
-            is_error: false,
-            extensions: mpx_protocol::Extensions::new(),
-        };
+        let tool_result = |text| ContentBlock::tool_result("call", vec![ContentBlock::text(text)]);
         let message = Message::builder()
             .role(Role::Assistant)
             .content(vec![

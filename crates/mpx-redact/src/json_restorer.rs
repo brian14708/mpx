@@ -195,7 +195,8 @@ impl JsonRestorer {
                         cursor = input.len();
                     }
                 } else {
-                    cursor += decode_escape_step(&mut value.escape, &input[cursor..], &mut self.decoded);
+                    cursor +=
+                        decode_escape_step(&mut value.escape, &input[cursor..], &mut self.decoded);
                 }
             }
 

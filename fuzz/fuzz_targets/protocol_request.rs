@@ -3,9 +3,11 @@
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use mpx_fuzz::{find, protocol, translator_from_flags};
-use mpx_protocol::{ModelRequest, Protocol};
-use serde_json::value::RawValue;
+use mpx_fuzz::{find, protocol, protocol_input::RESPONSES_COMPACTION, transcoder_from_flags};
+use mpx_protocol::{Error, ModelRequest, Protocol, RequestExt as _};
+use serde_json::{Value, value::RawValue};
+
+const COMPACTION_PATH: &str = "/v1/responses/compact";
 
 fn path_for(protocol: Protocol) -> &'static str {
     match protocol {
@@ -24,7 +26,8 @@ fuzz_target!(|data: &[u8]| {
     }
     let client_protocol = protocol(data[0]);
     let upstream_protocol = protocol(data[1]);
-    let translator = translator_from_flags(data[2]);
+    let compact = client_protocol == Protocol::Responses && data[2] & RESPONSES_COMPACTION != 0;
+    let transcoder = transcoder_from_flags(data[2]);
     let body = &data[3..];
     let Ok(text) = std::str::from_utf8(body) else {
         return;
@@ -32,11 +35,16 @@ fuzz_target!(|data: &[u8]| {
     let Ok(raw) = serde_json::from_str::<Box<RawValue>>(text) else {
         return;
     };
-    let request = http::Request::post(path_for(client_protocol))
+    let path = if compact {
+        COMPACTION_PATH
+    } else {
+        path_for(client_protocol)
+    };
+    let request = http::Request::post(path)
         .header("content-type", "application/json")
         .body(raw)
         .expect("static request parts are valid");
-    let Ok(decoded) = translator.decode_request(request) else {
+    let Ok(decoded) = transcoder.decode_request(request) else {
         return;
     };
     let json = serde_json::to_vec(decoded.body()).expect("decoded request serializes");
@@ -44,9 +52,28 @@ fuzz_target!(|data: &[u8]| {
         serde_json::from_slice(&json).expect("serialized model request decodes");
     assert_eq!(restored, *decoded.body());
 
-    let Ok(prepared) = translator.encode_request(&decoded, upstream_protocol) else {
+    if compact {
+        let endpoint = decoded.context().unwrap().endpoint().unwrap();
+        assert!(endpoint.is_compaction());
+        assert!(endpoint.is_generation());
+        assert!(!endpoint.stream());
+        assert!(!decoded.body().stream);
+    }
+    let prepared = transcoder.encode_request(&decoded, upstream_protocol);
+    if compact && upstream_protocol != Protocol::Responses {
+        assert!(matches!(prepared, Err(Error::InvalidRequest { .. })));
+        return;
+    }
+    let Ok(prepared) = prepared else {
         return;
     };
+    if compact {
+        assert_eq!(prepared.wire.uri().path(), COMPACTION_PATH);
+        assert!(prepared.reply.upstream_endpoint().is_compaction());
+        assert!(!prepared.reply.upstream_endpoint().stream());
+        let output: Value = serde_json::from_str(prepared.wire.body().get()).unwrap();
+        assert!(output.get("stream").is_none());
+    }
     let encoded = Bytes::copy_from_slice(prepared.wire.body().get().as_bytes());
     if find(body, b"__mpx").is_none() {
         assert!(

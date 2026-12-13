@@ -16,7 +16,7 @@ use http_body::{Body as HttpBody, Frame};
 use http_body_util::Full;
 use mpx_protocol::{
     ApiError, ApiErrorKind, ContentBlock, ModelRequest, ModelResponse, ModelResponseBody, Protocol,
-    Role, Translator,
+    Role, Transcoder,
 };
 use mpx_tower::{BoxError, IngressLayer, ResponseBody, Upstream, UpstreamService, transport::Body};
 use serde_json::json;
@@ -216,13 +216,13 @@ async fn ingress_maps_transport_and_decode_failures_to_chat_errors() {
                 .map(|body| Response::new(Full::new(Bytes::from_static(body))))
                 .map_err(io::Error::from)
         });
-        let translator = Translator::default();
+        let transcoder = Transcoder::default();
         let client =
-            UpstreamService::new(transport, translator.clone()).default_upstream(Upstream::new(
+            UpstreamService::new(transport, transcoder.clone()).default_upstream(Upstream::new(
                 Protocol::Messages,
                 Uri::from_static("https://upstream.example"),
             ));
-        let service = IngressLayer::new(translator).layer(client);
+        let service = IngressLayer::new(transcoder).layer(client);
         let request = post_json(
             "/v1/chat/completions",
             &json!({"model":"claude-sonnet-4-8","messages":[{"role":"user","content":"hello"}]}),
@@ -236,7 +236,7 @@ async fn ingress_maps_transport_and_decode_failures_to_chat_errors() {
 
 #[tokio::test]
 async fn ingress_translates_raw_client_http_through_model_service() {
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let inner = service_fn(|request: Request<ModelRequest>| async move {
         assert_eq!(request.body().messages[0].role.value(), Some(&Role::User));
         Ok::<_, BoxError>(Response::new(ResponseBody::Model(
@@ -249,7 +249,7 @@ async fn ingress_translates_raw_client_http_through_model_service() {
             ),
         )))
     });
-    let service = IngressLayer::new(translator).layer(ConcurrencyLimit::new(inner, 1));
+    let service = IngressLayer::new(transcoder).layer(ConcurrencyLimit::new(inner, 1));
     let request = post_json(
         "/v1/chat/completions",
         &json!({"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}]}),
@@ -270,7 +270,7 @@ async fn ingress_rejects_invalid_json_with_protocol_error_shape() {
             ModelResponseBody::Error(ApiError::new(ApiErrorKind::Internal, "unused")),
         )))
     });
-    let service = IngressLayer::new(Translator::default()).layer(inner);
+    let service = IngressLayer::new(Transcoder::default()).layer(inner);
     let request = Request::post("/v1/chat/completions")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from_static(b"invalid json")))
@@ -283,7 +283,7 @@ async fn ingress_rejects_invalid_json_with_protocol_error_shape() {
 
 #[tokio::test]
 async fn ingress_preserves_state_for_a_buffered_non_clone_model_service() {
-    let mut service = IngressLayer::new(Translator::default())
+    let mut service = IngressLayer::new(Transcoder::default())
         .layer(Buffer::new(CountingModelService { calls: 0 }, 1));
     for expected in ["call-1", "call-2"] {
         let request = post_json(
@@ -303,7 +303,7 @@ async fn ingress_preserves_state_for_a_buffered_non_clone_model_service() {
 
 #[tokio::test]
 async fn ingress_drives_inner_readiness_concurrently_across_requests() {
-    let service = IngressLayer::new(Translator::default()).layer(ReadinessBarrier::new());
+    let service = IngressLayer::new(Transcoder::default()).layer(ReadinessBarrier::new());
     let request = || {
         post_json(
             "/v1/chat/completions",
@@ -329,7 +329,7 @@ async fn ingress_waits_for_the_body_before_polling_the_inner_service() {
         br#"{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}]}"#,
     ));
     let mut service =
-        IngressLayer::new(Translator::default()).layer(ReadinessProbe::new(Arc::clone(&polls)));
+        IngressLayer::new(Transcoder::default()).layer(ReadinessProbe::new(Arc::clone(&polls)));
     let request = Request::post("/v1/chat/completions")
         .header(header::CONTENT_TYPE, "application/json")
         .body(body)
@@ -353,7 +353,7 @@ async fn ingress_uses_a_custom_error_mapper_for_tower_errors() {
     let inner = service_fn(|_: Request<ModelRequest>| async {
         Err::<Response<ResponseBody>, _>(io::Error::from(io::ErrorKind::ConnectionReset))
     });
-    let service = IngressLayer::new(Translator::default())
+    let service = IngressLayer::new(Transcoder::default())
         .with_error_mapper(|error| {
             assert!(error.to_string().contains("connection reset"));
             ApiError::new(ApiErrorKind::RateLimit, "try later")
@@ -371,7 +371,7 @@ async fn ingress_uses_a_custom_error_mapper_for_tower_errors() {
 }
 
 async fn echo(request: Request<Full<Bytes>>) -> Response<Body> {
-    IngressLayer::new(Translator::default())
+    IngressLayer::new(Transcoder::default())
         .layer(service_fn(async |request: Request<ModelRequest>| {
             let text = request
                 .body()

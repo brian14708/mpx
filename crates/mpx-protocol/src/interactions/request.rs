@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    AdapterContext, ContentBlock, Continuation, DiagnosticKind, Endpoint, Error, Extensions, Message,
+    CodecContext, ContentBlock, Continuation, DiagnosticKind, Endpoint, Error, Extensions, Message,
     ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, Protocol, ReasoningParams, Result,
-    Role, SamplingParams, StopReason, Tool, ToolChoice, gemini::ThinkingLevel, json::insert_option,
+    Role, SamplingParams, StopReason, Tool, ToolChoice, gemini, json::insert_option,
     reasoning::parse_provider_summary, request::take_session_id,
 };
 
@@ -316,7 +316,7 @@ fn decode_format(mut value: Value) -> Option<OutputFormat> {
 pub(super) fn encode(
     req: &ModelRequest,
     source: Option<Protocol>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Map<String, Value>> {
     if req.model.is_empty() {
         return Err(invalid("expected a model or agent"));
@@ -337,6 +337,11 @@ pub(super) fn encode(
             json!(continuation.previous_response_id),
         );
         insert_option(&mut wire, "store", continuation.store.map(Value::Bool));
+    } else if source.is_some_and(|source| source != PROTOCOL)
+        && wire.get("background") != Some(&Value::Bool(true))
+        && !wire.contains_key(CONTINUATION_TOKEN_FIELD)
+    {
+        wire.entry("store").or_insert(Value::Bool(false));
     }
     if !req.metadata.is_empty() {
         wire.insert("user_metadata".to_owned(), json!(req.metadata));
@@ -374,10 +379,11 @@ pub(super) fn encode(
             json!(instructions.join("\n\n")),
         );
     }
+    let validated = gemini::validates_all_functions(&req.tools, req.tool_choice());
     let tools: Vec<_> = req
         .tools
         .iter()
-        .filter_map(|tool| encode_tool(tool, cx).transpose())
+        .filter_map(|tool| encode_tool(tool, validated, cx).transpose())
         .collect::<Result<_>>()?;
     ToolChoice::validate_callable(
         req.tool_choice(),
@@ -389,7 +395,7 @@ pub(super) fn encode(
         PROTOCOL,
         cx,
     )?;
-    let generation_config = encode_config(req, &tools, source, cx)?;
+    let generation_config = encode_config(req, &tools, source, validated, cx)?;
     if !tools.is_empty() {
         wire.insert("tools".to_owned(), json!(tools));
     }
@@ -403,10 +409,13 @@ pub(super) fn encode(
 fn append_instructions(
     blocks: &[ContentBlock],
     instructions: &mut Vec<String>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<()> {
     for block in blocks {
-        if let ContentBlock::Text { text, extensions } = block {
+        if let ContentBlock::Text {
+            text, extensions, ..
+        } = block
+        {
             if extensions.has_wire_payload_fields() {
                 cx.diagnose(
                     DiagnosticKind::Dropped,
@@ -431,7 +440,7 @@ fn append_instructions(
 fn encode_input(
     messages: &[Message],
     first_turn: usize,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Option<Value>> {
     let mut steps = Vec::new();
     for (index, message) in messages.iter().enumerate() {
@@ -485,7 +494,7 @@ fn flush_step(
     content: &mut Vec<Value>,
     kind: &str,
     message: &Message,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<()> {
     if !content.is_empty() {
         steps.push(merge(
@@ -498,7 +507,7 @@ fn flush_step(
     Ok(())
 }
 
-fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
+fn encode_tool(tool: &Tool, validated: bool, cx: &CodecContext) -> Result<Option<Value>> {
     match tool {
         Tool::Function {
             name,
@@ -509,7 +518,7 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
             metadata: _,
             extensions,
         } => {
-            if strict.is_some() || defer_loading.is_some() {
+            if strict.is_some_and(|strict| !strict || !validated) || defer_loading.is_some() {
                 cx.diagnose(
                     DiagnosticKind::Dropped,
                     PROTOCOL,
@@ -558,11 +567,7 @@ fn encode_tool(tool: &Tool, cx: &AdapterContext) -> Result<Option<Value>> {
     }
 }
 
-fn encode_choice(
-    choice: &ToolChoice,
-    tools: &[Value],
-    cx: &AdapterContext,
-) -> Result<Option<Value>> {
+fn encode_choice(choice: &ToolChoice, tools: &[Value], cx: &CodecContext) -> Result<Option<Value>> {
     let value = match choice {
         ToolChoice::Auto => json!("auto"),
         ToolChoice::None => json!("none"),
@@ -607,7 +612,7 @@ fn encode_choice(
     Ok(Some(value))
 }
 
-fn encode_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Value> {
+fn encode_format(format: &OutputFormat, cx: &CodecContext) -> Result<Value> {
     if format.strict.is_some() {
         cx.diagnose(
             DiagnosticKind::Dropped,
@@ -639,7 +644,8 @@ fn encode_config(
     req: &ModelRequest,
     tools: &[Value],
     source: Option<Protocol>,
-    cx: &AdapterContext,
+    validated: bool,
+    cx: &CodecContext,
 ) -> Result<Option<Value>> {
     let translated = source != Some(PROTOCOL);
     let sampling = &req.sampling;
@@ -669,23 +675,30 @@ fn encode_config(
         .reasoning
         .as_ref()
         .and_then(|reasoning| reasoning.effort.as_ref());
-    let levels = cx.model_capabilities(PROTOCOL, &req.model).reasoning_levels;
-    let thinking_level =
-        effort.and_then(|effort| ThinkingLevel::from_effort(effort, translated, levels));
-    if translated && effort.is_some() && thinking_level.is_none() {
-        cx.diagnose(
-            DiagnosticKind::Dropped,
-            PROTOCOL,
-            "generation_config.thinking_level",
-            "an unrecognized reasoning effort was omitted",
-        )?;
-    }
+    let profile = cx.model_capabilities(PROTOCOL);
+    let thinking_level = effort
+        .map(|effort| gemini::thinking_level(effort, translated, PROTOCOL, cx))
+        .transpose()?
+        .flatten();
+    let (temperature, top_p) = if profile.sampling {
+        (sampling.temperature, sampling.top_p)
+    } else {
+        if sampling.temperature.is_some() || sampling.top_p.is_some() {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                PROTOCOL,
+                "generation_config.temperature",
+                "this model does not accept temperature or top_p",
+            )?;
+        }
+        (None, None)
+    };
     let config = GenerationConfig {
         max_output_tokens: sampling.max_output_tokens,
         seed: sampling.seed,
         stop_sequences: sampling.stop_sequences.clone(),
-        temperature: sampling.temperature,
-        top_p: sampling.top_p,
+        temperature,
+        top_p,
         thinking_level,
         // The API accepts only `auto` and `none`; other summary modes
         // (`concise`, `detailed`) still ask for summaries.
@@ -700,7 +713,8 @@ fn encode_config(
                         .map_or_else(|| summary.text(), AsRef::<str>::as_ref)
                 } else if summary
                     .value()
-                    .is_none_or(crate::ReasoningSummary::is_visible)
+                    .copied()
+                    .is_none_or(crate::ReasoningDisplay::is_visible)
                 {
                     "auto"
                 } else {
@@ -708,25 +722,28 @@ fn encode_config(
                 }
                 .to_owned()
             }),
-        tool_choice: req
-            .tool_choice
-            .as_ref()
-            .map(|choice| match choice.value() {
-                Some(choice) => encode_choice(choice, tools, cx),
-                None if !translated => Ok(Some(json!(choice.text()))),
-                None if source == Some(Protocol::Responses) => Ok(Some(json!("auto"))),
-                None => {
-                    cx.diagnose(
-                        DiagnosticKind::Dropped,
-                        PROTOCOL,
-                        "tool_choice",
-                        "native tool choice belongs to another protocol",
-                    )?;
-                    Ok(None)
-                }
-            })
-            .transpose()?
-            .flatten(),
+        tool_choice: if validated {
+            Some(json!("validated"))
+        } else {
+            req.tool_choice
+                .as_ref()
+                .map(|choice| match choice.value() {
+                    Some(choice) => encode_choice(choice, tools, cx),
+                    None if !translated => Ok(Some(json!(choice.text()))),
+                    None if source == Some(Protocol::Responses) => Ok(Some(json!("auto"))),
+                    None => {
+                        cx.diagnose(
+                            DiagnosticKind::Dropped,
+                            PROTOCOL,
+                            "tool_choice",
+                            "native tool choice belongs to another protocol",
+                        )?;
+                        Ok(None)
+                    }
+                })
+                .transpose()?
+                .flatten()
+        },
         extra: extension,
     };
     let value = serde_json::to_value(config).map_err(|error| Error::json(PROTOCOL, error))?;

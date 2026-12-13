@@ -23,7 +23,7 @@ use mpx_protocol::json::encoded_size_within as measure;
 use mpx_protocol::{
     ApiError, ApiErrorKind, BlockDelta, ContentBlock, Diagnostics, Endpoint, ModelRequest,
     ModelResponse, ModelResponseBody, Operation, Protocol, RequestContext, RequestUsageHints,
-    ResponseAccumulator, StopReason, StreamEvent, Translator, Usage,
+    ResponseAccumulator, StopReason, StreamEvent, Transcoder, Usage,
 };
 use mpx_store::{
     AttemptLog, Bundle, ConversationKey, Event, HttpHeader, HttpMetadata, LogSource, Outcome,
@@ -167,7 +167,7 @@ impl StoreCapture {
         }
     }
 
-    pub(crate) fn begin(&self, parts: &mut Parts, translator: &Translator) -> Option<RequestGuard> {
+    pub(crate) fn begin(&self, parts: &mut Parts, transcoder: &Transcoder) -> Option<RequestGuard> {
         let scope = parts.extensions.get::<CaptureScope>()?.clone();
         if key_part(&scope.owner).is_err()
             || scope
@@ -193,7 +193,7 @@ impl StoreCapture {
                 .is_some_and(Endpoint::is_passthrough))
         .then(|| {
             let protocol = parts.extensions.get::<CaptureProtocol>().map(|hint| hint.0);
-            NativeRequest::new(parts, translator.clone(), protocol)
+            NativeRequest::new(parts, transcoder.clone(), protocol)
         });
         let path = capture_path.as_ref().map(|path| path.0.as_str());
         let mut http = request_head(&parts.method, &parts.uri, &parts.headers, path);
@@ -490,6 +490,9 @@ impl RequestGuard {
             if let Some(endpoint) = endpoint {
                 event.protocol = Some(endpoint.protocol().as_str().into());
                 event.streaming = endpoint.stream();
+                if endpoint.is_compaction() {
+                    pending.log.call_kind = Some(CallKind::Compaction);
+                }
             }
             event.operation = Some(
                 endpoint
@@ -516,8 +519,7 @@ impl RequestGuard {
                         .or(self.capture.fallback_session.as_deref()),
                 );
             }
-            if !endpoint.is_some_and(|endpoint| endpoint.operation() == Some(&Operation::Generate))
-            {
+            if !endpoint.is_some_and(Endpoint::is_generation) {
                 return;
             }
             if pending.log.conversation.is_none() {
@@ -753,13 +755,17 @@ impl RequestGuard {
             ))
         });
         if let Some(native) = &self.native {
+            let endpoint = native.endpoint(&self.headers);
+            if endpoint.as_ref().is_some_and(Endpoint::is_compaction) {
+                bundle.request.call_kind = Some(CallKind::Compaction);
+            }
             let request =
                 native.decode_request(&self.headers, &bundle, self.capture.limits.per_transcript);
             let model = request
                 .as_ref()
                 .ok()
                 .and_then(|request| label(&request.model))
-                .or_else(|| native.model_from_endpoint(&self.headers));
+                .or_else(|| endpoint.as_ref()?.model_from_path().map(str::to_owned));
             if let Some(model) = model {
                 bundle.request.event.model = Some(model.clone());
                 if let Some(attempt) = bundle.attempts.last_mut() {
@@ -809,7 +815,7 @@ impl RequestGuard {
                 session_id.as_deref(),
                 &mut reservations,
             );
-        } else {
+        } else if bundle.request.call_kind.is_none() {
             let session =
                 observed_session(session_id.as_deref(), bundle.request.conversation.as_ref())
                     .unwrap_or_default();
@@ -839,7 +845,11 @@ impl RequestGuard {
                 .outcome(outcome)
                 .maybe_user_agent(bundle.request.event.http.user_agent.clone())
                 .build();
-            bundle.request.call_kind = classify_capture(session, &self.headers, Some(&mut call));
+            let inferred_kind = classify_capture(session, &self.headers, Some(&mut call));
+            bundle.request.call_kind = bundle.request.call_kind.or(inferred_kind);
+            if let Some(kind) = bundle.request.call_kind {
+                call.kind = kind;
+            }
             if let Some(project) = &self.capture.project
                 && (!project(&mut call)
                     || call.id != bundle.request.request_id
@@ -1212,7 +1222,6 @@ fn has_generated_text(event: &StreamEvent) -> bool {
         StreamEvent::BlockDelta {
             delta:
                 BlockDelta::Text(text)
-                | BlockDelta::ScoredText { text, .. }
                 | BlockDelta::Reasoning(text)
                 | BlockDelta::ReasoningSummary(text)
                 | BlockDelta::Refusal(text)
@@ -1290,7 +1299,7 @@ impl AttemptGuard {
     pub(crate) fn response(
         self,
         response: Response<crate::ResponseBody>,
-        translator: &Translator,
+        transcoder: &Transcoder,
     ) -> Response<crate::ResponseBody> {
         let (head, body) = response.into_parts();
         let body = match body {
@@ -1308,14 +1317,16 @@ impl AttemptGuard {
                     metadata: StreamMetadata::default(),
                     guard: self,
                 };
-                crate::ResponseBody::Model(ModelResponseBody::Stream(stream.observe(move |event| {
-                    observation
-                        .metadata
-                        .observe_result(event, observation.guard.started);
-                })))
+                crate::ResponseBody::Model(ModelResponseBody::Stream(stream.observe(
+                    move |event| {
+                        observation
+                            .metadata
+                            .observe_result(event, observation.guard.started);
+                    },
+                )))
             }
             crate::ResponseBody::Passthrough(body) if !body.is_end_stream() => {
-                let native = self.native_capture(translator, &head);
+                let native = self.native_capture(transcoder, &head);
                 crate::ResponseBody::Passthrough(
                     UpstreamBody {
                         inner: body,
@@ -1335,7 +1346,7 @@ impl AttemptGuard {
 
     fn native_capture(
         &self,
-        translator: &Translator,
+        transcoder: &Transcoder,
         head: &http::response::Parts,
     ) -> Option<NativeCapture> {
         if !head.status.is_success()
@@ -1355,7 +1366,7 @@ impl AttemptGuard {
             .state
             .edit(|pending| pending.transcript_limits.clone());
         let decoding = NativeDecoding::new(
-            translator.clone(),
+            transcoder.clone(),
             self.native?,
             response.into_parts().0,
             limits.reservation(),

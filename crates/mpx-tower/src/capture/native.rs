@@ -1,13 +1,13 @@
-use crate::transport::{HttpTranslator as _, ResponseBuffer, SseFramer, is_event_stream};
+use crate::transport::{HttpTranscoder as _, ResponseBuffer, SseFramer, is_event_stream};
 use std::time::Instant;
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, Uri, request::Parts};
 use mpx_graph::CallOutcome;
 use mpx_protocol::{
-    ApiError, ApiErrorKind, Endpoint, Error, GenerationBody, ModelRequest, ModelResponse,
-    ModelResponseBody, Operation, Protocol, ResponseAccumulator, ResponseStreamDecoder,
-    StreamEvent, Translator,
+    ApiError, ApiErrorKind, Endpoint, Error, ModelRequest, ModelResponse, ModelResponseBody,
+    Protocol, ResponseAccumulator, ResponseStreamDecoder, StreamEvent, Transcoder,
+    WireResponseBody,
 };
 use mpx_store::{Bundle, HttpHeader, RawBody, StreamEnd};
 
@@ -16,7 +16,7 @@ use crate::ingress::decode_content_encoding;
 
 #[derive(Debug)]
 pub(super) struct NativeRequest {
-    translator: Translator,
+    transcoder: Transcoder,
     method: Method,
     uri: Uri,
     protocol: Option<Protocol>,
@@ -29,9 +29,9 @@ pub(super) struct RequestDecodeError {
 }
 
 impl NativeRequest {
-    pub(super) fn new(parts: &Parts, translator: Translator, protocol: Option<Protocol>) -> Self {
+    pub(super) fn new(parts: &Parts, transcoder: Transcoder, protocol: Option<Protocol>) -> Self {
         Self {
-            translator,
+            transcoder,
             method: parts.method.clone(),
             uri: parts.uri.clone(),
             protocol,
@@ -63,7 +63,7 @@ impl NativeRequest {
             bundle,
             body,
             protocol,
-            &self.translator,
+            &self.transcoder,
             limits.reservation(),
         )
     }
@@ -78,7 +78,7 @@ impl NativeRequest {
     }
 
     fn detect_endpoint(&self, head: &Parts) -> Option<Endpoint> {
-        self.translator
+        self.transcoder
             .detect(head)
             .filter(|endpoint| !endpoint.is_passthrough())
     }
@@ -94,7 +94,7 @@ impl NativeRequest {
         let endpoint = self.detect_endpoint(&head);
         let protocol = endpoint.as_ref().map(Endpoint::protocol).or(self.protocol);
         let header_session = || {
-            self.translator
+            self.transcoder
                 .session_id_from_headers(protocol, headers)
                 .ok()
                 .flatten()
@@ -125,12 +125,10 @@ impl NativeRequest {
             let Ok(json) = serde_json::from_slice(&body) else {
                 return Ok(None);
             };
-            self.translator
+            self.transcoder
                 .session_id_from_wire(protocol, headers, json)
         };
-        let Some(endpoint) =
-            endpoint.filter(|endpoint| endpoint.operation() == Some(&Operation::Generate))
-        else {
+        let Some(endpoint) = endpoint.filter(Endpoint::is_generation) else {
             let session = session_hint()
                 .map(|hint| hint.or_else(header_session))
                 .ok()
@@ -141,7 +139,7 @@ impl NativeRequest {
             });
         };
         head.extensions.insert(endpoint);
-        self.translator
+        self.transcoder
             .decode_http_request(Request::from_parts(head, body.clone()))
             .map(Request::into_body)
             .map_err(|_| RequestDecodeError {
@@ -150,9 +148,8 @@ impl NativeRequest {
             })
     }
 
-    pub(super) fn model_from_endpoint(&self, headers: &HeaderMap) -> Option<String> {
+    pub(super) fn endpoint(&self, headers: &HeaderMap) -> Option<Endpoint> {
         self.detect_endpoint(&self.head(headers))
-            .and_then(|endpoint| endpoint.model_from_path().map(str::to_owned))
     }
 }
 
@@ -170,7 +167,7 @@ pub(super) enum DecodedResponse {
 /// Separates transport sniffing and framing from translation of captured provider payloads.
 #[derive(Debug)]
 struct NativeResponse {
-    translator: Translator,
+    transcoder: Transcoder,
     protocol: Protocol,
     head: http::response::Parts,
     state: NativeResponseState,
@@ -185,17 +182,17 @@ enum NativeResponseState {
 
 impl NativeResponse {
     fn new(
-        translator: Translator,
+        transcoder: Transcoder,
         protocol: Protocol,
         head: http::response::Parts,
     ) -> mpx_protocol::Result<Self> {
         let state = if head.status.is_success() && is_event_stream(&head.headers) {
-            Self::stream(&translator, protocol)?
+            Self::stream(&transcoder, protocol)?
         } else {
             NativeResponseState::Buffered(ResponseBuffer::new(head.status.is_success()))
         };
         Ok(Self {
-            translator,
+            transcoder,
             protocol,
             head,
             state,
@@ -203,11 +200,11 @@ impl NativeResponse {
     }
 
     fn stream(
-        translator: &Translator,
+        transcoder: &Transcoder,
         protocol: Protocol,
     ) -> mpx_protocol::Result<NativeResponseState> {
-        let framing = SseFramer::new(translator.adapter_options().max_sse_event_bytes);
-        let decoder = translator.response_stream_decoder(protocol)?;
+        let framing = SseFramer::new(transcoder.codec_options().max_sse_event_bytes);
+        let decoder = transcoder.response_stream_decoder(protocol)?;
         Ok(NativeResponseState::Stream(Box::new((framing, decoder))))
     }
 
@@ -225,12 +222,12 @@ impl NativeResponse {
     ) -> mpx_protocol::Result<()> {
         if let NativeResponseState::Buffered(buffer) = &mut self.state {
             let Some(tail) =
-                buffer.push(bytes, self.translator.adapter_options().max_response_bytes)?
+                buffer.push(bytes, self.transcoder.codec_options().max_response_bytes)?
             else {
                 return Ok(());
             };
             let prefix = std::mem::take(buffer).into_bytes();
-            self.state = Self::stream(&self.translator, self.protocol)?;
+            self.state = Self::stream(&self.transcoder, self.protocol)?;
             self.push_frames(prefix, &mut observe)?;
             bytes = tail;
         }
@@ -247,7 +244,7 @@ impl NativeResponse {
             if framing.push(bytes, |frame| {
                 decoder
                     .push(frame, &mut observe)
-                    .map(mpx_protocol::StreamStatus::is_complete)
+                    .map(mpx_protocol::StreamStatus::is_terminal)
             })? {
                 self.state = NativeResponseState::Terminal;
             }
@@ -266,10 +263,10 @@ impl NativeResponse {
                 if eof {
                     let (framing, mut decoder) = *stream;
                     if !framing.finish(|frame| {
-                    decoder
-                        .push(frame, &mut observe)
-                        .map(mpx_protocol::StreamStatus::is_complete)
-                })? {
+                        decoder
+                            .push(frame, &mut observe)
+                            .map(mpx_protocol::StreamStatus::is_terminal)
+                    })? {
                         decoder.finish(observe)?;
                     }
                 }
@@ -290,10 +287,10 @@ impl NativeResponse {
                         protocol: self.protocol,
                         message: error.to_string(),
                     })?;
-                let response = Response::from_parts(self.head, GenerationBody::Json(raw));
+                let response = Response::from_parts(self.head, WireResponseBody::Json(raw));
                 match self
-                    .translator
-                    .decode_generation(response, self.protocol)?
+                    .transcoder
+                    .decode_reply(response, self.protocol)?
                     .into_body()
                 {
                     ModelResponseBody::Complete(response) => {
@@ -320,13 +317,13 @@ pub(super) struct NativeDecoding {
 
 impl NativeDecoding {
     pub(super) fn new(
-        translator: Translator,
+        transcoder: Transcoder,
         protocol: Protocol,
         head: http::response::Parts,
         allocation: Reservation,
     ) -> mpx_protocol::Result<Self> {
         Ok(Self {
-            decoder: NativeResponse::new(translator, protocol, head)?,
+            decoder: NativeResponse::new(transcoder, protocol, head)?,
             failure: None,
             transcript: Ok(ResponseAccumulator::new()),
             allocation,
@@ -419,7 +416,7 @@ fn observe_response(
     bundle: &Bundle,
     body: Option<&RawBody>,
     protocol: Protocol,
-    translator: &Translator,
+    transcoder: &Transcoder,
     allocation: Reservation,
 ) -> CapturedResponse {
     let http = &bundle.request.event.http;
@@ -450,7 +447,7 @@ fn observe_response(
         Err(_) => return Err("response_decode"),
     };
     let mut decoding = NativeDecoding::new(
-        translator.clone(),
+        transcoder.clone(),
         protocol,
         head.into_parts().0,
         allocation,
@@ -537,7 +534,7 @@ mod tests {
                 &bundle,
                 Some(&body),
                 Protocol::Messages,
-                &Translator::default(),
+                &Transcoder::default(),
                 limits.reservation(),
             ),
             Ok((

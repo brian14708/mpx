@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    AdapterContext, ContentBlock, DiagnosticKind, Error, Message, ModelRequest, Protocol, Result,
-    Role, ToolCallId, ToolExecutor,
+    CodecContext, ContentBlock, DiagnosticKind, Endpoint, Error, Message, ModelRequest, Protocol,
+    Result, Role, ToolCallId, ToolExecutor,
 };
 
 /// Validates structural tool-call invariants before encoding.
@@ -11,10 +11,11 @@ use crate::{
 /// that make the selected target impossible to encode return an error.
 pub(crate) fn validate_request(
     request: &ModelRequest,
-    target: Protocol,
+    endpoint: &Endpoint,
     source: Protocol,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<()> {
+    let target = endpoint.protocol();
     let mut calls = HashSet::new();
     for message in &request.messages {
         for block in &message.content {
@@ -47,7 +48,7 @@ pub(crate) fn validate_request(
             }
         }
     }
-    if request.messages.is_empty() {
+    if request.messages.is_empty() && !endpoint.is_compaction() {
         cx.diagnose(
             DiagnosticKind::Approximated,
             target,
@@ -126,7 +127,7 @@ fn can_merge_assistant(previous: &Message, message: &Message) -> bool {
 pub(crate) fn repair_history(
     request: &mut ModelRequest,
     target: Protocol,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<bool> {
     let recorded = cx.diagnostics.emissions();
     let merged = merge_split_assistant_messages(request, target, cx)?;
@@ -262,7 +263,7 @@ impl Exchange {
     }
 
     /// Emits the exchange's results in call order, then everything else.
-    fn close(self, output: &mut Vec<Message>, target: Protocol, cx: &AdapterContext) -> Result<()> {
+    fn close(self, output: &mut Vec<Message>, target: Protocol, cx: &CodecContext) -> Result<()> {
         if self.is_paired() {
             output.extend(self.following);
             return Ok(());
@@ -360,7 +361,7 @@ impl Exchange {
 fn orphans_to_text(
     mut message: Message,
     target: Protocol,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Option<Message>> {
     if !message
         .content
@@ -426,7 +427,7 @@ fn unique_id(
 fn merge_split_assistant_messages(
     request: &mut ModelRequest,
     target: Protocol,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<bool> {
     if !request
         .messages

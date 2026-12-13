@@ -55,6 +55,18 @@ impl From<&str> for EnumToken<ServiceTier> {
     }
 }
 
+impl From<String> for EnumToken<Modality> {
+    fn from(text: String) -> Self {
+        Self::parse_text(text)
+    }
+}
+
+impl From<&str> for EnumToken<Modality> {
+    fn from(text: &str) -> Self {
+        Self::parse_text(text.to_owned())
+    }
+}
+
 impl EnumToken<ServiceTier> {
     pub(crate) fn wire_text(&self) -> &str {
         self.value()
@@ -74,6 +86,7 @@ pub struct RequestUsageHints {
 }
 
 /// Lifetime evidence from a request's cache-write options.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheWriteHint {
@@ -178,18 +191,6 @@ pub enum Modality {
     Document,
 }
 
-impl From<String> for EnumToken<Modality> {
-    fn from(text: String) -> Self {
-        Self::parse_text(text)
-    }
-}
-
-impl From<&str> for EnumToken<Modality> {
-    fn from(text: &str) -> Self {
-        Self::parse_text(text.to_owned())
-    }
-}
-
 /// Per-model or per-modality token usage slice.
 #[non_exhaustive]
 #[serde_with::skip_serializing_none]
@@ -252,7 +253,9 @@ impl Usage {
     /// Returns the generation speed when the provider reports it alongside usage.
     #[must_use]
     pub fn reported_speed(&self) -> Option<&str> {
-        self.extensions.wire_field(Protocol::Messages, "speed")?.as_str()
+        self.extensions
+            .wire_field(Protocol::Messages, "speed")?
+            .as_str()
     }
 
     /// Applies a partial report, including any extensions.
@@ -385,7 +388,7 @@ impl Usage {
 
     /// Returns output tokens excluding reasoning (Gemini `candidatesTokenCount`).
     #[must_use]
-    pub fn visible_output_tokens(&self) -> u64 {
+    pub(crate) fn visible_output_tokens(&self) -> u64 {
         self.output_tokens
             .unwrap_or(0)
             .saturating_sub(self.reasoning())

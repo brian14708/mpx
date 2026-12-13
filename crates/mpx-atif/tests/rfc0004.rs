@@ -14,11 +14,11 @@ use mpx_atif::v2::{
     write_events_jsonl, write_trajectories_jsonl,
 };
 use mpx_graph::{
-    CallOutcome, CallRecord, MessageGraph, ThreadMetadata, ThreadRole, snapshot::Snapshot,
+    CallOutcome, CallRecord, MessageGraph, ThreadMetadata, ThreadRole, TruncationInfo,
+    TruncationStrategy, snapshot::Snapshot,
 };
 use mpx_protocol::{
-    ContentBlock, Extensions, Message, ModelRequest, ModelResponse, Role, Tool, ToolMetadata,
-    TruncationStrategy, Usage,
+    ContentBlock, Extensions, Message, ModelRequest, ModelResponse, Role, Tool, ToolMetadata, Usage,
 };
 use serde_json::json;
 
@@ -52,7 +52,7 @@ fn archive_reader_checks_effective_pax_paths_and_entry_types() {
 #[test]
 fn protojson_integer_strings_serialize_as_numbers() {
     use mpx_atif::v2::{CanonicalShellCommand, Step};
-    use mpx_protocol::{BlobReference, TruncationInfo};
+    use mpx_protocol::BlobReference;
 
     let step: Step = serde_json::from_value(json!({
         "source": "agent",
@@ -69,8 +69,14 @@ fn protojson_integer_strings_serialize_as_numbers() {
     assert_eq!(serialized["step_id"], 1);
     assert_eq!(serialized["metrics"]["input_tokens"], u64::MAX);
     assert!(serialized["metrics"].get("output_tokens").is_none());
-    assert_eq!(serialized["metrics"]["prompt_token_ids"], json!([10, 20, 30]));
-    assert_eq!(serialized["metrics"]["completion_token_ids"], json!([-1, 42]));
+    assert_eq!(
+        serialized["metrics"]["prompt_token_ids"],
+        json!([10, 20, 30])
+    );
+    assert_eq!(
+        serialized["metrics"]["completion_token_ids"],
+        json!([-1, 42])
+    );
 
     let blob: BlobReference = serde_json::from_value(json!({
         "uri": "blobs/sha256/ab/abcd",
@@ -86,7 +92,10 @@ fn protojson_integer_strings_serialize_as_numbers() {
         "blob": { "uri": "blobs/sha256/ab/abcd", "media_type": "text/plain", "size_bytes": "65536" }
     }))
     .unwrap();
-    assert_eq!(serde_json::to_value(&trunc).unwrap()["original_bytes"], 65536);
+    assert_eq!(
+        serde_json::to_value(&trunc).unwrap()["original_bytes"],
+        65536
+    );
 
     let shell: CanonicalShellCommand = serde_json::from_value(json!({"exit_code": "-1"})).unwrap();
     assert_eq!(serde_json::to_value(shell).unwrap()["exit_code"], -1);
@@ -586,7 +595,10 @@ fn consolidate_merges_catalogs_compaction_mcp_and_nested_branches() {
     assert_eq!(sandbox.image.as_deref(), Some("rust:1.88"));
 
     assert_eq!(traj.steps.len(), 2);
-    assert_eq!(traj.steps[0].start_time.as_deref(), Some("2026-10-30T18:00:02Z"));
+    assert_eq!(
+        traj.steps[0].start_time.as_deref(),
+        Some("2026-10-30T18:00:02Z")
+    );
     let canonical = traj.steps[0].actions[0].canonical.as_ref().unwrap();
     assert_eq!(canonical.action_type.as_deref(), Some("file_read"));
     assert_eq!(
@@ -616,16 +628,25 @@ fn consolidate_merges_catalogs_compaction_mcp_and_nested_branches() {
 {"type":"event","session_id":"s1","trajectory_id":"sub-1","event":{"event_id":"s-1","timestamp":"2026-10-30T18:00:02Z","step":{"source":"user","content":[{"text":"child"}]}}}
 "#;
     let nested_events = read_events_jsonl(Cursor::new(nested)).unwrap();
-    let (nested_doc, _) = consolidate_events(&nested_events, &ConsolidateOptions::default()).unwrap();
+    let (nested_doc, _) =
+        consolidate_events(&nested_events, &ConsolidateOptions::default()).unwrap();
     let b1 = nested_doc
         .trajectories
         .iter()
-        .find(|t| t.steps.iter().any(|s| s.event_ids.contains(&"e2".to_owned())))
+        .find(|t| {
+            t.steps
+                .iter()
+                .any(|s| s.event_ids.contains(&"e2".to_owned()))
+        })
         .expect("branch 1");
     let b2 = nested_doc
         .trajectories
         .iter()
-        .find(|t| t.steps.iter().any(|s| s.event_ids.contains(&"e4".to_owned())))
+        .find(|t| {
+            t.steps
+                .iter()
+                .any(|s| s.event_ids.contains(&"e4".to_owned()))
+        })
         .expect("branch 2");
     assert_eq!(
         b2.trajectory.parent_trajectory_id.as_deref(),
@@ -743,9 +764,13 @@ fn project_delta_rollups_multi_session_uniqueness_and_json_truncation() {
     );
 
     // Subagent system_instructions and structured JSON array truncation.
-    let big_items: Vec<serde_json::Value> = (0..50).map(|i| json!(format!("item-{i:04}"))).collect();
+    let big_items: Vec<serde_json::Value> =
+        (0..50).map(|i| json!(format!("item-{i:04}"))).collect();
     let mut data_map = serde_json::Map::new();
-    data_map.insert("rows".to_owned(), serde_json::Value::Array(big_items.clone()));
+    data_map.insert(
+        "rows".to_owned(),
+        serde_json::Value::Array(big_items.clone()),
+    );
     let mut args_map = serde_json::Map::new();
     args_map.insert("payload".to_owned(), serde_json::Value::Array(big_items));
     let mut trunc_doc = AtifTrajectoriesDocument::builder()
@@ -797,7 +822,12 @@ fn project_delta_rollups_multi_session_uniqueness_and_json_truncation() {
             offload_blobs: true,
         },
     );
-    let sub = &trunc_doc.trajectories[0].trajectory.agent.as_ref().unwrap().subagents[0];
+    let sub = &trunc_doc.trajectories[0]
+        .trajectory
+        .agent
+        .as_ref()
+        .unwrap()
+        .subagents[0];
     assert!(sub.truncated_fields.contains_key("system_instructions"));
     let part = &trunc_doc.trajectories[0].steps[0].content[0];
     assert_eq!(
@@ -808,9 +838,11 @@ fn project_delta_rollups_multi_session_uniqueness_and_json_truncation() {
         Some("application/json")
     );
     assert!(part.data.as_ref().unwrap()["rows"].is_array());
-    assert!(trunc_doc.trajectories[0].steps[0].actions[0]
-        .truncated_fields
-        .contains_key("arguments.payload"));
+    assert!(
+        trunc_doc.trajectories[0].steps[0].actions[0]
+            .truncated_fields
+            .contains_key("arguments.payload")
+    );
     assert_eq!(blobs.len(), 2);
 }
 
@@ -946,8 +978,7 @@ fn projects_call_record_and_session_events_round_trip_through_consolidation() {
     );
 
     // 2. MessageGraph session (with retry branch) -> events -> consolidate_events.
-    let graph =
-        MessageGraph::from_snapshot(Snapshot::from_calls("sess-ev", [c1, c2, c3]).unwrap());
+    let graph = MessageGraph::from_snapshot(Snapshot::from_calls("sess-ev", [c1, c2, c3]).unwrap());
     let empty_enrich = BTreeMap::new();
     let events_doc = project_session_events(
         &[SessionInput {
@@ -972,7 +1003,10 @@ fn projects_call_record_and_session_events_round_trip_through_consolidation() {
         Some("ok")
     );
     let retry = &consolidated.trajectories[1];
-    assert_eq!(retry.trajectory.parent_trajectory_id.as_deref(), Some("main"));
+    assert_eq!(
+        retry.trajectory.parent_trajectory_id.as_deref(),
+        Some("main")
+    );
     assert_eq!(retry.trajectory.parent_reason.as_deref(), Some("retry"));
     assert_eq!(retry.trajectory.parent_steps_excluded, Some(true));
     assert_eq!(retry.steps.len(), 1);

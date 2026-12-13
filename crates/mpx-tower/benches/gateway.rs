@@ -8,7 +8,7 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use futures_util::{StreamExt, pin_mut};
 use http::{Request, Response, Uri, header};
 use http_body_util::{BodyExt, Full};
-use mpx_protocol::{Protocol, Translator};
+use mpx_protocol::{Protocol, Transcoder};
 use mpx_redact::{Matcher, Replacement, Rules};
 use mpx_tower::{BoxError, IngressLayer, RedactionLayer, Upstream, UpstreamService};
 use serde_json::{Value, json};
@@ -22,7 +22,7 @@ fn gateway_cases(criterion: &mut Criterion) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let translator = Translator::default();
+    let transcoder = Transcoder::default();
     let text = "ordinary text private-000001. ".repeat(136);
     let rules = Rules::new([(Matcher::literal("private-000001"), marker_replacement())]);
     let mut group = criterion.benchmark_group("redaction/gateway");
@@ -49,10 +49,10 @@ fn gateway_cases(criterion: &mut Criterion) {
         )
     });
     let service = ServiceBuilder::new()
-        .layer(IngressLayer::new(translator.clone()))
+        .layer(IngressLayer::new(transcoder.clone()))
         .layer(RedactionLayer::new(rules))
         .service(
-            UpstreamService::new(transport, translator).default_upstream(Upstream::new(
+            UpstreamService::new(transport, transcoder).default_upstream(Upstream::new(
                 Protocol::ChatCompletions,
                 Uri::from_static("https://mock.invalid"),
             )),

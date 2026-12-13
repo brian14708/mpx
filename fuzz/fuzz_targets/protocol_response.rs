@@ -5,16 +5,24 @@ use http_body_util::Full;
 use libfuzzer_sys::fuzz_target;
 use mpx_fuzz::{
     block_on, clear_response_extra, client_context, collect, data_ok, find, protocol,
-    protocol_input::{CaseKind, ResponseInput},
-    status, translator_from_flags,
+    protocol_input::{CaseKind, RESPONSES_COMPACTION, ResponseInput},
+    status, transcoder_from_flags,
 };
-use mpx_protocol::{ApiError, ClientContext, ModelResponse, ModelResponseBody};
-use mpx_tower::transport::HttpTranslator as _;
+use mpx_protocol::{ApiError, ClientContext, Endpoint, ModelResponse, ModelResponseBody, Protocol};
+use mpx_tower::transport::HttpTranscoder as _;
+use serde_json::Value;
 
 fuzz_target!(|input: ResponseInput| {
     let upstream_protocol = protocol(input.upstream);
     let client_protocol = protocol(input.client);
-    let translator = translator_from_flags(input.flags);
+    let compact =
+        upstream_protocol == Protocol::Responses && input.flags & RESPONSES_COMPACTION != 0;
+    let upstream = if compact {
+        Endpoint::responses_compaction()
+    } else {
+        Endpoint::from(upstream_protocol)
+    };
+    let transcoder = transcoder_from_flags(input.flags);
     let status = status(input.upstream);
     let raw = || {
         http::Response::builder()
@@ -23,7 +31,7 @@ fuzz_target!(|input: ResponseInput| {
             .body(Full::new(input.body.clone()))
             .expect("static response parts are valid")
     };
-    let decoded = block_on(translator.decode_response(raw(), upstream_protocol));
+    let decoded = block_on(transcoder.decode_response(raw(), upstream.clone()));
     if input.kind != CaseKind::Raw && status.is_success() {
         assert!(
             decoded.is_ok(),
@@ -41,8 +49,8 @@ fuzz_target!(|input: ResponseInput| {
         ModelResponseBody::Error(error) => Expected::Error(Box::new(error.clone())),
         _ => Expected::Other,
     };
-    let client = ClientContext::new(upstream_protocol);
-    let Some(native) = data_ok(block_on(translator.encode_response(decoded, &client))) else {
+    let client = ClientContext::new(upstream.clone());
+    let Some(native) = data_ok(block_on(transcoder.encode_response(decoded, &client))) else {
         return;
     };
     if !matches!(&expected, Expected::Other) || !status.is_success() {
@@ -52,10 +60,20 @@ fuzz_target!(|input: ResponseInput| {
     let Some(body) = data_ok(collect(native_body)) else {
         return;
     };
+    if compact
+        && status.is_success()
+        && let Ok(original) = serde_json::from_slice::<Value>(&input.body)
+        && original["object"] == "response.compaction"
+        && original["output"].is_array()
+    {
+        let encoded: Value = serde_json::from_slice(&body).expect("compaction response is JSON");
+        assert_eq!(encoded["object"], "response.compaction");
+        assert_eq!(encoded["output"], original["output"]);
+    }
     if !matches!(&expected, Expected::Other) {
-        let roundtripped = data_ok(block_on(translator.decode_response(
+        let roundtripped = data_ok(block_on(transcoder.decode_response(
             http::Response::from_parts(parts, Full::new(body.clone())),
-            upstream_protocol,
+            upstream,
         )))
         .expect("native response re-decodes");
         let roundtripped = roundtripped.into_body();
@@ -77,7 +95,10 @@ fuzz_target!(|input: ResponseInput| {
             }
         }
     }
-    let decoded = block_on(translator.decode_response(raw(), upstream_protocol)).unwrap();
+    if compact {
+        return;
+    }
+    let decoded = block_on(transcoder.decode_response(raw(), upstream_protocol)).unwrap();
     if let ModelResponseBody::Complete(response) = decoded.body() {
         let json = serde_json::to_vec(response).expect("decoded response serializes");
         let restored: ModelResponse =
@@ -85,7 +106,7 @@ fuzz_target!(|input: ResponseInput| {
         assert_eq!(restored, *response);
     }
     let client = client_context(input.client);
-    let Some(encoded) = data_ok(block_on(translator.encode_response(decoded, &client))) else {
+    let Some(encoded) = data_ok(block_on(transcoder.encode_response(decoded, &client))) else {
         return;
     };
     let (parts, body) = encoded.into_parts();
@@ -96,7 +117,7 @@ fuzz_target!(|input: ResponseInput| {
     if find(&input.body, b"__mpx").is_none() {
         assert!(find(&body, b"__mpx").is_none(), "internal extra key leaked");
     }
-    let Some(decoded) = data_ok(block_on(translator.decode_response(
+    let Some(decoded) = data_ok(block_on(transcoder.decode_response(
         http::Response::from_parts(parts, Full::new(body)),
         client_protocol,
     ))) else {

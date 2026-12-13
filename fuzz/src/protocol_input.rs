@@ -121,6 +121,21 @@ pub const STREAM_PREFIXES: [&[u8]; 4] = [
 pub const RESPONSES_INTERLEAVED: &str =
     include_str!("../../crates/mpx-protocol/tests/contracts/fixtures/responses_interleaved.sse");
 
+/// Selects buffered Responses compaction in the request and response targets.
+pub const RESPONSES_COMPACTION: u8 = 0x20;
+
+/// A compacted context with a retained message, an opaque item, and billed usage.
+pub const COMPACTION_RESPONSE: &[u8] = br#"{
+    "id":"resp_compact","object":"response.compaction","created_at":123,
+    "output":[
+        {"id":"msg_retained","type":"message","role":"user","status":"completed",
+         "content":[{"type":"input_text","text":"retain this"}]},
+        {"id":"cmp_1","type":"compaction","encrypted_content":"opaque"}
+    ],
+    "usage":{"input_tokens":12,"output_tokens":4,"total_tokens":16,
+             "input_tokens_details":{"cached_tokens":3},"output_tokens_details":{"reasoning_tokens":2}}
+}"#;
+
 /// Selects the structured Responses generator in Generated stream mode.
 pub const GENERATE_RESPONSES_ITEMS: u8 = 0x80;
 
@@ -142,6 +157,13 @@ fn json_body(kind: CaseKind, fixture: &'static [u8], payload: &[u8], protocol: P
                 serde_json::from_slice(fixture).expect("contract fixture is JSON");
             let text = String::from_utf8_lossy(payload);
             value["fuzz_extension"] = json!({"text": text, "number": payload.len()});
+            if value["object"] == "response.compaction" {
+                value["output"][0]["content"][0]["text"] = json!(text);
+                value["output"][1]["encrypted_content"] = json!(text);
+                if payload.first().is_some_and(|byte| byte & 1 != 0) {
+                    value["output"].as_array_mut().unwrap().reverse();
+                }
+            }
             // Gemini vendor fields share a namespace with modeled fields.
             if protocol == Protocol::GenerateContent
                 && let Some(candidate) = value
@@ -159,7 +181,7 @@ fn json_body(kind: CaseKind, fixture: &'static [u8], payload: &[u8], protocol: P
     }
 }
 
-/// Layout: kind, upstream selector, client selector, translator flags, payload.
+/// Layout: kind, upstream selector, client selector, transcoder flags, payload.
 #[derive(Debug)]
 pub struct ResponseInput {
     pub kind: CaseKind,
@@ -175,7 +197,13 @@ impl ResponseInput {
         let ([kind, upstream, client, flags], payload) = header(data);
         let kind = CaseKind::from_byte(kind);
         let fixture = fixture(upstream);
-        let body = json_body(kind, fixture.response, payload, fixture.protocol);
+        let response =
+            if fixture.protocol == Protocol::Responses && flags & RESPONSES_COMPACTION != 0 {
+                COMPACTION_RESPONSE
+            } else {
+                fixture.response
+            };
+        let body = json_body(kind, response, payload, fixture.protocol);
         Self {
             kind,
             upstream,
@@ -186,7 +214,7 @@ impl ResponseInput {
     }
 }
 
-/// Layout: kind, upstream selector, client selector, translator flags, cut-byte count,
+/// Layout: kind, upstream selector, client selector, transcoder flags, cut-byte count,
 /// cut bytes (little-endian `u16` pairs), payload.
 #[derive(Debug)]
 pub struct StreamInput {

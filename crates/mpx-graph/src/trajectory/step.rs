@@ -4,12 +4,11 @@ use std::collections::{HashMap, HashSet};
 
 use bon::Builder;
 use mpx_protocol::{
-    Citation, ContentBlock, EnumToken, ErrorInfo, Extensions, Message, Protocol, Role,
-    StopReason, TruncatedFields, Usage,
+    Citation, ContentBlock, EnumToken, Extensions, Message, Protocol, Role, StopReason, Usage,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{Action, LineageReason, Provenance};
+use super::{Action, ErrorInfo, LineageReason, Provenance, TruncatedFields};
 use crate::{
     CallOutcome, Compaction, Locator, ThreadCall,
     agents::{Builtin, codex_command_failed},
@@ -151,21 +150,21 @@ pub(crate) fn project_steps(calls: &[ThreadCall<'_>]) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
     let mut registry = ActionRegistry::new();
     for &call in calls {
-        let from = call.submitted_from;
         let mut submitted = call
-            .submitted(from)
+            .projected_input(call.submitted_from)
             .expect("validated submitted suffix")
-            .into_iter()
-            .enumerate();
+            .peekable();
         let summary = if let Some(compaction) = call.compaction
             && let Locator::Input { message, block, .. } = compaction.summary
         {
             if call.record().previous_response().is_some() {
                 // A stateful request can submit new input before the checkpoint.
-                for (offset, node) in submitted.by_ref().take(message.saturating_sub(from)) {
+                while let Some((index, node)) = submitted.next_if(|(index, node)| {
+                    *index < message && !node.message.is_request_instruction()
+                }) {
                     project_submitted(
                         &node.message,
-                        (call, from + offset),
+                        (call, index),
                         None,
                         &mut steps,
                         &mut registry,
@@ -187,8 +186,7 @@ pub(crate) fn project_steps(calls: &[ThreadCall<'_>]) -> Vec<Step> {
         } else {
             None
         };
-        for (offset, node) in submitted {
-            let message = from + offset;
+        for (message, node) in submitted {
             let summary_block = summary
                 .filter(|&(summary_message, _)| summary_message == message)
                 .map(|(_, block)| block);

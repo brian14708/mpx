@@ -4,11 +4,11 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    AdapterContext, ApiError, ApiErrorKind, BlockDelta, ClientContext, ContentBlock,
+    ApiError, ApiErrorKind, BlockDelta, ClientContext, Codec, CodecContext, ContentBlock,
     DiagnosticKind, Endpoint, Error, Extensions, ImageDetail, MediaSource, Message, ModelRequest,
-    ModelResponse, OutputFormat, OutputFormatKind, Protocol, ProtocolAdapter, ReasoningEffort,
-    ReasoningParams, RequestUsageHints, Result, Role, SamplingParams, StopReason, Tool,
-    ToolArguments, ToolCallId, ToolChoice, Usage,
+    ModelResponse, OutputFormat, OutputFormatKind, Protocol, ReasoningEffort, ReasoningParams,
+    RequestUsageHints, Result, Role, SamplingParams, StopReason, Tool, ToolArguments, ToolCallId,
+    ToolChoice, Usage,
     error::numeric_status,
     json::{take_bool, take_object, take_str},
     media::{
@@ -19,11 +19,11 @@ use crate::{
     reasoning::parse_provider_effort,
     request::take_session_id,
     tool::{synthesized_tool_call_id, unique_tool_call_id},
-    translator::{json_response, unix_now},
+    transcoder::{json_response, unix_now},
 };
 
 use super::{
-    ChatCompletionsAdapter,
+    ChatCompletionsCodec,
     stream::{ChatStreamDecoder, ChatStreamEncoder},
     wire::{
         AudioOutputWire, ChatObject, ChoiceWire, ChunkWire, ContentPartKind, ContentPartWire,
@@ -67,7 +67,7 @@ const RETIRED_REQUEST_FIELDS: &[(&[&str], &str)] = &[
     ),
 ];
 
-impl ProtocolAdapter for ChatCompletionsAdapter {
+impl Codec for ChatCompletionsCodec {
     fn protocol(&self) -> Protocol {
         Protocol::ChatCompletions
     }
@@ -77,7 +77,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         endpoint: &Endpoint,
         _parts: &http::request::Parts,
         body: &RawValue,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<ModelRequest> {
         let mut wire: RequestWire = crate::json::from_raw(Protocol::ChatCompletions, body)?;
         if let Some((path, replacement)) = RETIRED_REQUEST_FIELDS
@@ -155,14 +155,8 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             });
         let mut metadata = wire.metadata.unwrap_or_default();
         let session_id = take_session_id(&mut metadata);
-        let enabled = take_bool(&mut wire.extra, "logprobs");
-        let top = wire
-            .extra
-            .remove("top_logprobs")
-            .and_then(|value| value.as_u64())
-            .and_then(|value| u32::try_from(value).ok());
         let mut shared = ModelRequest::default();
-        shared.take_openai_shared(&mut wire.extra);
+        crate::openai_shared::take_shared_fields(&mut shared, &mut wire.extra);
         let extensions = make_extra(wire.extra);
         Ok(ModelRequest {
             protocol: Some(Protocol::ChatCompletions),
@@ -184,7 +178,6 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             },
             reasoning,
             output_format,
-            logprobs: crate::Logprobs::from_wire(enabled, top),
             parallel_tool_calls: wire.parallel_tool_calls,
             stream: wire.stream.unwrap_or(false) || endpoint.stream(),
             metadata,
@@ -198,7 +191,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         &self,
         req: &ModelRequest,
         client: Option<&ClientContext>,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<http::Request<Box<RawValue>>> {
         let portable = crate::media::portable_files(req, Protocol::ChatCompletions, cx)?;
         let req = portable.as_ref().unwrap_or(req);
@@ -209,7 +202,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         &self,
         _parts: &http::response::Parts,
         body: &RawValue,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<ModelResponse> {
         let wire: ResponseWire = crate::json::from_raw(Protocol::ChatCompletions, body)?;
         if has_retired_message_fields(&wire.extra) {
@@ -229,7 +222,7 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
                 "the model response can represent only one choice",
             )?;
         }
-        let mut choice = wire
+        let choice = wire
             .choices
             .into_iter()
             .next()
@@ -258,40 +251,13 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
             .wire(Protocol::ChatCompletions)
             .cloned()
             .unwrap_or_default();
-        let mut logprobs = std::collections::BTreeMap::new();
-        if let Some(scores) = choice
-            .extra
-            .get("logprobs")
-            .filter(|value| value.is_object())
-        {
-            for (key, refusal) in [("content", false), ("refusal", true)] {
-                let tokens = crate::logprobs::scores(scores.get(key));
-                if !tokens.is_empty()
-                    && let Some(index) = message.content.iter().position(|block| {
-                        matches!(
-                            (refusal, block),
-                            (false, ContentBlock::Text { .. })
-                                | (true, ContentBlock::Refusal { .. })
-                        )
-                    })
-                {
-                    logprobs.insert(index, tokens);
-                }
-            }
-            if !logprobs.is_empty() {
-                choice.extra.remove("logprobs");
-            }
-        }
         Ok(ModelResponse {
             protocol: Some(Protocol::ChatCompletions),
             id: wire.id,
             model: wire.model,
             service_tier,
             content: message.content,
-            logprobs,
             citations: Vec::new(),
-            prompt_token_ids: Vec::new(),
-            completion_token_ids: Vec::new(),
             stop_reason: finish_reason.as_ref().map_or_else(
                 || crate::response::inferred_stop_reason(has_tool_calls),
                 |finish| {
@@ -333,40 +299,19 @@ impl ProtocolAdapter for ChatCompletionsAdapter {
         &self,
         response: &ModelResponse,
         _client: &ClientContext,
-        cx: &AdapterContext,
+        cx: &CodecContext,
     ) -> Result<http::Response<Box<RawValue>>> {
         let content = client_visible_content(&response.content);
         let mut message = encode_response_message(&content, response.protocol, cx)?;
         let ResponseExtra {
             fields: extra,
             message: message_extra,
-            choice: mut choice_extra,
+            choice: choice_extra,
             created,
             object,
         } = split_response_extra(&response.extensions, cx)?;
         if let Some(fields) = message_extra {
             message.extra = fields;
-        }
-        let mut scores = Map::new();
-        for (key, refusal) in [("content", false), ("refusal", true)] {
-            let tokens: Vec<_> = response
-                .logprobs
-                .iter()
-                .filter(|(index, _)| {
-                    matches!(
-                        (refusal, response.content.get(**index)),
-                        (false, Some(ContentBlock::Text { .. }))
-                            | (true, Some(ContentBlock::Refusal { .. }))
-                    )
-                })
-                .flat_map(|(_, tokens)| tokens)
-                .collect();
-            if !tokens.is_empty() {
-                scores.insert(key.to_owned(), json!(tokens));
-            }
-        }
-        if !scores.is_empty() {
-            choice_extra.insert("logprobs".to_owned(), Value::Object(scores));
         }
         let created = created
             .filter(|created| *created != 0)
@@ -461,7 +406,7 @@ fn remove_extra_field(fields: &mut Map<String, Value>, path: &[&str]) -> bool {
 #[allow(clippy::too_many_lines)]
 fn encode_chat_request(
     req: &ModelRequest,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     source: Option<Protocol>,
 ) -> Result<http::Request<Box<RawValue>>> {
     if req.continuation.is_some() {
@@ -485,13 +430,15 @@ fn encode_chat_request(
     } else {
         std::borrow::Cow::Borrowed(req.messages.as_slice())
     };
-    let reasoning_requested = req.reasoning.as_ref().is_some_and(|reasoning| {
-        reasoning.effort.as_ref().and_then(|effort| effort.value()) != Some(&ReasoningEffort::Off)
-    });
+    let reasoning_requested = cx.options.chat_reasoning_history
+        && req
+            .reasoning
+            .as_ref()
+            .is_some_and(|reasoning| reasoning.effort() != Some(&ReasoningEffort::Off));
     let mut messages = WireMessages::default();
-    if req.needs_json_hint() {
+    if crate::openai_shared::needs_json_hint(req) {
         let encoded = encode_message(
-            &Message::text(Role::System, crate::request::JSON_MODE_HINT),
+            &Message::text(Role::System, crate::openai_shared::JSON_MODE_HINT),
             cx,
             "response_format",
             &mut messages.seen,
@@ -595,12 +542,6 @@ fn encode_chat_request(
     )?;
     let mut extra = same_extra(&req.extensions, cx, "extra")?;
     extra.extend(same_extra(&req.sampling.extensions, cx, "sampling.extra")?);
-    if let Some(logprobs) = req.logprobs {
-        extra.insert("logprobs".to_owned(), json!(logprobs.is_enabled()));
-        if let Some(top) = logprobs.top() {
-            extra.insert("top_logprobs".to_owned(), json!(top));
-        }
-    }
     // The wire struct flattens extensions alongside its modeled fields.
     for field in [
         "model",
@@ -627,20 +568,40 @@ fn encode_chat_request(
     for (path, _) in RETIRED_REQUEST_FIELDS {
         remove_extra_field(&mut extra, path);
     }
-    req.put_openai_shared(&mut extra);
-    let stream_options = req.stream.then(|| StreamOptionsWire {
+    crate::openai_shared::put_shared_fields(req, &mut extra);
+    let stream_options = req.stream.then_some(StreamOptionsWire::Object {
         include_usage: true,
-        extra: Map::new(),
     });
+    let profile = cx.model_capabilities(Protocol::ChatCompletions);
+    let (temperature, top_p, top_k) = if profile.sampling {
+        (
+            req.sampling.temperature,
+            req.sampling.top_p,
+            req.sampling.top_k,
+        )
+    } else {
+        if req.sampling.temperature.is_some()
+            || req.sampling.top_p.is_some()
+            || req.sampling.top_k.is_some()
+        {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                Protocol::ChatCompletions,
+                "temperature",
+                "this model does not accept temperature, top_p, or top_k",
+            )?;
+        }
+        (None, None, None)
+    };
     let wire = RequestWire {
         model: req.model.clone(),
         messages,
         stream: req.stream.then_some(true),
         stream_options,
         max_completion_tokens: req.sampling.max_output_tokens,
-        temperature: req.sampling.temperature,
-        top_p: req.sampling.top_p,
-        top_k: req.sampling.top_k,
+        temperature,
+        top_p,
+        top_k,
         stop: req.sampling.stop_sequences.clone(),
         seed: req.sampling.seed,
         presence_penalty: req.sampling.presence_penalty,
@@ -650,10 +611,10 @@ fn encode_chat_request(
         parallel_tool_calls: req.parallel_tool_calls,
         response_format,
         reasoning_effort,
-        metadata: req.openai_metadata(),
+        metadata: crate::openai_shared::metadata(req),
         extra,
     };
-    let mut request = crate::translator::json_request(
+    let mut request = crate::transcoder::json_request(
         URI,
         req.stream,
         crate::json::to_raw(Protocol::ChatCompletions, &wire)?,
@@ -840,7 +801,7 @@ pub(crate) fn make_extra(fields: Map<String, Value>) -> Extensions {
 
 pub(crate) fn same_extra(
     extensions: &Extensions,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
 ) -> Result<Map<String, Value>> {
     let mut fields = extensions.wire_fields_for(Protocol::ChatCompletions, cx, path)?;
@@ -879,10 +840,9 @@ pub(super) struct ResponseExtra {
 /// Splits response extra so its message and choice fields return to those objects.
 pub(super) fn split_response_extra(
     extensions: &Extensions,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<ResponseExtra> {
-    let mut fields =
-        extensions.response_header_wire_for(Protocol::ChatCompletions, cx, "extra")?;
+    let mut fields = extensions.response_header_wire_for(Protocol::ChatCompletions, cx, "extra")?;
     let mut message = take_object(&mut fields, Extensions::MESSAGE);
     let mut choice = take_object(&mut fields, CHOICE);
     for object in [&mut message, &mut choice, &mut fields] {
@@ -919,7 +879,7 @@ fn validate_message_shape(wire: &MessageWire, path: &str) -> Result<()> {
 
 fn decode_message(
     wire: MessageWire,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
     position: Option<usize>,
 ) -> Result<Message> {
@@ -935,7 +895,7 @@ fn decode_message(
             call_id: ToolCallId::new(wire.tool_call_id.unwrap_or_default()),
             name: wire.name,
             content: result_content,
-            is_error: false,
+            is_error: None,
             discovered_tools: None,
             extensions: Extensions::new(),
         });
@@ -954,10 +914,7 @@ fn decode_message(
         }
         content.extend(decode_content(wire.content)?);
         if let Some(refusal) = wire.refusal {
-            content.push(ContentBlock::Refusal {
-                text: refusal,
-                extensions: Extensions::new(),
-            });
+            content.push(ContentBlock::refusal(refusal));
         }
         if let Some(audio) = wire.audio {
             decode_audio_output(audio, &mut content);
@@ -1154,7 +1111,7 @@ fn decode_tool_call(
     call: ToolCallWire,
     fallback_id: String,
     position: usize,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
 ) -> Result<ContentBlock> {
     if call
@@ -1411,7 +1368,7 @@ impl EncodeMode {
 
 fn encode_message(
     message: &Message,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
     seen: &mut Vec<ContentPartWire>,
     mode: EncodeMode,
@@ -1443,7 +1400,7 @@ fn encode_message(
 #[allow(clippy::too_many_lines)]
 fn encode_regular_message(
     message: &Message,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
     text_separator: &str,
     mode: EncodeMode,
@@ -1603,7 +1560,7 @@ fn encode_regular_message(
 fn encode_response_message(
     content: &[ContentBlock],
     source: Option<Protocol>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<MessageWire> {
     let message = Message {
         protocol: source,
@@ -1635,7 +1592,7 @@ fn encode_role(role: &crate::EnumToken<Role>, mode: EncodeMode) -> WireRole {
 
 fn encode_tool_message(
     message: &Message,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
     seen: &mut Vec<ContentPartWire>,
 ) -> Result<Vec<MessageWire>> {
@@ -1658,7 +1615,7 @@ fn encode_tool_message(
             )?;
             continue;
         };
-        if *is_error {
+        if *is_error == Some(true) {
             cx.diagnose(
                 DiagnosticKind::Dropped,
                 Protocol::ChatCompletions,
@@ -1773,7 +1730,7 @@ fn flatten_result_text(content: &[ContentBlock]) -> Vec<ContentPartWire> {
 fn encode_content_part(
     block: &ContentBlock,
     source_protocol: Option<Protocol>,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
 ) -> Result<Option<ContentPartWire>> {
     match block {
@@ -1781,7 +1738,9 @@ fn encode_content_part(
             value.to_string(),
             same_extra(extensions, cx, path)?,
         ))),
-        ContentBlock::Text { text, extensions } => Ok(Some(text_part(
+        ContentBlock::Text {
+            text, extensions, ..
+        } => Ok(Some(text_part(
             text.clone(),
             same_extra(extensions, cx, path)?,
         ))),
@@ -1964,7 +1923,7 @@ fn encode_content_part(
 
 fn fallback_part(
     block: &ContentBlock,
-    cx: &AdapterContext,
+    cx: &CodecContext,
     path: &str,
 ) -> Result<Option<ContentPartWire>> {
     if cx.options.content_fallbacks {
@@ -2035,7 +1994,7 @@ fn join_nonempty(values: Vec<String>) -> Option<String> {
     (!values.is_empty()).then(|| values.join("\n"))
 }
 
-fn decode_tool(value: Value, cx: &AdapterContext, path: &str) -> Result<Tool> {
+fn decode_tool(value: Value, cx: &CodecContext, path: &str) -> Result<Tool> {
     let value = match reshape_function_tool(&value) {
         Some(reshaped) => {
             cx.diagnose(
@@ -2153,7 +2112,7 @@ fn decode_tool(value: Value, cx: &AdapterContext, path: &str) -> Result<Tool> {
     }
 }
 
-fn encode_tool(tool: &Tool, cx: &AdapterContext, path: &str) -> Result<Option<Value>> {
+fn encode_tool(tool: &Tool, cx: &CodecContext, path: &str) -> Result<Option<Value>> {
     match tool {
         Tool::Function {
             name,
@@ -2290,7 +2249,7 @@ fn decode_tool_choice(value: Value) -> crate::EnumToken<ToolChoice> {
     }
 }
 
-fn encode_tool_choice(choice: &ToolChoice, cx: &AdapterContext) -> Result<Option<Value>> {
+fn encode_tool_choice(choice: &ToolChoice, cx: &CodecContext) -> Result<Option<Value>> {
     match choice {
         ToolChoice::Auto => Ok(Some(Value::String("auto".to_owned()))),
         ToolChoice::None => Ok(Some(Value::String("none".to_owned()))),
@@ -2321,7 +2280,7 @@ fn encode_tool_choice(choice: &ToolChoice, cx: &AdapterContext) -> Result<Option
     }
 }
 
-fn decode_output_format(value: Value, cx: &AdapterContext) -> Result<Option<OutputFormat>> {
+fn decode_output_format(value: Value, cx: &CodecContext) -> Result<Option<OutputFormat>> {
     let mut fields = match value {
         Value::Object(fields) => fields,
         _ => Map::new(),
@@ -2368,7 +2327,7 @@ fn decode_output_format(value: Value, cx: &AdapterContext) -> Result<Option<Outp
     }))
 }
 
-fn encode_output_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Option<Value>> {
+fn encode_output_format(format: &OutputFormat, cx: &CodecContext) -> Result<Option<Value>> {
     let mut extra = same_extra(&format.extensions, cx, "response_format.extra")?;
     let Some(kind) = format.kind.value() else {
         return Ok(None);
@@ -2394,13 +2353,11 @@ fn encode_output_format(format: &OutputFormat, cx: &AdapterContext) -> Result<Op
 
 /// Encodes reasoning as `reasoning_effort`, the only Chat reasoning field.
 ///
-/// The level is normalized. `max` becomes
-/// `xhigh`, the highest level `OpenAI` accepts; `none` and `xhigh` are kept for
-/// models that accept them.
+/// Uses the selected model's supported levels when known.
 fn encode_reasoning_params(
     reasoning: Option<&ReasoningParams>,
     native: bool,
-    cx: &AdapterContext,
+    cx: &CodecContext,
 ) -> Result<Option<String>> {
     let Some(reasoning) = reasoning else {
         return Ok(None);
@@ -2414,31 +2371,20 @@ fn encode_reasoning_params(
             "Chat Completions accepts only reasoning_effort",
         )?;
     }
-    let effort = match reasoning.effort.as_ref() {
-        Some(effort) if !native && effort.value() == Some(&ReasoningEffort::Max) => {
-            cx.diagnose(
-                DiagnosticKind::Approximated,
-                Protocol::ChatCompletions,
-                "reasoning.effort",
-                "reasoning effort `max` was mapped to `xhigh` for Chat Completions",
-            )?;
-            Some("xhigh")
-        }
-        Some(effort) if native || effort.value().is_some() => {
-            Some(crate::reasoning::provider_effort_text(effort))
-        }
-        Some(_) => {
-            cx.diagnose(
-                DiagnosticKind::Dropped,
-                Protocol::ChatCompletions,
-                "reasoning.effort",
-                "unrecognized foreign reasoning effort was omitted",
-            )?;
-            None
-        }
-        None => None,
+    let Some(effort) = reasoning.effort.as_ref() else {
+        return Ok(None);
     };
-    Ok(effort.map(str::to_owned))
+    let label =
+        crate::openai_shared::reasoning_effort(effort, native, Protocol::ChatCompletions, cx)?;
+    if label.is_none() {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            Protocol::ChatCompletions,
+            "reasoning.effort",
+            "unrecognized foreign reasoning effort was omitted",
+        )?;
+    }
+    Ok(label)
 }
 
 /// Reads a vendor's count from a usage object's unmodeled fields.
@@ -2530,7 +2476,7 @@ pub(crate) fn decode_usage(usage: Option<UsageWire>) -> Usage {
 }
 
 /// Encodes usage; `prompt_tokens` counts cache reads and writes.
-pub(crate) fn encode_usage(usage: &Usage, cx: &AdapterContext) -> Result<UsageWire> {
+pub(crate) fn encode_usage(usage: &Usage, cx: &CodecContext) -> Result<UsageWire> {
     let mut extra = same_extra(&usage.extensions, cx, "usage.extra")?;
     extra.remove("total_tokens");
     let prompt_extra = extra
