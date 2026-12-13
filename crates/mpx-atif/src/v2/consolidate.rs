@@ -3,10 +3,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bon::Builder;
+use serde_json::Value;
 
 use crate::Result;
 
 use super::{
+    events::MPX_EVENT_NAMESPACE,
     project::{
         build_manifest, build_session_record, compute_final_metrics, compute_step_time_bounds,
         derive_trajectory_status, update_earliest, update_latest,
@@ -236,6 +238,14 @@ pub fn consolidate_events(
                 branch_tid = format!("{parent_tid}#{reason}-{counter}");
             }
 
+            // Compaction events can refer to inherited steps omitted from the Delta.
+            index_steps(
+                &branch_tid,
+                &full_branch_steps,
+                &mut event_to_step,
+                &mut action_to_step,
+            );
+
             // Apply Delta Mode if enabled and pre-fork steps exist.
             let mut parent_steps_excluded = None;
             let branch_steps = if options.delta_mode && prefix_step_count > 0 {
@@ -278,12 +288,6 @@ pub fn consolidate_events(
                     .or_else(|| (prefix_step_count > 0).then_some(prefix_step_count))
             });
 
-            index_steps(
-                &branch_tid,
-                &branch_steps,
-                &mut event_to_step,
-                &mut action_to_step,
-            );
             for eid in &branch_events {
                 moved_event_owner.insert((tid.clone(), eid.clone()), branch_tid.clone());
             }
@@ -352,7 +356,7 @@ pub fn consolidate_events(
 
     let mut sessions = Vec::with_capacity(session_ids.len());
     for sid in session_ids {
-        let mut rec = build_session_record(&sid, &all_trajectories);
+        let mut rec = build_session_record(&sid, all_trajectories.iter().map(|tws| (tws, &[][..])));
         if let Some(patch) = session_patches.get(&sid) {
             if patch.title.is_some() {
                 rec.session.title.clone_from(&patch.title);
@@ -725,16 +729,25 @@ impl TurnMachine {
             return;
         }
 
+        // Projected agent events contain complete turns, including metrics-only responses.
+        let complete_step = ev
+            .extensions
+            .namespace(MPX_EVENT_NAMESPACE)
+            .is_some_and(|fields| fields.get("complete_step") == Some(&Value::Bool(true)));
+
         // R5: `response_id` matches existing step $S_k$.
-        if let Some(resp_id) = &ev.response_id
+        if !complete_step
+            && let Some(resp_id) = &ev.response_id
             && let Some(&step_idx) = self.steps_by_response_id.get(resp_id)
         {
             self.merge_into_step(step_idx, ev);
             return;
         }
 
-        // R9: `{ step }` (`agent`) with ONLY `metrics` / `stop_reason`.
-        if let Some(incoming_step) = &ev.step
+        // R9: An unkeyed metrics or stop update belongs to the open or latest agent step.
+        if !complete_step
+            && ev.response_id.is_none()
+            && let Some(incoming_step) = &ev.step
             && is_metrics_or_stop_only(incoming_step)
         {
             let target = self.current_step.or_else(|| {
@@ -749,7 +762,8 @@ impl TurnMachine {
         }
 
         // R7: In GENERATING, coalesce if response_id matches or (response_id unset && S.stop_reason unset).
-        if self.state == TurnState::Generating
+        if !complete_step
+            && self.state == TurnState::Generating
             && let Some(step_idx) = self.current_step
         {
             let current_resp_id = self.steps[step_idx]

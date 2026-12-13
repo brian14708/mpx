@@ -1,4 +1,8 @@
-use super::builtin::unwrapped;
+use std::borrow::Cow;
+
+use mpx_protocol::Message;
+
+use super::builtin::{system_text, unwrapped, user_text};
 
 pub(super) const fn matches_user_agent(product: &str) -> bool {
     product.eq_ignore_ascii_case("antigravity")
@@ -56,6 +60,35 @@ pub(super) fn launch_prompt<'a>(tool: &str, arguments: &'a serde_json::Value) ->
         .get("prompt")
         .or_else(|| arguments.get("Prompt"))?
         .as_str()
+}
+
+pub(super) fn search_query<'a>(
+    tool: &str,
+    arguments: &'a serde_json::Value,
+) -> Option<Cow<'a, str>> {
+    (tool == "search_web").then_some(())?;
+    let query = arguments.get("query")?.as_str()?.trim();
+    if query.is_empty() {
+        return None;
+    }
+    Some(
+        arguments
+            .get("domain")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|domain| !domain.is_empty())
+            .map_or(Cow::Borrowed(query), |domain| {
+                Cow::Owned(format!("{query} site:{domain}"))
+            }),
+    )
+}
+
+pub(super) fn search_worker_query<'a>(system: &Message, user: &'a Message) -> Option<&'a str> {
+    let instructions = system_text(system)?;
+    (instructions.starts_with("You are a search engine bot.")
+        && instructions.contains("You MUST perform a web search."))
+    .then_some(())?;
+    user_text(user).filter(|query| !query.is_empty())
 }
 
 #[cfg(test)]

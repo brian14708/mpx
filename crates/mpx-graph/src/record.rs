@@ -91,6 +91,15 @@ impl CallOutcome {
         }
     }
 
+    pub(crate) fn observed_reply(&self) -> Option<Cow<'_, Message>> {
+        match self {
+            Self::Interrupted { partial, .. } => partial
+                .as_ref()
+                .map(|partial| Cow::Owned(partial.to_message())),
+            _ => self.reply(),
+        }
+    }
+
     /// ID of the completed provider response, when available.
     #[must_use]
     pub fn response_id(&self) -> Option<&str> {

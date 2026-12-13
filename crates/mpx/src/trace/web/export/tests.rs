@@ -1,15 +1,11 @@
 use std::collections::BTreeMap;
 
-use http::{Request, StatusCode, header};
-use mpx_graph::{CallKind, CallOutcome, CallRecord, ThreadMetadata, ThreadRole};
-use mpx_protocol::{
-    ContentBlock, MediaSource, Message, ModelResponse, ModelResponseBody, Protocol, Role,
-    Translator,
-};
+use http::{StatusCode, header};
+use mpx_graph::{CallKind, CallOutcome, ThreadMetadata, ThreadRole};
+use mpx_protocol::{ContentBlock, Message, ModelResponse, Role};
 use mpx_store::{Bundle, Sqlite, StoreBackend as _};
-use mpx_tower::transport::HttpTranslator as _;
 use serde_json::{Value, json};
-use topcoat::router::{Body, Router, to_bytes};
+use topcoat::router::{Router, to_bytes};
 
 use crate::trace::{
     export_atif,
@@ -43,14 +39,9 @@ async fn conversation_download_serves_one_document_as_json() {
         .await
         .unwrap();
     let router = viewer_router(&store).await;
-    for path in [
-        "/conversation?id=session",
-        "/conversation?id=session&branch=child",
-    ] {
-        let html = page(&router, path).await;
-        assert!(html.contains(&format!(r#"href="{ATIF_PATH}">Download session ATIF</a>"#)));
-    }
 
+    let session = page(&router, "/session?id=session").await;
+    assert!(session.contains(&format!("{ATIF_PATH}&amp;format=v2")));
     let body = atif_download(&router, "json").await;
     let document: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(document["trajectory_id"], "main");
@@ -208,17 +199,12 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
     store.ingest(vec![first, worker, resume]).await.unwrap();
     let router = viewer_router(&store).await;
 
-    let session = "/conversation?id=session";
-    let continuation_url = "/conversation?id=session&branch=resume";
-    let main = page(&router, session).await;
-    assert!(main.contains("Main reply before reset"));
-    let primary = main.find("amp;branch=first").unwrap();
-    let continuation = main.find("amp;branch=resume").unwrap();
-    let worker = main.find("amp;branch=worker").unwrap();
-    assert!(primary < continuation && continuation < worker);
-    let detached = page(&router, continuation_url).await;
-    assert!(detached.contains(">Continuation</h1>"));
-
+    let continuation_url = "/session?id=session&call=resume";
+    assert!(
+        page(&router, continuation_url)
+            .await
+            .contains("First resumed reply")
+    );
     let mut later = codex_call("later", 5, "session", "user", "Main", None);
     let request = &mut later.call.as_mut().unwrap().request;
     request.messages = context;
@@ -229,8 +215,18 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
     store.ingest(vec![later]).await.unwrap();
     let pinned = page(&router, continuation_url).await;
     assert!(pinned.contains("First resumed reply"));
-    assert!(!pinned.contains("Latest resumed request"));
-    assert!(page(&router, session).await.contains("amp;branch=later"));
+    assert!(
+        !pinned
+            .split_once("id=\"inspect\"")
+            .unwrap()
+            .1
+            .contains("Latest resumed request")
+    );
+    assert!(
+        page(&router, "/session?id=session&call=later")
+            .await
+            .contains("Latest resumed request")
+    );
 
     let mut summary = codex_call("summary", 3, "session", "user", "Main", None);
     let call = summary.call.as_mut().unwrap();
@@ -245,16 +241,6 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
     ];
     call.outcome = reply_with_id("summary-response", "Captured work.");
     store.ingest(vec![summary]).await.unwrap();
-    let linked = page(&router, continuation_url).await;
-    assert!(linked.contains("Main reply before reset"));
-    assert!(!linked.contains("Latest resumed request"));
-    assert!(linked.contains("/request?id=summary"));
-    assert_eq!(linked.matches(">Context compacted</span>").count(), 1);
-    let (_, retained) = linked.split_once(">Retained context</summary>").unwrap();
-    let (retained, resumed) = retained.split_once("</details>").unwrap();
-    assert!(retained.contains("Retained context prefix"));
-    assert!(resumed.contains("Resumed request"));
-
     let body = atif_download(&router, "json").await;
     let latest: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(latest["trajectory_id"], "later");
@@ -283,7 +269,7 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
 }
 
 #[tokio::test]
-async fn requests_link_to_their_conversation_or_individual_transcript() {
+async fn old_bookmarks_open_the_session_inspector() {
     let store = Sqlite::memory().await.unwrap();
     let mut title = bundle(
         "title",
@@ -303,15 +289,21 @@ async fn requests_link_to_their_conversation_or_individual_transcript() {
         .await
         .unwrap();
     let router = viewer_router(&store).await;
-    let request = page(&router, "/request?id=original").await;
-    assert!(request.contains(r#"href="/conversation?id=session">View conversation</a>"#));
-    let initial = page(&router, "/conversation?id=session").await;
+    for (old, new) in [
+        ("/conversation?id=session", "/session?id=session"),
+        (
+            "/conversation?id=session&branch=original",
+            "/session?id=session&call=original",
+        ),
+    ] {
+        let response = router.handle(get(old)).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], new);
+        assert!(page(&router, new).await.contains("Original user request"));
+    }
+    let initial = page(&router, "/session?id=session").await;
     assert!(initial.contains("Original user request"));
     assert!(!initial.contains("conversation-sidebar"));
-    let title = page(&router, "/request?id=title").await;
-    assert!(title.contains(r#"href="/transcript?id=title""#));
-    assert!(title.contains(">View transcript</a>"));
-    assert!(!title.contains(">View conversation</a>"));
     for path in [
         "/conversation?branch=original",
         "/conversation?id=session&agent=original",
@@ -324,135 +316,6 @@ async fn requests_link_to_their_conversation_or_individual_transcript() {
     }
     let missing = get("/conversation?id=session&branch=missing");
     assert_eq!(router.handle(missing).await.status(), StatusCode::NOT_FOUND);
-
-    store.ingest(vec![bundle("side", 3, vec![])]).await.unwrap();
-    assert!(
-        page(&router, "/conversation?id=session&branch=side")
-            .await
-            .contains(">Conversation branch</h1>")
-    );
-}
-
-#[tokio::test]
-async fn transcript_preserves_renderable_block_order_and_skips_unknown_native_blocks() {
-    let store = Sqlite::memory().await.unwrap();
-    let protocols = [
-        Protocol::ChatCompletions,
-        Protocol::Responses,
-        Protocol::Messages,
-        Protocol::GenerateContent,
-        Protocol::Interactions,
-    ];
-    let mut content = vec![
-        ContentBlock::text("before media"),
-        ContentBlock::Image {
-            source: MediaSource::Url {
-                url: "https://example.test/image.png".to_owned(),
-                media_type: Some("image/png".to_owned()),
-            },
-            detail: None,
-            extensions: mpx_protocol::Extensions::new(),
-        },
-        ContentBlock::text("between media and reasoning"),
-        ContentBlock::Reasoning {
-            text: String::new(),
-            summary: Vec::new(),
-            seal: None,
-            redacted: true,
-            extensions: mpx_protocol::Extensions::new(),
-        },
-    ];
-    content.extend(protocols.into_iter().map(|protocol| {
-        ContentBlock::native(
-            protocol,
-            json!({"type":"future_item","origin":protocol.as_str()}),
-            vec![],
-        )
-    }));
-    content.push(ContentBlock::native(
-        Protocol::Messages,
-        json!({"type":"provider_item"}),
-        vec![ContentBlock::text("Readable provider message")],
-    ));
-    store
-        .ingest(vec![bundle(
-            "mixed-content",
-            1,
-            vec![Message::builder().role(Role::User).content(content).build()],
-        )])
-        .await
-        .unwrap();
-    let router = viewer_router(&store).await;
-    let html = page(&router, "/transcript?id=mixed-content").await;
-
-    let ordered = [
-        "before media",
-        "Image",
-        "between media and reasoning",
-        "Reasoning redacted by the provider",
-        "Readable provider message",
-    ];
-    let mut cursor = 0;
-    for text in ordered {
-        let index = html[cursor..]
-            .find(text)
-            .unwrap_or_else(|| panic!("missing {text:?} after byte {cursor}"));
-        cursor += index + text.len();
-    }
-    assert!(html.contains("MPX transcript"));
-    assert!(html.contains("MPX request"));
-    assert!(!html.contains("Normalized"));
-    assert!(!html.contains("future_item"));
-    assert!(!html.contains("provider_item"));
-}
-
-#[tokio::test]
-async fn conversation_renders_agent_message_fallback_with_its_role() {
-    let wire = json!({
-        "model": "test",
-        "input": [{
-            "type": "agent_message",
-            "id": "amsg_1",
-            "author": "/root",
-            "recipient": "/root/reviewer",
-            "content": [
-                {"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\nReview <the patch>."},
-                {"type": "input_text", "text": "Report findings."}
-            ]
-        }]
-    });
-    let request = Translator::default()
-        .decode_http_request(
-            Request::post("/v1/responses")
-                .body(bytes::Bytes::from(wire.to_string()))
-                .unwrap(),
-        )
-        .unwrap()
-        .into_body();
-    let store = Sqlite::memory().await.unwrap();
-    store
-        .ingest(vec![bundle("worker", 1, request.messages)])
-        .await
-        .unwrap();
-    let html = page(
-        &viewer_router(&store).await,
-        "/conversation?id=session&branch=worker",
-    )
-    .await;
-    let (_, message) = html.split_once(r#"data-role="User""#).unwrap();
-    let mut remaining = message;
-    for text in [
-        r#"<h3 class="message-role">User</h3>"#,
-        r#"<div class="plain-text">Message Type: NEW_TASK"#,
-        "Review &lt;the patch&gt;.",
-        "Report findings.",
-    ] {
-        (_, remaining) = remaining
-            .split_once(text)
-            .unwrap_or_else(|| panic!("missing {text:?}"));
-    }
-    assert!(!message.contains("From /root to /root/reviewer"));
-    assert!(!message.contains("amsg_1"));
 }
 
 #[tokio::test]
@@ -474,7 +337,8 @@ async fn latest_main_tip_is_selected_without_linked_workers() {
         .await
         .unwrap();
 
-    let html = page(&viewer_router(&store).await, "/conversation?id=session").await;
+    let session = page(&viewer_router(&store).await, "/session?id=session").await;
+    let html = session.split_once("id=\"feed\"").unwrap().1;
     assert!(html.contains("Latest main question"));
     assert!(!html.contains("Longer main history"));
     assert!(!html.contains("Newest unrelated call"));
@@ -515,18 +379,32 @@ async fn transcript_lists_independent_histories_with_multiple_calls() {
         .unwrap();
     let router = viewer_router(&store).await;
 
-    let html = page(&router, "/conversation?id=session").await;
-    assert!(html.contains(">Main conversation</h1>"));
-    assert!(html.contains("amp;branch=worker-tip\""));
-    assert!(html.contains(">Agent thread</span>"));
-    assert!(!html.contains("amp;branch=worker-other-tip"));
-    assert!(!html.contains("amp;branch=one-off"));
-
-    let pinned = page(&router, "/conversation?id=session&branch=worker-start").await;
-    assert!(pinned.contains(">Agent thread</h1>"));
+    let calls = page(&router, "/session?id=session&tab=calls").await;
+    for id in ["worker-tip", "worker-other-tip", "one-off"] {
+        assert!(calls.contains(&format!("call={id}")));
+    }
+    let pinned = page(&router, "/session?id=session&call=worker-start").await;
     assert!(pinned.contains("Check the configuration"));
-    assert!(!pinned.contains("amp;branch=worker-tip"));
-    assert!(!pinned.contains("Check the overrides"));
+    assert!(
+        !pinned
+            .split_once("id=\"inspect\"")
+            .unwrap()
+            .1
+            .contains("Check the overrides")
+    );
+}
+
+#[tokio::test]
+async fn subagent_link_uses_the_name_on_the_launch_step() {
+    let store = Sqlite::memory().await.unwrap();
+    let ([parent, _, _, child], _) = antigravity_calls(&Message::text(
+        Role::System,
+        "Antigravity system instructions",
+    ));
+    store.ingest(vec![parent, child]).await.unwrap();
+    let router = viewer_router(&store).await;
+    let html = page(&router, "/session?id=session").await;
+    assert!(html.contains("↳ Reviewer · 3 steps"));
 }
 
 #[tokio::test]
@@ -537,22 +415,15 @@ async fn antigravity_main_stays_selected_as_subagents_advance() {
     store.ingest(calls.into()).await.unwrap();
     let router = viewer_router(&store).await;
 
-    let html = page(&router, "/conversation?id=session").await;
-    assert!(html.contains(">Main conversation</h1>"));
-    assert!(html.contains("Summarize the findings"));
-    assert!(html.contains("amp;branch=child\""));
-    assert!(html.contains("amp;branch=launch-parent\""));
-    let (_, branch) = html
-        .split_once(">Conversation branch (launch-p)</span></a>")
-        .unwrap();
-    assert!(branch.starts_with(r#"<ul class="transcript-switcher-children">"#));
-    assert!(
-        branch
-            .split_once("</ul>")
-            .unwrap()
-            .0
-            .contains("amp;branch=child\"")
-    );
+    let parent = page(&router, "/session?id=session").await;
+    assert!(parent.contains("Main conversation"));
+    assert!(parent.contains(">Reviewer</span>"));
+    assert!(!parent.contains("↳ Reviewer"));
+    assert!(!parent.contains(r#"class="x-snippet">Reviewer</span>"#));
+    let worker = page(&router, "/session?id=session&trajectory=child").await;
+    assert!(worker.contains("class=\"x-parent\""));
+    assert!(worker.contains("← Main conversation"));
+    assert!(parent.contains("Summarize the findings"));
 
     let body = atif_download(&router, "jsonl").await;
     let documents = atif_documents(&body);
@@ -564,13 +435,6 @@ async fn antigravity_main_stays_selected_as_subagents_advance() {
         documents[1]["subagent_trajectories"][0]["trajectory_id"],
         "child"
     );
-
-    let pinned_main = page(&router, "/conversation?id=session&branch=launch-parent").await;
-    assert!(pinned_main.contains(">Conversation branch (launch-p)</h1>"));
-    assert!(pinned_main.contains("amp;branch=latest-main\""));
-    assert!(pinned_main.contains("amp;branch=launch-parent\""));
-    assert!(!pinned_main.contains("Summarize the findings"));
-    assert!(pinned_main.contains("amp;branch=child\""));
 
     store
         .ingest(vec![bundle(
@@ -584,25 +448,25 @@ async fn antigravity_main_stays_selected_as_subagents_advance() {
         )])
         .await
         .unwrap();
-    let html = page(&router, "/conversation?id=session").await;
-    assert!(html.contains(">Main conversation</h1>"));
-    assert!(html.contains("Summarize the findings"));
-    assert!(html.contains("amp;branch=child-later\""));
-
-    let pinned = page(&router, "/conversation?id=session&branch=child").await;
-    assert!(pinned.contains(">Reviewer</h1>"));
-    assert!(!pinned.contains("Later worker request"));
-    let child = page(&router, "/conversation?id=session&branch=child-later").await;
-    assert!(child.contains(">Reviewer</h1>"));
-    assert!(child.contains("Later worker request"));
-    assert!(child.contains("amp;branch=latest-main\""));
-
+    let pinned = page(&router, "/session?id=session&call=child").await;
+    assert!(
+        !pinned
+            .split_once("id=\"inspect\"")
+            .unwrap()
+            .1
+            .contains("Later worker request")
+    );
+    assert!(
+        page(&router, "/session?id=session&call=child-later")
+            .await
+            .contains("Later worker request")
+    );
     let session = page(&router, "/session?id=session").await;
-    let (_, heading) = session
-        .split_once(r#"<header class="page-heading">"#)
-        .unwrap();
+    assert!(session.contains("Summarize the findings"));
+    let (_, heading) = session.split_once(r#"<header class="wb-header">"#).unwrap();
     let (heading, _) = heading.split_once("</header>").unwrap();
-    assert!(heading.contains(r#"href="/conversation?id=session">Transcript</a>"#));
+    assert!(heading.contains(">Trajectory</a>"));
+    assert!(!heading.contains(">Transcript</a>"));
     assert!(!session.contains("conversations-title"));
     assert!(!session.contains("amp;branch="));
 }
@@ -686,10 +550,11 @@ async fn claude_worker_is_selectable_without_a_parent_link() {
     worker.call.as_mut().unwrap().thread = Some(ThreadMetadata::new("claude:a1234567890abcdef"));
     store.ingest(vec![worker]).await.unwrap();
     let router = viewer_router(&store).await;
-
-    let session_url = "/conversation?id=session";
-    let worker_only = page(&router, session_url).await;
-    assert!(worker_only.contains(">Claude subagent · a1234567</h1>"));
+    assert!(
+        page(&router, "/session?id=session")
+            .await
+            .contains("Longer Claude worker history")
+    );
 
     let main = bundle(
         "main",
@@ -697,18 +562,21 @@ async fn claude_worker_is_selectable_without_a_parent_link() {
         vec![Message::text(Role::User, "Run the review skill")],
     );
     store.ingest(vec![main]).await.unwrap();
-    let summary = page(&router, session_url).await;
-    assert!(summary.contains("Run the review skill"));
-    assert!(!summary.contains("Longer Claude worker history"));
-    assert!(summary.contains(">Conversation</h1>"));
-    assert!(summary.contains(r#"href="/conversation?id=session&amp;branch=worker""#));
-
-    let worker = page(&router, "/conversation?id=session&branch=worker").await;
-    assert!(worker.contains(">Claude subagent · a1234567</h1>"));
-    assert!(worker.contains("<title>Claude subagent · a1234567 · MPX</title>"));
-    assert!(worker.contains("Longer Claude worker history"));
-    assert!(!worker.contains("Run the review skill"));
-    assert!(worker.contains(r#"href="/conversation?id=session&amp;branch=main""#));
+    let session = page(&router, "/session?id=session").await;
+    assert!(session.contains("Run the review skill"));
+    assert!(session.contains("trajectory=claude%3Aa1234567890abcdef"));
+    let worker = page(
+        &router,
+        "/session?id=session&trajectory=claude%3Aa1234567890abcdef",
+    )
+    .await;
+    assert!(
+        worker
+            .split_once("id=\"feed\"")
+            .unwrap()
+            .1
+            .contains("Longer Claude worker history")
+    );
 }
 
 #[tokio::test]
@@ -757,84 +625,29 @@ async fn codex_navigation_distinguishes_workers_from_side_requests() {
                 Some("other-parent"),
             ),
             replay,
+            codex_call("unnamed", 7, "blank", "subagent", " ", Some("session")),
         ])
         .await
         .unwrap();
     let router = viewer_router(&store).await;
 
-    let html = page(&router, "/conversation?id=session").await;
-    assert!(html.contains(">Main conversation</h1>"));
-    for id in ["replay", "child", "nested", "orphan"] {
-        assert!(html.contains(&format!("amp;branch={id}\"")));
-    }
-    let (_, parent) = html.split_once(">Main conversation</span></a>").unwrap();
-    let tree = r#"<ul class="transcript-switcher-children">"#;
-    let nested = parent.strip_prefix(tree).unwrap();
-    let (_, worker) = nested.split_once(">/root/check</span></a>").unwrap();
-    let worker = worker.strip_prefix(tree).unwrap();
-    assert!(
-        worker
-            .split_once("</ul>")
-            .unwrap()
-            .0
-            .contains("amp;branch=nested\"")
-    );
-    assert!(html.contains("</ul></li></ul></li><li"));
-    assert!(!html.contains("amp;branch=title\""));
-    assert_eq!(html.matches("First main reply").count(), 1);
+    let html = page(&router, "/session?id=session").await;
+    assert!(html.contains("Main conversation"));
+    assert!(html.contains(r#"class="truncate">Subagent "#));
+    assert!(html.contains(r#"class="truncate">/root/check/nested</span>"#));
+    assert!(html.contains("trajectory=codex%3Anested-thread"));
+    assert!(html.contains("trajectory=codex%3Athread"));
+    assert!(!html.contains("trajectory=title"));
+    let nested = page(
+        &router,
+        "/session?id=session&trajectory=codex%3Anested-thread",
+    )
+    .await;
+    assert!(nested.contains("← /root/check"));
+    assert_eq!(html.matches("First main reply</div>").count(), 1);
     assert!(html.contains("Final main question"));
     assert!(!html.contains("trajectory-metrics-title"));
     assert!(!html.contains("est. tokens"));
-
-    let child = page(&router, "/conversation?id=session&branch=child").await;
-    assert!(child.contains(">/root/check</h1>"));
-    assert!(!child.contains("First main reply"));
-}
-
-#[tokio::test]
-async fn transcript_displays_thread_labels() {
-    let store = Sqlite::memory().await.unwrap();
-    let mut main = codex_call("main", 1, "session", "user", "/root", None);
-    let labels = &mut main.call.as_mut().unwrap().thread.as_mut().unwrap().labels;
-    labels.insert("source".into(), "user".into());
-    let mut worker = codex_call(
-        "worker",
-        2,
-        "worker-thread",
-        "subagent",
-        "Reviewer",
-        Some("session"),
-    );
-    let labels = &mut worker
-        .call
-        .as_mut()
-        .unwrap()
-        .thread
-        .as_mut()
-        .unwrap()
-        .labels;
-    labels.insert("source".into(), "subagent".into());
-    labels.insert("kind".into(), "thread_spawn".into());
-    labels.insert("agent_path".into(), "/root/reviewer".into());
-    store.ingest(vec![main, worker]).await.unwrap();
-    let router = viewer_router(&store).await;
-
-    let main = page(&router, "/conversation?id=session").await;
-    assert!(main.contains("Thread labels"));
-    assert!(main.contains(r#"<dt class="thread-label-key">source</dt>"#));
-    assert!(main.contains(r#"<dd class="thread-label-value">user</dd>"#));
-
-    let worker = page(&router, "/conversation?id=session&branch=worker").await;
-    for (key, value) in [
-        ("agent_path", "/root/reviewer"),
-        ("kind", "thread_spawn"),
-        ("name", "Reviewer"),
-        ("source", "subagent"),
-    ] {
-        assert!(worker.contains(&format!(
-            r#"<dt class="thread-label-key">{key}</dt><dd class="thread-label-value">{value}</dd>"#
-        )));
-    }
 }
 
 fn codex_call(
@@ -874,133 +687,4 @@ fn codex_call(
         });
     }
     bundle
-}
-
-fn assert_conversation_renders(html: &str) {
-    assert!(!html.contains("href=\"#conversation-reply\""));
-    assert!(!html.contains("Latest response"));
-    assert!(!html.contains("History link"));
-    assert!(!html.contains("Replayed reply"));
-    let system = html.find(r#"data-role="System""#).unwrap();
-    assert!(html[system..].contains("Persistent system instructions"));
-    let developer = html.find(r#"data-role="Developer""#).unwrap();
-    let user = html.find(r#"data-role="User""#).unwrap();
-    assert!(system < developer && developer < user);
-    assert!(html[developer..user].contains("Additional developer policy"));
-    assert!(!html.contains(r#"data-role="Tool""#));
-    assert!(!html.contains("future-native-payload"));
-    assert!(!html.contains("native-only-payload"));
-    assert!(html.contains("Tool definitions (2)"));
-    assert!(html.contains("Look up a value"));
-    assert!(html.contains("Inspect nested content"));
-    assert!(html.contains(r#"<code class="tool-name">inspect</code>"#));
-    assert!(!html.contains(r#"<code class="tool-name">inspect (responses)</code>"#));
-    assert!(!html.contains(r#""type": "additional_tools""#));
-    let (_, reply) = html
-        .split_once(r#"<details id="conversation-reply""#)
-        .unwrap();
-    let (attributes, content) = reply.split_once('>').unwrap();
-    assert!(attributes.contains(r#"open="open""#));
-    assert!(content.starts_with(r#"<summary id="conversation-outcome""#));
-    assert!(content.contains(r#"<span class="message-role">Assistant</span>"#));
-    assert!(content.contains("hello back"));
-    assert!(content.contains(r#"aria-label="Arguments for lookup""#));
-    assert!(content.contains(r#"aria-label="Arguments for inspect""#));
-    assert!(content.contains("call_lookup"));
-    assert!(!content.contains("native-reply-payload"));
-}
-
-#[tokio::test]
-async fn conversation_reply_is_an_open_disclosure_without_a_header_link() {
-    let store = Sqlite::memory().await.unwrap();
-    let wire_request = serde_json::json!({
-        "model": "test",
-        "instructions": "Persistent system instructions",
-        "tools": [
-            {"type":"function", "name":"lookup", "description":"Look up a value", "parameters":{"type":"object"}}
-        ],
-        "tool_choice": {"type":"function", "namespace":"review", "name":"inspect"},
-        "input": [
-            {"type":"additional_tools", "role":"developer", "tools":[
-                {"type":"namespace", "name":"review", "tools":[
-                    {"type":"function", "name":"inspect", "description":"Inspect nested content", "parameters":{"type":"object"}}
-                ]}
-            ]},
-            {"role":"developer", "content":[
-                {"type":"input_text", "text":"Additional developer policy"},
-                {"type":"future_item", "payload":"future-native-payload"}
-            ]},
-            {"type":"future_tool_item", "role":"tool", "payload":"native-only-payload"},
-            {"role":"user", "content":"hello"}
-        ]
-    });
-    let translator = Translator::default();
-    let model_request = translator
-        .decode_http_request(
-            Request::post("/v1/responses")
-                .body(bytes::Bytes::from(wire_request.to_string()))
-                .unwrap(),
-        )
-        .unwrap()
-        .into_body();
-    let with_call = |id: &str, sequence, outcome| {
-        let Bundle {
-            mut request,
-            attempts,
-            ..
-        } = captured_prompt(id, sequence, "hello", 100, None);
-        request.conversation.as_mut().unwrap().conversation = id.into();
-        Bundle {
-            request,
-            attempts,
-            call: Some(
-                CallRecord::builder()
-                    .id(id)
-                    .sequence(sequence)
-                    .request(model_request.clone())
-                    .outcome(outcome)
-                    .build(),
-            ),
-        }
-    };
-    let wire = serde_json::json!({
-        "id": "reply", "model": "test", "status": "completed", "output": [
-            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello back"}]},
-            {"type":"function_call","id":"fc_lookup","call_id":"call_lookup","name":"lookup","arguments":"{}"},
-            {"type":"function_call","id":"fc_inspect","call_id":"call_inspect","name":"inspect","namespace":"review","arguments":"{}"},
-            {"type":"mcp_call","name":"inspect","output":"native-reply-payload <example>"}
-        ]
-    });
-    let response = http::Response::new(Body::from(wire.to_string()));
-    let response = translator
-        .decode_response(response, Protocol::Responses)
-        .await
-        .unwrap();
-    let ModelResponseBody::Complete(response) = response.into_body() else {
-        panic!("expected a buffered Responses reply");
-    };
-    store
-        .ingest(vec![
-            with_call("complete", 1, CallOutcome::complete(response)),
-            with_call("interrupted", 2, CallOutcome::interrupted(None)),
-        ])
-        .await
-        .unwrap();
-    let router = viewer_router(&store).await;
-    assert_conversation_renders(&page(&router, "/conversation?id=complete").await);
-    for path in [
-        "/conversation?id=interrupted",
-        "/conversation/atif?id=interrupted",
-    ] {
-        assert_eq!(
-            router.handle(get(path)).await.status(),
-            StatusCode::NOT_FOUND
-        );
-    }
-    let html = page(&router, "/transcript?id=complete").await;
-    assert!(html.contains(r#"<li class="data-value wrap-anywhere"><code>inspect</code></li>"#));
-    assert!(html.contains(concat!(
-        r#"<dt class="field-label">Tool choice</dt>"#,
-        r#"<dd class="data-value wrap-anywhere">inspect</dd>"#,
-    )));
 }

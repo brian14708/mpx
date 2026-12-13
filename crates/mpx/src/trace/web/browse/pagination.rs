@@ -8,10 +8,10 @@ use topcoat::{
 
 use super::{identifier, url};
 
-pub(super) const PAGE_SIZE: usize = 20;
+pub(in crate::trace::web) const PAGE_SIZE: usize = 20;
 
 #[derive(Debug, Default, Deserialize)]
-pub(super) struct PageQuery {
+pub(in crate::trace::web) struct PageQuery {
     before: Option<String>,
     before_id: Option<String>,
     after: Option<String>,
@@ -19,19 +19,19 @@ pub(super) struct PageQuery {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Direction {
+pub(in crate::trace::web) enum Direction {
     Older,
     Newer,
 }
 
-pub(super) struct Boundary {
-    pub(super) direction: Direction,
-    pub(super) started_at: u64,
-    pub(super) id: String,
+pub(in crate::trace::web) struct Boundary {
+    pub(in crate::trace::web) direction: Direction,
+    pub(in crate::trace::web) started_at: u64,
+    pub(in crate::trace::web) id: String,
 }
 
 impl PageQuery {
-    pub(super) fn boundary(&self) -> Result<Option<Boundary>> {
+    pub(in crate::trace::web) fn boundary(&self) -> Result<Option<Boundary>> {
         let (direction, time, id) =
             match (&self.before, &self.before_id, &self.after, &self.after_id) {
                 (None, None, None, None) => return Ok(None),
@@ -50,9 +50,9 @@ impl PageQuery {
     }
 }
 
-pub(super) type Position<'a> = (Direction, u64, &'a str);
+pub(in crate::trace::web) type Position<'a> = (Direction, u64, &'a str);
 
-pub(super) fn page_url<'a>(
+pub(in crate::trace::web) fn page_url<'a>(
     path: &str,
     pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
     position: Option<Position<'a>>,
@@ -72,15 +72,14 @@ pub(super) fn page_url<'a>(
     )
 }
 
-pub(super) struct Pagination {
-    count: usize,
+pub(in crate::trace::web) struct Pagination {
     newest: Option<String>,
     newer: Option<String>,
     older: Option<String>,
 }
 
 impl Pagination {
-    pub(super) fn new<T>(
+    pub(in crate::trace::web) fn new<T>(
         rows: &mut Vec<T>,
         boundary: Option<&Boundary>,
         key: impl Fn(&T) -> (u64, &str),
@@ -101,7 +100,6 @@ impl Pagination {
             make_url(Some((direction, time, id)))
         };
         Self {
-            count: rows.len(),
             newest: (has_newer || (rows.is_empty() && boundary.is_some())).then(|| make_url(None)),
             newer: rows
                 .first()
@@ -114,38 +112,26 @@ impl Pagination {
         }
     }
 
-    pub(super) fn controls(
-        &self,
-        cx: &Cx,
-        label: &'static str,
-        noun: &'static str,
-        footer: bool,
-    ) -> impl View + use<> {
+    pub(in crate::trace::web) fn controls(&self, cx: &Cx) -> impl View + use<> {
         let Self {
-            count,
             newest,
             newer,
             older,
         } = self;
-        let count = *count;
-        let plural = if count == 1 { "" } else { "s" };
         let (newest, newer, older) = (newest.clone(), newer.clone(), older.clone());
         let cx = cx.clone();
         view! {
             if newest.is_some() || older.is_some() {
-                <nav class="pagination" aria-label=(label)>
-                    if !footer {
-                        <p class="section-meta">(count) " " (noun) (plural) " on this page"</p>
-                    }
+                <nav class="pagination" aria-label="Pages">
                     <div class="pagination-links">
                         if let Some(href) = newest {
-                            <a class="button" href=(href)>"Newest"</a>
+                            <a class="btn" href=(href)>"Newest"</a>
                         }
                         if let Some(href) = newer {
-                            <a class="button" href=(href) rel="prev"><span aria-hidden="true">"←"</span> "Newer"</a>
+                            <a class="btn" href=(href) rel="prev"><span aria-hidden="true">"←"</span> "Newer"</a>
                         }
                         if let Some(href) = older {
-                            <a class="button" href=(href) rel="next">"Older" <span aria-hidden="true">"→"</span></a>
+                            <a class="btn" href=(href) rel="next">"Older" <span aria-hidden="true">"→"</span></a>
                         }
                     </div>
                 </nav>

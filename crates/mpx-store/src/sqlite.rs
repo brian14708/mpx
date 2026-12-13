@@ -633,8 +633,7 @@ impl Sqlite {
         cursor: Option<(u64, String)>,
         limit: usize,
     ) -> Result<Vec<SessionSummary>> {
-        self.session_page(owner, cursor, limit, PageOrder::Descending)
-            .await
+        self.search_sessions(owner, "", cursor, limit, false).await
     }
 
     /// Read the nearest listed sessions newer than the cursor in ascending order.
@@ -647,31 +646,42 @@ impl Sqlite {
         cursor: (u64, String),
         limit: usize,
     ) -> Result<Vec<SessionSummary>> {
-        self.session_page(owner, Some(cursor), limit, PageOrder::Ascending)
+        self.search_sessions(owner, "", Some(cursor), limit, true)
             .await
     }
 
-    async fn session_page(
+    /// List sessions whose IDs contain `term`, optionally paging toward newer rows.
+    ///
+    /// # Errors
+    /// Returns an error for invalid identifiers or database errors.
+    pub async fn search_sessions(
         &self,
         owner: &str,
+        term: &str,
         cursor: Option<(u64, String)>,
         limit: usize,
-        order: PageOrder,
+        newer: bool,
     ) -> Result<Vec<SessionSummary>> {
         key_part(owner)?;
         if let Some((_, id)) = &cursor {
             key_part(id)?;
         }
-        let (comparison, order) = order.sql();
+        let (comparison, order) = if newer {
+            PageOrder::Ascending
+        } else {
+            PageOrder::Descending
+        }
+        .sql();
         // A separate cursor query lets SQLite seek directly to the page boundary.
         let boundary = cursor.as_ref().map_or_else(String::new, |_| {
-            format!("AND (started, conversation) {comparison} (?3, ?4)")
+            format!("AND (started, conversation) {comparison} (?4, ?5)")
         });
         let sql = format!(
             "WITH page AS (
                  SELECT scope, conversation, started
                  FROM conversations c
                  WHERE owner = ?1 AND started IS NOT NULL
+                   AND (?3 = '' OR instr(lower(conversation), lower(?3)) > 0)
                    {boundary}
                    AND {}
                  ORDER BY started {order}, conversation {order} LIMIT ?2
@@ -682,7 +692,8 @@ impl Sqlite {
         );
         let mut query = sqlx::query(AssertSqlSafe(sql))
             .bind(owner)
-            .bind(page_limit(limit));
+            .bind(page_limit(limit))
+            .bind(term);
         if let Some((started, id)) = cursor {
             query = query.bind(ordered(started)).bind(id);
         }

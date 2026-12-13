@@ -18,6 +18,7 @@ pub(crate) use evidence::{LaunchPrompt, LinkEvidence, ThreadParent};
 
 pub(crate) use builtin::Builtin;
 pub(crate) use builtin::{unique, user_text};
+pub(crate) use codex::command_failed as codex_command_failed;
 
 /// Captured calls and lineage for an identified agent.
 #[derive(Debug)]

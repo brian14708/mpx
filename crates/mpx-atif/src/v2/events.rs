@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bon::Builder;
 use mpx_graph::{CallOutcome, CallRecord, ThreadRole};
-use mpx_protocol::{ContentBlock, ErrorInfo, Role};
+use mpx_protocol::{ContentBlock, ErrorInfo, Extensions, Role};
 use serde_json::{Map, Value};
 
 use crate::Result;
@@ -13,17 +13,19 @@ use crate::Result;
 use super::{
     io::format_timestamp_ns,
     project::{
-        CallMetricsEnrichment, ProjectOptions, SessionInput, build_step_metrics,
-        common_step_prefix, executor_str, map_stop_reason, parse_user_agent,
-        project_content_block, project_output_block, project_sessions, project_tool_definition,
+        CallMetricsEnrichment, ProjectOptions, SessionInput, build_step_metrics, executor_str,
+        map_stop_reason, parse_user_agent, project_content_block, project_output_block,
+        project_sessions, project_tool_definition,
     },
     truncate::TruncationConfig,
     wire::{
         Action, AgentMetadata, AtifEventsDocument, ContentPart, DocumentMeta, DocumentType,
-        EventBranch, EventRecord, ModelMetadata, OutputContentPart, SCHEMA_VERSION, Step,
-        TrajectoryEvent, TrajectoryPatch,
+        EventBranch, EventRecord, ModelMetadata, OutputContentPart, SCHEMA_VERSION, SessionPatch,
+        Step, TrajectoryEvent, TrajectoryPatch,
     },
 };
+
+pub(super) const MPX_EVENT_NAMESPACE: &str = "mpx.event";
 
 /// Options controlling `CallRecord` / `MessageGraph` -> ATIF v2.0 `events` emission.
 #[derive(Debug, Clone, PartialEq, Eq, Builder)]
@@ -444,7 +446,7 @@ pub fn project_session_events(
             .flatten()
             .map(|&bidx| {
                 let branch = &trajs_doc.trajectories[bidx];
-                let shared = common_step_prefix(&tws.steps, &branch.steps);
+                let shared = branch.trajectory.parent_step_id.unwrap_or(0);
                 (shared, branch)
             })
             .filter(|(shared, branch)| *shared < branch.steps.len())
@@ -470,11 +472,11 @@ pub fn project_session_events(
                     tid,
                     step,
                     branch_jump,
+                    &mut trunk_step_last_ev,
                 );
                 if let Some(step_id) = step.step_id {
-                    step_event_id.insert((tid.clone(), step_id), last_eid.clone());
+                    step_event_id.insert((tid.clone(), step_id), last_eid);
                 }
-                trunk_step_last_ev.push(last_eid);
                 emitted_trunk += 1;
             }
 
@@ -484,6 +486,7 @@ pub fn project_session_events(
 
             // Emit the displaced branch's diverging tail.
             let mut branch_first_jump = pending_trunk_branch.take();
+            let mut branch_step_last_ev = trunk_step_last_ev[..*shared_prefix].to_vec();
             for step in branch.steps.iter().skip(*shared_prefix) {
                 let jump = branch_first_jump.take();
                 emit_step_events(
@@ -495,6 +498,7 @@ pub fn project_session_events(
                     tid,
                     step,
                     jump,
+                    &mut branch_step_last_ev,
                 );
             }
 
@@ -520,11 +524,11 @@ pub fn project_session_events(
                 tid,
                 step,
                 branch_jump,
+                &mut trunk_step_last_ev,
             );
             if let Some(step_id) = step.step_id {
-                step_event_id.insert((tid.clone(), step_id), last_eid.clone());
+                step_event_id.insert((tid.clone(), step_id), last_eid);
             }
-            trunk_step_last_ev.push(last_eid);
             emitted_trunk += 1;
         }
 
@@ -558,6 +562,35 @@ pub fn project_session_events(
         }
     }
 
+    // A stream without capture IDs cannot deduplicate a call across alternate tool outcomes.
+    if !options.include_evidence_extensions {
+        for record in trajs_doc.sessions {
+            let session = record.session;
+            let Some(metrics) = session.final_metrics else {
+                continue;
+            };
+            let timestamp = session
+                .end_time
+                .or(session.start_time)
+                .or_else(|| options.create_time.clone())
+                .unwrap_or_else(|| EPOCH_TIMESTAMP.to_owned());
+            seq += 1;
+            events.push(
+                EventRecord::builder()
+                    .session_id(record.session_id)
+                    .event(
+                        TrajectoryEvent::builder()
+                            .event_id(format!("ev-{seq}"))
+                            .seq(seq)
+                            .timestamp(timestamp)
+                            .session(SessionPatch::builder().final_metrics(metrics).build())
+                            .build(),
+                    )
+                    .build(),
+            );
+        }
+    }
+
     Ok(AtifEventsDocument::builder()
         .meta(
             DocumentMeta::builder()
@@ -581,12 +614,21 @@ fn emit_step_events(
     trajectory_id: &str,
     step: &Step,
     branch: Option<EventBranch>,
+    step_events: &mut Vec<String>,
 ) -> String {
     let mut step_payload = step.clone();
     step_payload.step_id = None;
     step_payload.event_ids.clear();
     step_payload.original_trajectory_id = None;
     step_payload.original_trajectory_reason = None;
+    if let Some(compaction) = &mut step_payload.compaction {
+        let event_at = |step_id: Option<usize>| {
+            let index = step_id?.checked_sub(1)?;
+            step_events.get(index).cloned()
+        };
+        compaction.event_id_start = event_at(compaction.step_id_start.take());
+        compaction.event_id_end = event_at(compaction.step_id_end.take());
+    }
 
     // Split action outputs into separate `{ action }` update events so the stream mirrors
     // runtime capture (invocation in `{ step }`, result in `{ action }`).
@@ -613,6 +655,13 @@ fn emit_step_events(
         .unwrap_or_else(|| last_ts.clone());
     last_ts.clone_from(&step_ts);
     let response_id = step.metrics.as_ref().and_then(|m| m.response_id.clone());
+    let mut extensions = Extensions::new();
+    if step.source == "agent" {
+        extensions.insert_namespace(
+            MPX_EVENT_NAMESPACE,
+            Map::from_iter([("complete_step".to_owned(), Value::Bool(true))]),
+        );
+    }
 
     *seq += 1;
     let step_eid = next_id("ev");
@@ -628,6 +677,7 @@ fn emit_step_events(
                     .timestamp(step_ts)
                     .maybe_response_id(response_id)
                     .step(step_payload)
+                    .extensions(extensions)
                     .build(),
             )
             .build(),
@@ -662,6 +712,7 @@ fn emit_step_events(
         last_eid = act_eid;
     }
 
+    step_events.push(last_eid.clone());
     last_eid
 }
 

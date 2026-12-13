@@ -18,13 +18,13 @@ fn main() {
         .render()
         .expect("build the trace viewer stylesheet");
     emit_asset_url("MPX_STYLESHEET_URL", "tailwind.css", &stylesheet);
-    let scripts = Path::new("src/trace/web");
+    let assets = Path::new("src/trace/web");
     for (variable, filename) in [
+        ("MPX_FAVICON_URL", "favicon.svg"),
         ("MPX_TIME_SCRIPT_URL", "time.js"),
-        ("MPX_REQUEST_SCRIPT_URL", "request.js"),
-        ("MPX_TRANSCRIPT_SCRIPT_URL", "transcript.js"),
+        ("MPX_EXPLORER_SCRIPT_URL", "explorer.js"),
     ] {
-        emit_asset_url(variable, filename, &scripts.join(filename));
+        emit_asset_url(variable, filename, &assets.join(filename));
     }
 }
 

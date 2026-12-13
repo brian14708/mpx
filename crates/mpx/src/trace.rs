@@ -6,7 +6,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use mpx_graph::ThreadCall;
 use mpx_store::{Conversation, ConversationKey, Cursor, RequestQuery, Sqlite, StoreBackend};
 use mpx_tower::BoxError;
 use serde_json::Value;
@@ -15,15 +14,6 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::{ExportFormat, OWNER, TraceAction, create_private_dir, invalid};
 
 mod web;
-
-// Compacting calls render the full captured replacement context in the audit history.
-const fn projection_offset(call: &ThreadCall<'_>) -> usize {
-    if call.compaction.is_some() {
-        0
-    } else {
-        call.submitted_from
-    }
-}
 
 pub(crate) async fn create(path: Option<PathBuf>) -> Result<(PathBuf, Sqlite), BoxError> {
     let path = path.map_or_else(default_path, Ok)?;
@@ -96,6 +86,7 @@ async fn open(path: Option<PathBuf>) -> Result<Sqlite, BoxError> {
     Ok(Sqlite::open_read_only(path.map_or_else(default_path, Ok)?).await?)
 }
 
+#[derive(Debug)]
 pub(crate) struct AtifV2Session {
     conversation: Conversation,
     enrichment: BTreeMap<String, mpx_atif::v2::CallMetricsEnrichment>,

@@ -1,4 +1,7 @@
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use mpx_protocol::{Extensions, Message};
 use serde::{Deserialize, Serialize};
@@ -217,6 +220,26 @@ impl Resolved {
 
     pub(crate) fn tip_indices(&self) -> &[usize] {
         &self.tips
+    }
+
+    pub(crate) fn tip_groups(&self) -> impl Iterator<Item = &[usize]> {
+        self.thread_tips
+            .values()
+            .chain(self.unidentified_tips.values())
+            .map(Vec::as_slice)
+    }
+
+    pub(crate) fn remove_tips(&mut self, removed: &HashSet<usize>) {
+        if !removed.is_empty() {
+            self.tips.retain(|tip| !removed.contains(tip));
+            for group in self
+                .thread_tips
+                .values_mut()
+                .chain(self.unidentified_tips.values_mut())
+            {
+                group.retain(|tip| !removed.contains(tip));
+            }
+        }
     }
 
     pub(crate) fn identified_tips(&self, id: &str) -> &[usize] {

@@ -28,9 +28,17 @@ Run `mpx trace serve` and open the printed URL. The default database is
 `XDG_STATE_HOME` is absolute. To use a custom database, pass `--trace-db FILE`
 to `mpx run` and `--path FILE` to `mpx trace serve`.
 
-Open **Requests** to inspect an exchange or download its HAR file. Open
-**Transcript** from a session or follow **View conversation** from a request.
-Reload to see new requests. Traces and exports can contain prompts, replies,
+Search **Sessions** by ID and select a session to explore its steps.
+In **Branches**, choose a conversation by its prompt or search
+long lists by name, preview, or ID. Follow a child from its starting step
+and use the parent link to return. Select a step or action to inspect its source, or use **Calls**
+to browse model calls in sequence. **Tool request** and **Tool result** can
+point to different calls. **Raw** shows the selected item as JSON.
+Expand **Messages** inside a **Model call** to review its input history.
+Use **Chart** to explore the filtered trace and **Export** for session downloads.
+Sessions without normalized calls list available boundary requests. Reload the
+page to see newly captured requests.
+Traces and exports can contain prompts, replies,
 and tool content.
 
 ## Export traces

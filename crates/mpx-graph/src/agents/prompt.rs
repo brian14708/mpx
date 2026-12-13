@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::{Locator, ObservedCall, ObservedMessageNode};
 
-use super::{Builtin, LaunchPrompt, LinkEvidence, Observations, unique};
+use super::{Builtin, LaunchPrompt, LinkEvidence, Observations, antigravity, unique};
 
 // These unwrapped launch conventions also occur in captures with no client metadata.
 fn plain_launch<'a>(name: &str, arguments: &'a Value) -> Option<&'a str> {
@@ -51,6 +51,13 @@ struct HistoryIndex<'a, 'nodes> {
     groups: HashMap<&'a str, Option<String>>,
     first: HashMap<&'a str, (&'nodes ObservedCall<'a>, usize)>,
     reply_launches: HashMap<(&'a str, LaunchPrompt), Vec<(&'nodes ObservedCall<'a>, usize)>>,
+    search_workers: HashMap<&'nodes str, Vec<(&'nodes ObservedCall<'a>, String)>>,
+}
+
+struct SuccessfulLaunch<'a> {
+    node: &'a str,
+    block: usize,
+    result_order: (u64, &'a str),
 }
 
 pub(super) fn observe<'a>(
@@ -101,60 +108,94 @@ pub(super) fn observe<'a>(
             *current = call;
         }
     }
-    let mut worker_clients = HashSet::new();
-    for (&root, call) in &latest {
-        let known = call.client_namespace(observed.by_call.get(call.id).map(String::as_str));
-        for text in user_text_blocks(&nodes[root].message) {
-            if let Some(client) =
-                unique(Builtin::eligible(known).filter(|c| c.wrapped_prompt(text).is_some()))
-            {
-                worker_clients.insert(client.namespace());
-            }
-        }
-    }
-    let mut main_histories = HashSet::new();
-    let mut groups = HashMap::<_, Option<String>>::new();
-    for (call, root) in paths {
-        let id = observed.by_call.get(call.id).cloned().unwrap_or_else(|| {
-            let main_client = unique(Builtin::eligible(call.client_namespace(None)).filter(
-                |client| {
-                    worker_clients.contains(client.namespace())
-                        && user_text_blocks(&nodes[root].message)
-                            .any(|text| client.main_thread_hint(text))
-                },
-            ));
-            let id = main_client.map_or_else(
-                || format!("history:{root}"),
-                |client| {
-                    let id = format!("{}:{session_id}", client.namespace());
-                    main_histories.insert(id.clone());
-                    id
-                },
-            );
-            observed.call(&id, call, None);
-            id
-        });
-        // A shared history root cannot identify the author of a launch in that history.
-        let group = groups.entry(root).or_insert_with(|| Some(id.clone()));
-        if group.as_deref() != Some(id.as_str()) {
-            *group = None;
-        }
-    }
-    observed.identified.extend(main_histories.iter().cloned());
-    observed.main_history = unique(main_histories.into_iter());
-    let index = HistoryIndex {
+    let mut index = HistoryIndex {
         nodes,
         roots,
         latest,
-        groups,
+        groups: HashMap::new(),
         first,
         reply_launches,
+        search_workers: HashMap::new(),
     };
+    index.observe_threads(session_id, paths, observed);
     index.observe_named_launches(observed);
     index.observe_launches(observed);
 }
 
-impl HistoryIndex<'_, '_> {
+impl<'a, 'nodes> HistoryIndex<'a, 'nodes> {
+    fn observe_threads(
+        &mut self,
+        session_id: &str,
+        paths: Vec<(&'nodes ObservedCall<'a>, &'a str)>,
+        observed: &mut Observations,
+    ) {
+        let nodes = self.nodes;
+        let mut worker_clients = HashSet::new();
+        for (&root, call) in &self.latest {
+            let known = call.client_namespace(observed.by_call.get(call.id).map(String::as_str));
+            for text in user_text_blocks(&nodes[root].message) {
+                if let Some(client) =
+                    unique(Builtin::eligible(known).filter(|c| c.wrapped_prompt(text).is_some()))
+                {
+                    worker_clients.insert(client.namespace());
+                }
+            }
+        }
+        let mut main_histories = HashSet::new();
+        for (call, root) in paths {
+            let existing = observed.by_call.get(call.id);
+            let known = call.client_namespace(existing.map(String::as_str));
+            let search_query = if call.length == 2
+                && call.tip == Some(root)
+                && call.previous_response_id.is_none()
+                && known.is_none_or(|client| client == Builtin::Antigravity.namespace())
+            {
+                nodes[root].parent.and_then(|system| {
+                    antigravity::search_worker_query(&nodes[system].message, &nodes[root].message)
+                })
+            } else {
+                None
+            };
+            if let Some(query) = search_query {
+                // Repeated searches can have identical input paths but are independent calls.
+                let id = existing.cloned().unwrap_or_else(|| {
+                    observed.call(call.id, call, None);
+                    call.id.to_owned()
+                });
+                self.search_workers
+                    .entry(query)
+                    .or_default()
+                    .push((call, id));
+                self.groups.insert(root, None);
+                continue;
+            }
+            let id = existing.cloned().unwrap_or_else(|| {
+                let main_client = unique(Builtin::eligible(known).filter(|client| {
+                    worker_clients.contains(client.namespace())
+                        && user_text_blocks(&nodes[root].message)
+                            .any(|text| client.main_thread_hint(text))
+                }));
+                let id = main_client.map_or_else(
+                    || format!("history:{root}"),
+                    |client| {
+                        let id = format!("{}:{session_id}", client.namespace());
+                        main_histories.insert(id.clone());
+                        id
+                    },
+                );
+                observed.call(&id, call, None);
+                id
+            });
+            // A shared history root cannot identify the author of a launch in that history.
+            let group = self.groups.entry(root).or_insert_with(|| Some(id.clone()));
+            if group.as_deref() != Some(id.as_str()) {
+                *group = None;
+            }
+        }
+        observed.identified.extend(main_histories.iter().cloned());
+        observed.main_history = unique(main_histories.into_iter());
+    }
+
     fn observe_named_launches(&self, observed: &mut Observations) {
         for (id, node) in self.nodes {
             if !node.message.role.is(Role::User) {
@@ -229,13 +270,14 @@ impl HistoryIndex<'_, '_> {
                 }
             }
         }
-        for (root, node, block_index, block) in successful_launches(self.nodes, &self.roots) {
+        for launch in successful_launches(self) {
+            let root = self.roots[launch.node];
             let ContentBlock::ToolCall {
                 id,
                 name,
                 arguments,
                 ..
-            } = block
+            } = &self.nodes[launch.node].message.content[launch.block]
             else {
                 continue;
             };
@@ -246,49 +288,39 @@ impl HistoryIndex<'_, '_> {
                 continue;
             };
             let known = self.latest[root].client_namespace(Some(parent));
+            let search = if known.is_none_or(|client| client == Builtin::Antigravity.namespace()) {
+                antigravity::search_query(name, &arguments).and_then(|query| {
+                    let workers = self.search_workers.get(query.as_ref())?;
+                    Some((query, workers))
+                })
+            } else {
+                None
+            };
             let custom = Builtin::eligible(known).filter_map(|c| {
                 let prompt = c.launch_prompt(name, &arguments)?.trim();
                 (!prompt.is_empty()).then_some((Some(c.namespace()), prompt))
             });
-            let Some((format, prompt)) =
+            let prompt_match =
                 unique(custom.chain(plain_launch(name, &arguments).map(|p| (None, p))))
-            else {
+                    .and_then(|key| Some((key.1, prompts.get(&key)?.1?)));
+            if search.is_none() && prompt_match.is_none() {
                 continue;
-            };
-            let Some((_, Some(child))) = prompts.get(&(format, prompt)).copied() else {
-                continue;
-            };
+            }
             let identity = LaunchPrompt::from_tool_call(id.as_str(), name, &arguments);
-            let (call, message) = self.first[node];
-            let prior_reply = unique(
-                self.reply_launches
-                    .get(&(root, identity.clone()))
-                    .into_iter()
-                    .flatten()
-                    .filter(|(earlier, _)| earlier.order() < call.order()),
-            );
-            let (call, locator) = if let Some(&(call, block)) = prior_reply {
-                (
-                    call,
-                    Locator::Reply {
-                        call: call.id.to_owned(),
-                        block: Some(block),
-                    },
-                )
+            let (call, locator) = self.launch_location(root, &launch, &identity);
+            let matched = if let Some((query, workers)) = &search {
+                unique(workers.iter().filter(|(worker, _)| {
+                    call.order() < worker.order() && worker.order() < launch.result_order
+                }))
+                .map(|(_, child)| (query.as_ref(), child.as_str()))
             } else {
-                (
-                    call,
-                    Locator::Input {
-                        call: call.id.to_owned(),
-                        message,
-                        block: Some(block_index),
-                    },
-                )
+                prompt_match
             };
-            if observed
-                .threads
-                .get(child)
-                .is_some_and(|thread| call.order() < (thread.first.0, thread.first.1.as_str()))
+            if let Some((prompt, child)) = matched
+                && observed
+                    .threads
+                    .get(child)
+                    .is_some_and(|thread| call.order() < (thread.first.0, thread.first.1.as_str()))
             {
                 observed.parent(
                     child,
@@ -300,15 +332,46 @@ impl HistoryIndex<'_, '_> {
             }
         }
     }
+
+    fn launch_location(
+        &self,
+        root: &'a str,
+        launch: &SuccessfulLaunch<'_>,
+        identity: &LaunchPrompt,
+    ) -> (&'nodes ObservedCall<'a>, Locator) {
+        let (call, message) = self.first[launch.node];
+        let prior_reply = unique(
+            self.reply_launches
+                .get(&(root, identity.clone()))
+                .into_iter()
+                .flatten()
+                .filter(|(earlier, _)| earlier.order() < call.order()),
+        );
+        if let Some(&(call, block)) = prior_reply {
+            return (
+                call,
+                Locator::Reply {
+                    call: call.id.to_owned(),
+                    block: Some(block),
+                },
+            );
+        }
+        (
+            call,
+            Locator::Input {
+                call: call.id.to_owned(),
+                message,
+                block: Some(launch.block),
+            },
+        )
+    }
 }
 
-fn successful_launches<'a, 'nodes>(
-    nodes: &'nodes BTreeMap<&'a str, ObservedMessageNode<'_>>,
-    roots: &HashMap<&'a str, &'a str>,
-) -> Vec<(&'a str, &'a str, usize, &'nodes ContentBlock)> {
+fn successful_launches<'a>(history: &HistoryIndex<'a, '_>) -> Vec<SuccessfulLaunch<'a>> {
+    let nodes = history.nodes;
     let mut children = HashMap::<_, Vec<_>>::new();
     for (&id, node) in nodes {
-        if roots.contains_key(id) {
+        if history.roots.contains_key(id) {
             children.entry(node.parent).or_default().push(id);
         }
     }
@@ -321,8 +384,8 @@ fn successful_launches<'a, 'nodes>(
         .flatten()
         .map(|id| (id, None))
         .collect();
-    let mut seen = HashSet::new();
-    let mut launches = Vec::new();
+    let mut seen = HashMap::<_, usize>::new();
+    let mut launches = Vec::<SuccessfulLaunch<'_>>::new();
     while let Some((id, restore_at)) = pending.pop() {
         if let Some(restore_at) = restore_at {
             for (call_id, previous) in changes.drain(restore_at..).rev() {
@@ -346,13 +409,19 @@ fn successful_launches<'a, 'nodes>(
                 } => {
                     if let Some((node, index)) = calls.remove(call_id) {
                         changes.push((call_id, Some((node, index))));
-                        if !is_error && seen.insert((node, index)) {
-                            launches.push((
-                                roots[node],
-                                node,
-                                index,
-                                &nodes[node].message.content[index],
-                            ));
+                        if !is_error {
+                            let result_order = history.first[id].0.order();
+                            let index_in_launches =
+                                *seen.entry((node, index)).or_insert(launches.len());
+                            if let Some(launch) = launches.get_mut(index_in_launches) {
+                                launch.result_order = launch.result_order.min(result_order);
+                            } else {
+                                launches.push(SuccessfulLaunch {
+                                    node,
+                                    block: index,
+                                    result_order,
+                                });
+                            }
                         }
                     }
                 }

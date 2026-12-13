@@ -145,6 +145,52 @@ pub(super) fn matches_user_agent(product: &str) -> bool {
         .any(|name| product.eq_ignore_ascii_case(name))
 }
 
+#[derive(Deserialize)]
+struct ExecResult<'a> {
+    #[serde(rename = "chunk_id")]
+    _chunk_id: &'a str,
+    #[serde(rename = "wall_time_seconds")]
+    _wall_time_seconds: f64,
+    #[serde(rename = "output")]
+    _output: serde::de::IgnoredAny,
+    exit_code: i32,
+}
+
+pub(crate) fn command_failed(tool: &str, content: &[ContentBlock]) -> bool {
+    content.iter().any(|block| {
+        let ContentBlock::Text { text, .. } = block else {
+            return false;
+        };
+        match tool {
+            "exec" | "wait" => serde_json::from_str::<ExecResult<'_>>(text)
+                .is_ok_and(|result| result.exit_code != 0),
+            "exec_command" | "write_stdin" => {
+                exec_output_exit_code(text).is_some_and(|code| code != 0)
+            }
+            _ => false,
+        }
+    })
+}
+
+fn exec_output_exit_code(text: &str) -> Option<i32> {
+    // Read the harness header before the command's own output.
+    let mut header = text.lines().skip_while(|line| {
+        line.is_empty()
+            || line.starts_with("Warning: truncated output (original token count: ")
+            || line.starts_with("Total output lines: ")
+            || line.starts_with("Chunk ID: ")
+    });
+    header
+        .next()?
+        .strip_prefix("Wall time: ")?
+        .strip_suffix(" seconds")?;
+    header
+        .next()?
+        .strip_prefix("Process exited with code ")?
+        .parse()
+        .ok()
+}
+
 pub(super) fn replacement_summary(text: &str) -> Option<&str> {
     summary_body(text, SUMMARY_PREFIX)
 }

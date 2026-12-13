@@ -19,8 +19,8 @@ pub use context::{
     AgentMetadata, EnvironmentDefinition, McpServerDefinition, Principal, SandboxInfo,
     SkillDefinition, SubagentDefinition, VcsInfo,
 };
-pub use step::{Step, StepPart, StepSource};
 pub(crate) use step::project_steps;
+pub use step::{Step, StepPart, StepSource};
 
 /// Explicit provenance of a graph fact, lineage link, or execution detail.
 #[non_exhaustive]
@@ -253,7 +253,11 @@ mod tests {
             .request(
                 ModelRequest::builder()
                     .model("claude-sonnet-4-5")
-                    .messages(vec![user_msg, assistant_reply.to_message(), tool_result_msg])
+                    .messages(vec![
+                        user_msg,
+                        assistant_reply.to_message(),
+                        tool_result_msg,
+                    ])
                     .build(),
             )
             .outcome(CallOutcome::complete(final_reply))
@@ -283,6 +287,14 @@ mod tests {
         assert!(!action.errored);
         assert_eq!(action.output, vec![ContentBlock::text("1 passed")]);
         assert_eq!(
+            action.result_locator,
+            Some(Locator::Input {
+                call: "c2".into(),
+                message: 2,
+                block: Some(0),
+            })
+        );
+        assert_eq!(
             action.call_locator,
             Some(Locator::Reply {
                 call: "c1".to_owned(),
@@ -308,7 +320,12 @@ mod tests {
             .name("")
             .end_time_ns(350)
             .output(vec![ContentBlock::text("line 2\n")])
-            .error(ErrorInfo::builder().code("exit_1").message("failed").build())
+            .error(
+                ErrorInfo::builder()
+                    .code("exit_1")
+                    .message("failed")
+                    .build(),
+            )
             .provenance(Provenance::Supplied)
             .build();
         base.merge_from(update);

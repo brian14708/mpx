@@ -205,7 +205,7 @@ pub(crate) fn user_text(message: &Message) -> Option<&str> {
     (message.role.is(Role::User)).then(|| text.trim())
 }
 
-fn system_text(message: &Message) -> Option<&str> {
+pub(super) fn system_text(message: &Message) -> Option<&str> {
     let [ContentBlock::Text { text, .. }] = message.content.as_slice() else {
         return None;
     };

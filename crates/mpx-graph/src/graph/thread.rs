@@ -206,13 +206,11 @@ impl<'a> Thread<'a> {
         })
     }
 
-    /// Project this thread's resolved messages and calls into contiguous
-    /// consolidated [`Step`]s with colocated [`crate::Action`]s.
+    /// Project the resolved call history, including earlier context windows, into
+    /// contiguous [`Step`]s with colocated [`crate::Action`]s.
     #[must_use]
     pub fn steps(self) -> Vec<Step> {
-        let calls = self.calls();
-        let messages = self.messages();
-        project_steps(&calls, &messages)
+        project_steps(&self.calls())
     }
 
     /// Project this thread into a consolidated [`Trajectory`] carrying steps,

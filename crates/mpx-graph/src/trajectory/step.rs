@@ -1,16 +1,19 @@
-//! Consolidated steps and projection from resolved thread messages and calls.
+//! Consolidated steps and projection from resolved calls.
 
 use std::collections::{HashMap, HashSet};
 
 use bon::Builder;
 use mpx_protocol::{
-    Citation, ContentBlock, EnumToken, ErrorInfo, Extensions, Message, Role, StopReason,
-    TruncatedFields, Usage,
+    Citation, ContentBlock, EnumToken, ErrorInfo, Extensions, Message, Protocol, Role,
+    StopReason, TruncatedFields, Usage,
 };
 use serde::{Deserialize, Serialize};
 
 use super::{Action, LineageReason, Provenance};
-use crate::{CallOutcome, Compaction, Locator, ThreadCall};
+use crate::{
+    CallOutcome, Compaction, Locator, ThreadCall,
+    agents::{Builtin, codex_command_failed},
+};
 
 /// Origin role of a consolidated [`Step`].
 #[non_exhaustive]
@@ -136,7 +139,7 @@ impl ActionRegistry {
     }
 }
 
-/// Projects a thread's resolved calls and messages into contiguous consolidated
+/// Projects a thread's resolved call history into contiguous consolidated
 /// [`Step`]s with colocated [`Action`]s.
 ///
 /// Tool results from subsequent `Role::Tool` or `Role::User` messages are joined
@@ -144,78 +147,142 @@ impl ActionRegistry {
 /// contain only already-joined tool results are folded into those actions rather
 /// than emitted as empty user steps.
 #[must_use]
-pub(crate) fn project_steps(calls: &[ThreadCall<'_>], messages: &[&Message]) -> Vec<Step> {
+pub(crate) fn project_steps(calls: &[ThreadCall<'_>]) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
     let mut registry = ActionRegistry::new();
-    let mut agent_calls = calls.iter();
-
-    for message in messages {
-        match message.role.value().copied() {
-            Some(Role::Assistant) => {
-                let call = agent_calls.next();
-                if let Some(compaction) = call.and_then(|c| c.compaction) {
-                    steps.push(
-                        Step::builder()
-                            .step_id(steps.len() + 1)
-                            .maybe_call_id(call.map(|c| c.id.to_owned()))
-                            .source(StepSource::System)
-                            .compaction(compaction.clone())
-                            .provenance(Provenance::Observed)
-                            .build(),
+    for &call in calls {
+        let from = call.submitted_from;
+        let mut submitted = call
+            .submitted(from)
+            .expect("validated submitted suffix")
+            .into_iter()
+            .enumerate();
+        let summary = if let Some(compaction) = call.compaction
+            && let Locator::Input { message, block, .. } = compaction.summary
+        {
+            if call.record().previous_response().is_some() {
+                // A stateful request can submit new input before the checkpoint.
+                for (offset, node) in submitted.by_ref().take(message.saturating_sub(from)) {
+                    project_submitted(
+                        &node.message,
+                        (call, from + offset),
+                        None,
+                        &mut steps,
+                        &mut registry,
                     );
                 }
-                let step = project_assistant_step(steps.len(), message, call, &mut registry);
-                steps.push(step);
+            } else {
+                registry.by_raw_id.clear();
             }
-            Some(Role::System) => {
+            steps.push(
+                Step::builder()
+                    .step_id(steps.len() + 1)
+                    .call_id(call.id)
+                    .source(StepSource::System)
+                    .compaction(compaction.clone())
+                    .provenance(Provenance::Observed)
+                    .build(),
+            );
+            block.map(|block| (message, block))
+        } else {
+            None
+        };
+        for (offset, node) in submitted {
+            let message = from + offset;
+            let summary_block = summary
+                .filter(|&(summary_message, _)| summary_message == message)
+                .map(|(_, block)| block);
+            project_submitted(
+                &node.message,
+                (call, message),
+                summary_block,
+                &mut steps,
+                &mut registry,
+            );
+        }
+        if let Some(reply) = call.record().outcome.observed_reply() {
+            let step = project_assistant_step(
+                steps.len(),
+                reply.content.iter().enumerate(),
+                Some(call),
+                &mut registry,
+            );
+            steps.push(step);
+        }
+    }
+    steps
+}
+
+fn project_submitted(
+    message: &Message,
+    input: (ThreadCall<'_>, usize),
+    summary_block: Option<usize>,
+    steps: &mut Vec<Step>,
+    registry: &mut ActionRegistry,
+) {
+    let mut blocks = message
+        .content
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != summary_block)
+        .peekable();
+    if summary_block.is_some() && blocks.peek().is_none() {
+        return;
+    }
+    match message.role.value().copied() {
+        Some(Role::Assistant) => {
+            let step = project_assistant_step(steps.len(), blocks, None, registry);
+            steps.push(step);
+        }
+        Some(Role::System) => {
+            steps.push(
+                Step::builder()
+                    .step_id(steps.len() + 1)
+                    .source(StepSource::System)
+                    .content(
+                        blocks
+                            .map(|(_, block)| StepPart::Block(block.clone()))
+                            .collect(),
+                    )
+                    .provenance(Provenance::Observed)
+                    .build(),
+            );
+        }
+        role => {
+            // Both `Role::Tool` (OpenAI) and `Role::User` (Anthropic/Gemini)
+            // can carry tool results; fold matched results onto their origin action.
+            let fallback_source = if role == Some(Role::Tool) {
+                StepSource::System
+            } else {
+                StepSource::User
+            };
+            let (remaining, unmatched_actions) = fold_tool_results(
+                blocks,
+                input,
+                message.protocol,
+                steps.len() + 1,
+                steps,
+                registry,
+            );
+            if !remaining.is_empty() || !unmatched_actions.is_empty() {
                 steps.push(
                     Step::builder()
                         .step_id(steps.len() + 1)
-                        .source(StepSource::System)
-                        .content(
-                            message
-                                .content
-                                .iter()
-                                .cloned()
-                                .map(StepPart::Block)
-                                .collect(),
-                        )
+                        .source(fallback_source)
+                        .content(remaining)
+                        .actions(unmatched_actions)
                         .provenance(Provenance::Observed)
                         .build(),
                 );
             }
-            role => {
-                // Both `Role::Tool` (OpenAI) and `Role::User` (Anthropic/Gemini)
-                // can carry tool results; fold matched results onto their origin action.
-                let fallback_source = if role == Some(Role::Tool) {
-                    StepSource::System
-                } else {
-                    StepSource::User
-                };
-                let (remaining, unmatched_actions) =
-                    fold_tool_results(message, steps.len() + 1, &mut steps, &mut registry);
-                if !remaining.is_empty() || !unmatched_actions.is_empty() {
-                    steps.push(
-                        Step::builder()
-                            .step_id(steps.len() + 1)
-                            .source(fallback_source)
-                            .content(remaining)
-                            .actions(unmatched_actions)
-                            .provenance(Provenance::Observed)
-                            .build(),
-                    );
-                }
-            }
         }
     }
-
-    steps
 }
 
-fn project_assistant_step(
+fn project_assistant_step<'a>(
     step_idx: usize,
-    message: &Message,
-    call: Option<&ThreadCall<'_>>,
+    blocks: impl Iterator<Item = (usize, &'a ContentBlock)>,
+    call: Option<ThreadCall<'_>>,
     registry: &mut ActionRegistry,
 ) -> Step {
     let step_id = step_idx + 1;
@@ -229,9 +296,9 @@ fn project_assistant_step(
         _ => None,
     });
 
-    let mut content = Vec::with_capacity(message.content.len());
+    let mut content = Vec::with_capacity(blocks.size_hint().0);
     let mut actions = Vec::new();
-    for (block_idx, block) in message.content.iter().enumerate() {
+    for (block_idx, block) in blocks {
         if let ContentBlock::ToolCall {
             id,
             name,
@@ -276,15 +343,26 @@ fn project_assistant_step(
         .build()
 }
 
-fn fold_tool_results(
-    message: &Message,
+fn fold_tool_results<'a>(
+    blocks: impl Iterator<Item = (usize, &'a ContentBlock)>,
+    (call, message_index): (ThreadCall<'_>, usize),
+    protocol: Option<Protocol>,
     next_step_id: usize,
     steps: &mut [Step],
     registry: &mut ActionRegistry,
 ) -> (Vec<StepPart>, Vec<Action>) {
+    let record = call.record();
+    let protocol = protocol.or(record.request.protocol);
+    let is_codex = record.agent.as_deref().map_or_else(
+        || {
+            let thread = record.thread.as_ref().map(|thread| thread.id.as_str());
+            Builtin::observed_client(thread, record.user_agent.as_deref()) == Some(Builtin::Codex)
+        },
+        |agent| agent == Builtin::Codex.namespace(),
+    );
     let mut remaining = Vec::new();
     let mut unmatched_actions = Vec::new();
-    for block in &message.content {
+    for (index, block) in blocks {
         if let ContentBlock::ToolResult {
             call_id,
             name,
@@ -293,19 +371,39 @@ fn fold_tool_results(
             ..
         } = block
         {
-            if let Some((step_idx, act_idx)) = registry.resolve_latest(call_id.as_str()) {
+            let locator = Locator::Input {
+                call: call.id.to_owned(),
+                message: message_index,
+                block: Some(index),
+            };
+            let origin = registry.resolve_latest(call_id.as_str());
+            let tool = origin.map_or_else(
+                || name.as_deref().unwrap_or("observation"),
+                |(step, action)| steps[step].actions[action].name.as_str(),
+            );
+            let errored = *is_error
+                || match protocol {
+                    Some(Protocol::GenerateContent) => antigravity_command_failed(tool, content),
+                    Some(Protocol::Responses) if is_codex => codex_command_failed(tool, content),
+                    _ => false,
+                };
+            if let Some((step_idx, act_idx)) = origin {
                 let action = &mut steps[step_idx].actions[act_idx];
+                if action.result_locator.is_none() {
+                    action.result_locator = Some(locator);
+                }
                 action.output.extend(content.iter().cloned());
-                action.errored |= *is_error;
+                action.errored |= errored;
             } else {
                 let action_id =
                     registry.allocate(call_id.as_str(), next_step_id, unmatched_actions.len());
                 unmatched_actions.push(
                     Action::builder()
                         .action_id(action_id.clone())
-                        .name(name.clone().unwrap_or_else(|| "observation".to_owned()))
+                        .name(tool)
                         .output(content.clone())
-                        .errored(*is_error)
+                        .result_locator(locator)
+                        .errored(errored)
                         .provenance(Provenance::Observed)
                         .build(),
                 );
@@ -316,4 +414,20 @@ fn fold_tool_results(
         remaining.push(StepPart::Block(block.clone()));
     }
     (remaining, unmatched_actions)
+}
+
+fn antigravity_command_failed(tool: &str, content: &[ContentBlock]) -> bool {
+    if tool != "run_command" {
+        return false;
+    }
+    let Some(ContentBlock::Text { text, .. }) = content.first() else {
+        return false;
+    };
+    // The client puts the command's exit status on the first line, before stdout and stderr.
+    text.lines()
+        .next()
+        .and_then(|line| line.strip_prefix("Command exited with code "))
+        .and_then(|code| code.strip_suffix('.'))
+        .and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| code != 0)
 }

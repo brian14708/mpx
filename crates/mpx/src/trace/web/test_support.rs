@@ -8,11 +8,9 @@ use mpx_store::{
     RequestLog, Sqlite,
 };
 use serde_json::json;
-use topcoat::router::{Body, LayerFn, Router, to_bytes};
+use topcoat::router::{Body, Router, to_bytes};
 
 use crate::OWNER;
-
-use super::{Viewer, browse, detail, payload, transcript, viewer_headers};
 
 pub(super) fn captured_prompt(
     id: &str,
@@ -110,18 +108,7 @@ pub(super) fn call_bundle(id: &str, sequence: u64, messages: Vec<Message>) -> Bu
 }
 
 pub(super) async fn viewer_router(store: &Sqlite) -> Router {
-    Router::builder()
-        .with(Viewer::new(store.clone()).await)
-        .layer(LayerFn::new(None::<&str>, viewer_headers))
-        .page(browse::requests_page)
-        .page(browse::session_page)
-        .page(detail::request_page)
-        .page(transcript::conversation_page)
-        .page(transcript::transcript)
-        .route(transcript::download_atif)
-        .route(payload::body_preview)
-        .route(payload::download_exchange)
-        .build()
+    super::viewer_router(store.clone()).await
 }
 
 pub(super) fn get(path: &str) -> Request<Body> {

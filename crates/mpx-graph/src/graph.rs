@@ -1,16 +1,14 @@
 use std::{
-    borrow::Cow,
     collections::{HashMap, hash_map::Entry},
     sync::OnceLock,
 };
 
 use mpx_protocol::Message;
 
-use crate::{
-    CallKind, CallOutcome, classifier::classify_record, lineage::Resolved, snapshot::Snapshot,
-};
+use crate::{CallKind, classifier::classify_record, lineage::Resolved, snapshot::Snapshot};
 
 mod thread;
+mod tips;
 
 pub use thread::{Delegation, Thread, ThreadCall};
 
@@ -50,8 +48,8 @@ impl MessageGraph {
             .map(|index| Thread::new(&self.snapshot, graph, index))
     }
 
-    /// Threads at every terminal call in descending capture order, excluding auxiliary and
-    /// interrupted calls.
+    /// Terminal conversation histories in descending capture order. Auxiliary calls, interrupted
+    /// calls, and failures whose history another tip already covers are omitted.
     pub fn tips(&self) -> impl ExactSizeIterator<Item = Thread<'_>> + '_ {
         let graph = self.graph();
         Thread::from_indices(&self.snapshot, graph, graph.lineage.tip_indices())
@@ -152,7 +150,7 @@ enum GraphMessage {
 }
 
 impl Graph {
-    fn build(lineage: Resolved, snapshot: &Snapshot) -> Self {
+    fn build(mut lineage: Resolved, snapshot: &Snapshot) -> Self {
         let mut outputs = Vec::with_capacity(snapshot.calls.len());
         let mut messages = Vec::new();
         let mut inputs = HashMap::new();
@@ -184,14 +182,7 @@ impl Graph {
                 let digest = match digests.entry(node_idx) {
                     Entry::Occupied(entry) => *entry.get(),
                     Entry::Vacant(entry) => {
-                        let mut message = serde_json::to_value(&snapshot.nodes[node_idx].message)
-                            .expect("validated snapshot message is JSON-serializable");
-                        message.sort_all_objects();
-                        *entry.insert(
-                            mpx_protocol::json::digest_counted(&message)
-                                .expect("validated snapshot message is JSON-serializable")
-                                .0,
-                        )
+                        *entry.insert(message_digest(&snapshot.nodes[node_idx].message))
                     }
                 };
                 let index = *edges.entry((parent, digest)).or_insert_with(|| {
@@ -206,34 +197,32 @@ impl Graph {
                 parent = Some(index);
             }
             let input = parent;
-            let reply = call
-                .envelope
-                .outcome
-                .reply()
-                .map(Cow::into_owned)
-                .or_else(|| match &call.envelope.outcome {
-                    CallOutcome::Interrupted {
-                        partial: Some(partial),
-                        ..
-                    } => Some(partial.to_message()),
-                    _ => None,
-                })
-                .map(|message| {
-                    let index = messages.len();
-                    messages.push(Node {
-                        parent: input,
-                        message: GraphMessage::Reply(message),
-                    });
-                    index
+            let reply = call.envelope.outcome.observed_reply().map(|message| {
+                let index = messages.len();
+                messages.push(Node {
+                    parent: input,
+                    message: GraphMessage::Reply(message.into_owned()),
                 });
+                index
+            });
             outputs.push(reply.or(input));
         }
+        tips::prune_failures(&mut lineage, snapshot, &outputs, &messages, &digests);
         Self {
             lineage,
             outputs,
             messages,
         }
     }
+}
+
+fn message_digest(message: &Message) -> [u8; 32] {
+    let mut value =
+        serde_json::to_value(message).expect("validated snapshot message is JSON-serializable");
+    value.sort_all_objects();
+    mpx_protocol::json::digest_counted(&value)
+        .expect("validated snapshot message is JSON-serializable")
+        .0
 }
 
 #[cfg(test)]
@@ -245,7 +234,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::{CallRecord, Locator, Result, ThreadMetadata, ThreadRole, classify_call};
+    use crate::{
+        CallOutcome, CallRecord, Locator, Result, ThreadMetadata, ThreadRole, classify_call,
+    };
     use serde_json::{Value, json};
 
     fn call(id: &str, sequence: u64, messages: Vec<Message>, outcome: CallOutcome) -> CallRecord {
@@ -352,6 +343,12 @@ mod tests {
             assert_eq!(graph.snapshot().call(&record.id), Some(record));
         }
 
+        // These failures have equal messages but belong to distinct unidentified roots.
+        assert_eq!(
+            graph.tips().map(Thread::tip).collect::<Vec<_>>(),
+            ["continued-b", "continued"]
+        );
+
         let mut visited = std::collections::HashSet::new();
         for &output in &resolved.outputs {
             let mut parent = output;
@@ -364,6 +361,138 @@ mod tests {
             }
         }
         assert_eq!(visited.len(), resolved.messages.len());
+        Ok(())
+    }
+
+    fn failed_call(id: &str, sequence: u64, messages: Vec<Message>) -> CallRecord {
+        call(
+            id,
+            sequence,
+            messages,
+            CallOutcome::Error {
+                error: ApiError::new(ApiErrorKind::BadResponse, "failed"),
+            },
+        )
+    }
+
+    #[test]
+    fn failed_tips_are_filtered_only_within_the_same_history_group() -> Result<()> {
+        let prompt = Message::text(Role::User, "hello");
+        let unique = Message::text(Role::User, "different input");
+        let mut records = [
+            failed_call("failed", 1, vec![prompt.clone()]),
+            call(
+                "retry",
+                2,
+                vec![prompt.clone()],
+                CallOutcome::complete(reply("one", "answer")),
+            ),
+            call(
+                "alternate",
+                3,
+                vec![prompt.clone()],
+                CallOutcome::complete(reply("two", "answer")),
+            ),
+            failed_call("distinct", 4, vec![prompt.clone(), unique]),
+            failed_call("late-error", 5, vec![prompt.clone()]),
+            failed_call("worker", 6, vec![prompt.clone()]),
+            failed_call("anonymous", 7, vec![prompt]),
+        ];
+        for record in &mut records[..5] {
+            record.thread = Some(ThreadMetadata {
+                role: ThreadRole::User {
+                    matches_session: true,
+                },
+                ..ThreadMetadata::new("codex:session")
+            });
+        }
+        records[5].thread = Some(ThreadMetadata::new("codex:worker"));
+        let graph = MessageGraph::from_snapshot(Snapshot::from_calls("session", records)?);
+        assert_eq!(
+            graph.tips().map(Thread::tip).collect::<Vec<_>>(),
+            ["anonymous", "worker", "distinct", "alternate", "retry"]
+        );
+        assert_eq!(graph.main().unwrap().tip(), "distinct");
+        for id in ["failed", "late-error"] {
+            assert_eq!(
+                graph
+                    .thread(id)
+                    .unwrap()
+                    .tips()
+                    .map(Thread::tip)
+                    .collect::<Vec<_>>(),
+                ["distinct", "alternate", "retry"]
+            );
+            assert!(matches!(
+                graph.snapshot().call(id).unwrap().outcome,
+                CallOutcome::Error { .. }
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn equal_history_with_distinct_reply_nodes_covers_a_failed_tip() -> Result<()> {
+        let prompt = Message::text(Role::User, "question");
+        let follow = Message::text(Role::User, "follow-up");
+        let mut first = call(
+            "first",
+            1,
+            vec![prompt.clone()],
+            CallOutcome::complete(reply("a", "same")),
+        );
+        let mut second = call(
+            "second",
+            2,
+            vec![prompt],
+            CallOutcome::complete(reply("b", "same")),
+        );
+        let mut failed = failed_call("failed", 3, vec![follow.clone()]);
+        let mut success = call(
+            "success",
+            4,
+            vec![follow],
+            CallOutcome::complete(reply("done", "ok")),
+        );
+        for (record, parent) in [(&mut failed, "a"), (&mut success, "b")] {
+            record.request.continuation = Some(
+                Continuation::builder()
+                    .previous_response_id(parent.into())
+                    .build(),
+            );
+        }
+        for record in [&mut first, &mut second, &mut failed, &mut success] {
+            record.thread = Some(ThreadMetadata::new("thread"));
+        }
+        let graph = MessageGraph::from_snapshot(Snapshot::from_calls(
+            "session",
+            [first, second, failed, success],
+        )?);
+        assert_eq!(
+            graph.tips().map(Thread::tip).collect::<Vec<_>>(),
+            ["success"]
+        );
+        assert_eq!(graph.thread("failed").unwrap().root().id, "first");
+        assert_eq!(graph.thread("success").unwrap().root().id, "second");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_only_thread_retains_latest_maximal_history() -> Result<()> {
+        let short = vec![Message::text(Role::User, "question")];
+        let mut long = short.clone();
+        long.push(Message::text(Role::User, "follow-up"));
+        let mut records = [
+            failed_call("older", 1, long.clone()),
+            failed_call("newer", 2, long),
+            failed_call("prefix", 3, short),
+            failed_call("empty", 4, vec![]),
+        ];
+        for record in &mut records {
+            record.thread = Some(ThreadMetadata::new("thread"));
+        }
+        let graph = MessageGraph::from_snapshot(Snapshot::from_calls("session", records)?);
+        assert_eq!(graph.tips().map(Thread::tip).collect::<Vec<_>>(), ["newer"]);
         Ok(())
     }
 
@@ -718,6 +847,81 @@ mod tests {
                 earlier_reply
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_search_workers_match_the_query_between_launch_and_result() -> Result<()> {
+        let mut history = vec![Message::text(Role::User, "Research PDF limits")];
+        let search = json!({"query": "PDF tokens", "domain": "ai.google.dev"});
+        let system = Message::text(
+            Role::System,
+            "You are a search engine bot. You MUST perform a web search.",
+        );
+        let query = Message::text(Role::User, "PDF tokens site:ai.google.dev");
+        let answer = |id, sequence, messages| {
+            call(
+                id,
+                sequence,
+                messages,
+                CallOutcome::complete(reply(id, "answer")),
+            )
+        };
+        let worker = |id, sequence| answer(id, sequence, vec![system.clone(), query.clone()]);
+        let mut snapshot = Snapshot::empty("session");
+        for (id, worker_id, sequence) in [("search-1", "worker-1", 1), ("search-2", "worker-2", 4)]
+        {
+            let [tool, result] = launch_messages(id, "search_web", &search, false);
+            let mut response = reply(id, "");
+            response.content.clone_from(&tool.content);
+            snapshot.push(call(
+                id,
+                sequence,
+                history.clone(),
+                CallOutcome::complete(response),
+            ))?;
+            snapshot.push(worker(worker_id, sequence + 1))?;
+            history.extend([tool, result]);
+        }
+        snapshot.push(answer("finished", 6, history))?;
+        snapshot.push(answer("ordinary-query", 3, vec![query.clone()]))?;
+        snapshot.push(worker("late-worker", 7))?;
+
+        let assert_links = |snapshot, expected: &[(&str, Option<&str>)]| {
+            let graph = MessageGraph::from_snapshot(snapshot);
+            for &(id, parent) in expected {
+                let link = graph.thread(id).expect("recorded call").delegation();
+                assert_eq!(link.as_ref().map(|link| link.parent.tip()), parent, "{id}");
+                if let Some(link) = link {
+                    assert_eq!(
+                        link.launches,
+                        [Locator::Reply {
+                            call: link.parent.tip().into(),
+                            block: Some(0),
+                        }]
+                    );
+                }
+            }
+        };
+        assert_links(
+            snapshot.clone(),
+            &[
+                ("worker-1", Some("search-1")),
+                ("worker-2", Some("search-2")),
+                ("ordinary-query", None),
+                ("late-worker", None),
+            ],
+        );
+
+        snapshot.push(worker("duplicate", 3))?;
+        assert_links(
+            snapshot,
+            &[
+                ("worker-1", None),
+                ("duplicate", None),
+                ("worker-2", Some("search-2")),
+            ],
+        );
         Ok(())
     }
 }

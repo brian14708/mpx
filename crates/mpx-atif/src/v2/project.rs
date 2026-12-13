@@ -30,6 +30,7 @@ use super::{
 
 /// Reverse-DNS namespace used to link ATIF v2.0 records back to MPX boundary evidence.
 pub const MPX_EVIDENCE_NAMESPACE: &str = "mpx.evidence";
+const MPX_CONTEXT_NAMESPACE: &str = "mpx.context";
 
 /// Per-call timing, latency, retry, and cost metadata supplied by `mpx-store`.
 #[derive(Debug, Clone, Default, PartialEq, Builder)]
@@ -293,8 +294,7 @@ fn project_single_session(
             && let Some(parent_id) = &plan.parent_trajectory_id
             && let Some(&parent_idx) = index_by_id.get(parent_id)
         {
-            let parent_steps = &projected[parent_idx].tws.steps;
-            let shared_prefix = common_step_prefix(parent_steps, &entry.tws.steps);
+            let shared_prefix = common_step_prefix(&projected[parent_idx], &entry);
             let diverged_tail = entry.tws.steps.len().saturating_sub(shared_prefix);
             let reason = if diverged_tail == 1
                 && entry
@@ -386,8 +386,15 @@ fn project_single_session(
         projected.push(entry);
     }
 
+    let session_record = session_id.map(|sid| {
+        build_session_record(
+            &sid,
+            projected
+                .iter()
+                .map(|p| (&p.tws, p.step_call_ids.as_slice())),
+        )
+    });
     let trajectories: Vec<TrajectoryWithSteps> = projected.into_iter().map(|p| p.tws).collect();
-    let session_record = session_id.map(|sid| build_session_record(&sid, &trajectories));
 
     Ok(ProjectedSession {
         session: session_record,
@@ -440,6 +447,7 @@ fn project_thread_to_v2(
     let mut steps = Vec::with_capacity(ir_steps.len());
     let mut step_call_ids = Vec::with_capacity(ir_steps.len());
     let mut action_call_blocks = Vec::with_capacity(ir_steps.len());
+    let mut context_start = 1;
 
     for ir_step in ir_steps {
         let call = ir_step
@@ -540,6 +548,11 @@ fn project_thread_to_v2(
                 {
                     ev.insert("call_locator".to_owned(), v);
                 }
+                if let Some(loc) = &ir_act.result_locator
+                    && let Ok(v) = serde_json::to_value(loc)
+                {
+                    ev.insert("result_locator".to_owned(), v);
+                }
                 act_ext.insert_namespace(MPX_EVIDENCE_NAMESPACE, ev);
             }
 
@@ -578,11 +591,14 @@ fn project_thread_to_v2(
             .collect();
 
         let compaction = ir_step.compaction.as_ref().map(|c| {
+            let range_end = (context_start < ir_step.step_id).then_some(ir_step.step_id - 1);
+            let range_start = range_end.map(|_| context_start);
+            context_start = ir_step.step_id + 1;
             CompactionInfo::builder()
                 .boundary("replace")
-                .step_id_start(1)
-                .maybe_step_id_end(ir_step.step_id.checked_sub(1).filter(|&n| n >= 1))
-                .maybe_summary(extract_compaction_summary(call, c.context_end))
+                .maybe_step_id_start(range_start)
+                .maybe_step_id_end(range_end)
+                .maybe_summary(extract_compaction_summary(call, &c.summary))
                 .build()
         });
 
@@ -595,7 +611,12 @@ fn project_thread_to_v2(
             _ => None,
         });
 
-        let metrics = build_step_metrics(ir_step.usage.as_ref(), response, enrich);
+        // The resumed call supplies the marker's evidence and its reply owns the usage.
+        let metrics = if compaction.is_some() {
+            None
+        } else {
+            build_step_metrics(ir_step.usage.as_ref(), response, enrich)
+        };
 
         let model_override = build_step_model(
             ir_step.model.as_deref(),
@@ -605,6 +626,12 @@ fn project_thread_to_v2(
         );
 
         let mut step_ext = ir_step.extensions.clone();
+        if ir_step.source == StepSource::Agent && call.is_none() {
+            step_ext.insert_namespace(
+                MPX_CONTEXT_NAMESPACE,
+                Map::from_iter([("is_copied_context".to_owned(), Value::Bool(true))]),
+            );
+        }
         if options.include_evidence_extensions {
             let mut ev = Map::new();
             if let Some(cid) = &ir_step.call_id {
@@ -722,15 +749,16 @@ pub(crate) fn finalize_trajectory_rollups(tws: &mut TrajectoryWithSteps) {
 
 /// Computes a `SessionRecord` by rolling up native steps (`original_trajectory_id == None`)
 /// across all trajectories matching `session_id`.
-pub(crate) fn build_session_record(
+pub(crate) fn build_session_record<'a>(
     session_id: &str,
-    trajectories: &[TrajectoryWithSteps],
+    trajectories: impl Iterator<Item = (&'a TrajectoryWithSteps, &'a [Option<String>])>,
 ) -> SessionRecord {
     let mut earliest: Option<(i128, String)> = None;
     let mut latest: Option<(i128, String)> = None;
-    let mut native_steps: Vec<Step> = Vec::new();
+    let mut native_steps = Vec::new();
+    let mut seen_calls = HashSet::new();
 
-    for tws in trajectories {
+    for (tws, call_ids) in trajectories {
         if tws.session_id.as_deref() != Some(session_id) {
             continue;
         }
@@ -740,17 +768,26 @@ pub(crate) fn build_session_record(
         if let Some(et) = &tws.trajectory.end_time {
             update_latest(&mut latest, et);
         }
-        for step in &tws.steps {
-            if step.original_trajectory_id.is_none() {
-                native_steps.push(step.clone());
+        for (index, step) in tws.steps.iter().enumerate() {
+            if step.original_trajectory_id.is_some() {
+                continue;
             }
+            let call_id = call_ids.get(index).and_then(Option::as_deref).or_else(|| {
+                step.extensions
+                    .namespace(MPX_EVIDENCE_NAMESPACE)?
+                    .get("call_id")?
+                    .as_str()
+            });
+            // Alternate tool results can require two projections of the same model call.
+            let count_call =
+                step.source != "agent" || call_id.is_none_or(|id| seen_calls.insert(id));
+            native_steps.push((step, count_call));
         }
     }
 
     let start_time = earliest.map(|(_, s)| s);
     let end_time = latest.map(|(_, s)| s);
-    let final_metrics =
-        compute_final_metrics(&native_steps, start_time.as_deref(), end_time.as_deref());
+    let final_metrics = roll_up_steps(native_steps, start_time.as_deref(), end_time.as_deref());
 
     SessionRecord::builder()
         .session_id(session_id.to_owned())
@@ -772,6 +809,14 @@ pub(crate) fn compute_final_metrics(
     start_time: Option<&str>,
     end_time: Option<&str>,
 ) -> FinalMetrics {
+    roll_up_steps(steps.iter().map(|step| (step, true)), start_time, end_time)
+}
+
+fn roll_up_steps<'a>(
+    steps: impl IntoIterator<Item = (&'a Step, bool)>,
+    start_time: Option<&str>,
+    end_time: Option<&str>,
+) -> FinalMetrics {
     let mut total_input: Option<u64> = None;
     let mut total_output: Option<u64> = None;
     let mut total_cache_read: Option<u64> = None;
@@ -784,25 +829,29 @@ pub(crate) fn compute_final_metrics(
     let mut has_any_cost = false;
     let mut uniform_cost_source = UniformCostSource::Unset;
 
-    for step in steps {
-        let step_calls = count_step_llm_calls(step);
-        total_llm_calls = total_llm_calls.saturating_add(step_calls);
-        if let Some(m) = &step.metrics {
-            accumulate_step_metrics(
-                m,
-                true,
-                &mut total_input,
-                &mut total_output,
-                &mut total_cache_read,
-                &mut total_cache_write,
-                &mut total_reasoning,
-                &mut cost_sum,
-                &mut cost_complete,
-                &mut has_any_cost,
-                &mut uniform_cost_source,
-            );
-        } else if step_calls > 0 {
-            cost_complete = false;
+    let mut total_steps = 0_u64;
+    for (step, count_call) in steps {
+        total_steps = total_steps.saturating_add(1);
+        if count_call {
+            let step_calls = count_step_llm_calls(step);
+            total_llm_calls = total_llm_calls.saturating_add(step_calls);
+            if let Some(m) = &step.metrics {
+                accumulate_step_metrics(
+                    m,
+                    true,
+                    &mut total_input,
+                    &mut total_output,
+                    &mut total_cache_read,
+                    &mut total_cache_write,
+                    &mut total_reasoning,
+                    &mut cost_sum,
+                    &mut cost_complete,
+                    &mut has_any_cost,
+                    &mut uniform_cost_source,
+                );
+            } else if step_calls > 0 {
+                cost_complete = false;
+            }
         }
         for action in &step.actions {
             if let Some(m) = &action.metrics {
@@ -854,7 +903,7 @@ pub(crate) fn compute_final_metrics(
         .maybe_total_reasoning_tokens(total_reasoning)
         .maybe_total_cost_usd(total_cost_usd)
         .maybe_cost_source(cost_source)
-        .total_steps(u64::try_from(steps.len()).unwrap_or(u64::MAX))
+        .total_steps(total_steps)
         .total_llm_calls(total_llm_calls)
         .maybe_total_duration_ms(total_duration_ms)
         .build()
@@ -924,6 +973,9 @@ fn accumulate_step_metrics(
 }
 
 fn count_step_llm_calls(step: &Step) -> u64 {
+    if is_copied_context(step) {
+        return 0;
+    }
     if let Some(v1) = step.extensions.namespace("com.harborframework.v1")
         && let Some(count) = v1.get("llm_call_count").and_then(Value::as_u64)
     {
@@ -942,6 +994,14 @@ fn count_step_llm_calls(step: &Step) -> u64 {
         }
     }
     0
+}
+
+fn is_copied_context(step: &Step) -> bool {
+    step.extensions
+        .namespace(MPX_CONTEXT_NAMESPACE)
+        .and_then(|fields| fields.get("is_copied_context"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Derives `Trajectory.status` from the last step's `stop_reason` per RFC 0004 Phase 3 Rule 6.
@@ -1330,26 +1390,21 @@ fn seal_signature(seal: &ReasoningSeal) -> String {
 
 fn extract_compaction_summary(
     call: Option<mpx_graph::ThreadCall<'_>>,
-    context_end: usize,
+    summary: &Locator,
 ) -> Option<String> {
-    let call = call?;
-    let submitted = call.submitted(0).ok()?;
-    let count = context_end.checked_add(1)?.min(submitted.len());
-    let mut parts = Vec::new();
-    for node in submitted.into_iter().take(count) {
-        for block in &node.message.content {
-            if let Some(item) = block.native_compaction() {
-                if let Some(summary) = item.summary {
-                    parts.push(summary.to_owned());
-                }
-            } else if let ContentBlock::Text { text, .. } = block
-                && !text.is_empty()
-            {
-                parts.push(text.clone());
-            }
-        }
+    let &Locator::Input {
+        message,
+        block: Some(block),
+        ..
+    } = summary
+    else {
+        return None;
+    };
+    let node = call?.submitted(message).ok()?.into_iter().next()?;
+    match node.message.content.get(block)? {
+        ContentBlock::Text { text, .. } if !text.is_empty() => Some(text.clone()),
+        block => block.native_compaction()?.summary.map(str::to_owned),
     }
-    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 fn resolve_delegation_anchor(
@@ -1431,11 +1486,62 @@ fn attach_subagent_canonical(action: &mut Action, child_trajectory_id: &str) {
     }
 }
 
-pub(crate) fn common_step_prefix(parent: &[Step], child: &[Step]) -> usize {
+// Sibling retries can submit the same output from different request records.
+fn shared_action_fields(ext: &Extensions) -> impl Iterator<Item = (&str, &str, &Value)> {
+    ext.iter().flat_map(|(namespace, fields)| {
+        fields.iter().filter_map(move |(key, value)| {
+            if namespace == MPX_EVIDENCE_NAMESPACE && key == "result_locator" {
+                return None;
+            }
+            Some((namespace, key.as_str(), value))
+        })
+    })
+}
+
+// Compare by reference: tool arguments and outputs can be large.
+fn same_action(a: &Action, b: &Action) -> bool {
+    a.action_id == b.action_id
+        && a.event_ids == b.event_ids
+        && a.action_type == b.action_type
+        && a.parent_action_id == b.parent_action_id
+        && a.executor == b.executor
+        && a.environment_name == b.environment_name
+        && a.task_id == b.task_id
+        && a.task_detached == b.task_detached
+        && a.errored == b.errored
+        && a.error == b.error
+        && a.name == b.name
+        && a.uri == b.uri
+        && a.arguments == b.arguments
+        && a.approval == b.approval
+        && a.output == b.output
+        && a.canonical == b.canonical
+        && a.model == b.model
+        && a.metrics == b.metrics
+        && a.start_time == b.start_time
+        && a.end_time == b.end_time
+        && a.truncated_fields == b.truncated_fields
+        && shared_action_fields(&a.extensions).eq(shared_action_fields(&b.extensions))
+}
+
+fn common_step_prefix(parent: &ProjectedThread, child: &ProjectedThread) -> usize {
     parent
+        .tws
+        .steps
         .iter()
-        .zip(child.iter())
-        .take_while(|(a, b)| a.source == b.source && a.content == b.content && a.actions == b.actions)
+        .zip(&child.tws.steps)
+        .zip(parent.step_call_ids.iter().zip(&child.step_call_ids))
+        .take_while(|((a, b), (a_call, b_call))| {
+            a_call == b_call
+                && a.source == b.source
+                && a.content == b.content
+                && a.compaction == b.compaction
+                && a.actions.len() == b.actions.len()
+                && a.actions
+                    .iter()
+                    .zip(&b.actions)
+                    .all(|(x, y)| same_action(x, y))
+        })
         .count()
 }
 
