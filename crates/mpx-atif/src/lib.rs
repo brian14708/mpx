@@ -6,6 +6,7 @@
 //!   consolidation, inline preview truncation, and `.atif.tar.zst` archive packaging
 
 mod error;
+mod events;
 pub mod v1;
 pub mod v2;
 

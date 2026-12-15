@@ -2,9 +2,9 @@ use mpx_protocol::{ContentBlock, Message, Role};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{CallKind, ThreadMetadata, classifier::Classification};
+use crate::{CallKind, ThreadMetadata};
 
-use super::builtin::{header, summary_body, unwrapped};
+use super::builtin::{Capture, Prompt, RequestMetadata, Summary, summary_body, unwrapped};
 
 const SESSION_ID: &str = "x-claude-code-session-id";
 const AGENT_ID: &str = "x-claude-code-agent-id";
@@ -15,18 +15,9 @@ const SUMMARY_PREFIX: &str = concat!(
 );
 const SUMMARY_PROMPT: &str = "Your task is to create a detailed summary of the conversation so far";
 
-fn thread<'a>(
-    session_id: &str,
-    header: impl Fn(&str) -> Option<&'a str>,
-) -> Option<ThreadMetadata> {
-    if header(SESSION_ID)? != session_id {
-        return None;
-    }
-    Some(ThreadMetadata::new(header(AGENT_ID)?))
-}
-
-fn request_kind<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>) -> Option<CallKind> {
-    match unique_header(headers, REQUEST_CLASS)? {
+fn request_kind(request: Capture<'_>) -> Option<CallKind> {
+    // Request class rejects even identical duplicates.
+    match super::unique(request.values(REQUEST_CLASS))? {
         "main" | "subagent" | "workflow" => Some(CallKind::Turn),
         "compaction" => Some(CallKind::Compaction),
         "auxiliary" => Some(CallKind::Auxiliary),
@@ -34,58 +25,11 @@ fn request_kind<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>) -> Option
     }
 }
 
-/// Unlike [`header`], rejects any repeated value: the request class must be unambiguous.
-fn unique_header<'a>(
-    headers: impl Iterator<Item = (&'a str, &'a str)>,
-    name: &str,
-) -> Option<&'a str> {
-    let mut values = headers
-        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value);
-    let value = values.next()?;
-    values.next().is_none().then_some(value)
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ForkedSkill<'a> {
     agent_id: &'a str,
     skill_name: Option<String>,
-}
-
-pub(super) fn observe_headers(session_id: &str, headers: &[(&str, &str)]) -> Classification {
-    let thread = thread(session_id, |name| header(headers.iter().copied(), name));
-    let kind = request_kind(headers.iter().copied());
-    Classification {
-        kind,
-        thread,
-        ..Classification::default()
-    }
-}
-
-pub(super) const fn matches_user_agent(product: &str) -> bool {
-    product.eq_ignore_ascii_case("claude-cli")
-}
-
-pub(super) fn replacement_summary(text: &str, message_index: usize) -> Option<&str> {
-    (message_index == 0)
-        .then(|| summary_body(text, SUMMARY_PREFIX))
-        .flatten()
-}
-
-pub(super) fn is_summary_prompt(prompt: &str) -> bool {
-    prompt.starts_with(SUMMARY_PROMPT)
-        || (prompt.starts_with("CRITICAL: Respond with TEXT ONLY.")
-            && prompt.contains(SUMMARY_PROMPT))
-}
-
-pub(super) fn produced_summary(reply: &str) -> Option<&str> {
-    let summary = if reply.starts_with("<analysis>") {
-        reply.split_once("</analysis>")?.1.trim_start()
-    } else {
-        reply
-    };
-    unwrapped(summary, "<summary>", "</summary>")
 }
 
 pub(super) fn client_launch(text: &str) -> Option<(String, Option<String>)> {
@@ -107,39 +51,129 @@ pub(super) fn client_launch(text: &str) -> Option<(String, Option<String>)> {
     })
 }
 
-pub(super) fn context(message: &Message) -> Option<&str> {
-    if !message.role.is(Role::System) {
-        return None;
-    }
-    message.content.iter().find_map(|block| {
-        let ContentBlock::Text { text, .. } = block else {
-            return None;
-        };
-        text.lines().find_map(|line| {
-            let directory = line.trim().strip_prefix("- Primary working directory: ")?;
-            (directory.starts_with('/')
-                && directory
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)))
-            .then_some(directory)
-        })
-    })
+/// Claude can omit a redundant `cd` when replaying a Bash invocation.
+#[derive(Clone, Copy)]
+pub(crate) struct ReplayContext<'a> {
+    directory: &'a str,
 }
 
-pub(super) fn replay_candidate(name: &str, arguments: &Value, directory: &str) -> Option<Value> {
-    if name != "Bash" {
-        return None;
+impl<'a> ReplayContext<'a> {
+    pub(crate) fn from_message(message: &'a Message) -> Option<Self> {
+        if !message.role.is(Role::System) {
+            return None;
+        }
+        message.content.iter().find_map(|block| {
+            let ContentBlock::Text { text, .. } = block else {
+                return None;
+            };
+            text.lines().find_map(|line| {
+                let directory = line.trim().strip_prefix("- Primary working directory: ")?;
+                (directory.starts_with('/')
+                    && directory
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)))
+                .then_some(Self { directory })
+            })
+        })
     }
-    let elided = arguments
-        .get("command")?
-        .as_str()?
-        .strip_prefix("cd ")?
-        .strip_prefix(directory)?
-        .strip_prefix(" && ")
-        .filter(|body| !body.is_empty())?;
-    let mut candidate = arguments.clone();
-    candidate["command"] = Value::String(elided.to_owned());
-    Some(candidate)
+
+    pub(crate) fn for_agent(self, namespace: &str) -> Option<Self> {
+        use super::Agent;
+        (namespace == Claude.namespace()).then_some(self)
+    }
+
+    pub(crate) fn rewrite(self, name: &str, arguments: &Value) -> Option<Value> {
+        if name != "Bash" {
+            return None;
+        }
+        let elided = arguments
+            .get("command")?
+            .as_str()?
+            .strip_prefix("cd ")?
+            .strip_prefix(self.directory)?
+            .strip_prefix(" && ")
+            .filter(|body| !body.is_empty())?;
+        let mut candidate = arguments.clone();
+        candidate["command"] = Value::String(elided.to_owned());
+        Some(candidate)
+    }
+}
+
+pub(super) struct Claude;
+
+impl super::Agent for Claude {
+    fn namespace(&self) -> &'static str {
+        "claude"
+    }
+
+    fn products(&self) -> &'static [&'static str] {
+        &["claude-cli"]
+    }
+
+    fn request_metadata(&self, request: Capture<'_>) -> RequestMetadata {
+        let thread = if request.header(SESSION_ID) == Some(request.session) {
+            request.header(AGENT_ID).map(ThreadMetadata::new)
+        } else {
+            None
+        };
+        let kind = request_kind(request);
+        RequestMetadata {
+            client_request_id: request.header("x-client-request-id").map(str::to_owned),
+            kind,
+            thread,
+            ..RequestMetadata::default()
+        }
+    }
+
+    fn infer_kind(&self, prompt: Prompt<'_>) -> Option<CallKind> {
+        let prompt = prompt.user?;
+        (prompt.starts_with(SUMMARY_PROMPT)
+            || (prompt.starts_with("CRITICAL: Respond with TEXT ONLY.")
+                && prompt.contains(SUMMARY_PROMPT)))
+        .then_some(CallKind::Compaction)
+    }
+
+    fn resumed_history<'a>(&self, text: &'a str, message_index: usize) -> Option<&'a str> {
+        (message_index == 0)
+            .then(|| summary_body(text, SUMMARY_PREFIX))
+            .flatten()
+    }
+
+    fn summary<'a>(&self, reply: &'a str) -> Option<Summary<'a>> {
+        let summary = if reply.starts_with("<analysis>") {
+            reply.split_once("</analysis>")?.1.trim_start()
+        } else {
+            reply
+        };
+        unwrapped(summary, "<summary>", "</summary>").map(Summary::LineBlock)
+    }
+
+    fn interpret_event<'a>(&self, event: &'a crate::Event) -> super::Telemetry<'a> {
+        use super::telemetry::attr_text;
+        let name = event.name.as_deref().unwrap_or_default();
+        let attrs = &event.attributes;
+        super::Telemetry {
+            kind: telemetry_kind(name),
+            turn: attr_text(attrs, "prompt.id"),
+            tool: attr_text(attrs, "tool_use_id"),
+            client_request: attr_text(attrs, "client_request_id"),
+            failed: matches!(name, "claude_code.api_error" | "api_error"),
+            response: None,
+        }
+    }
+}
+
+fn telemetry_kind(name: &str) -> Option<super::telemetry::TelemetryKind> {
+    use super::telemetry::TelemetryKind::{Context, Decision, Inference, Tool, Turn};
+    let short = name.strip_prefix("claude_code.").unwrap_or(name);
+    Some(match short {
+        "interaction" => Turn,
+        "llm_request" | "api_request" | "api_error" => Inference,
+        "tool.execution" | "tool_result" => Tool,
+        "tool_decision" => Decision,
+        "tool" | "user_prompt" => Context,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -147,7 +181,13 @@ mod tests {
     use super::*;
 
     #[test]
-    pub(super) fn request_classes_require_a_single_supported_value() {
+    fn request_classes_require_a_single_supported_value() {
+        let classify = |headers: &[(&str, &str)]| {
+            request_kind(Capture {
+                session: "session",
+                headers,
+            })
+        };
         let header = "x-claude-code-request-class";
         for (value, kind) in [
             ("main", CallKind::Turn),
@@ -156,13 +196,13 @@ mod tests {
             ("compaction", CallKind::Compaction),
             ("auxiliary", CallKind::Auxiliary),
         ] {
-            assert_eq!(request_kind(std::iter::once((header, value))), Some(kind));
+            assert_eq!(classify(&[(header, value)]), Some(kind));
         }
         for value in ["future", " auxiliary", "main,auxiliary", ""] {
-            assert_eq!(request_kind(std::iter::once((header, value))), None);
+            assert_eq!(classify(&[(header, value)]), None);
         }
-        assert_eq!(request_kind([(header, "auxiliary"); 2].into_iter()), None);
-        assert_eq!(request_kind(std::iter::empty()), None);
+        assert_eq!(classify(&[(header, "auxiliary"); 2]), None);
+        assert_eq!(classify(&[]), None);
     }
 
     #[test]

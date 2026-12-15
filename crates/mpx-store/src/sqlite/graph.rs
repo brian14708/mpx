@@ -1,254 +1,340 @@
-use std::collections::HashSet;
+use super::*;
+use blobs::{Batch, Cache, Hash, Pending};
+use mpx_graph::{CallPath, MessageGraph, MessageNode};
 
-use futures_util::TryStreamExt as _;
-use mpx_graph::{
-    CallRecord, MessageGraph,
-    snapshot::{CallPath, MessageNode, Snapshot},
-};
-use mpx_protocol::{Message, Tool};
-use sha2::{Digest as _, Sha256};
-use sqlx::{
-    Connection as _, Row as _,
-    sqlite::{SqliteConnection as Connection, SqliteRow},
-};
-use zstd::DEFAULT_COMPRESSION_LEVEL;
-
-use super::{codec, decoded_size, digest_key, ordered, sql_size};
-use crate::{Conversation, ConversationKey, Error, Result};
-
-const GC_BATCH_SIZE: usize = 1024;
-
-pub(super) async fn update_scope(
-    db: &mut Connection,
-    scope: &[u8],
-    key: &ConversationKey,
-    started: u64,
-) -> Result<()> {
-    sqlx::query!(
-        "INSERT INTO conversations (scope, owner, conversation, started)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT (scope) DO UPDATE SET started = excluded.started
-         WHERE conversations.started IS NULL OR excluded.started > conversations.started",
-        scope,
-        key.owner,
-        key.conversation,
-        ordered(started),
-    )
-    .execute(db)
-    .await?;
-    Ok(())
+struct Node {
+    path: Hash,
+    parent: Option<Hash>,
+    role: String,
+    content: Hash,
 }
-
-pub(super) async fn write_transcript(
-    db: &mut Connection,
-    scope: &[u8],
-    snapshot: &Snapshot,
-) -> Result<()> {
-    for node in snapshot.nodes() {
-        write_node(db, scope, &node.id, node.parent.as_deref(), &node.message).await?;
-    }
-    for call in snapshot.calls() {
-        write_call(db, scope, call).await?;
-    }
-    Ok(())
+struct Call {
+    id: String,
+    sequence: i64,
+    kind: CallKind,
+    agent: Option<String>,
+    model: String,
+    tip: Option<Hash>,
+    length: i64,
+    tools: Option<Hash>,
+    output: Hash,
+    links: String,
+    metadata: String,
 }
-
-async fn write_call(db: &mut Connection, scope: &[u8], call: &CallPath) -> Result<()> {
-    let id = &call.envelope.id;
-    if let Some(row) = call_row(db, scope, id).await? {
-        let stored = decode_call(&row, &mut TranscriptDecoder::default())?;
-        if serde_json::to_vec(&stored)? != serde_json::to_vec(call)? {
-            return Err(Error::Conflict(id.clone()));
+pub(super) struct Transcript {
+    pub(super) key: ConversationKey,
+    nodes: Vec<Node>,
+    calls: Vec<Call>,
+}
+impl Transcript {
+    pub(super) fn prepare(
+        key: ConversationKey,
+        s: &MessageGraph,
+        pending: &mut Pending,
+    ) -> Result<Self> {
+        let owner = &key.owner;
+        let mut nodes = Vec::new();
+        for n in s.nodes() {
+            nodes.push(Node {
+                path: metadata::path(&n.id)?,
+                parent: n.parent.as_deref().map(metadata::path).transpose()?,
+                role: n.message.role.text().to_owned(),
+                content: pending.add(owner, serde_json::to_vec(&n.message)?)?,
+            });
         }
-        return Ok(());
-    }
-
-    let tools = write_tools(db, scope, &call.envelope.request.tools).await?;
-    let payload = codec::encode_call(call)?;
-    let frame = zstd::bulk::compress(&payload, DEFAULT_COMPRESSION_LEVEL)?;
-    let bytes = sql_size(payload.len());
-    sqlx::query!(
-        "INSERT INTO calls (scope, id, tip, payload, bytes, tools_id)
-         VALUES (?, ?, ?, ?, ?, ?)",
-        scope,
-        id,
-        call.tip,
-        frame,
-        bytes,
-        tools,
-    )
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-async fn write_tools(db: &mut Connection, scope: &[u8], tools: &[Tool]) -> Result<Option<i64>> {
-    if tools.is_empty() {
-        return Ok(None);
-    }
-    let payload = serde_json::to_vec(tools)?;
-    let digest = Sha256::digest(&payload);
-    let digest = digest.as_slice();
-    if let Some(id) = sqlx::query_scalar!(
-        r#"SELECT id AS "id!: i64" FROM request_parts WHERE scope = ? AND digest = ?"#,
-        scope,
-        digest,
-    )
-    .fetch_optional(&mut *db)
-    .await?
-    {
-        return Ok(Some(id));
-    }
-    let bytes = sql_size(payload.len());
-    let frame = zstd::bulk::compress(&payload, DEFAULT_COMPRESSION_LEVEL)?;
-    let id = sqlx::query_scalar!(
-        r#"INSERT INTO request_parts (scope, digest, payload, bytes)
-           VALUES (?, ?, ?, ?) RETURNING id AS "id!: i64""#,
-        scope,
-        digest,
-        frame,
-        bytes,
-    )
-    .fetch_one(db)
-    .await?;
-    Ok(Some(id))
-}
-
-async fn write_node(
-    db: &mut Connection,
-    scope: &[u8],
-    id: &str,
-    parent: Option<&str>,
-    message: &Message,
-) -> Result<()> {
-    // Node ids digest the parent and message, so an existing id already holds this content.
-    let exists = sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT 1 FROM nodes WHERE scope = ? AND id = ?) AS "present!: bool""#,
-        scope,
-        id,
-    )
-    .fetch_one(&mut *db)
-    .await?;
-    if !exists {
-        let payload = codec::encode_message(message)?;
-        sqlx::query!(
-            "INSERT INTO nodes (scope, id, parent, payload, bytes) VALUES (?, ?, ?, ?, ?)",
-            scope,
-            id,
-            parent,
-            zstd::bulk::compress(&payload, DEFAULT_COMPRESSION_LEVEL)?,
-            sql_size(payload.len()),
-        )
-        .execute(db)
-        .await?;
-    }
-    Ok(())
-}
-
-#[derive(Default)]
-pub(super) struct TranscriptDecoder {
-    decoder: zstd::bulk::Decompressor<'static>,
-    buffer: Vec<u8>,
-}
-
-impl TranscriptDecoder {
-    fn payload(&mut self, frame: &[u8], bytes: usize) -> Result<&[u8]> {
-        if zstd::decompressed_size(frame).and_then(|size| usize::try_from(size).ok()) != Some(bytes)
-        {
-            return Err(Error::Invalid("stored transcript payload size"));
+        let mut calls = Vec::new();
+        for c in s.calls() {
+            let e = &c.envelope;
+            let (metadata, links) = metadata::split(e)?;
+            calls.push(Call {
+                id: e.id.clone(),
+                sequence: number(e.sequence)?,
+                kind: e.kind,
+                agent: e.agent.clone(),
+                model: e.request.model.clone(),
+                tip: c.tip.as_deref().map(metadata::path).transpose()?,
+                length: sql_size(c.length),
+                tools: if e.request.tools.is_empty() {
+                    None
+                } else {
+                    Some(pending.add(owner, serde_json::to_vec(&e.request.tools)?)?)
+                },
+                output: pending.add(owner, serde_json::to_vec(&e.outcome)?)?,
+                links,
+                metadata,
+            });
         }
-        self.buffer.clear();
-        self.buffer.reserve(bytes);
-        self.decoder.decompress_to_buffer(frame, &mut self.buffer)?;
-        if self.buffer.len() != bytes {
-            return Err(Error::Invalid("stored transcript payload size"));
+        Ok(Self { key, nodes, calls })
+    }
+
+    pub(super) async fn write(
+        &self,
+        db: &mut Connection,
+        batch: &Batch,
+        links: Option<&BTreeMap<(String, String), i64>>,
+    ) -> Result<i64> {
+        let owner = &self.key.owner;
+        let scope = ensure_scope(db, &self.key, Some(0)).await?;
+        let mut ids = BTreeMap::<Hash, i64>::new();
+        for chunk in self.nodes.chunks(256) {
+            let mut q =
+                QueryBuilder::new("SELECT id,path_sha256 FROM messages WHERE conversation_id=");
+            q.push_bind(scope).push(" AND path_sha256 IN (");
+            for (i, n) in chunk.iter().enumerate() {
+                if i != 0 {
+                    q.push(",");
+                }
+                q.push_bind(n.path.as_slice());
+            }
+            q.push(")");
+            for r in q.build().fetch_all(&mut *db).await? {
+                ids.insert(blobs::array(r.try_get("path_sha256")?)?, r.try_get("id")?);
+            }
         }
-        Ok(&self.buffer)
-    }
-
-    fn decode<T: serde::de::DeserializeOwned>(&mut self, frame: &[u8], bytes: usize) -> Result<T> {
-        Ok(serde_json::from_slice(self.payload(frame, bytes)?)?)
-    }
-
-    pub(super) fn message(&mut self, frame: &[u8], bytes: usize) -> Result<Message> {
-        codec::decode_message(self.payload(frame, bytes)?)
+        // Snapshots may supply children before their parents.
+        let mut remaining: BTreeMap<_, _> = self
+            .nodes
+            .iter()
+            .filter(|n| !ids.contains_key(&n.path))
+            .map(|n| (n.path, n))
+            .collect();
+        while let Some((_, node)) = remaining.pop_first() {
+            let mut path = vec![node];
+            let mut parent = node.parent;
+            while let Some(next) = parent.and_then(|p| remaining.remove(&p)) {
+                path.push(next);
+                parent = next.parent;
+            }
+            let mut parent = parent
+                .map(|p| {
+                    ids.get(&p)
+                        .copied()
+                        .ok_or(Error::Invalid("missing message parent"))
+                })
+                .transpose()?;
+            for n in path.into_iter().rev() {
+                let id = sqlx::query!(
+                    "INSERT INTO messages(owner,conversation_id,parent_id,role,path_sha256,content_blob_id)
+                     VALUES(?,?,?,?,?,?)",
+                    owner,
+                    scope,
+                    parent,
+                    n.role,
+                    n.path.as_slice(),
+                    batch.id(owner, n.content),
+                )
+                .execute(&mut *db)
+                .await?.last_insert_rowid();
+                ids.insert(n.path, id);
+                parent = Some(id);
+            }
+        }
+        for c in &self.calls {
+            let request = links.and_then(|m| m.get(&(owner.clone(), c.id.clone())).copied());
+            if links.is_some() && request.is_none() {
+                continue;
+            }
+            let tip = c.tip.map(|h| ids[&h]);
+            let tools = c.tools.map(|h| batch.id(owner, h));
+            let output = batch.id(owner, c.output);
+            let result = sqlx::query!(
+                "INSERT INTO calls(owner,conversation_id,request_id,external_id,sequence,kind,agent,model,last_message_id,
+                 message_count,tools_blob_id,output_blob_id,links,metadata)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,jsonb(?),jsonb(?))
+                 ON CONFLICT(conversation_id,external_id) DO UPDATE SET request_id=coalesce(calls.request_id,excluded.request_id)
+                 WHERE calls.last_message_id IS excluded.last_message_id AND calls.message_count=excluded.message_count
+                 AND calls.tools_blob_id IS excluded.tools_blob_id AND calls.output_blob_id=excluded.output_blob_id
+                 AND calls.links=excluded.links AND calls.metadata=excluded.metadata",
+                owner,
+                scope,
+                request,
+                c.id,
+                c.sequence,
+                c.kind.as_str(),
+                c.agent,
+                c.model,
+                tip,
+                c.length,
+                tools,
+                output,
+                c.links,
+                c.metadata,
+            )
+            .execute(&mut *db)
+            .await?;
+            if result.rows_affected() == 0 {
+                return Err(Error::Conflict(c.id.clone()));
+            }
+        }
+        Ok(scope)
     }
 }
 
-pub(super) async fn restore(db: &mut Connection, conversation: &Conversation) -> Result<()> {
-    conversation.validate()?;
-    let scope = digest_key(&conversation.key)?;
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let snapshot = conversation.transcript.snapshot();
-    if snapshot.calls().len() != 0 {
-        update_scope(&mut tx, &scope, &conversation.key, 0).await?;
-    }
-    write_transcript(&mut tx, &scope, snapshot).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-async fn call_row(db: &mut Connection, scope: &[u8], id: &str) -> Result<Option<SqliteRow>> {
-    Ok(
-        sqlx::query("SELECT * FROM transcript_calls WHERE scope = ? AND id = ?")
-            .bind(scope)
-            .bind(id)
-            .fetch_optional(db)
-            .await?,
-    )
-}
-
-pub(super) async fn read_conversation(
-    db: &mut Connection,
-    key: ConversationKey,
-) -> Result<Conversation> {
-    let scope = digest_key(&key)?;
-    let mut calls = Vec::new();
-    let mut decoder = TranscriptDecoder::default();
-    {
-        let mut rows = sqlx::query("SELECT * FROM transcript_calls WHERE scope = ?")
-            .bind(&scope)
-            .fetch(&mut *db);
-        while let Some(row) = rows.try_next().await? {
-            calls.push(decode_call(&row, &mut decoder)?);
+// Bound scratch space separately from the returned graph. A single call may
+// include both a large tools array and a large output.
+fn payload_chunk(rows: &[SqliteRow]) -> Result<&[SqliteRow]> {
+    let mut bytes = 0_usize;
+    for (index, row) in rows.iter().take(128).enumerate() {
+        bytes = bytes.saturating_add(decoded_size(row.try_get("payload_size")?)?);
+        if index > 0 && bytes > MAX_INGEST_BYTES {
+            return Ok(&rows[..index]);
         }
     }
-    let nodes = read_conversation_nodes(db, &scope, &mut decoder).await?;
-    let transcript = MessageGraph::from_snapshot(Snapshot::new(&key.conversation, nodes, calls)?);
-    Ok(Conversation { key, transcript })
+    Ok(&rows[..rows.len().min(128)])
 }
 
-async fn read_conversation_nodes(
+// Select a whole conversation, a single submitted path, or the paths of one
+// export page. Build distinct predicates so SQLite can seek to a single call.
+async fn read_paths(
     db: &mut Connection,
-    scope: &[u8],
-    decoder: &mut TranscriptDecoder,
+    scope: i64,
+    selected: Option<&[&str]>,
+    cache: &mut Cache,
+) -> Result<(Vec<CallPath>, Vec<MessageNode>)> {
+    let mut query = QueryBuilder::new(
+        "SELECT c.external_id, c.sequence, c.kind, c.agent, c.model, c.tools_blob_id, c.output_blob_id,
+                c.message_count, json(c.metadata) AS document, json(c.links) AS correlation,
+                m.path_sha256 AS tip, c.last_message_id,
+                o.original_size + coalesce(t.original_size,0) AS payload_size
+         FROM calls c LEFT JOIN messages m ON m.id=c.last_message_id
+         LEFT JOIN blobs o ON o.id=c.output_blob_id
+         LEFT JOIN blobs t ON t.id=c.tools_blob_id
+         WHERE c.conversation_id = ",
+    );
+    query.push_bind(scope);
+    if let Some(keys) = selected {
+        query
+            .push(" AND c.external_id IN (SELECT value FROM json_each(")
+            .push_bind(serde_json::to_string(keys)?)
+            .push("))");
+    }
+    let rows = query.build().fetch_all(&mut *db).await?;
+    let mut tips: Vec<i64> = rows
+        .iter()
+        .map(|r| r.try_get::<Option<i64>, _>("last_message_id"))
+        .collect::<sqlx::Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    tips.sort_unstable();
+    tips.dedup();
+    let mut calls = Vec::with_capacity(rows.len());
+    let mut remaining = rows.as_slice();
+    while !remaining.is_empty() {
+        let chunk = payload_chunk(remaining)?;
+        remaining = &remaining[chunk.len()..];
+        let mut ids = Vec::new();
+        for row in chunk {
+            ids.push(row.try_get("output_blob_id")?);
+            ids.extend(row.try_get::<Option<i64>, _>("tools_blob_id")?);
+        }
+        cache.load(db, ids).await?;
+        for row in chunk {
+            let tip = row
+                .try_get::<Option<&[u8]>, _>("tip")?
+                .map(metadata::path_key);
+            let length = decoded_size(row.try_get("message_count")?)?;
+            calls.push(CallPath {
+                tip,
+                length,
+                envelope: metadata::join(row, cache)?,
+            });
+        }
+        cache.trim();
+    }
+    let nodes = read_nodes(db, scope, selected.is_none(), &tips, cache).await?;
+    Ok((calls, nodes))
+}
+
+async fn read_nodes(
+    db: &mut Connection,
+    scope: i64,
+    all_calls: bool,
+    tips: &[i64],
+    cache: &mut Cache,
 ) -> Result<Vec<MessageNode>> {
-    let mut nodes = Vec::new();
-    // UNION visits each shared ancestor once. Starting at call tips skips nodes awaiting GC.
-    let mut rows = sqlx::query!(
-        r#"WITH RECURSIVE reachable(id) AS (
-             SELECT tip FROM calls WHERE scope = ?1 AND tip IS NOT NULL
-             UNION
-             SELECT n.parent FROM reachable r JOIN nodes n ON n.scope = ?1 AND n.id = r.id
-             WHERE n.parent IS NOT NULL
-         )
-         SELECT r.id AS "id!: String", n.parent AS "parent?: String",
-                n.bytes AS "bytes?: i64", n.payload AS "payload?: Vec<u8>"
-         FROM reachable r LEFT JOIN nodes n ON n.scope = ?1 AND n.id = r.id"#,
-        scope,
-    )
-    .fetch(db);
-    while let Some(row) = rows.try_next().await? {
-        let (Some(bytes), Some(frame)) = (row.bytes, row.payload) else {
-            return Err(Error::Invalid("missing message node"));
-        };
-        nodes.push(MessageNode {
-            id: row.id,
-            parent: row.parent,
-            message: decoder.message(&frame, decoded_size(bytes)?)?,
-        });
+    if tips.is_empty() {
+        return Ok(Vec::new());
+    }
+    let has_pending_gc = all_calls
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id=?1 AND gc_pending=1)",
+        )
+        .bind(scope)
+        .fetch_one(&mut *db)
+        .await?;
+    let rows = if all_calls && !has_pending_gc {
+        sqlx::query(
+            "SELECT m.path_sha256, p.path_sha256 AS parent, m.content_blob_id, m.role,
+                    b.original_size AS payload_size
+             FROM messages m
+             LEFT JOIN blobs b ON b.id=m.content_blob_id
+             LEFT JOIN messages p ON p.id=m.parent_id
+             WHERE m.conversation_id=?1",
+        )
+        .bind(scope)
+        .fetch_all(&mut *db)
+        .await?
+    } else {
+        sqlx::query(
+            "WITH RECURSIVE reachable(id) AS (
+                 SELECT CAST(value AS INTEGER) FROM json_each(?2)
+                 UNION
+                 SELECT m.parent_id FROM reachable r CROSS JOIN messages m ON m.id=r.id
+                 WHERE m.conversation_id=?1 AND m.parent_id IS NOT NULL
+             )
+             SELECT m.path_sha256, p.path_sha256 AS parent, m.content_blob_id, m.role,
+                    b.original_size AS payload_size
+             FROM reachable r CROSS JOIN messages m ON m.id=r.id
+             LEFT JOIN blobs b ON b.id=m.content_blob_id
+             LEFT JOIN messages p ON p.id=m.parent_id WHERE m.conversation_id=?1",
+        )
+        .bind(scope)
+        .bind(serde_json::to_string(tips)?)
+        .fetch_all(&mut *db)
+        .await?
+    };
+    let mut nodes = Vec::with_capacity(rows.len());
+    let mut remaining = rows.as_slice();
+    while !remaining.is_empty() {
+        let chunk = payload_chunk(remaining)?;
+        remaining = &remaining[chunk.len()..];
+        cache
+            .load(
+                db,
+                chunk
+                    .iter()
+                    .map(|r| r.try_get("content_blob_id"))
+                    .collect::<sqlx::Result<Vec<i64>>>()?,
+            )
+            .await?;
+        for row in chunk {
+            let message: mpx_protocol::Message = cache.json(row.try_get("content_blob_id")?)?;
+            if message.role.text() != row.try_get::<&str, _>("role")? {
+                return Err(Error::Invalid("message role mismatch"));
+            }
+            nodes.push(MessageNode {
+                id: metadata::path_key(row.try_get("path_sha256")?),
+                parent: row
+                    .try_get::<Option<&[u8]>, _>("parent")?
+                    .map(metadata::path_key),
+                message,
+            });
+        }
+        cache.trim();
     }
     Ok(nodes)
+}
+
+pub(super) async fn selected_calls(
+    db: &mut Connection,
+    key: &ConversationKey,
+    scope: i64,
+    ids: &[&str],
+    cache: &mut Cache,
+) -> Result<MessageGraph> {
+    let (calls, nodes) = read_paths(db, scope, Some(ids), cache).await?;
+    MessageGraph::new(&key.conversation, nodes, calls, []).map_err(Into::into)
 }
 
 pub(super) async fn exact_call(
@@ -256,160 +342,80 @@ pub(super) async fn exact_call(
     key: &ConversationKey,
     id: &str,
 ) -> Result<Option<CallRecord>> {
-    let scope = digest_key(key)?;
-    let Some(row) = call_row(db, &scope, id).await? else {
+    let Some(scope) = scope_id(db, key).await? else {
         return Ok(None);
     };
-    let mut decoder = TranscriptDecoder::default();
-    let mut call = decode_call(&row, &mut decoder)?;
-    if !call.envelope.request.messages.is_empty() {
-        return Err(Error::Invalid("call envelope mismatch"));
-    }
-    call.envelope.request.messages =
-        read_path(db, &scope, call.tip, call.length, &mut decoder).await?;
-    Ok(Some(call.envelope))
+    let (calls, nodes) = read_paths(db, scope, Some(&[id]), &mut Cache::default()).await?;
+    Ok(MessageGraph::new(&key.conversation, nodes, calls, [])?.call(id))
 }
-
-pub(super) fn decode_call(row: &SqliteRow, decoder: &mut TranscriptDecoder) -> Result<CallPath> {
-    let frame: &[u8] = row.try_get("payload")?;
-    let mut call: CallPath = decoder.decode(frame, decoded_size(row.try_get("bytes")?)?)?;
-    let id: &str = row.try_get("id")?;
-    let tip: Option<&str> = row.try_get("tip")?;
-    if id != call.envelope.id || tip != call.tip.as_deref() {
-        return Err(Error::Invalid("call key or tip mismatch"));
-    }
-    let request = &mut call.envelope.request;
-    if row.try_get::<Option<i64>, _>("tools_id")?.is_some() {
-        if !request.tools.is_empty() {
-            return Err(Error::Invalid("duplicate call tools"));
-        }
-        let frame = row
-            .try_get::<Option<&[u8]>, _>("tools_payload")?
-            .ok_or(Error::Invalid("missing call tools"))?;
-        let bytes = row
-            .try_get::<Option<i64>, _>("tools_bytes")?
-            .ok_or(Error::Invalid("missing call tools size"))?;
-        request.tools = decoder.decode(frame, decoded_size(bytes)?)?;
-    }
-    Ok(call)
-}
-
-async fn read_path(
+pub(super) async fn read_conversation(
     db: &mut Connection,
-    scope: &[u8],
-    mut next: Option<String>,
-    length: usize,
-    decoder: &mut TranscriptDecoder,
-) -> Result<Vec<Message>> {
-    let mut messages = Vec::new();
-    let mut seen = HashSet::new();
-    while let Some(id) = next.take() {
-        if messages.len() == length || seen.contains(&id) {
-            return Err(Error::Invalid("message path length or cycle"));
-        }
-        let row = sqlx::query!(
-            r#"SELECT parent, bytes AS "bytes!: i64", payload FROM nodes WHERE scope = ? AND id = ?"#,
-            scope, id,
-        ).fetch_optional(&mut *db).await?.ok_or(Error::Invalid("missing message node"))?;
-        seen.insert(id);
-        next = row.parent;
-        messages.push(decoder.message(&row.payload, decoded_size(row.bytes)?)?);
-    }
-    if messages.len() != length {
-        return Err(Error::Invalid("message path length"));
-    }
-    messages.reverse();
-    Ok(messages)
-}
-
-pub(super) async fn prune(
-    db: &mut Connection,
-    owner: &str,
-    before: u64,
-    limit: i64,
-) -> Result<usize> {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::raw_sql(
-        "CREATE TEMP TABLE IF NOT EXISTS prune_batch(key BLOB, scope BLOB, id TEXT, has_call INTEGER);",
-    ).execute(&mut *tx).await?;
-    // SQLx describes queries on a separate connection, where this TEMP table is absent.
-    let deleted = sqlx::query(
-        "INSERT INTO prune_batch (key, scope, id, has_call)
-         SELECT key, scope, id, has_call FROM requests
-         WHERE owner = ? AND started < ? ORDER BY started, id LIMIT ?",
+    key: ConversationKey,
+) -> Result<Conversation> {
+    let Some(scope) = scope_id(db, &key).await? else {
+        return Ok(Conversation {
+            transcript: MessageGraph::empty(&key.conversation),
+            key,
+        });
+    };
+    let (calls, nodes) = read_paths(db, scope, None, &mut Cache::default()).await?;
+    let transcript = MessageGraph::new(
+        &key.conversation,
+        nodes,
+        calls,
+        events::read_events(db, scope).await?,
+    )?;
+    let mut metrics = BTreeMap::new();
+    let mut rows = sqlx::query(
+        "SELECT c.external_id AS id,r.started_at_ns AS started,r.observed_at_ns AS observed,r.duration_ns,
+         r.ttft_ns,json(r.cost) AS cost,r.provider,
+         (SELECT count(*)
+         FROM attempts WHERE request_id=r.id) AS attempts FROM calls c JOIN requests r ON c.request_id=r.id WHERE c.conversation_id=?",
     )
-    .bind(owner)
-    .bind(ordered(before))
-    .bind(limit)
-    .execute(&mut *tx)
-    .await?;
-    // Keep an inactive scope as the foreign-key parent until its node queue drains.
-    sqlx::raw_sql(
-        "INSERT OR IGNORE INTO gc (scope, id) SELECT c.scope, c.tip FROM calls c
-             JOIN prune_batch p ON p.scope = c.scope AND p.id = c.id
-             WHERE p.has_call AND c.tip IS NOT NULL;
-         DELETE FROM calls WHERE (scope, id) IN (SELECT scope, id FROM prune_batch WHERE has_call);
-         DELETE FROM requests WHERE key IN (SELECT key FROM prune_batch);
-         UPDATE conversations SET started = coalesce(
-             (SELECT max(r.started) FROM requests r WHERE r.scope = conversations.scope),
-             CASE WHEN EXISTS (SELECT 1 FROM calls WHERE calls.scope = conversations.scope)
-                  THEN -9223372036854775808 END)
-             WHERE scope IN (SELECT scope FROM prune_batch);
-         DELETE FROM conversations WHERE scope IN (SELECT scope FROM prune_batch)
-             AND started IS NULL
-             AND NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.scope = conversations.scope)
-             AND NOT EXISTS (SELECT 1 FROM gc WHERE gc.scope = conversations.scope);
-         DELETE FROM prune_batch;",
-    )
-    .execute(&mut *tx)
-    .await?;
-    collect(&mut tx).await?;
-    tx.commit().await?;
-    usize::try_from(deleted.rows_affected()).map_err(|_| Error::Invalid("prune count out of range"))
-}
-
-pub(super) async fn collect(db: &mut Connection) -> Result<bool> {
-    for _ in 0..GC_BATCH_SIZE {
-        let Some(next) = sqlx::query!("SELECT scope, id FROM gc LIMIT 1")
-            .fetch_optional(&mut *db)
-            .await?
-        else {
-            return Ok(false);
+    .bind(scope)
+    .fetch(db);
+    while let Some(row) = rows.try_next().await? {
+        let id: String = row.try_get("id")?;
+        let started = time(row.try_get("started")?);
+        let observed = row.try_get::<i64, _>("observed")?.cast_unsigned();
+        let duration = row.try_get::<i64, _>("duration_ns")?.cast_unsigned();
+        let mut metrics_for_call = mpx_graph::CallMetrics {
+            started_at_ns: (started != 0).then_some(started),
+            observed_at_ns: (observed != 0).then_some(observed),
+            duration_ns: (duration != 0).then_some(duration),
+            time_to_first_token_ns: row
+                .try_get::<Option<i64>, _>("ttft_ns")?
+                .map(i64::cast_unsigned),
+            provider: row.try_get("provider")?,
+            retry_count: Some(
+                row.try_get::<i64, _>("attempts")?
+                    .cast_unsigned()
+                    .saturating_sub(1),
+            ),
+            request_id: Some(id.clone()),
+            ..Default::default()
         };
-        let scope = next.scope;
-        let id = next.id;
-        sqlx::query!("DELETE FROM gc WHERE scope = ? AND id = ?", scope, id)
-            .execute(&mut *db)
-            .await?;
-        let parent = sqlx::query_scalar!(
-            "DELETE FROM nodes WHERE scope = ?1 AND id = ?2
-               AND NOT EXISTS (SELECT 1 FROM calls WHERE scope = ?1 AND tip = ?2)
-               AND NOT EXISTS (SELECT 1 FROM nodes WHERE scope = ?1 AND parent = ?2)
-             RETURNING parent",
-            scope,
-            id,
-        )
-        .fetch_optional(&mut *db)
-        .await?
-        .flatten();
-        if let Some(parent) = parent {
-            sqlx::query!(
-                "INSERT OR IGNORE INTO gc (scope, id) VALUES (?, ?)",
-                scope,
-                parent
-            )
-            .execute(&mut *db)
-            .await?;
-        } else {
-            sqlx::query!(
-                "DELETE FROM conversations WHERE scope = ?1 AND started IS NULL
-                   AND NOT EXISTS (SELECT 1 FROM nodes WHERE scope = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM gc WHERE scope = ?1)",
-                scope,
-            )
-            .execute(&mut *db)
-            .await?;
+        if let Some(raw) = row.try_get::<Option<&str>, _>("cost")? {
+            let cost: CostSummary = serde_json::from_str(raw)?;
+            if cost.partial == 0
+                && cost.unavailable == 0
+                && let Some(units) = cost.units
+            {
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    metrics_for_call.cost_usd = Some((units as f64) / 1e9);
+                }
+                metrics_for_call.cost_source = cost.source.map(|s| {
+                    if s == crate::CostSource::Reported {
+                        "reported".into()
+                    } else {
+                        "estimated".into()
+                    }
+                });
+            }
         }
+        metrics.insert(id, metrics_for_call);
     }
-    Ok(true)
+    let transcript = transcript.with_call_metrics(metrics);
+    Ok(Conversation { key, transcript })
 }

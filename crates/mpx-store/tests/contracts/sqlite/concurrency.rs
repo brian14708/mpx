@@ -66,8 +66,8 @@ async fn processes_share_one_file() -> mpx_store::Result<()> {
         requests as u64
     );
     let graph = db.conversation(&key(owner)).await?;
-    assert_eq!(graph.transcript.snapshot().calls().len(), requests);
-    assert_eq!(graph.transcript.snapshot().nodes().count(), 1);
+    assert_eq!(graph.transcript.calls().len(), requests);
+    assert_eq!(graph.transcript.nodes().count(), 1);
     Ok(())
 }
 

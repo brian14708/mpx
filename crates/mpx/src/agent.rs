@@ -68,9 +68,11 @@ impl Agent {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn command(
         self,
         executable: PathBuf,
+        collector: Option<&crate::otel::Collector>,
         mut args: Vec<OsString>,
         url: &str,
         token: &str,
@@ -82,6 +84,9 @@ impl Agent {
         if matches!(self, Self::Agy | Self::Claude) {
             let no_proxy = bypass_proxy();
             command.env("NO_PROXY", &no_proxy).env("no_proxy", no_proxy);
+        }
+        if let Some(collector) = collector {
+            collector.configure(self, &mut command, &mut args);
         }
         let settings = match self {
             Self::Agy => {
@@ -99,7 +104,13 @@ impl Agent {
                 for (key, _) in CLAUDE_ENV {
                     command.env_remove(key);
                 }
-                Some(configure_claude(&mut args, url, token, translated)?)
+                Some(configure_claude(
+                    &mut args,
+                    url,
+                    token,
+                    translated,
+                    collector.map(|_| &command),
+                )?)
             }
             Self::Codex => {
                 configure_codex(&mut args, url, translated)?;
@@ -107,6 +118,7 @@ impl Agent {
                 None
             }
         };
+
         command.args(args);
         Ok((command, settings))
     }
@@ -193,6 +205,7 @@ fn configure_claude(
     url: &str,
     token: &str,
     translated: bool,
+    otel: Option<&Command>,
 ) -> Result<tempfile::NamedTempFile, BoxError> {
     let mut settings = take_settings(Agent::Claude, args)?;
     let values = settings
@@ -200,6 +213,25 @@ fn configure_claude(
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
         .ok_or_else(|| invalid("Claude --settings env must be a JSON object"))?;
+    if let Some(cmd) = otel {
+        for (k, v) in cmd.as_std().get_envs() {
+            let Some(k) = k.to_str() else { continue };
+            if k.starts_with("OTEL_")
+                || matches!(
+                    k,
+                    "CLAUDE_CODE_ENABLE_TELEMETRY"
+                        | "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"
+                        | "CLAUDE_CODE_PROPAGATE_TRACEPARENT"
+                )
+                || k.contains("BETA_TRACING")
+            {
+                values.insert(
+                    k.into(),
+                    v.and_then(|v| v.to_str()).unwrap_or_default().into(),
+                );
+            }
+        }
+    }
     for (name, value) in claude_gateway_env(url, token, translated).chain(CLAUDE_ENV) {
         if values.get(name).is_some_and(|current| current != value) {
             return Err(invalid(format!(
@@ -256,8 +288,18 @@ pub(crate) async fn run(run: Run) -> Result<ExitCode, BoxError> {
     let session = Uuid::new_v4().to_string();
     let url = format!("http://{}/{session}", listener.local_addr()?);
     let token = Uuid::new_v4().to_string();
+    let (path, database) = trace::create(run.trace_db).await?;
+    let collector = if run.no_otel {
+        None
+    } else {
+        crate::otel::Collector::start(run.agent, database.clone(), session.clone())
+            .await
+            .map_err(|err| tracing::warn!("OTLP unavailable: {err}"))
+            .ok()
+    };
     let (mut command, _settings) = run.agent.command(
         executable,
+        collector.as_ref(),
         run.args,
         &url,
         &token,
@@ -266,7 +308,7 @@ pub(crate) async fn run(run: Run) -> Result<ExitCode, BoxError> {
     )?;
     let mut interrupt = Interrupt::new()?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let (path, database) = trace::create(run.trace_db).await?;
+
     let recorder = Recorder::new(database, RecorderConfig::default())?;
     let (catalog_updates, catalog) = watch::channel(mpx_catalog::Catalog::default());
     let (pricing_updates, prices) = watch::channel(mpx_catalog::Pricing::default());
@@ -282,6 +324,7 @@ pub(crate) async fn run(run: Run) -> Result<ExitCode, BoxError> {
         recorder.clone(),
         catalog,
         prices,
+        collector.as_ref().map(|c| c.scopes.clone()),
     )?;
     let (stop, stopped) = oneshot::channel();
     let mut server = tokio::spawn(gateway::serve(listener, gateway, stopped));
@@ -307,6 +350,9 @@ pub(crate) async fn run(run: Run) -> Result<ExitCode, BoxError> {
     let _ = stop.send(());
     let server_result = server.await;
     let stats = recorder.shutdown().await;
+    if let Some(c) = collector {
+        c.finish().await;
+    }
     report(stats);
     if stats.committed == 0 && exit.as_ref().is_ok_and(ExitStatus::success) {
         tracing::warn!("no model API requests reached the gateway");
@@ -467,7 +513,7 @@ fn check_codex_config(config: &str) -> Result<(), BoxError> {
     Ok(())
 }
 
-fn codex_scope(args: &[OsString]) -> usize {
+pub(crate) fn codex_scope(args: &[OsString]) -> usize {
     let Some(exec) = next_positional(args, 0)
         .filter(|&index| matches!(args[index].to_str(), Some("exec" | "e")))
     else {
@@ -643,7 +689,8 @@ mod tests {
         ]
         .map(OsString::from)
         .to_vec();
-        let file = configure_claude(&mut args, "http://127.0.0.1:8888/s", "tok", true).unwrap();
+        let file =
+            configure_claude(&mut args, "http://127.0.0.1:8888/s", "tok", true, None).unwrap();
         assert_eq!(args[0], "--settings");
         assert_eq!(args[1], file.path());
         assert_eq!(args[2..], ["--", "prompt"]);
@@ -669,14 +716,28 @@ mod tests {
         .map(OsString::from)
         .to_vec();
         assert!(
-            configure_claude(&mut conflicting, "http://127.0.0.1:8888/s", "tok", false).is_err()
+            configure_claude(
+                &mut conflicting,
+                "http://127.0.0.1:8888/s",
+                "tok",
+                false,
+                None
+            )
+            .is_err()
         );
 
         let mut non_object_env = ["--settings", r#"{"env":"bad"}"#]
             .map(OsString::from)
             .to_vec();
         assert!(
-            configure_claude(&mut non_object_env, "http://127.0.0.1:8888/s", "tok", false).is_err()
+            configure_claude(
+                &mut non_object_env,
+                "http://127.0.0.1:8888/s",
+                "tok",
+                false,
+                None
+            )
+            .is_err()
         );
     }
 

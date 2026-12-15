@@ -762,7 +762,7 @@ async fn stream_completion_interruption_and_unpolled_drop_finalize_once()
         assert_eq!(event.time_per_output_token_ns, Some(expected));
     }
     let conversation = db.conversation(&scope()).await?;
-    let snapshot = conversation.transcript.snapshot();
+    let snapshot = &conversation.transcript;
     assert_eq!(snapshot.nodes().count(), 1);
     let outcome = |log: &RequestLog| snapshot.call(&log.request_id).unwrap().outcome;
     assert!(matches!(

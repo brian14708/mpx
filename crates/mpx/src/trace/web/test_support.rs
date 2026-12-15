@@ -4,8 +4,8 @@ use http::{Request, StatusCode};
 use mpx_graph::{CallOutcome, CallRecord};
 use mpx_protocol::{Message, ModelRequest, ModelResponse, Protocol, Usage};
 use mpx_store::{
-    AttemptLog, Bundle, ConversationKey, Event, HttpMetadata, Outcome, RawBody, RawExchange,
-    RequestLog, Sqlite,
+    AttemptLog, Bundle, ConversationKey, HttpMetadata, Outcome, RawBody, RawExchange,
+    RequestCompletion, RequestLog, Sqlite,
 };
 use serde_json::json;
 use topcoat::router::{Body, Router, to_bytes};
@@ -20,7 +20,7 @@ pub(super) fn captured_prompt(
     cache_reads: Option<u64>,
 ) -> Bundle {
     let protocol = Protocol::Responses;
-    let event = Event {
+    let event = RequestCompletion {
         started_at,
         observed_at: started_at + 1,
         duration_ns: 1,

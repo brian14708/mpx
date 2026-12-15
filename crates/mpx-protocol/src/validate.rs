@@ -341,7 +341,7 @@ impl Exchange {
                 call_id,
                 name: None,
                 content: vec![ContentBlock::text(MISSING_RESULT)],
-                is_error: true,
+                is_error: Some(true),
                 discovered_tools: None,
                 extensions: crate::Extensions::new(),
             });

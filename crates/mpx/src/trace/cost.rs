@@ -117,7 +117,7 @@ mod tests {
         AttemptLog {
             ordinal: 0,
             estimate: None,
-            event: mpx_store::Event {
+            event: mpx_store::RequestCompletion {
                 started_at: start,
                 observed_at: start + 1,
                 duration_ns: 1,

@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bon::Builder;
-use mpx_graph::ErrorInfo;
 use serde_json::Value;
 
 use crate::Result;
@@ -18,8 +17,8 @@ use super::{
     wire::{
         Action, AgentMetadata, ApprovalInfo, AtifEventsDocument, AtifTrajectoriesDocument,
         CanonicalAction, CompactionInfo, ContentPart, DocumentMeta, DocumentType,
-        EnvironmentDefinition, McpServerDefinition, ModelMetadata, OutputContentPart, Principal,
-        SCHEMA_VERSION, SandboxInfo, SessionPatch, SkillDefinition, Step, StepMetrics,
+        EnvironmentDefinition, ErrorInfo, McpServerDefinition, ModelMetadata, OutputContentPart,
+        Principal, SCHEMA_VERSION, SandboxInfo, SessionPatch, SkillDefinition, Step, StepMetrics,
         SubagentDefinition, ToolDefinition, Trajectory, TrajectoryEvent, TrajectoryPatch,
         TrajectoryWithSteps, VcsInfo,
     },

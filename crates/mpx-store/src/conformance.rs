@@ -3,7 +3,8 @@
 use mpx_protocol::{Message, ModelRequest, Role};
 
 use crate::{
-    Bundle, ConversationKey, Error, Event, Outcome, RequestLog, RequestQuery, Result, StoreBackend,
+    Bundle, ConversationKey, Error, Outcome, RequestCompletion, RequestLog, RequestQuery, Result,
+    StoreBackend,
 };
 use mpx_graph::{CallKind, CallOutcome, CallRecord};
 
@@ -31,7 +32,7 @@ pub async fn check(backend: &impl StoreBackend) -> Result<()> {
     backend.ingest(vec![first.clone()]).await?;
     let exact = backend.call(&key, "two").await?;
     let graph = backend.conversation(&key).await?;
-    if exact != second.call || graph.transcript.snapshot().nodes().count() != 2 {
+    if exact != second.call || graph.transcript.nodes().count() != 2 {
         return Err(Error::Invalid("conformance: exact shared history"));
     }
     let mut conflict = first.clone();
@@ -71,7 +72,7 @@ fn bundle(key: &ConversationKey, id: &str, sequence: u64, messages: Vec<Message>
             request_id: id.to_owned(),
             conversation: Some(key.clone()),
             call_kind: Some(CallKind::Turn),
-            event: Event {
+            event: RequestCompletion {
                 started_at: sequence,
                 observed_at: sequence + 1,
                 duration_ns: 1,

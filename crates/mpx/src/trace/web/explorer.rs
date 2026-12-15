@@ -7,7 +7,7 @@ use hashlink::LinkedHashMap;
 use mpx_atif::v2::{
     self, AtifTrajectoriesDocument, MPX_EVIDENCE_NAMESPACE, Step, TrajectoryWithSteps,
 };
-use mpx_graph::{CallOutcome, CallRecord, Locator, snapshot::Snapshot};
+use mpx_graph::{CallOutcome, CallRecord, Locator, MessageGraph};
 use mpx_protocol::Extensions;
 use mpx_store::{Cursor, Error, RequestQuery, UsageSummary};
 use serde::{Deserialize, Serialize};
@@ -129,8 +129,8 @@ impl Model {
             }
         }
         let branches = navigation::branches(&doc, &session);
-        let snapshot = session.conversation.transcript.snapshot();
-        let mut calls: Vec<_> = snapshot.calls().map(|path| &path.envelope).collect();
+        let graph = &session.conversation.transcript;
+        let mut calls: Vec<_> = graph.calls().map(|path| &path.envelope).collect();
         calls.sort_by_key(|c| (c.sequence, &c.id));
         let calls: Vec<String> = calls.into_iter().map(|c| c.id.clone()).collect();
         let call_numbers = calls
@@ -155,8 +155,8 @@ impl Model {
         })
     }
 
-    pub(super) const fn snapshot(&self) -> &Snapshot {
-        self.session.conversation.transcript.snapshot()
+    pub(super) const fn graph(&self) -> &MessageGraph {
+        &self.session.conversation.transcript
     }
 
     fn id(&self) -> &str {
@@ -336,7 +336,7 @@ fn resolve_selection(model: &Model, q: &mut Selection) -> Result<(usize, Option<
             } else if let Some(src) = model.sources.get(id).and_then(|s| s.first()) {
                 // Handle stale tip IDs after the session advances.
                 src.trajectory
-            } else if model.snapshot().call_path(id).is_some() {
+            } else if model.graph().call_path(id).is_some() {
                 main_idx
             } else {
                 return Err(not_found().into());
@@ -541,8 +541,8 @@ fn directory<'a>(cx: &'a Cx, model: &'a Model, q: &'a Selection) -> impl View + 
         <div class="x-list">
             for (pos, id) in model.calls.iter().enumerate() {
                 let ordinal = pos + 1;
-                let c = &model.snapshot().call_path(id).expect("indexed call").envelope;
-                let timing = model.session.enrichment.get(&c.id);
+                let c = &model.graph().call_path(id).expect("indexed call").envelope;
+                let timing = model.session.conversation.transcript.call_metrics().get(&c.id);
                 let summary = model.request_summaries.get(&c.id);
                 let out_str = outcome(c);
                 let prompt_toks = summary.and_then(|s| s.prompt);

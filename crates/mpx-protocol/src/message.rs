@@ -586,9 +586,9 @@ pub enum ContentBlock {
         content: Vec<Self>,
         /// Tool definitions introduced by this result, in discovery order.
         discovered_tools: Option<Vec<crate::Tool>>,
-        /// Whether execution failed.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        is_error: bool,
+        /// True for failure, false for success, absent when status was not reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_error: Option<bool>,
         /// Namespaced extensions (including `mpx.wire.<protocol>` origin fields).
         #[serde(default, skip_serializing_if = "Extensions::is_empty")]
         extensions: Extensions,
@@ -771,7 +771,7 @@ impl ContentBlock {
             name: None,
             content,
             discovered_tools: None,
-            is_error: false,
+            is_error: None,
             extensions: Extensions::new(),
         }
     }

@@ -3,10 +3,6 @@
 Use `mpx-store` to record gateway traffic from Rust and read or export saved
 traces. For command-line usage, see the [MPX CLI guide](../mpx/README.md).
 
-`mpx-protocol` defines MPX, the canonical model request and response format.
-`mpx-graph` resolves captured thread histories. `mpx-store` handles persistence
-and archive I/O. The MPX CLI projects histories to ATIF.
-
 ## Record traffic
 
 Enable `mpx-tower/store` and attach `StoreCapture` to the ingress layer.
@@ -26,45 +22,25 @@ async fn setup_capture() -> mpx_store::Result<(Sqlite, Recorder, IngressLayer)> 
 ```
 
 Attach a `CaptureScope` request extension with the authenticated owner. Supply
-a conversation key to record to an existing conversation. Use
-`ConversationKey::from_session` to look up a captured session.
+a conversation key to record to an existing conversation, or look up a session
+with `ConversationKey::from_session`.
 
-Check `Recorder::stats()` for dropped or failed recordings. After active
-requests finish, call `recorder.shutdown().await` to save queued traces.
+Check `Recorder::stats()` for dropped or failed recordings, and call
+`recorder.shutdown().await` to flush queued traces before exit.
 
-## Read and export traces
+## Read and manage traces
 
 | Task | API |
 | --- | --- |
-| Browse requests or inspect one request with its attempts and captured bodies | `requests`, `request` |
-| Page through requests or summarize usage | `Sqlite::request_summaries`, `Sqlite::usage_summary` |
+| Browse requests or inspect one request with attempts and bodies | `requests`, `request` |
+| Page through request summaries or aggregate usage | `Sqlite::request_summaries`, `Sqlite::usage_summary` |
 | Read submitted calls or a complete conversation | `call`, `conversation` |
-| Read request bundles with upstream attempts and decoded model calls | `bundles` |
+| Read request bundles with upstream attempts and decoded calls | `bundles` |
 | Read resolved thread histories and messages | `mpx_graph::MessageGraph` |
+| Store or release pinned binary uploads | `put_blob`, `get_blob`, `has_blob`, `release_blob` |
+| Append or read runtime telemetry and annotations | `append_events`, `events`, `put_annotation`, `annotations` |
+| Back up, verify, prune, or compact a SQLite store | `backup_to`, `verify`, `prune`, `delete_conversation`, `checkpoint`, `compact` |
 
-The conversation returned by the store contains a `key` and a `transcript`.
-Use `transcript.thread(call_id)` to read a history through a selected call or
-`transcript.tips()` to list the terminal histories. Use `mpx trace export` for
-ATIF output.
-
-## Storage
-
-Use `Sqlite::prune` to remove old traces and `Sqlite::compact` to reclaim disk
-space. Use a fresh database if MPX reports an incompatible schema.
-
-To use a custom `StoreBackend`, disable default features and enable
-`conformance` when testing the backend.
-
-When the SQLite feature is enabled, Cargo creates a schema database in its
-build output directory. SQLx uses it to check fixed queries during compilation.
-
-### Migrating from `async-trait`
-
-- Remove `#[async_trait]` from `impl StoreBackend` blocks. Implement the methods
-  with ordinary `async fn`; their futures must be `Send`.
-- Replace `dyn StoreBackend` with a concrete backend or a `StoreBackend` bound.
-  The trait no longer supports trait objects.
-- Pass the backend directly to `Recorder::new`, for example
-  `Recorder::new(db.clone(), RecorderConfig::default())`. The recorder owns the
-  backend on its worker thread. `conformance::check` still borrows the backend:
-  `conformance::check(&db).await`.
+Use `Sqlite::open_read_only` for live databases and `Sqlite::open_immutable`
+for static standalone snapshots. To implement a custom `StoreBackend`, disable
+default features and enable `conformance` to run the backend test suite.

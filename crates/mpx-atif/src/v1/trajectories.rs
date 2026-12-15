@@ -1,9 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use mpx_graph::{
-    Delegation, Error, Locator, Result, Thread,
-    snapshot::{MessageNode, Snapshot},
-};
+use mpx_graph::{Delegation, Error, Locator, MessageGraph, MessageNode, Result, Thread};
 use serde_json::{Value, json};
 
 use super::{
@@ -114,13 +111,12 @@ impl AtifExporter<'_> {
             let shared_root = parent.tips().all(|tip| tip.root().id == parent.root().id);
             return Ok((shared_root && parent.tip() == delegation_tip).then_some(Anchor::Branch));
         }
-        let input = self.graph.snapshot();
         let mut markers = Vec::new();
         let mut tools = Vec::new();
         let mut call_markers = Vec::new();
         for locator in launches {
             match locator {
-                Locator::Call(call) | Locator::Reply { call, block: None } => {
+                Locator::Call { call } | Locator::Reply { call, block: None } => {
                     call_markers.push(call.as_str());
                 }
                 Locator::Input {
@@ -128,7 +124,7 @@ impl AtifExporter<'_> {
                     message,
                     block,
                 } => {
-                    let Some(node) = input.submitted(call, *message)?.first().copied() else {
+                    let Some(node) = self.graph.submitted(call, *message)?.first().copied() else {
                         continue;
                     };
                     if let Some(tool) = block
@@ -144,7 +140,8 @@ impl AtifExporter<'_> {
                     call,
                     block: Some(block),
                 } => {
-                    if let Some(reply) = input
+                    if let Some(reply) = self
+                        .graph
                         .call_path(call)
                         .and_then(|path| path.envelope.outcome.reply())
                         && let Some(block) = reply.content.get(*block)
@@ -164,7 +161,7 @@ impl AtifExporter<'_> {
             }
         }
         if (!markers.is_empty() || !call_markers.is_empty())
-            && contains_marker(input, parent, &markers, &call_markers)?
+            && contains_marker(self.graph, parent, &markers, &call_markers)?
         {
             return Ok(Some(Anchor::Branch));
         }
@@ -215,7 +212,7 @@ enum Anchor {
 }
 
 fn contains_marker(
-    snapshot: &Snapshot,
+    graph: &MessageGraph,
     thread: Thread<'_>,
     markers: &[&MessageNode],
     calls: &[&str],
@@ -225,7 +222,7 @@ fn contains_marker(
             return Ok(true);
         }
         if !markers.is_empty()
-            && snapshot
+            && graph
                 .submitted(call.id, 0)?
                 .iter()
                 .any(|message| markers.iter().any(|marker| marker.id == message.id))

@@ -15,9 +15,8 @@ mod recorder;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
-pub use cooperative::{
-    ExtensionRecord, ExtensionTarget, RuntimeEvent, RuntimeEventKind, StoredBlob,
-};
+pub use cooperative::{AnnotationRecord, AnnotationTarget, OtlpArchive};
+pub use mpx_graph::{Event, TraceContext};
 pub use recorder::{Recorder, RecorderConfig, RecorderStats};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
@@ -31,8 +30,9 @@ use mpx_protocol::json::{digest_counted, encoded_size};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Current SQLite schema revision.
-pub const SCHEMA_VERSION: i32 = 2_026_121_201;
+/// SQLite schema revision in UTC (`YYYYMMDDHH`). Update only when the schema changes.
+#[expect(clippy::inconsistent_digit_grouping, reason = "group by date and hour")]
+pub const SCHEMA_VERSION: i32 = 2026_12_15_18;
 
 const MAX_INGEST_BUNDLES: usize = 1024;
 // A full-size gateway request can appear at both HTTP boundaries and in the
@@ -90,7 +90,32 @@ pub struct StorageStats {
     /// Bytes in free database pages available for reuse.
     pub free_bytes: u64,
     /// Durable queued node cleanup candidates.
-    pub pending_nodes: u64,
+    pub pending_messages: u64,
+    /// Unpinned blobs with no remaining domain references.
+    pub pending_blobs: u64,
+    /// Distinct stored payloads.
+    pub blob_count: u64,
+    /// Total decoded bytes, counted once per blob.
+    pub blob_original_bytes: u64,
+    /// Total encoded bytes.
+    pub blob_stored_bytes: u64,
+    /// Domain references to blobs.
+    pub blob_reference_count: u64,
+    /// Original bytes counted for each domain reference.
+    pub blob_referenced_bytes: u64,
+    /// Standalone uploads retained explicitly.
+    pub pinned_blobs: u64,
+}
+
+/// Space occupied by one SQLite B-tree, including overflow pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectSize {
+    /// Table or index name.
+    pub name: String,
+    /// Total bytes on disk.
+    pub bytes: u64,
+    /// Unused bytes within allocated pages.
+    pub unused_bytes: u64,
 }
 
 /// Request metadata for list views and usage reports.
@@ -238,10 +263,10 @@ impl Conversation {
     /// Returns an error for invalid identifiers or transcript data.
     pub fn validate(&self) -> Result<()> {
         self.key.validate()?;
-        for row in self.transcript.snapshot().calls() {
+        for row in self.transcript.calls() {
             key_part(&row.envelope.id)?;
         }
-        if self.transcript.snapshot().session() != self.key.conversation {
+        if self.transcript.session() != self.key.conversation {
             return Err(Error::Invalid("snapshot session mismatch"));
         }
         Ok(())
@@ -309,17 +334,6 @@ pub enum StreamEnd {
     ProviderError,
     /// The observer could not determine a terminal model outcome.
     ObservationIncomplete,
-}
-
-/// Trace context attached by the host or extracted at ingress.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TraceContext {
-    /// Trace identifier.
-    pub trace_id: [u8; 16],
-    /// Span identifier for this event, when available.
-    pub span_id: Option<[u8; 8]>,
-    /// W3C trace flags.
-    pub flags: u8,
 }
 
 /// Resource and instrumentation scope for a set of logs.
@@ -394,7 +408,7 @@ impl HttpMetadata {
 
 /// Structured fields common to request and upstream completion events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Event {
+pub struct RequestCompletion {
     /// Unix time in nanoseconds when the operation began.
     pub started_at: u64,
     /// Unix time in nanoseconds when completion was observed.
@@ -464,7 +478,7 @@ pub struct RequestLog {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_kind: Option<CallKind>,
     /// Completion metadata.
-    pub event: Event,
+    pub event: RequestCompletion,
     /// Diagnostics recorded during translation. Messages may include request-derived details.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<mpx_protocol::Diagnostic>,
@@ -627,7 +641,7 @@ pub struct AttemptLog {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate: Option<AttemptCost>,
     /// Completion metadata.
-    pub event: Event,
+    pub event: RequestCompletion,
     /// Service tier or speed on the outbound request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_tier: Option<String>,
@@ -737,7 +751,7 @@ impl Bundle {
     }
 }
 
-fn validate_event(event: &Event) -> Result<()> {
+fn validate_event(event: &RequestCompletion) -> Result<()> {
     if event
         .http
         .status
@@ -879,43 +893,47 @@ pub trait StoreBackend: Send + Sync {
     /// Store a content-addressed blob and return its canonical reference.
     fn put_blob(
         &self,
+        owner: &str,
         bytes: &[u8],
         media_type: &str,
         filename: Option<&str>,
     ) -> impl Future<Output = Result<mpx_protocol::BlobReference>> + Send;
     /// Read a content-addressed blob by its `"urn:sha256:<hex>"` digest or raw hex.
-    fn get_blob(&self, digest: &str) -> impl Future<Output = Result<Option<StoredBlob>>> + Send;
+    fn get_blob(
+        &self,
+        owner: &str,
+        digest: &str,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
     /// Check whether a content-addressed blob exists without loading its payload.
-    fn has_blob(&self, digest: &str) -> impl Future<Output = Result<bool>> + Send;
+    fn has_blob(&self, owner: &str, digest: &str) -> impl Future<Output = Result<bool>> + Send;
+    /// Release an explicit upload pin, retaining live domain references.
+    fn release_blob(&self, owner: &str, digest: &str) -> impl Future<Output = Result<bool>> + Send;
     /// Append cooperative runtime events to a conversation scope.
-    fn append_runtime_events(
+    fn append_events(
         &self,
         key: &ConversationKey,
-        events: &[RuntimeEvent],
+        events: &[Event],
     ) -> impl Future<Output = Result<()>> + Send;
-    /// Read cooperative runtime events for a conversation in `(sequence, event_id)` order.
-    fn runtime_events(
+    /// Read cooperative runtime events for a conversation in `(timestamp_ns, event_id)` order.
+    fn events(&self, key: &ConversationKey) -> impl Future<Output = Result<Vec<Event>>> + Send;
+    /// Insert or replace an out-of-band namespaced annotation.
+    fn put_annotation(
         &self,
         key: &ConversationKey,
-    ) -> impl Future<Output = Result<Vec<RuntimeEvent>>> + Send;
-    /// Insert or replace an out-of-band namespaced extension record.
-    fn put_extension(
-        &self,
-        key: &ConversationKey,
-        record: &ExtensionRecord,
+        record: &AnnotationRecord,
     ) -> impl Future<Output = Result<()>> + Send;
-    /// List out-of-band extension records in a conversation scope.
-    fn extensions(
+    /// List out-of-band annotations in a conversation scope.
+    fn annotations(
         &self,
         key: &ConversationKey,
-        target: Option<ExtensionTarget>,
+        target: Option<AnnotationTarget>,
         target_id: Option<&str>,
-    ) -> impl Future<Output = Result<Vec<ExtensionRecord>>> + Send;
-    /// Delete a specific out-of-band extension record, returning whether it existed.
-    fn delete_extension(
+    ) -> impl Future<Output = Result<Vec<AnnotationRecord>>> + Send;
+    /// Delete a specific out-of-band annotation, returning whether it existed.
+    fn delete_annotation(
         &self,
         key: &ConversationKey,
-        target: ExtensionTarget,
+        target: AnnotationTarget,
         target_id: &str,
         namespace: &str,
     ) -> impl Future<Output = Result<bool>> + Send;

@@ -113,6 +113,9 @@ impl Recorder {
     /// Queue a bundle for best-effort capture. Oversized transcripts fall back to metadata.
     #[must_use]
     pub fn try_record(&self, mut bundle: Bundle) -> bool {
+        if let Some(call) = &bundle.call {
+            bundle.request.call_kind = Some(call.kind);
+        }
         let exceeds_batch_limit = |size: &Result<usize>| {
             size.as_ref()
                 .is_ok_and(|bytes| *bytes > self.config.batch_bytes)
@@ -250,7 +253,7 @@ mod tests {
     use super::{Counters, Instant, Item, RecorderConfig, Relaxed, mpsc, worker};
     use mpx_protocol::json::encoded_size;
 
-    use crate::{Bundle, Event, HttpMetadata, Outcome, RequestLog, Result};
+    use crate::{Bundle, HttpMetadata, Outcome, RequestCompletion, RequestLog, Result};
 
     #[test]
     fn expired_backlog_still_fills_batches() -> Result<()> {
@@ -268,7 +271,7 @@ mod tests {
                     owner: "owner".into(),
                     request_id: id.into(),
                     conversation: None,
-                    event: Event {
+                    event: RequestCompletion {
                         started_at: 1,
                         observed_at: 2,
                         duration_ns: 1,

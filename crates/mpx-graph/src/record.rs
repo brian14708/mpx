@@ -115,7 +115,10 @@ impl CallOutcome {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Locator {
     /// The captured call as a whole.
-    Call(String),
+    Call {
+        /// ID of the captured call.
+        call: String,
+    },
     /// A submitted message or one of its content blocks.
     Input {
         /// ID of the captured call.
@@ -139,7 +142,7 @@ impl Locator {
     #[must_use]
     pub fn call_id(&self) -> &str {
         match self {
-            Self::Call(call) | Self::Input { call, .. } | Self::Reply { call, .. } => call,
+            Self::Call { call } | Self::Input { call, .. } | Self::Reply { call, .. } => call,
         }
     }
 }
@@ -214,6 +217,34 @@ impl ThreadMetadata {
     }
 }
 
+/// Correlation links captured alongside a model call.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
+pub struct CallLinks {
+    /// Native turn/interaction ID reported by the client (e.g. Codex turn header).
+    #[builder(into)]
+    pub turn_id: Option<String>,
+    /// Client-assigned request ID (e.g. Claude `x-client-request-id`).
+    #[builder(into)]
+    pub client_request_id: Option<String>,
+    /// Provider HTTP request ID (e.g. `request-id` / `x-request-id`).
+    #[builder(into)]
+    pub request_id: Option<String>,
+    /// Caller trace context parsed from `traceparent`.
+    pub trace: Option<crate::TraceContext>,
+}
+
+impl CallLinks {
+    /// Returns `true` when no correlation links are populated.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.turn_id.is_none()
+            && self.client_request_id.is_none()
+            && self.request_id.is_none()
+            && self.trace.is_none()
+    }
+}
+
 /// One observed call, with its submitted request and outcome.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Builder, Serialize, Deserialize)]
@@ -242,6 +273,10 @@ pub struct CallRecord {
     pub user_agent: Option<String>,
     /// Terminal or partial outcome as observed by the application.
     pub outcome: CallOutcome,
+    /// Correlation identifiers captured alongside the call.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "CallLinks::is_empty")]
+    pub links: CallLinks,
     /// Reverse-DNS/URI-namespaced call extensions.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Extensions::is_empty")]

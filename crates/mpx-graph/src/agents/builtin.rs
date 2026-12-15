@@ -1,196 +1,113 @@
 use mpx_protocol::{ContentBlock, Message, Role};
-use serde_json::Value;
 
-use super::{antigravity, claude, codex};
-use crate::{CallKind, classifier::Classification};
+use super::{Telemetry, antigravity::Antigravity, claude::Claude, codex::Codex};
+use crate::{CallKind, Event, ThreadMetadata};
 
-/// Built-in client syntax used by the request and history classifiers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Builtin {
-    Codex,
-    Claude,
-    Antigravity,
-}
-
-impl Builtin {
-    pub(crate) const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::Antigravity];
-
-    pub(crate) const fn namespace(self) -> &'static str {
-        match self {
-            Self::Codex => "codex",
-            Self::Claude => "claude",
-            Self::Antigravity => "antigravity",
-        }
+/// Interpret one client's evidence. Selection and cross-call links belong to the graph.
+pub(crate) trait Agent: Sync {
+    fn namespace(&self) -> &'static str;
+    /// Product names advertised in User-Agent, when available.
+    fn products(&self) -> &'static [&'static str] {
+        &[]
     }
 
-    fn matches_user_agent(self, product: &str) -> bool {
-        match self {
-            Self::Codex => codex::matches_user_agent(product),
-            Self::Claude => claude::matches_user_agent(product),
-            Self::Antigravity => antigravity::matches_user_agent(product),
-        }
+    /// Explicit facts available only during capture.
+    fn request_metadata(&self, _request: Capture<'_>) -> RequestMetadata {
+        RequestMetadata::default()
     }
 
-    fn headers(self, session: &str, headers: &[(&str, &str)]) -> Classification {
-        match self {
-            Self::Codex => codex::observe_headers(session, headers),
-            Self::Claude => claude::observe_headers(session, headers),
-            Self::Antigravity => Classification::default(),
-        }
-    }
-
-    pub(crate) fn is_summary_prompt(self, prompt: &str) -> bool {
-        match self {
-            Self::Codex => codex::is_summary_prompt(prompt),
-            Self::Claude => claude::is_summary_prompt(prompt),
-            Self::Antigravity => antigravity::is_summary_prompt(prompt),
-        }
-    }
-
-    pub(crate) fn is_auxiliary_instructions(self, instructions: &str) -> bool {
-        self == Self::Antigravity && antigravity::is_auxiliary_instructions(instructions)
-    }
-
-    pub(crate) fn replacement_summary(self, text: &str, message_index: usize) -> Option<&str> {
-        match self {
-            Self::Codex => codex::replacement_summary(text),
-            Self::Claude => claude::replacement_summary(text, message_index),
-            Self::Antigravity => antigravity::replacement_summary(text, message_index),
-        }
-    }
-
-    pub(crate) fn produced_summary(self, reply: &str) -> Option<&str> {
-        match self {
-            Self::Codex => Some(reply),
-            Self::Claude => claude::produced_summary(reply),
-            Self::Antigravity => antigravity::produced_summary(reply),
-        }
-    }
-
-    pub(crate) fn matches_summary(self, body: &str, summary: &str) -> bool {
-        match self {
-            Self::Codex => body == summary,
-            Self::Claude | Self::Antigravity => line_block_matches(body, summary),
-        }
-    }
-
-    pub(crate) fn client_launch(self, text: &str) -> Option<(String, Option<String>)> {
-        (self == Self::Claude).then_some(())?;
-        claude::client_launch(text)
-    }
-
-    pub(crate) fn wrapped_prompt(self, text: &str) -> Option<&str> {
-        (self == Self::Antigravity).then_some(())?;
-        antigravity::wrapped_prompt(text)
-    }
-
-    pub(crate) fn main_thread_hint(self, text: &str) -> bool {
-        self == Self::Antigravity && antigravity::main_thread_hint(text)
-    }
-
-    pub(crate) fn launch_prompt<'a>(self, tool: &str, arguments: &'a Value) -> Option<&'a str> {
-        (self == Self::Antigravity).then_some(())?;
-        antigravity::launch_prompt(tool, arguments)
-    }
-
-    pub(crate) fn context(self, message: &Message) -> Option<&str> {
-        (self == Self::Claude).then_some(())?;
-        claude::context(message)
-    }
-
-    pub(crate) fn inherited_history_start(self, message: &Message) -> bool {
-        self == Self::Codex && codex::inherited_history_start(message)
-    }
-
-    pub(crate) fn replay_instructions(self, text: &str) -> Option<String> {
-        (self == Self::Antigravity).then_some(())?;
-        antigravity::replay_instructions(text)
-    }
-
-    pub(crate) fn replay_candidate(
-        self,
-        tool: &str,
-        arguments: &Value,
-        directory: &str,
-    ) -> Option<Value> {
-        (self == Self::Claude).then_some(())?;
-        claude::replay_candidate(tool, arguments, directory)
-    }
-
-    pub(crate) fn classify(
-        self,
-        session: &str,
-        headers: &[(&str, &str)],
-        first_message: Option<&Message>,
-        last_message: Option<&Message>,
-    ) -> Classification {
-        let user_agent = header(headers.iter().copied(), "user-agent");
-        Classification {
-            recognized: user_agent
-                .and_then(user_agent_product)
-                .is_some_and(|product| self.matches_user_agent(product)),
-            inferred_kind: self.inferred_kind(first_message, last_message),
-            ..self.headers(session, headers)
-        }
-    }
-
-    pub(crate) fn classify_stored(
-        self,
-        user_agent: Option<&str>,
-        first_message: Option<&Message>,
-        last_message: Option<&Message>,
-    ) -> Classification {
-        Classification {
-            recognized: user_agent
-                .and_then(user_agent_product)
-                .is_some_and(|product| self.matches_user_agent(product)),
-            inferred_kind: self.inferred_kind(first_message, last_message),
-            ..Classification::default()
-        }
-    }
-
-    fn inferred_kind(
-        self,
-        first_message: Option<&Message>,
-        last_message: Option<&Message>,
-    ) -> Option<CallKind> {
-        if last_message
-            .and_then(user_text)
-            .is_some_and(|prompt| self.is_summary_prompt(prompt))
-        {
-            return Some(CallKind::Compaction);
-        }
-        if first_message
-            .and_then(system_text)
-            .is_some_and(|instructions| self.is_auxiliary_instructions(instructions))
-        {
-            return Some(CallKind::Auxiliary);
-        }
+    /// Weaker evidence that can also be recovered from stored messages.
+    fn infer_kind(&self, _prompt: Prompt<'_>) -> Option<CallKind> {
         None
     }
 
-    pub(crate) fn all() -> impl Iterator<Item = Self> {
-        Self::ALL.into_iter()
+    /// Text carried forward when the client replaces history after compaction.
+    fn resumed_history<'a>(&self, _text: &'a str, _index: usize) -> Option<&'a str> {
+        None
     }
 
-    pub(crate) fn eligible(known: Option<&str>) -> impl Iterator<Item = Self> + '_ {
-        Self::all().filter(move |c| known.is_none_or(|id| id == c.namespace()))
+    /// Summary produced by a compaction call and how it appears on resume.
+    fn summary<'a>(&self, _reply: &'a str) -> Option<Summary<'a>> {
+        None
     }
 
-    pub(crate) fn named(namespace: &str) -> Option<Self> {
-        Self::all().find(|client| client.namespace() == namespace)
+    fn interpret_event<'a>(&self, _event: &'a Event) -> Telemetry<'a> {
+        Telemetry::default()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Capture<'a> {
+    pub(crate) session: &'a str,
+    pub(crate) headers: &'a [(&'a str, &'a str)],
+}
+
+impl<'a> Capture<'a> {
+    pub(super) fn values(self, name: &str) -> impl Iterator<Item = &'a str> {
+        self.headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| *value)
     }
 
-    pub(crate) fn observed_client(thread: Option<&str>, ua: Option<&str>) -> Option<Self> {
-        if let Some(client) = thread
-            .and_then(|id| id.split_once(':'))
-            .and_then(|(id, _)| Self::named(id))
-        {
-            return Some(client);
+    pub(crate) fn header(self, name: &str) -> Option<&'a str> {
+        let mut values = self.values(name).map(str::trim);
+        let value = values.next().filter(|value| !value.is_empty())?;
+        values.all(|other| other == value).then_some(value)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RequestMetadata {
+    pub(crate) turn_id: Option<String>,
+    pub(crate) client_request_id: Option<String>,
+    pub(crate) kind: Option<CallKind>,
+    /// Thread and parent IDs are local to this client.
+    pub(crate) thread: Option<ThreadMetadata>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Prompt<'a> {
+    pub(crate) instructions: Option<&'a str>,
+    pub(crate) user: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Summary<'a> {
+    Exact(&'a str),
+    LineBlock(&'a str),
+}
+
+impl Summary<'_> {
+    pub(crate) fn matches(self, history: &str) -> bool {
+        match self {
+            Self::Exact(text) => !text.is_empty() && text == history,
+            Self::LineBlock(text) => line_block_matches(history, text),
         }
-        let product = user_agent_product(ua?)?;
-        unique(Self::all().filter(|client| client.matches_user_agent(product)))
     }
+}
+
+pub(crate) type Builtin = &'static dyn Agent;
+pub(crate) const ALL: [Builtin; 3] = [&Codex, &Claude, &Antigravity];
+
+pub(crate) fn named(namespace: &str) -> Option<Builtin> {
+    ALL.into_iter().find(|agent| agent.namespace() == namespace)
+}
+
+pub(crate) fn observed_client(thread: Option<&str>, ua: Option<&str>) -> Option<Builtin> {
+    if let Some(agent) = thread
+        .and_then(|id| id.split_once(':'))
+        .and_then(|(id, _)| named(id))
+    {
+        return Some(agent);
+    }
+    let product = user_agent_product(ua?)?;
+    unique(ALL.into_iter().filter(|agent| {
+        agent
+            .products()
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(product))
+    }))
 }
 
 pub(crate) fn unique<T>(mut candidates: impl Iterator<Item = T>) -> Option<T> {
@@ -205,14 +122,14 @@ pub(crate) fn user_text(message: &Message) -> Option<&str> {
     (message.role.is(Role::User)).then(|| text.trim())
 }
 
-pub(super) fn system_text(message: &Message) -> Option<&str> {
+pub(crate) fn system_text(message: &Message) -> Option<&str> {
     let [ContentBlock::Text { text, .. }] = message.content.as_slice() else {
         return None;
     };
     (message.role.is(Role::System)).then(|| text.trim())
 }
 
-pub(super) fn line_block_matches(body: &str, text: &str) -> bool {
+fn line_block_matches(body: &str, text: &str) -> bool {
     let body = body.trim();
     let text = text.trim();
     if body == text {
@@ -227,17 +144,6 @@ pub(super) fn line_block_matches(body: &str, text: &str) -> bool {
         let ends_line = end == body.len() || body.as_bytes()[end] == b'\n';
         starts_line && ends_line
     })
-}
-
-pub(super) fn header<'a>(
-    headers: impl Iterator<Item = (&'a str, &'a str)>,
-    name: &str,
-) -> Option<&'a str> {
-    let mut values = headers
-        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.trim());
-    let value = values.next().filter(|value| !value.is_empty())?;
-    values.all(|other| other == value).then_some(value)
 }
 
 pub(super) fn unwrapped<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
@@ -259,243 +165,27 @@ fn user_agent_product(user_agent: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use mpx_protocol::ModelRequest;
-
-    use crate::{CallOutcome, CallRecord, ThreadMetadata, ThreadRole, classify_call};
-
     use super::*;
 
-    fn classify_request<'a>(
-        session: &str,
-        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
-        request: Option<&ModelRequest>,
-    ) -> (CallRecord, Option<CallKind>) {
-        let request = request
-            .cloned()
-            .unwrap_or_else(|| ModelRequest::builder().model("fixture").build());
-        let mut call = CallRecord::builder()
-            .id("fixture")
-            .sequence(0)
-            .request(request)
-            .outcome(CallOutcome::interrupted(None))
-            .build();
-        let kind = classify_call(
-            session,
-            &headers.into_iter().collect::<Vec<_>>(),
-            Some(&mut call),
-        );
-        assert_eq!(call.kind, kind.unwrap_or_default());
-        (call, kind)
-    }
-
-    fn assert_auxiliary<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) {
-        let (call, kind) = classify_request("session", headers, None);
-        assert_eq!(kind, Some(CallKind::Auxiliary));
-        assert!(call.thread.is_none());
-    }
-
     #[test]
-    fn codex_request_classifies_thread_roles() {
-        let metadata = (
-            "X-Codex-Turn-Metadata",
-            r#"{"thread_id":"child","thread_source":"subagent","parent_thread_id":"session","agent_name":"/root/check","agent_nickname":"Reviewer","subagent_kind":"thread_spawn"}"#,
-        );
-        let parent = ("x-codex-parent-thread-id", "other-parent");
-        let (call, kind) = classify_request("session", [metadata, parent], None);
-        assert_eq!(kind, None);
-        assert_eq!(
-            call.thread.unwrap(),
-            ThreadMetadata {
-                role: ThreadRole::Delegated {
-                    parent: "codex:session".into(),
-                },
-                labels: BTreeMap::from([
-                    ("agent_name".into(), "/root/check".into()),
-                    ("kind".into(), "thread_spawn".into()),
-                    ("name".into(), "Reviewer".into()),
-                    ("nickname".into(), "Reviewer".into()),
-                    ("source".into(), "subagent".into()),
-                ]),
-                ..ThreadMetadata::new("codex:child")
+    fn namespace_alone_claims_no_request_or_history() {
+        struct Minimal;
+        impl Agent for Minimal {
+            fn namespace(&self) -> &'static str {
+                "minimal"
             }
-        );
-
-        let header_kind = (
-            metadata.0,
-            r#"{"thread_id":"header-child","thread_source":"subagent","parent_thread_id":"session"}"#,
-        );
-        let (call, _) = classify_request(
-            "session",
-            [header_kind, ("x-openai-subagent", "collab_spawn")],
-            None,
-        );
-        assert_eq!(
-            call.thread.unwrap(),
-            ThreadMetadata {
-                role: ThreadRole::Delegated {
-                    parent: "codex:session".into(),
-                },
-                labels: BTreeMap::from([
-                    ("kind".into(), "collab_spawn".into()),
-                    ("name".into(), "Subagent".into()),
-                    ("source".into(), "subagent".into()),
-                ]),
-                ..ThreadMetadata::new("codex:header-child")
-            }
-        );
-
-        let source_omitted = (
-            metadata.0,
-            r#"{"thread_id":"source-omitted","parent_thread_id":"session","subagent_kind":"collab_spawn"}"#,
-        );
-        let (call, _) = classify_request("session", [source_omitted], None);
-        assert_eq!(
-            call.thread.unwrap(),
-            ThreadMetadata {
-                role: ThreadRole::Delegated {
-                    parent: "codex:session".into(),
-                },
-                labels: BTreeMap::from([
-                    ("kind".into(), "collab_spawn".into()),
-                    ("name".into(), "Subagent".into()),
-                ]),
-                ..ThreadMetadata::new("codex:source-omitted")
-            }
-        );
-
-        for side_call in [
-            r#"{"thread_id":"child","thread_source":"subagent","subagent_kind":"review"}"#,
-            r#"{"thread_id":"job","thread_source":"subagent","subagent_kind":"agent_job"}"#,
-            r#"{"thread_id":"unmarked","thread_source":"subagent"}"#,
-            r#"{"thread_source":"thread_title"}"#,
-        ] {
-            assert_auxiliary([(metadata.0, side_call)]);
         }
-    }
-
-    #[test]
-    fn codex_title_metadata_must_be_single_and_structured() {
-        let metadata = "X-Codex-Turn-Metadata";
-        let title = (metadata, r#"{"thread_source":"thread_title"}"#);
-        let (call, kind) = classify_request("session", [title, title], None);
-        assert_eq!(kind, Some(CallKind::Auxiliary));
-        assert!(call.thread.is_none());
-        let conflicting = (
-            metadata,
-            r#"{"thread_id":"child","thread_source":"subagent","subagent_kind":"thread_spawn"}"#,
-        );
-        let (call, kind) = classify_request("session", [conflicting, title], None);
-        assert_eq!(kind, None);
-        assert!(call.thread.is_none());
-        let malformed = (metadata, "malformed thread_title metadata");
-        assert_eq!(classify_call("session", &[malformed], None), None);
-    }
-
-    #[test]
-    fn codex_reports_whether_a_user_thread_matches_the_session() {
-        let headers = [(
-            "x-codex-turn-metadata",
-            r#"{"thread_id":"user-thread","thread_source":"user","agent_name":"/root"}"#,
-        )];
-        for (session, matches) in [("user-thread", true), ("another-session", false)] {
-            let (call, _) = classify_request(session, headers, None);
-            let thread = call.thread.unwrap();
-            assert_eq!(thread.label(), Some("/root"));
-            assert_eq!(
-                thread.role,
-                ThreadRole::User {
-                    matches_session: matches,
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn claude_request_observes_agent_only_within_its_declared_session() {
-        let headers = [
-            ("x-claude-code-session-id", "session"),
-            ("X-Claude-Code-Agent-Id", " reviewer "),
-        ];
-        let (call, kind) = classify_request("session", headers, None);
-        assert_eq!(kind, None);
-        assert_eq!(call.thread.unwrap().id, "claude:reviewer");
-        let (call, _) = classify_request("other-session", headers, None);
-        assert!(call.thread.is_none());
-    }
-
-    #[test]
-    fn explicit_purpose_precedes_prompt_markers() {
-        let request = ModelRequest::builder()
-            .model("fixture")
-            .messages(vec![Message::text(
-                Role::User,
-                "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a summary.",
-            )])
-            .build();
-        let key = "x-claude-code-request-class";
-        let (explicit, kind) = classify_request("session", [(key, "auxiliary")], Some(&request));
-        assert_eq!(kind, Some(CallKind::Auxiliary));
-        assert_eq!(explicit.agent.as_deref(), Some("claude"));
-
-        let (explicit, kind) = classify_request("session", [(key, "compaction")], None);
-        assert_eq!(kind, Some(CallKind::Compaction));
-        assert_eq!(explicit.agent.as_deref(), Some("claude"));
-
-        let (inferred, kind) = classify_request("session", [], Some(&request));
-        assert_eq!(kind, Some(CallKind::Compaction));
-        assert_eq!(inferred.agent.as_deref(), Some("codex"));
-        let (foreign, kind) = classify_request(
-            "session",
-            [("user-agent", "claude-cli/2.0")],
-            Some(&request),
-        );
-        assert_eq!(kind, None);
-        assert_eq!(foreign.agent.as_deref(), Some("claude"));
-    }
-
-    #[test]
-    fn conflicting_client_metadata_requires_a_client_match() {
-        let headers = [
-            ("x-claude-code-request-class", "compaction"),
-            (
-                "x-codex-turn-metadata",
-                r#"{"thread_source":"thread_title"}"#,
-            ),
-        ];
-        let (ambiguous, kind) = classify_request("session", headers, None);
-        assert_eq!(kind, None);
-        assert_eq!(ambiguous.agent, None);
-
-        let (selected, kind) = classify_request(
-            "session",
-            headers.into_iter().chain([("user-agent", "codex-cli/1.0")]),
-            None,
-        );
-        assert_eq!(kind, Some(CallKind::Auxiliary));
-        assert_eq!(selected.agent.as_deref(), Some("codex"));
-    }
-
-    #[test]
-    fn antigravity_title_generator_is_classified_as_auxiliary() {
-        let request = ModelRequest::builder()
-            .model("gemini-3.1-flash-lite")
-            .messages(vec![
-                Message::text(
-                    Role::System,
-                    "You are a conversation title generator. Respond with ONLY a short conversation title.",
-                ),
-                Message::text(Role::User, "how to implement ATIF"),
-            ])
-            .build();
-        let (call, kind) = classify_request(
-            "session",
-            [("user-agent", "google-genai-sdk/1.82.0")],
-            Some(&request),
-        );
-        assert_eq!(kind, Some(CallKind::Auxiliary));
-        assert_eq!(call.agent.as_deref(), Some("antigravity"));
+        let agent: Builtin = &Minimal;
+        let capture = Capture {
+            session: "session",
+            headers: &[("user-agent", "minimal/1")],
+        };
+        let facts = agent.request_metadata(capture);
+        assert!(facts.kind.is_none() && facts.thread.is_none());
+        assert_eq!(agent.products(), &[] as &[&str]);
+        assert_eq!(agent.infer_kind(Prompt::default()), None);
+        assert_eq!(agent.resumed_history("text", 0), None);
+        assert!(agent.summary("text").is_none());
     }
 
     #[test]
@@ -516,17 +206,17 @@ mod tests {
     #[test]
     fn thread_identity_precedes_user_agent_and_accepts_unknown_markers() {
         assert_eq!(
-            Builtin::observed_client(Some("claude:worker"), Some("Codex-TUI/1.0"))
+            observed_client(Some("claude:worker"), Some("Codex-TUI/1.0"))
                 .unwrap()
                 .namespace(),
             "claude"
         );
         assert_eq!(
-            Builtin::observed_client(None, Some("claude-cli/2.0"))
+            observed_client(None, Some("claude-cli/2.0"))
                 .unwrap()
                 .namespace(),
             "claude"
         );
-        assert!(Builtin::observed_client(None, Some("other-cli/1.0")).is_none());
+        assert!(observed_client(None, Some("other-cli/1.0")).is_none());
     }
 }

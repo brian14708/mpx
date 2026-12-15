@@ -1,4 +1,4 @@
-use mpx_graph::{CallKind, CallOutcome, MessageGraph, Result, snapshot::Snapshot};
+use mpx_graph::{CallKind, CallOutcome, MessageGraph, Result};
 use mpx_protocol::{Message, Role};
 
 use super::support::{
@@ -8,7 +8,7 @@ use super::support::{
 
 #[test]
 fn branch_export_leaves_a_future_response_reference_external() -> Result<()> {
-    let mut snapshot = Snapshot::empty("conversation");
+    let mut graph = MessageGraph::empty("conversation");
     for (sequence, id, previous, reply_id) in [
         (1, "first", Some("duplicate"), "parent"),
         (2, "tail", Some("parent"), "duplicate"),
@@ -20,9 +20,8 @@ fn branch_export_leaves_a_future_response_reference_external() -> Result<()> {
             request(vec![], previous),
             CallOutcome::complete(response(reply_id, id)),
         );
-        snapshot.push(record)?;
+        graph.push_call(record)?;
     }
-    let graph = MessageGraph::from_snapshot(snapshot);
     let selected = graph.thread("tail").unwrap();
     assert_eq!(selected.external_parent(), Some("duplicate"));
     let atif = crate::v1::at_tip(&graph, "tail")?;
@@ -33,8 +32,8 @@ fn branch_export_leaves_a_future_response_reference_external() -> Result<()> {
 
 #[test]
 fn side_request_class_excludes_housekeeping_from_trajectory_links() -> Result<()> {
-    let mut transcript = Snapshot::empty("conversation");
-    transcript.push(record(
+    let mut graph = MessageGraph::empty("conversation");
+    graph.push_call(record(
         "main",
         1,
         request(vec![Message::text(Role::User, "Main request")], None),
@@ -50,10 +49,9 @@ fn side_request_class_excludes_housekeeping_from_trajectory_links() -> Result<()
         CallOutcome::complete(response("title-response", "title")),
     );
     title.kind = CallKind::Auxiliary;
-    transcript.push(title.clone())?;
-    assert_eq!(transcript.call("title"), Some(title));
+    graph.push_call(title.clone())?;
+    assert_eq!(graph.call("title"), Some(title));
 
-    let graph = MessageGraph::from_snapshot(transcript);
     assert_eq!(
         graph.tips().map(mpx_graph::Thread::tip).collect::<Vec<_>>(),
         ["main"]
@@ -70,9 +68,9 @@ fn side_request_class_excludes_housekeeping_from_trajectory_links() -> Result<()
 
 #[test]
 fn session_export_includes_both_main_branches_and_their_workers() -> Result<()> {
-    let mut snapshot = Snapshot::empty("conversation");
+    let mut graph = MessageGraph::empty("conversation");
     let main = codex_observation("conversation", None);
-    snapshot.push(with_thread(
+    graph.push_call(with_thread(
         record(
             "main",
             1,
@@ -82,7 +80,7 @@ fn session_export_includes_both_main_branches_and_their_workers() -> Result<()> 
         main.clone(),
     ))?;
     for (sequence, id) in [(2, "left"), (3, "right")] {
-        snapshot.push(with_thread(
+        graph.push_call(with_thread(
             record(
                 id,
                 sequence,
@@ -92,7 +90,7 @@ fn session_export_includes_both_main_branches_and_their_workers() -> Result<()> 
             main.clone(),
         ))?;
     }
-    snapshot.push(with_thread(
+    graph.push_call(with_thread(
         record(
             "worker",
             4,
@@ -102,7 +100,6 @@ fn session_export_includes_both_main_branches_and_their_workers() -> Result<()> 
         codex_observation("worker", Some("conversation")),
     ))?;
 
-    let graph = MessageGraph::from_snapshot(snapshot);
     assert_eq!(
         atif_branches(&graph)?
             .iter()

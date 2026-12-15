@@ -2,23 +2,52 @@
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
+use mpx_protocol::{ContentBlock, Protocol};
+
 use crate::{
-    Locator, ObservedCall, ObservedMessageNode, THREAD_NAME_LABEL, ThreadLabels, ThreadMetadata,
-    ThreadRole, lineage::Resolved,
+    CallRecord, Locator, ObservedCall, ObservedMessageNode, THREAD_NAME_LABEL, ThreadLabels,
+    ThreadMetadata, ThreadRole, lineage::Resolved,
 };
 
 mod antigravity;
-mod builtin;
+pub(crate) mod builtin;
 mod claude;
 mod codex;
 mod evidence;
 mod prompt;
+mod telemetry;
 
+pub(crate) use antigravity::{deduplicate_matched_events, replay_instructions};
+pub(crate) use builtin::{Agent, Builtin, unique, user_text};
+pub(crate) use claude::ReplayContext;
+pub(crate) use codex::{inherited_history_start, inherits_history};
 pub(crate) use evidence::{LaunchPrompt, LinkEvidence, ThreadParent};
+pub(crate) use telemetry::{
+    Interpreted, ObservationKind, ObservationLinks, Telemetry, interpret_event,
+};
 
-pub(crate) use builtin::Builtin;
-pub(crate) use builtin::{unique, user_text};
-pub(crate) use codex::command_failed as codex_command_failed;
+/// Recognize the command format by protocol and, for Responses, client identity.
+pub(crate) fn command_failed(
+    record: &CallRecord,
+    protocol: Option<Protocol>,
+    tool: &str,
+    content: &[ContentBlock],
+) -> Option<bool> {
+    match protocol? {
+        Protocol::GenerateContent => antigravity::command_failed(tool, content),
+        Protocol::Responses => {
+            let namespace = record.agent.as_deref().or_else(|| {
+                let thread = record.thread.as_ref().map(|thread| thread.id.as_str());
+                builtin::observed_client(thread, record.user_agent.as_deref()).map(Agent::namespace)
+            });
+            if namespace != Some(codex::Codex.namespace()) {
+                return None;
+            }
+            codex::command_failed(tool, content)
+        }
+        _ => None,
+    }
+}
 
 /// Captured calls and lineage for an identified agent.
 #[derive(Debug)]
@@ -290,21 +319,18 @@ impl Observations {
                 .get(id)
                 .is_some_and(|thread| thread.parent.is_none())
         };
-        let reported = self.user_threads.iter().filter(|(id, _)| is_root(id));
-        let strongest = reported
-            .clone()
-            .map(|(_, &session_match)| session_match)
-            .max();
-        let main = match strongest {
-            Some(strength) => unique(
-                reported
-                    .filter(|(_, session_match)| **session_match == strength)
-                    .map(|(id, _)| id.clone()),
-            ),
-            None => self
-                .main_history
+        let mut reported = self
+            .user_threads
+            .iter()
+            .filter(|(id, _)| is_root(id))
+            .peekable();
+        let main = if reported.peek().is_some() {
+            unique_max_by_key(reported, |(_, matches_session)| **matches_session)
+                .map(|(id, _)| id.clone())
+        } else {
+            self.main_history
                 .filter(|id| is_root(id))
-                .or_else(|| unique(has_children.into_iter().filter(|id| is_root(id)))),
+                .or_else(|| unique(has_children.into_iter().filter(|id| is_root(id))))
         };
         self.threads.retain(|id, _| self.identified.contains(id));
         self.by_call.retain(|_, id| self.identified.contains(id));
@@ -316,12 +342,31 @@ impl Observations {
     }
 }
 
-fn strongest<'a>(claims: impl Iterator<Item = &'a Claim> + Clone) -> Option<&'a Claim> {
-    let priority = claims
-        .clone()
-        .map(|claim| claim.evidence.priority())
-        .max()?;
-    unique(claims.filter(|claim| claim.evidence.priority() == priority))
+fn strongest<'a>(claims: impl Iterator<Item = &'a Claim>) -> Option<&'a Claim> {
+    unique_max_by_key(claims, |claim| claim.evidence.priority())
+}
+
+/// A tie matters only if no stronger evidence appears later.
+pub(crate) fn unique_max_by_key<T, K: Ord>(
+    mut candidates: impl Iterator<Item = T>,
+    key: impl Fn(&T) -> K,
+) -> Option<T> {
+    use std::cmp::Ordering;
+    let first = candidates.next()?;
+    let mut rank = key(&first);
+    let mut best = Some(first);
+    for candidate in candidates {
+        let next = key(&candidate);
+        match next.cmp(&rank) {
+            Ordering::Greater => {
+                rank = next;
+                best = Some(candidate);
+            }
+            Ordering::Equal => best = None,
+            Ordering::Less => {}
+        }
+    }
+    best
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 mod agent;
 mod gateway;
 mod models_dev;
+mod otel;
 mod provider;
 mod trace;
 
@@ -39,7 +40,7 @@ enum Action {
         #[command(subcommand)]
         action: PricingAction,
     },
-    /// Inspect an existing SQLite trace.
+    /// List, export, or browse saved traces.
     Trace {
         #[command(subcommand)]
         action: TraceAction,
@@ -69,6 +70,9 @@ struct Run {
     /// Read the upstream API key from this environment variable.
     #[arg(long, value_name = "VARIABLE")]
     key_env: Option<String>,
+    /// Leave the child agent's telemetry configuration untouched.
+    #[arg(long)]
+    no_otel: bool,
     /// Record to a specific trace database.
     #[arg(long, value_name = "FILE")]
     trace_db: Option<PathBuf>,
@@ -92,11 +96,6 @@ pub(crate) enum ExportFormat {
 enum TraceAction {
     /// List session IDs, most recently active first.
     List {
-        /// SQLite file to inspect. Defaults to the shared trace database.
-        path: Option<PathBuf>,
-    },
-    /// List individual requests, newest first.
-    Requests {
         /// SQLite file to inspect. Defaults to the shared trace database.
         path: Option<PathBuf>,
     },
@@ -182,4 +181,16 @@ fn state_dir() -> Result<PathBuf, BoxError> {
         .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")))
         .ok_or_else(|| invalid("could not find a local state directory"))?;
     Ok(state.join("mpx"))
+}
+
+#[test]
+fn trace_commands() {
+    use clap::CommandFactory as _;
+    let cli = Cli::command();
+    let trace = cli.find_subcommand("trace").unwrap();
+    let commands = trace
+        .get_subcommands()
+        .map(clap::Command::get_name)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(commands, ["serve", "list", "export"].into());
 }

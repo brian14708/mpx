@@ -635,12 +635,6 @@ fn native_compaction_links_by_item_id_and_keeps_an_explicit_parent() {
                 summary: summary_at(tip, 0),
                 context_end: 0,
                 source: Some(reply_at("producer", 1)),
-                trigger: None,
-                boundary: Some(crate::CompactionBoundary::Replace),
-                tokens_before: None,
-                tokens_after: None,
-                provenance: crate::Provenance::Inferred,
-                extensions: Extensions::new(),
             })
         );
     }
@@ -1403,12 +1397,6 @@ fn claude_compaction_links_only_the_unique_summary_in_the_same_thread() {
                     summary: summary_at("resume", 0),
                     context_end: 1,
                     source: Some(reply_at("summarizer", 0)),
-                    trigger: None,
-                    boundary: Some(crate::CompactionBoundary::Replace),
-                    tokens_before: None,
-                    tokens_after: None,
-                    provenance: crate::Provenance::Inferred,
-                    extensions: Extensions::new(),
                 })
             )
         ]

@@ -1,4 +1,4 @@
-use mpx_graph::{CallOutcome, MessageGraph, Result, snapshot::Snapshot};
+use mpx_graph::{CallOutcome, MessageGraph, Result};
 use mpx_protocol::{
     ApiError, ApiErrorKind, CacheWrite, ContentBlock, Extensions, MediaSource, Message,
     ModelResponse, ModelResponseBody, Protocol, ReasoningSeal, Role, SearchResult, StopReason,
@@ -11,7 +11,7 @@ use super::support::{atif_branches, record, request, response};
 
 #[test]
 fn atif_reports_only_known_token_counts_and_totals() -> Result<()> {
-    let mut snapshot = Snapshot::empty("conversation");
+    let mut graph = MessageGraph::empty("conversation");
     for (sequence, id, previous, usage) in [
         (
             1,
@@ -49,14 +49,13 @@ fn atif_reports_only_known_token_counts_and_totals() -> Result<()> {
     ] {
         let mut response = response(id, "reply");
         response.usage = usage;
-        snapshot.push(record(
+        graph.push_call(record(
             id,
             sequence,
             request(vec![], previous),
             CallOutcome::complete(response),
         ))?;
     }
-    let graph = MessageGraph::from_snapshot(snapshot);
     let reported = crate::v1::at_tip(&graph, "cached")?;
     assert_eq!(
         reported["steps"][0]["metrics"],
@@ -95,7 +94,7 @@ fn atif_reports_only_known_token_counts_and_totals() -> Result<()> {
 #[test]
 fn atif_reemits_instructions_after_an_empty_instruction_request() -> Result<()> {
     let instruction = Message::text(Role::System, "stable instructions");
-    let mut transcript = Snapshot::empty("conversation");
+    let mut transcript = MessageGraph::empty("conversation");
     for (sequence, id, previous, messages) in [
         (
             1,
@@ -116,7 +115,7 @@ fn atif_reemits_instructions_after_an_empty_instruction_request() -> Result<()> 
             vec![instruction, Message::text(Role::User, "restored")],
         ),
     ] {
-        transcript.push(record(
+        transcript.push_call(record(
             id,
             sequence,
             request(messages, previous),
@@ -124,7 +123,7 @@ fn atif_reemits_instructions_after_an_empty_instruction_request() -> Result<()> 
         ))?;
     }
 
-    let document = crate::v1::at_tip(&MessageGraph::from_snapshot(transcript), "restored")?;
+    let document = crate::v1::at_tip(&transcript, "restored")?;
     assert_eq!(
         document["steps"]
             .as_array()
@@ -171,7 +170,7 @@ fn atif_moves_prepended_request_instructions_after_new_input() -> Result<()> {
         ]),
         "Next reply",
     );
-    let graph = MessageGraph::from_snapshot(Snapshot::from_calls("conversation", [first, second])?);
+    let graph = MessageGraph::from_calls("conversation", [first, second])?;
     let document = crate::v1::at_tip(&graph, "second")?;
     let steps = document["steps"].as_array().unwrap();
     assert_eq!(
@@ -198,7 +197,7 @@ fn atif_moves_prepended_request_instructions_after_new_input() -> Result<()> {
 
 #[test]
 fn atif_exports_partial_replies_and_skips_calls_without_responses() -> Result<()> {
-    let mut snapshot = Snapshot::empty("conversation");
+    let mut graph = MessageGraph::empty("conversation");
     let error = ApiError::builder()
         .kind(ApiErrorKind::RateLimit)
         .message("Rate limited")
@@ -233,9 +232,8 @@ fn atif_exports_partial_replies_and_skips_calls_without_responses() -> Result<()
             },
         ),
     ] {
-        snapshot.push(record(id, sequence, request(vec![], None), outcome))?;
+        graph.push_call(record(id, sequence, request(vec![], None), outcome))?;
     }
-    let graph = MessageGraph::from_snapshot(snapshot);
     for id in ["failed", "interrupted"] {
         let document = crate::v1::at_tip(&graph, id)?;
         assert_eq!(
@@ -284,14 +282,14 @@ fn atif_preserves_repeated_supported_media() -> Result<()> {
             }),
         ])
         .build();
-    let mut snapshot = Snapshot::empty("conversation");
-    snapshot.push(record(
+    let mut snapshot = MessageGraph::empty("conversation");
+    snapshot.push_call(record(
         "main",
         1,
         request(vec![message], None),
         CallOutcome::complete(response("main", "reply")),
     ))?;
-    let documents = atif_branches(&MessageGraph::from_snapshot(snapshot))?;
+    let documents = atif_branches(&snapshot)?;
     let document = &documents[0];
     assert!(document.get("extra").is_none());
     let parts = document["steps"][0]["message"].as_array().unwrap();
@@ -318,7 +316,7 @@ fn atif_emits_replayed_replies_once_and_marks_copied_context() -> Result<()> {
         )
     };
     let fork = [&history[..4], &[Message::text(Role::User, "Fork question")]].concat();
-    let snapshot = Snapshot::from_calls(
+    let snapshot = MessageGraph::from_calls(
         "conversation",
         [
             turn("first", 1, &history[..3], None, "First captured reply"),
@@ -326,7 +324,7 @@ fn atif_emits_replayed_replies_once_and_marks_copied_context() -> Result<()> {
             turn("fork", 3, &fork, Some("first"), "Fork reply"),
         ],
     )?;
-    let documents = atif_branches(&MessageGraph::from_snapshot(snapshot))?;
+    let documents = atif_branches(&snapshot)?;
     let [fork, replay] = documents.as_slice() else {
         panic!("expected two trajectories");
     };
@@ -375,7 +373,7 @@ fn atif_emits_replayed_replies_once_and_marks_copied_context() -> Result<()> {
 
 #[test]
 fn atif_renders_readable_and_opaque_provider_compaction() -> Result<()> {
-    let mut snapshot = Snapshot::empty("conversation");
+    let mut snapshot = MessageGraph::empty("conversation");
     let cases = [
         (
             "readable",
@@ -407,13 +405,13 @@ fn atif_renders_readable_and_opaque_provider_compaction() -> Result<()> {
             Message::text(Role::User, "Continue")
         };
         let input = request(vec![context, next], None);
-        snapshot.push(record(
+        snapshot.push_call(record(
             id,
             sequence,
             input,
             CallOutcome::complete(response(id, "answer")),
         ))?;
-        let view = crate::v1::at_tip(&MessageGraph::from_snapshot(snapshot.clone()), id)?;
+        let view = crate::v1::at_tip(&snapshot, id)?;
         let boundary = &view["steps"][0];
         assert_eq!(
             boundary["extra"],
@@ -491,15 +489,14 @@ fn atif_projects_visible_content_without_mpx_metadata() -> Result<()> {
         .model("model")
         .content(vec![reasoning, ContentBlock::text("answer")])
         .build();
-    let mut transcript = Snapshot::empty("conversation");
-    transcript.push(record(
+    let mut graph = MessageGraph::empty("conversation");
+    graph.push_call(record(
         "call",
         1,
         request(vec![user], None),
         CallOutcome::complete(answer),
     ))?;
 
-    let graph = MessageGraph::from_snapshot(transcript);
     let document = crate::v1::at_tip(&graph, "call")?;
     assert_eq!(
         document["steps"][0]["message"],
@@ -510,7 +507,7 @@ fn atif_projects_visible_content_without_mpx_metadata() -> Result<()> {
     for step in document["steps"].as_array().unwrap() {
         assert!(step.get("extra").is_none());
     }
-    let captured = graph.snapshot().call("call").unwrap();
+    let captured = graph.call("call").unwrap();
     assert_eq!(captured.request.messages[0].extensions, extra);
     Ok(())
 }
@@ -567,10 +564,10 @@ fn atif_exports_stored_tool_names_and_definitions() -> Result<()> {
     else {
         panic!("expected a complete Responses reply");
     };
-    let mut transcript = Snapshot::empty("conversation");
-    transcript.push(record("call", 1, input, CallOutcome::complete(reply)))?;
+    let mut transcript = MessageGraph::empty("conversation");
+    transcript.push_call(record("call", 1, input, CallOutcome::complete(reply)))?;
 
-    let document = crate::v1::at_tip(&MessageGraph::from_snapshot(transcript), "call")?;
+    let document = crate::v1::at_tip(&transcript, "call")?;
     let definitions = document["agent"]["tool_definitions"].as_array().unwrap();
     let names: Vec<_> = definitions
         .iter()
@@ -630,10 +627,10 @@ fn atif_includes_definitions_from_tool_search_results() -> Result<()> {
     reply
         .content
         .push(ContentBlock::tool_call("file", "read", "{}"));
-    let mut transcript = Snapshot::empty("conversation");
-    transcript.push(record("call", 1, input, CallOutcome::complete(reply)))?;
+    let mut transcript = MessageGraph::empty("conversation");
+    transcript.push_call(record("call", 1, input, CallOutcome::complete(reply)))?;
 
-    let document = crate::v1::at_tip(&MessageGraph::from_snapshot(transcript), "call")?;
+    let document = crate::v1::at_tip(&transcript, "call")?;
     let step = document["steps"].as_array().unwrap().last().unwrap();
     assert_eq!(step["tool_calls"][0]["function_name"], "read");
     assert_eq!(

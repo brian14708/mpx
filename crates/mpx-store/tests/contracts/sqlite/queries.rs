@@ -13,7 +13,7 @@ async fn conversation_call_timestamps_include_only_matching_calls() -> mpx_store
     let db = Sqlite::memory().await?;
     let scope = key("owner");
     let mut captured = bundle(&scope, "captured", 1, vec![]);
-    captured.request.event.observed_at = u64::MAX;
+    captured.request.event.observed_at = i64::MAX.cast_unsigned();
     let mut uncaptured = bundle(&scope, "uncaptured", 2, vec![]);
     uncaptured.call = None;
     let other_scope = ConversationKey {
@@ -29,7 +29,7 @@ async fn conversation_call_timestamps_include_only_matching_calls() -> mpx_store
     .await?;
     assert_eq!(
         db.conversation_call_timestamps(&scope).await?,
-        vec![("captured".to_owned(), u64::MAX)]
+        vec![("captured".to_owned(), i64::MAX.cast_unsigned())]
     );
     Ok(())
 }
@@ -109,7 +109,6 @@ async fn session_pages_require_a_non_title_generation_request() -> mpx_store::Re
     assert_eq!(
         snapshot
             .transcript
-            .snapshot()
             .call_path("mixed-title")
             .unwrap()
             .envelope
@@ -226,6 +225,7 @@ async fn bundle_export_pages_through_one_owners_trace() -> mpx_store::Result<()>
     let traced = |scope: &ConversationKey, id, started| {
         let mut record = bundle(scope, id, started, vec![]);
         record.request.event.trace = Some(TraceContext {
+            parent_span_id: None,
             trace_id,
             span_id: None,
             flags: 0,
@@ -307,6 +307,12 @@ async fn log_only_requests_do_not_acquire_restored_transcripts() -> mpx_store::R
     let conversation = duplicate.conversation(&scope).await?;
     db.restore(conversation).await?;
     db.ingest(vec![observed.clone()]).await?;
+    assert_eq!(db.conversation_call_timestamps(&scope).await?, vec![]);
+    assert_eq!(
+        db.session_conversation("owner", &scope.conversation)
+            .await?,
+        None
+    );
     assert_eq!(
         db.bundles("owner", RequestQuery::default()).await?,
         vec![observed]

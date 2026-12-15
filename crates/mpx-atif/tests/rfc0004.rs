@@ -7,16 +7,13 @@ use std::{
 };
 
 use mpx_atif::v2::{
-    AtifEventsDocument, CallMetricsEnrichment, ConsolidateOptions, DocumentMeta, DocumentType,
-    EventsOptions, ProjectOptions, SCHEMA_VERSION, SessionInput, TruncationConfig,
-    consolidate_events, project_call_record_events, project_session_events, project_sessions,
-    read_archive_tar_zst, read_events_jsonl, read_trajectories_jsonl, write_archive_tar_zst,
-    write_events_jsonl, write_trajectories_jsonl,
+    AtifEventsDocument, ConsolidateOptions, DocumentMeta, DocumentType, EventsOptions,
+    ProjectOptions, SCHEMA_VERSION, SessionInput, TruncationConfig, TruncationInfo,
+    TruncationStrategy, consolidate_events, project_call_record_events, project_session_events,
+    project_sessions, read_archive_tar_zst, read_events_jsonl, read_trajectories_jsonl,
+    write_archive_tar_zst, write_events_jsonl, write_trajectories_jsonl,
 };
-use mpx_graph::{
-    CallOutcome, CallRecord, MessageGraph, ThreadMetadata, ThreadRole, TruncationInfo,
-    TruncationStrategy, snapshot::Snapshot,
-};
+use mpx_graph::{CallMetrics, CallOutcome, CallRecord, MessageGraph, ThreadMetadata, ThreadRole};
 use mpx_protocol::{
     ContentBlock, Extensions, Message, ModelRequest, ModelResponse, Role, Tool, ToolMetadata, Usage,
 };
@@ -378,7 +375,7 @@ fn projects_graph_with_delegation_enrichment_truncation_and_tar_zst_archive() {
             name: Some("Bash".to_owned()),
             content: vec![ContentBlock::text(long_output.clone())],
             discovered_tools: None,
-            is_error: false,
+            is_error: Some(false),
             extensions: Extensions::new(),
         }])
         .build();
@@ -456,12 +453,11 @@ fn projects_graph_with_delegation_enrichment_truncation_and_tar_zst_archive() {
         ))
         .build();
 
-    let graph =
-        MessageGraph::from_snapshot(Snapshot::from_calls("sess-proj", [c1, c2, worker]).unwrap());
+    let graph = MessageGraph::from_calls("sess-proj", [c1, c2, worker]).unwrap();
     let mut enrichment = BTreeMap::new();
     enrichment.insert(
         "c1".to_owned(),
-        CallMetricsEnrichment::builder()
+        CallMetrics::builder()
             .started_at_ns(1_761_825_601_000_000_000)
             .observed_at_ns(1_761_825_602_000_000_000)
             .duration_ns(1_000_000_000)
@@ -474,7 +470,7 @@ fn projects_graph_with_delegation_enrichment_truncation_and_tar_zst_archive() {
     );
     enrichment.insert(
         "c2".to_owned(),
-        CallMetricsEnrichment::builder()
+        CallMetrics::builder()
             .started_at_ns(1_761_825_603_000_000_000)
             .observed_at_ns(1_761_825_604_000_000_000)
             .duration_ns(1_000_000_000)
@@ -492,9 +488,9 @@ fn projects_graph_with_delegation_enrichment_truncation_and_tar_zst_archive() {
             offload_blobs: true,
         })
         .build();
+    let graph = graph.with_call_metrics(enrichment);
     let input = [SessionInput {
         graph: &graph,
-        call_enrichment: &enrichment,
         extensions: &[],
     }];
     let (doc, blobs) = project_sessions(&input, &options).unwrap();
@@ -509,6 +505,16 @@ fn projects_graph_with_delegation_enrichment_truncation_and_tar_zst_archive() {
     assert_eq!(sub.trajectory.parent_trajectory_id.as_deref(), Some("main"));
     assert_eq!(sub.trajectory.parent_reason.as_deref(), Some("subagent"));
     assert_eq!(sub.trajectory.trajectory_depth, Some(1));
+
+    for extensions in [
+        &main.steps[1].extensions,
+        &main.steps[1].actions[0].extensions,
+    ] {
+        let evidence = extensions
+            .namespace(mpx_atif::v2::MPX_EVIDENCE_NAMESPACE)
+            .unwrap();
+        assert_eq!(evidence["provenance"], "observed");
+    }
 
     // Verify inclusive token accounting on step 2 (c1): 100 uncached + 900 cached = 1000 input_tokens.
     let step2_metrics = main.steps[1].metrics.as_ref().unwrap();
@@ -569,6 +575,29 @@ fn transparent_zstd_and_gzip_ndjson_decompression() {
     let gz = gz_enc.finish().unwrap();
     let from_gz = read_trajectories_jsonl(Cursor::new(&gz)).unwrap();
     assert_eq!(from_gz.trajectories.len(), 2);
+
+    let mut members = Vec::new();
+    for line in plain.split_inclusive(|byte| *byte == b'\n') {
+        let mut encoder = flate2::write::GzEncoder::new(&mut members, flate2::Compression::fast());
+        encoder.write_all(line).unwrap();
+        encoder.finish().unwrap();
+    }
+    assert_eq!(
+        read_trajectories_jsonl(members.as_slice()).unwrap(),
+        from_gz
+    );
+}
+
+#[test]
+fn step_session_must_match_parent_when_specified() {
+    let input = r#"{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"trajectories"}}
+{"type":"trajectory","session_id":"a","trajectory_id":"t","trajectory":{}}
+{"type":"step","session_id":"b","trajectory_id":"t","step":{"step_id":1,"source":"user"}}"#;
+    let err = read_trajectories_jsonl(input.as_bytes()).unwrap_err();
+    assert!(err.to_string().contains("step session_id"));
+    let inherited = input.replace(r#""session_id":"b","#, "");
+    let doc = read_trajectories_jsonl(inherited.as_bytes()).unwrap();
+    assert_eq!(doc.trajectories[0].steps.len(), 1);
 }
 
 #[test]
@@ -712,10 +741,9 @@ fn project_delta_rollups_multi_session_uniqueness_and_json_truncation() {
 
     let c1 = mk_call("c1", 1, reply_a);
     let c2 = mk_call("c2", 2, reply_b);
-    let graph1 =
-        MessageGraph::from_snapshot(Snapshot::from_calls("sess-a", [c1, c2.clone()]).unwrap());
-    let graph2 = MessageGraph::from_snapshot(Snapshot::from_calls("sess-b", [c2]).unwrap());
-    let empty_enrich = BTreeMap::new();
+    let graph1 = MessageGraph::from_calls("sess-a", [c1, c2.clone()]).unwrap();
+    let graph2 = MessageGraph::from_calls("sess-b", [c2]).unwrap();
+
     let options = ProjectOptions::builder()
         .include_evidence_extensions(false)
         .build();
@@ -723,12 +751,10 @@ fn project_delta_rollups_multi_session_uniqueness_and_json_truncation() {
         &[
             SessionInput {
                 graph: &graph1,
-                call_enrichment: &empty_enrich,
                 extensions: &[],
             },
             SessionInput {
                 graph: &graph2,
-                call_enrichment: &empty_enrich,
                 extensions: &[],
             },
         ],
@@ -873,7 +899,7 @@ fn projects_call_record_and_session_events_round_trip_through_consolidation() {
             name: Some("Bash".to_owned()),
             content: vec![ContentBlock::text("ok")],
             discovered_tools: None,
-            is_error: false,
+            is_error: Some(false),
             extensions: Extensions::new(),
         }])
         .build();
@@ -971,6 +997,10 @@ fn projects_call_record_and_session_events_round_trip_through_consolidation() {
     assert_eq!(single_cons.trajectories.len(), 1);
     assert_eq!(single_cons.trajectories[0].steps.len(), 3);
     assert_eq!(
+        single_cons.trajectories[0].steps[1].actions[0].errored,
+        Some(false)
+    );
+    assert_eq!(
         single_cons.trajectories[0].steps[1].actions[0].output[0]
             .text
             .as_deref(),
@@ -978,12 +1008,45 @@ fn projects_call_record_and_session_events_round_trip_through_consolidation() {
     );
 
     // 2. MessageGraph session (with retry branch) -> events -> consolidate_events.
-    let graph = MessageGraph::from_snapshot(Snapshot::from_calls("sess-ev", [c1, c2, c3]).unwrap());
-    let empty_enrich = BTreeMap::new();
+    let mut graph = MessageGraph::from_calls("sess-ev", [c1, c2, c3]).unwrap();
+    graph
+        .push_event(
+            mpx_graph::Event::builder()
+                .id("mpx.action")
+                .timestamp_ns(1_800_000_000)
+                .duration_ns(2_000_000)
+                .name("tool.execution")
+                .signal(mpx_graph::Signal::Interval)
+                .attributes(BTreeMap::from([
+                    ("mpx.call_id".into(), serde_json::json!("c2")),
+                    ("tool_call_id".into(), serde_json::json!("call_1")),
+                    ("turn_id".into(), serde_json::json!("turn-1")),
+                ]))
+                .build(),
+        )
+        .unwrap();
+    graph
+        .push_event(
+            mpx_graph::Event::builder()
+                .id("mpx.approval")
+                .timestamp_ns(1_800_000_000)
+                .duration_ns(2_000_000)
+                .name("tool.decision")
+                .signal(mpx_graph::Signal::Instant)
+                .attributes(BTreeMap::from([
+                    ("mpx.call_id".into(), serde_json::json!("c2")),
+                    ("tool_call_id".into(), serde_json::json!("call_1")),
+                    ("turn_id".into(), serde_json::json!("turn-1")),
+                    ("decision".into(), serde_json::json!("approved")),
+                    ("source".into(), serde_json::json!("user")),
+                ]))
+                .build(),
+        )
+        .unwrap();
+
     let events_doc = project_session_events(
         &[SessionInput {
             graph: &graph,
-            call_enrichment: &empty_enrich,
             extensions: &[],
         }],
         &EventsOptions::default(),
@@ -998,6 +1061,12 @@ fn projects_call_record_and_session_events_round_trip_through_consolidation() {
     let trunk = &consolidated.trajectories[0];
     assert_eq!(trunk.trajectory_id, "main");
     assert_eq!(trunk.steps.len(), 3);
+    let action = &trunk.steps[1].actions[0];
+    assert_eq!(action.errored, Some(false));
+    assert_eq!(action.metrics.as_ref().unwrap().duration_ms, Some(2.0));
+    assert_eq!(action.approval.as_ref().unwrap().decision, "approved");
+    assert_eq!(action.end_time.as_deref(), Some("1970-01-01T00:00:01.802Z"));
+    assert!(trunk.steps[1].extensions.namespace("mpx.turn").is_some());
     assert_eq!(
         trunk.steps[1].actions[0].output[0].text.as_deref(),
         Some("ok")
@@ -1014,4 +1083,209 @@ fn projects_call_record_and_session_events_round_trip_through_consolidation() {
         retry.steps[0].content[0].text.as_deref(),
         Some("Old attempt")
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn linked_events_export_their_attributes_and_preserve_timing_rollups() {
+    use mpx_graph::{Event, Signal, TraceContext};
+    use std::collections::BTreeMap;
+
+    let reply = ModelResponse::builder()
+        .id("resp-1")
+        .model("gemini-2.5-pro")
+        .content(vec![
+            ContentBlock::text("Starting"),
+            ContentBlock::tool_call("other", "noop", "{}"),
+            ContentBlock::tool_call("call_1", "shell", r#"{"cmd":"ls"}"#),
+        ])
+        .usage(Usage::builder().input_tokens(10).output_tokens(5).build())
+        .build();
+    let mut c1 = CallRecord::builder()
+        .id("c1")
+        .sequence(1)
+        .thread(ThreadMetadata {
+            id: "main".to_owned(),
+            role: ThreadRole::User {
+                matches_session: true,
+            },
+            labels: BTreeMap::new(),
+            extensions: Extensions::new(),
+        })
+        .request(
+            ModelRequest::builder()
+                .model("gemini-2.5-pro")
+                .messages(vec![Message::text(Role::User, "run")])
+                .build(),
+        )
+        .outcome(CallOutcome::complete(reply))
+        .build();
+    let trace_id = [
+        0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6, 0xa3, 0xce, 0x92, 0x9d, 0x0e, 0x0e, 0x47,
+        0x36,
+    ];
+    let span_id = [0xb7, 0xad, 0x6b, 0x71, 0x69, 0x20, 0x33, 0x31];
+    let parent_id = [0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7];
+    c1.links.trace = Some(TraceContext {
+        trace_id,
+        span_id: None,
+        parent_span_id: Some(span_id),
+        flags: 1,
+    });
+
+    let mut snapshot = MessageGraph::from_calls("sess-otel", [c1]).unwrap();
+    snapshot
+        .push_event(
+            Event::builder()
+                .id("span-1")
+                .timestamp_ns(1_234_567_891)
+                .duration_ns(4_441_125_000)
+                .trace(TraceContext {
+                    trace_id,
+                    span_id: Some(span_id),
+                    parent_span_id: Some(parent_id),
+                    flags: 1,
+                })
+                .source("antigravity")
+                .name("antigravity.gen_ai.usage")
+                .signal(Signal::Interval)
+                .attributes(BTreeMap::from([(
+                    "antigravity.execution_id".into(),
+                    serde_json::json!("exec-1"),
+                )]))
+                .build(),
+        )
+        .unwrap();
+    snapshot
+        .push_event(
+            Event::builder()
+                .id("log-1")
+                .timestamp_ns(5_441_000_000)
+                .trace(TraceContext {
+                    trace_id,
+                    span_id: Some(span_id),
+                    parent_span_id: None,
+                    flags: 0,
+                })
+                .source("antigravity")
+                .name("antigravity.step.completed")
+                .signal(Signal::Instant)
+                .attributes(BTreeMap::from([
+                    ("turn.id".into(), serde_json::json!("exec-1")),
+                    ("turn_id".into(), serde_json::json!("exec-1")),
+                    ("antigravity.step.index".into(), serde_json::json!(1)),
+                    (
+                        "antigravity.step.type".into(),
+                        serde_json::json!("PLANNER_RESPONSE"),
+                    ),
+                ]))
+                .build(),
+        )
+        .unwrap();
+    snapshot
+        .push_event(
+            Event::builder()
+                .id("tool-1")
+                .timestamp_ns(2_000_000_000)
+                .duration_ns(5_000_000)
+                .name("tool.execution")
+                .signal(Signal::Interval)
+                .attributes(BTreeMap::from([
+                    ("mpx.call_id".into(), serde_json::json!("c1")),
+                    ("tool_call_id".into(), serde_json::json!("call_1")),
+                ]))
+                .build(),
+        )
+        .unwrap();
+
+    let mut metrics = BTreeMap::new();
+    metrics.insert(
+        "c1".to_owned(),
+        CallMetrics::builder()
+            .cost_usd(0.0125)
+            .cost_source("estimated")
+            .build(),
+    );
+    let graph = snapshot.with_call_metrics(metrics);
+    let (doc, _) = project_sessions(
+        &[SessionInput {
+            graph: &graph,
+            extensions: &[],
+        }],
+        &ProjectOptions::default(),
+    )
+    .unwrap();
+
+    let traj = &doc.trajectories[0];
+    let agent_step = &traj.steps[1];
+    assert_eq!(
+        agent_step.extensions.namespace("mpx.turn").unwrap()["id"],
+        "exec-1"
+    );
+    let wire_step = serde_json::to_value(agent_step).unwrap();
+    assert_eq!(
+        serde_json::from_value::<mpx_atif::v2::Step>(wire_step.clone()).unwrap(),
+        *agent_step
+    );
+    let events = &wire_step["extensions"]["mpx.events"];
+    assert_eq!(events.as_array().unwrap().len(), 2);
+    assert_eq!(
+        events[0],
+        json!({
+            "id": "span-1",
+            "trace": {
+                "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+                "span_id": "b7ad6b7169203331",
+                "parent_span_id": "00f067aa0ba902b7",
+                "flags": 1
+            },
+            "source": "antigravity",
+            "timestamp": "1970-01-01T00:00:01.234567891Z",
+            "duration_ms": 4441.125,
+            "name": "antigravity.gen_ai.usage",
+            "kind": "interval",
+            "attributes": {"antigravity.execution_id": "exec-1"}
+        })
+    );
+    assert_eq!(events[1]["timestamp"], "1970-01-01T00:00:05.441Z");
+    assert_eq!(
+        events[1]["trace"],
+        json!({
+            "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+            "span_id": "b7ad6b7169203331"
+        })
+    );
+    assert_eq!(events[1]["kind"], "instant");
+    assert!(events[1].get("duration_ms").is_none());
+    assert_eq!(
+        events[1]["attributes"]["antigravity.step.type"],
+        "PLANNER_RESPONSE"
+    );
+
+    let v1 = mpx_atif::v1::at_tip(&graph, "c1").unwrap();
+    let step = &v1["steps"][1];
+    assert_eq!(&step["extra"]["mpx.events"], events);
+    assert!(v1["steps"][0].get("extra").is_none());
+    assert!(step["tool_calls"][0].get("extra").is_none());
+    let tool = &step["tool_calls"][1];
+    assert_eq!(tool["tool_call_id"], "call_1");
+    let action_events = &wire_step["actions"][1]["extensions"]["mpx.events"];
+    assert_eq!(&tool["extra"]["mpx.events"], action_events);
+    assert_eq!(action_events[0]["name"], "tool.execution");
+    assert_eq!(action_events[0]["duration_ms"], 5);
+    assert_eq!(action_events[0]["id"], "tool-1");
+    assert!(action_events[0].get("sequence").is_none());
+    assert!(action_events[0].get("trace").is_none());
+    assert!(action_events[0].get("source").is_none());
+    let empty = json!({"step_id": 1, "source": "user", "extensions": {"mpx.events": []}});
+    let decoded: mpx_atif::v2::Step = serde_json::from_value(empty).unwrap();
+    assert_eq!(
+        serde_json::to_value(decoded).unwrap()["extensions"]["mpx.events"],
+        json!([])
+    );
+
+    // Timed tool action must not inflate total_llm_calls or clear total_cost_usd.
+    let fm = traj.trajectory.final_metrics.as_ref().unwrap();
+    assert_eq!(fm.total_llm_calls, Some(1));
+    assert_eq!(fm.total_cost_usd, Some(0.0125));
 }

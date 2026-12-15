@@ -164,7 +164,7 @@ fn build_request(input: &Input, secret: &str) -> ModelRequest {
                 name: Some("lookup".into()),
                 content: vec![ContentBlock::text(value.to_string())],
                 discovered_tools: None,
-                is_error: false,
+                is_error: Some(false),
                 extensions: Extensions::new(),
             }),
             Place::WebSearch => blocks.push(ContentBlock::WebSearchResult {

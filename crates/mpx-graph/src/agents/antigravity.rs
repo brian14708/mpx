@@ -1,39 +1,16 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap};
 
-use mpx_protocol::Message;
+use crate::{CallKind, Event, Signal};
 
-use super::builtin::{system_text, unwrapped, user_text};
+use mpx_protocol::{ContentBlock, Message};
 
-pub(super) const fn matches_user_agent(product: &str) -> bool {
-    product.eq_ignore_ascii_case("antigravity")
-}
-
-pub(super) fn replacement_summary(text: &str, message_index: usize) -> Option<&str> {
-    (message_index == 0)
-        .then(|| unwrapped(text, "<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>"))
-        .flatten()
-}
-
-pub(super) fn is_summary_prompt(prompt: &str) -> bool {
-    prompt
-        .starts_with("You have been working on the task described above but have not yet completed")
-        && prompt.contains("Wrap your response in <summary></summary> tags.")
-}
-
-pub(super) fn is_auxiliary_instructions(instructions: &str) -> bool {
-    instructions.starts_with("You are a conversation title generator.")
-        && instructions.contains("Respond with ONLY a short conversation title")
-}
-
-pub(super) fn produced_summary(reply: &str) -> Option<&str> {
-    unwrapped(reply, "<summary>", "</summary>")
-}
+use super::builtin::{Prompt, Summary, system_text, unwrapped, user_text};
 
 pub(super) fn main_thread_hint(text: &str) -> bool {
     text.trim_start().starts_with("<USER_REQUEST>")
 }
 
-pub(super) fn replay_instructions(text: &str) -> Option<String> {
+pub(crate) fn replay_instructions(text: &str) -> Option<String> {
     // The client can add or remove workspace rules while replaying a history.
     let (before, rules) = text.split_once("\n</skills>\n<user_rules>\n")?;
     let (_, after) = rules.split_once("\n</user_rules>\n<cli_overrides>\n")?;
@@ -89,6 +66,131 @@ pub(super) fn search_worker_query<'a>(system: &Message, user: &'a Message) -> Op
         && instructions.contains("You MUST perform a web search."))
     .then_some(())?;
     user_text(user).filter(|query| !query.is_empty())
+}
+
+pub(super) fn command_failed(tool: &str, content: &[ContentBlock]) -> Option<bool> {
+    if tool != "run_command" {
+        return None;
+    }
+    let Some(ContentBlock::Text { text, .. }) = content.first() else {
+        return None;
+    };
+    // The client puts the command's exit status on the first line, before stdout and stderr.
+    text.lines()
+        .next()
+        .and_then(|line| line.strip_prefix("Command exited with code "))
+        .and_then(|code| code.strip_suffix('.'))
+        .and_then(|code| code.parse::<i32>().ok())
+        .map(|code| code != 0)
+}
+
+pub(super) struct Antigravity;
+
+impl super::Agent for Antigravity {
+    fn namespace(&self) -> &'static str {
+        "antigravity"
+    }
+
+    fn products(&self) -> &'static [&'static str] {
+        &["antigravity"]
+    }
+
+    fn infer_kind(&self, prompt: Prompt<'_>) -> Option<CallKind> {
+        if prompt.user.is_some_and(|prompt| {
+            prompt.starts_with(
+                "You have been working on the task described above but have not yet completed",
+            ) && prompt.contains("Wrap your response in <summary></summary> tags.")
+        }) {
+            return Some(CallKind::Compaction);
+        }
+        let instructions = prompt.instructions?;
+        (instructions.starts_with("You are a conversation title generator.")
+            && instructions.contains("Respond with ONLY a short conversation title"))
+        .then_some(CallKind::Auxiliary)
+    }
+
+    fn resumed_history<'a>(&self, text: &'a str, message_index: usize) -> Option<&'a str> {
+        (message_index == 0)
+            .then(|| unwrapped(text, "<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>"))
+            .flatten()
+    }
+
+    fn summary<'a>(&self, reply: &'a str) -> Option<Summary<'a>> {
+        unwrapped(reply, "<summary>", "</summary>").map(Summary::LineBlock)
+    }
+
+    fn interpret_event<'a>(&self, event: &'a Event) -> super::Telemetry<'a> {
+        use super::telemetry::attr_text;
+        let name = event.name.as_deref().unwrap_or_default();
+        let attrs = &event.attributes;
+        super::Telemetry {
+            kind: telemetry_kind(name),
+            turn: attr_text(attrs, "antigravity.execution_id"),
+            response: attr_text(attrs, "gen_ai.response.id"),
+            ..super::Telemetry::default()
+        }
+    }
+}
+
+fn telemetry_kind(name: &str) -> Option<super::telemetry::TelemetryKind> {
+    use super::telemetry::TelemetryKind::{Context, Inference, Turn};
+    Some(match name {
+        "antigravity.execution.completed" => Turn,
+        "antigravity.gen_ai.usage" => Inference,
+        "antigravity.step.completed" => Context,
+        _ => return None,
+    })
+}
+
+pub(crate) fn deduplicate_matched_events(matched: &mut Vec<usize>, events: &[Event]) {
+    if matched.len() < 2 {
+        return;
+    }
+    // Antigravity emits both an interval and a log at its exact completion time.
+    // Index only events attached to this call or action, independent of delivery order.
+    let mut intervals = HashMap::<_, Vec<&Event>>::new();
+    let key = |event: &Event, timestamp| {
+        let trace = event.trace?;
+        Some((trace.trace_id, trace.span_id?, timestamp))
+    };
+    for &i in matched.iter() {
+        let event = &events[i];
+        if event.source.as_deref() == Some("antigravity")
+            && event.signal == Some(Signal::Interval)
+            && event.annotation.is_none()
+            && let Some(end) = event
+                .duration_ns
+                .and_then(|ns| event.timestamp_ns.checked_add(ns))
+            && let Some(key) = key(event, end)
+        {
+            intervals.entry(key).or_default().push(event);
+        }
+    }
+    if intervals.is_empty() {
+        return;
+    }
+    matched.retain(|&i| {
+        let event = &events[i];
+        let mirrored = event.source.as_deref() == Some("antigravity")
+            && event.signal == Some(Signal::Instant)
+            && event.annotation.is_none()
+            && event.duration_ns.is_none()
+            && key(event, event.timestamp_ns)
+                .and_then(|k| intervals.get(&k))
+                .is_some_and(|matches| {
+                    matches.iter().any(|span| {
+                        event.name.is_some()
+                            && event.name == span.name
+                            && event.attributes == span.attributes
+                            && event.trace.zip(span.trace).is_some_and(|(log, interval)| {
+                                log.flags == interval.flags
+                                    && (log.parent_span_id.is_none()
+                                        || log.parent_span_id == interval.parent_span_id)
+                            })
+                    })
+                });
+        !mirrored
+    });
 }
 
 #[cfg(test)]

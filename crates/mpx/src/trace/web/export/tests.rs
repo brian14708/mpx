@@ -482,7 +482,7 @@ fn antigravity_calls(instructions: &Message) -> ([Bundle; 4], Message) {
         name: Some("invoke_subagent".into()),
         content: vec![ContentBlock::text("Subagent started")],
         discovered_tools: None,
-        is_error: false,
+        is_error: Some(false),
         extensions: mpx_protocol::Extensions::new(),
     };
     let child = Message::text(
@@ -687,4 +687,56 @@ fn codex_call(
         });
     }
     bundle
+}
+
+#[tokio::test]
+async fn targeted_annotations_survive_both_v2_exports() {
+    use mpx_store::{AnnotationRecord, AnnotationTarget, ConversationKey};
+    let db = Sqlite::memory().await.unwrap();
+    db.ingest(vec![codex_call(
+        "main", 1, "session", "user", "/root", None,
+    )])
+    .await
+    .unwrap();
+    let key = ConversationKey::from_session(crate::OWNER, "session").unwrap();
+    let annotations = [
+        (AnnotationTarget::Action, "action-a"),
+        (AnnotationTarget::Action, "action-b"),
+        (AnnotationTarget::Call, "main"),
+        (AnnotationTarget::Request, "main"),
+        (AnnotationTarget::Session, "session"),
+    ]
+    .map(|(target, id)| AnnotationRecord {
+        target,
+        target_id: id.into(),
+        namespace: "mpx.eval".into(),
+        updated_at: 100,
+        data: serde_json::Map::from_iter([("reward".into(), json!(1))]),
+    });
+    for annotation in &annotations {
+        db.put_annotation(&key, annotation).await.unwrap();
+    }
+    let session = crate::trace::AtifV2Session::load(&db, "session")
+        .await
+        .unwrap()
+        .unwrap();
+    let input = [session.as_input()];
+    let (doc, _) =
+        mpx_atif::v2::project_sessions(&input, &mpx_atif::v2::ProjectOptions::default()).unwrap();
+    let events =
+        mpx_atif::v2::project_session_events(&input, &mpx_atif::v2::EventsOptions::default())
+            .unwrap();
+    assert_eq!(events.extensions, doc.extensions);
+    assert_eq!(doc.extensions.len(), annotations.len());
+    for (row, annotation) in doc.extensions.iter().zip(annotations) {
+        assert_eq!(row.session_id.as_deref(), Some("session"));
+        let payload = &row.extension;
+        if annotation.target == AnnotationTarget::Session {
+            assert_eq!(payload.namespace, annotation.namespace);
+            assert_eq!(payload.data, annotation.data);
+        } else {
+            assert_eq!(payload.namespace, "mpx.annotation");
+            assert_eq!(json!(payload.data), json!(annotation));
+        }
+    }
 }

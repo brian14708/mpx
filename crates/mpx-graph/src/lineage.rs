@@ -3,12 +3,12 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
-use mpx_protocol::{Extensions, Message};
+use mpx_protocol::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CallKind, Locator, Provenance, ThreadMetadata,
-    agents::{Builtin, ThreadGraph},
+    CallKind, Locator, ThreadMetadata,
+    agents::{Agent, ThreadGraph, builtin},
 };
 
 /// An observed conversation turn.
@@ -42,9 +42,8 @@ pub(crate) struct ObservedCall<'a> {
 
 impl<'a> ObservedCall<'a> {
     pub(crate) fn client_namespace(&self, thread_id: Option<&str>) -> Option<&str> {
-        self.agent.or_else(|| {
-            Builtin::observed_client(thread_id, self.user_agent).map(Builtin::namespace)
-        })
+        self.agent
+            .or_else(|| builtin::observed_client(thread_id, self.user_agent).map(Agent::namespace))
     }
 
     pub(crate) const fn order(&self) -> (u64, &'a str) {
@@ -61,39 +60,7 @@ pub(crate) struct ObservedMessageNode<'a> {
     pub message: Cow<'a, Message>,
 }
 
-/// What triggered a context compaction event.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompactionTrigger {
-    /// Context window limit reached.
-    Limit,
-    /// User-initiated compaction.
-    Manual,
-    /// Agent-initiated compaction.
-    Agent,
-    /// Subagent handoff summary.
-    SubagentHandoff,
-    /// Selective history pruning.
-    Pruning,
-    /// Context injection without eviction.
-    Injection,
-}
-
-/// How a compaction step affects prior model-visible context.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompactionBoundary {
-    /// Replaces prior history with a summary.
-    Replace,
-    /// Drops prior history without a summary.
-    Truncate,
-    /// Appends summary/context without evicting prior steps.
-    Append,
-}
-
-/// Replacement context and its provenance, when available.
+/// Replacement context inferred from a captured request and its history.
 #[non_exhaustive]
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,24 +71,6 @@ pub struct Compaction {
     pub context_end: usize,
     /// Earlier reply that produced the summary, when known.
     pub source: Option<Locator>,
-    /// What triggered this compaction, when known.
-    #[serde(default)]
-    pub trigger: Option<CompactionTrigger>,
-    /// How this compaction alters prior context, when known.
-    #[serde(default)]
-    pub boundary: Option<CompactionBoundary>,
-    /// Token count before compaction, when supplied or measured.
-    #[serde(default)]
-    pub tokens_before: Option<u64>,
-    /// Token count after compaction, when supplied or measured.
-    #[serde(default)]
-    pub tokens_after: Option<u64>,
-    /// Provenance of this compaction record.
-    #[serde(default)]
-    pub provenance: Provenance,
-    /// Namespaced compaction metadata.
-    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
-    pub extensions: Extensions,
 }
 
 #[derive(Debug)]

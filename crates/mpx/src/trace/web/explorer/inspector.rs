@@ -231,7 +231,7 @@ pub(super) fn panel<'a>(
                     <p class="text-xs text-muted">"No boundary diagnostics available for this item."</p>
                 }
             } else if let Some(id) = &q.call {
-                if let Some(record) = model.snapshot().call(id) {
+                if let Some(record) = model.graph().call(id) {
                     if pane == "raw" {
                         (json_box(cx, "Model call record", pretty(&record)).boxed())
                     } else {
@@ -456,7 +456,12 @@ fn call_view<'a>(
     boundary: Option<&'a BoundaryData>,
 ) -> impl View + 'a {
     let sources = model.sources.get(&c.id).map_or(&[][..], Vec::as_slice);
-    let transport = model.session.enrichment.get(&c.id);
+    let transport = model
+        .session
+        .conversation
+        .transcript
+        .call_metrics()
+        .get(&c.id);
     let ordinal = model.call_ordinal(&c.id);
     view! {
         <div class="inspect-section">
@@ -582,7 +587,7 @@ fn located(c: &CallRecord, loc: &Locator) -> Option<String> {
             block,
         ),
         Locator::Reply { block, .. } => (c.outcome.reply()?, block),
-        Locator::Call(_) => return None,
+        Locator::Call { .. } => return None,
     };
     Some(match block {
         Some(i) => pretty(msg.content.get(*i)?),

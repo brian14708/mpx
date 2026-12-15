@@ -142,7 +142,7 @@ pub(super) fn decode_step(value: Value) -> Result<Vec<ContentBlock>> {
         Some(StepKind::FunctionResult) => {
             let call_id = required_string(&mut fields, "call_id")?.into();
             let name = string(&mut fields, "name");
-            let is_error = crate::json::take_bool(&mut fields, "is_error").unwrap_or_default();
+            let is_error = crate::json::take_bool(&mut fields, "is_error");
             let content = match fields.remove("result").unwrap_or_default() {
                 Value::Object(map)
                     if !map.get("type").and_then(Value::as_str).is_some_and(|kind| {
@@ -383,8 +383,8 @@ pub(super) fn encode_step(block: &ContentBlock, cx: &CodecContext) -> Result<Opt
             if let Some(name) = name {
                 value["name"] = json!(name);
             }
-            if *is_error {
-                value["is_error"] = Value::Bool(true);
+            if let Some(failed) = is_error {
+                value["is_error"] = Value::Bool(*failed);
             }
             (value, extensions, None)
         }

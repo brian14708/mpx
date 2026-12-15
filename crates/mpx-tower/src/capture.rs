@@ -26,8 +26,8 @@ use mpx_protocol::{
     ResponseAccumulator, StopReason, StreamEvent, Transcoder, Usage,
 };
 use mpx_store::{
-    AttemptLog, Bundle, ConversationKey, Event, HttpHeader, HttpMetadata, LogSource, Outcome,
-    RawExchange, Recorder, RequestLog, StreamEnd, TraceContext, key_part,
+    AttemptLog, Bundle, ConversationKey, HttpHeader, HttpMetadata, LogSource, Outcome, RawExchange,
+    Recorder, RequestCompletion, RequestLog, StreamEnd, TraceContext, key_part,
 };
 use sync_wrapper::SyncWrapper;
 
@@ -183,7 +183,7 @@ impl StoreCapture {
                 .get("traceparent")?
                 .to_str()
                 .ok()
-                .and_then(parse_traceparent)
+                .and_then(TraceContext::from_traceparent)
         });
         let capture_path = parts.extensions.remove::<CapturePath>();
         let native = (parts.extensions.get::<crate::Passthrough>().is_some()
@@ -846,6 +846,24 @@ impl RequestGuard {
                 .maybe_user_agent(bundle.request.event.http.user_agent.clone())
                 .build();
             let inferred_kind = classify_capture(session, &self.headers, Some(&mut call));
+            call.links.trace = bundle.request.event.trace.or_else(|| {
+                self.headers
+                    .get("traceparent")
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(TraceContext::from_traceparent)
+            });
+            if let Some(headers) = &bundle.request.event.http.response_headers {
+                let mut ids = headers
+                    .iter()
+                    .filter(|h| matches!(h.name.as_str(), "request-id" | "x-request-id"))
+                    .map(|h| h.value.as_str());
+                if let Some(first) = ids.next()
+                    && ids.all(|v| v == first)
+                    && valid_label(first)
+                {
+                    call.links.request_id = Some(first.to_owned());
+                }
+            }
             bundle.request.call_kind = bundle.request.call_kind.or(inferred_kind);
             if let Some(kind) = bundle.request.call_kind {
                 call.kind = kind;
@@ -1085,7 +1103,7 @@ fn outcome_from_accumulator(
     }
 }
 
-fn record_buffered_response(event: &mut Event, response: &ModelResponse) {
+fn record_buffered_response(event: &mut RequestCompletion, response: &ModelResponse) {
     event.response_model = label(&response.model);
     event.service_tier = response.reported_speed().and_then(label).or_else(|| {
         response
@@ -1182,7 +1200,7 @@ impl StreamMetadata {
         });
     }
 
-    fn apply_accounting(&mut self, event: &mut Event) {
+    fn apply_accounting(&mut self, event: &mut RequestCompletion) {
         event.response_model = self.model.take();
         event.service_tier = self.speed.take().or_else(|| self.service_tier.take());
         event.usage = std::mem::take(&mut self.usage);
@@ -1192,7 +1210,7 @@ impl StreamMetadata {
         }
     }
 
-    fn apply(&mut self, event: &mut Event) {
+    fn apply(&mut self, event: &mut RequestCompletion) {
         self.apply_accounting(event);
         if let Some(kind) = self.error {
             event.error = Some(kind.as_str().into());
@@ -1239,7 +1257,7 @@ struct CapturedAttempt {
 }
 
 impl CapturedAttempt {
-    fn edit(&self, edit: impl FnOnce(&mut Event)) {
+    fn edit(&self, edit: impl FnOnce(&mut RequestCompletion)) {
         self.state.edit(|state| {
             if let Some(attempt) = state.attempts.get_mut(self.index) {
                 edit(&mut attempt.event);
@@ -1257,7 +1275,7 @@ pub(crate) struct AttemptGuard {
 }
 
 impl AttemptGuard {
-    fn edit(&self, edit: impl FnOnce(&mut Event)) {
+    fn edit(&self, edit: impl FnOnce(&mut RequestCompletion)) {
         self.attempt.edit(edit);
     }
 
@@ -1538,8 +1556,12 @@ impl Drop for AttemptGuard {
     }
 }
 
-fn new_event(trace: Option<TraceContext>, source: Option<LogSource>, http: HttpMetadata) -> Event {
-    Event {
+fn new_event(
+    trace: Option<TraceContext>,
+    source: Option<LogSource>,
+    http: HttpMetadata,
+) -> RequestCompletion {
+    RequestCompletion {
         started_at: unix_ns(),
         observed_at: 0,
         duration_ns: 0,
@@ -1665,7 +1687,7 @@ fn capture_headers(headers: &HeaderMap) -> Vec<HttpHeader> {
 }
 
 /// Records the response status and content type, keeping any error already observed.
-fn record_response_head<B>(event: &mut Event, response: &Response<B>) {
+fn record_response_head<B>(event: &mut RequestCompletion, response: &Response<B>) {
     let status = response.status();
     event.http.response_content_types = content_types(response.headers());
     event.http.response_headers = Some(capture_headers(response.headers()));
@@ -1681,7 +1703,7 @@ fn record_response_head<B>(event: &mut Event, response: &Response<B>) {
     }
 }
 
-fn record_failure(event: &mut Event, kind: ApiErrorKind) {
+fn record_failure(event: &mut RequestCompletion, kind: ApiErrorKind) {
     event.error = Some(kind.as_str().into());
     event.outcome = Outcome::Error;
     if event.streaming && kind == ApiErrorKind::Interrupted {
@@ -1689,7 +1711,7 @@ fn record_failure(event: &mut Event, kind: ApiErrorKind) {
     }
 }
 
-fn finish_time(event: &mut Event, started: Instant) {
+fn finish_time(event: &mut RequestCompletion, started: Instant) {
     event.observed_at = unix_ns();
     event.duration_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     if event.outcome == Outcome::Complete
@@ -1733,40 +1755,6 @@ fn valid_label(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"./_:-".contains(&byte))
-}
-
-fn parse_traceparent(value: &str) -> Option<TraceContext> {
-    fn decode<const N: usize>(value: &str) -> Option<[u8; N]> {
-        if value.len() != N * 2
-            || !value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return None;
-        }
-        let mut output = [0; N];
-        for (index, byte) in output.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
-        }
-        Some(output)
-    }
-
-    let mut fields = value.split('-');
-    if fields.next()? != "00" {
-        return None;
-    }
-    let trace_id = decode(fields.next()?)?;
-    let parent: [u8; 8] = decode(fields.next()?)?;
-    let [flags] = decode(fields.next()?)?;
-    if fields.next().is_some() || trace_id == [0; 16] || parent == [0; 8] {
-        return None;
-    }
-    Some(TraceContext {
-        trace_id,
-        // The header's span ID belongs to the caller.
-        span_id: None,
-        flags,
-    })
 }
 
 #[cfg(test)]

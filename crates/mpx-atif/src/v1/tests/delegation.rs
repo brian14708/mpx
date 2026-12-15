@@ -1,6 +1,4 @@
-use mpx_graph::{
-    CallOutcome, Delegation, MessageGraph, Result, Thread, ThreadMetadata, snapshot::Snapshot,
-};
+use mpx_graph::{CallOutcome, Delegation, MessageGraph, Result, Thread, ThreadMetadata};
 use mpx_protocol::{ContentBlock, Message, Role};
 use serde_json::Value;
 
@@ -26,7 +24,7 @@ fn launch_messages(id: &str, name: &str, arguments: &Value, is_error: bool) -> [
                 name: Some(name.into()),
                 content: vec![ContentBlock::text("result")],
                 discovered_tools: None,
-                is_error,
+                is_error: Some(is_error),
                 extensions: mpx_protocol::Extensions::new(),
             }])
             .build(),
@@ -43,7 +41,7 @@ fn atif_embeds_nested_agents_on_the_branch_with_a_unique_launch() -> Result<()> 
             is_error,
         )
     };
-    let mut snapshot = Snapshot::empty("conversation");
+    let mut snapshot = MessageGraph::empty("conversation");
     let message = |text| Message::text(Role::User, text);
     let worker = launch("worker", "reused", "Agent", false);
     let [mut calls, mut results] = launch("unrelated", "check", "check", true);
@@ -77,14 +75,14 @@ fn atif_embeds_nested_agents_on_the_branch_with_a_unique_launch() -> Result<()> 
         ),
         (5, "nested", vec![message("nested")]),
     ] {
-        snapshot.push(record(
+        snapshot.push_call(record(
             id,
             sequence,
             request(messages, None),
             CallOutcome::complete(response(id, "reply")),
         ))?;
     }
-    let documents = atif_branches(&MessageGraph::from_snapshot(snapshot))?;
+    let documents = atif_branches(&snapshot)?;
     assert_eq!(documents.len(), 2);
     assert_eq!(documents[0]["trajectory_id"], "parent-ambiguous");
     assert!(documents[0].get("subagent_trajectories").is_none());
@@ -120,7 +118,7 @@ fn atif_embeds_nested_agents_on_the_branch_with_a_unique_launch() -> Result<()> 
 
 #[test]
 fn unanchored_subagent_branch_remains_a_top_level_trajectory() -> Result<()> {
-    let mut snapshot = Snapshot::empty("conversation");
+    let mut snapshot = MessageGraph::empty("conversation");
     for (sequence, id) in [(1, "main-a"), (2, "main-b"), (3, "worker")] {
         let call = record(
             id,
@@ -133,10 +131,10 @@ fn unanchored_subagent_branch_remains_a_top_level_trajectory() -> Result<()> {
         } else {
             codex_observation("conversation", None)
         };
-        snapshot.push(with_thread(call, thread))?;
+        snapshot.push_call(with_thread(call, thread))?;
     }
 
-    let documents = atif_branches(&MessageGraph::from_snapshot(snapshot))?;
+    let documents = atif_branches(&snapshot)?;
     let ids: Vec<_> = documents
         .iter()
         .filter_map(|document| document["trajectory_id"].as_str())
@@ -147,7 +145,7 @@ fn unanchored_subagent_branch_remains_a_top_level_trajectory() -> Result<()> {
 
 #[test]
 fn thread_metadata_worker_embeds_when_the_parent_has_several_tips() -> Result<()> {
-    let mut snapshot = Snapshot::empty("conversation");
+    let mut graph = MessageGraph::empty("conversation");
     let mut parent = record(
         "parent",
         1,
@@ -155,7 +153,7 @@ fn thread_metadata_worker_embeds_when_the_parent_has_several_tips() -> Result<()
         CallOutcome::complete(response("launch", "parent answer")),
     );
     parent.thread = Some(codex_observation("conversation", None));
-    snapshot.push(parent)?;
+    graph.push_call(parent)?;
 
     // Two sibling tips on the parent thread: the worker can no longer be
     // tied to a unique parent history by position alone.
@@ -167,7 +165,7 @@ fn thread_metadata_worker_embeds_when_the_parent_has_several_tips() -> Result<()
             CallOutcome::complete(response(id, id)),
         );
         sibling.thread = Some(codex_observation("conversation", None));
-        snapshot.push(sibling)?;
+        graph.push_call(sibling)?;
     }
 
     let child = record(
@@ -177,9 +175,8 @@ fn thread_metadata_worker_embeds_when_the_parent_has_several_tips() -> Result<()
         CallOutcome::complete(response("worker-reply", "worker answer")),
     );
     let child = with_thread(child, codex_observation("worker", Some("conversation")));
-    snapshot.push(child)?;
+    graph.push_call(child)?;
 
-    let graph = MessageGraph::from_snapshot(snapshot);
     let worker = graph.thread("worker").unwrap();
     let Delegation { parent, launches } = worker.delegation().unwrap();
     assert_eq!(parent.tip(), "parent-right");
@@ -201,7 +198,7 @@ fn thread_metadata_worker_embeds_when_the_parent_has_several_tips() -> Result<()
 
 #[test]
 fn combines_thread_metadata_with_launches_across_tool_formats() -> Result<()> {
-    let mut snapshot = Snapshot::empty("conversation");
+    let mut graph = MessageGraph::empty("conversation");
     let launches = [
         (
             "worker-a",
@@ -254,9 +251,8 @@ fn combines_thread_metadata_with_launches_across_tool_formats() -> Result<()> {
             "worker-c" | "explicit" => Some(codex_observation(id, Some("conversation"))),
             _ => None,
         };
-        snapshot.push(call)?;
+        graph.push_call(call)?;
     }
-    let graph = MessageGraph::from_snapshot(snapshot);
     assert!(graph.thread("ordinary-task").and_then(Thread::id).is_none());
     let main = graph.thread("main").unwrap();
     for id in ["worker-a", "worker-b", "worker-c", "explicit"] {
@@ -293,7 +289,7 @@ fn combines_thread_metadata_with_launches_across_tool_formats() -> Result<()> {
 
 #[test]
 fn claude_forked_skill_links_to_the_main_history_that_records_the_launch() -> Result<()> {
-    let mut snapshot = Snapshot::empty("conversation");
+    let mut graph = MessageGraph::empty("conversation");
     let launch = concat!(
         "<local-command-stdout>Running in the background as @review</local-command-stdout>\n",
         r#"<forked-skill-launch>{"agentId":"worker","skillName":"review"}</forked-skill-launch>"#,
@@ -333,9 +329,8 @@ fn claude_forked_skill_links_to_the_main_history_that_records_the_launch() -> Re
         if let Some(agent_id) = agent_id {
             call.thread = Some(ThreadMetadata::new(format!("claude:{agent_id}")));
         }
-        snapshot.push(call)?;
+        graph.push_call(call)?;
     }
-    let graph = MessageGraph::from_snapshot(snapshot.clone());
     let worker = graph.thread("worker-start").unwrap();
     let worker_end = graph.thread("worker-end").unwrap();
     assert_eq!(worker_end.id(), worker.id());
@@ -350,13 +345,12 @@ fn claude_forked_skill_links_to_the_main_history_that_records_the_launch() -> Re
     assert_eq!(worker.label(), Some("review"));
     assert!(graph.thread("classifier").and_then(Thread::id).is_none());
 
-    snapshot.push(record(
+    graph.push_call(record(
         "other-main-branch",
         5,
         request(vec![prompt], None),
         CallOutcome::complete(response("other-main-branch", reply)),
     ))?;
-    let graph = MessageGraph::from_snapshot(snapshot);
     let parent = graph
         .thread("worker-end")
         .unwrap()
@@ -394,7 +388,7 @@ fn trajectory_reply_models(trajectory: &Value) -> Vec<&str> {
 
 #[test]
 fn atif_restricts_replays_and_response_continuations_to_their_threads() -> Result<()> {
-    let mut snapshot = Snapshot::empty("conversation");
+    let mut snapshot = MessageGraph::empty("conversation");
     let history: &[Message] = &[
         Message::text(Role::User, "Question"),
         Message::text(Role::Assistant, "Reply"),
@@ -422,9 +416,9 @@ fn atif_restricts_replays_and_response_continuations_to_their_threads() -> Resul
             "nested" => Some(codex_observation("nested", Some("worker"))),
             _ => None,
         };
-        snapshot.push(call)?;
+        snapshot.push_call(call)?;
     }
-    let documents = atif_branches(&MessageGraph::from_snapshot(snapshot))?;
+    let documents = atif_branches(&snapshot)?;
     assert_eq!(documents.len(), 4);
     assert_eq!(trajectory_reply_models(&documents[0]), ["ambiguous"]);
     assert_eq!(trajectory_reply_models(&documents[1]), ["unknown"]);
@@ -442,7 +436,7 @@ fn atif_restricts_replays_and_response_continuations_to_their_threads() -> Resul
 
 #[test]
 fn atif_infers_worker_for_headerless_continuations() -> Result<()> {
-    let mut snapshot = Snapshot::empty("conversation");
+    let mut snapshot = MessageGraph::empty("conversation");
     for (sequence, (id, previous)) in (1..).zip([
         ("main", None),
         ("worker-start", None),
@@ -461,10 +455,10 @@ fn atif_infers_worker_for_headerless_continuations() -> Result<()> {
             "worker" => Some(codex_observation("worker", Some("conversation"))),
             _ => None,
         };
-        snapshot.push(call)?;
+        snapshot.push_call(call)?;
     }
 
-    let documents = atif_branches(&MessageGraph::from_snapshot(snapshot))?;
+    let documents = atif_branches(&snapshot)?;
     assert_eq!(documents.len(), 1);
     assert_eq!(documents[0]["trajectory_id"], "main");
     let workers = documents[0]["subagent_trajectories"].as_array().unwrap();
@@ -481,7 +475,7 @@ fn atif_infers_worker_for_headerless_continuations() -> Result<()> {
 
 #[test]
 fn streamed_atif_follows_the_main_branch_to_its_tip() -> Result<()> {
-    let mut snapshot = Snapshot::empty("conversation");
+    let mut snapshot = MessageGraph::empty("conversation");
     let main = codex_observation("conversation", None);
     let worker = codex_observation("worker", Some("conversation"));
     for (sequence, (id, previous, observation)) in (1..).zip([
@@ -489,7 +483,7 @@ fn streamed_atif_follows_the_main_branch_to_its_tip() -> Result<()> {
         ("worker-call", None, worker),
         ("child-call", Some("parent-call"), main),
     ]) {
-        snapshot.push(with_thread(
+        snapshot.push_call(with_thread(
             record(
                 id,
                 sequence,
@@ -499,7 +493,7 @@ fn streamed_atif_follows_the_main_branch_to_its_tip() -> Result<()> {
             observation,
         ))?;
     }
-    let documents = atif_branches(&MessageGraph::from_snapshot(snapshot))?;
+    let documents = atif_branches(&snapshot)?;
     assert_eq!(documents.len(), 1);
     let document = &documents[0];
     assert_eq!(document["trajectory_id"], "child-call");

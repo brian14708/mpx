@@ -3,18 +3,18 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{GraphMessage, Node, message_digest};
-use crate::{CallOutcome, lineage::Resolved, snapshot::Snapshot};
+use crate::{CallOutcome, MessageGraph, lineage::Resolved};
 
 pub(super) fn prune_failures(
     lineage: &mut Resolved,
-    snapshot: &Snapshot,
+    graph: &MessageGraph,
     outputs: &[Option<usize>],
     messages: &[Node],
     submitted_digests: &HashMap<usize, [u8; 32]>,
 ) {
     let failed = |tip: usize| {
         matches!(
-            snapshot.calls[&lineage.entries()[tip].id].envelope.outcome,
+            graph.calls[&lineage.entries()[tip].id].envelope.outcome,
             CallOutcome::Error { .. }
         )
     };

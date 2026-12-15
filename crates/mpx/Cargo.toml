@@ -27,11 +27,15 @@ mpx-atif.workspace = true
 mpx-catalog.workspace = true
 mpx-graph.workspace = true
 mpx-protocol.workspace = true
+mpx-redact.workspace = true
 mpx-store = { workspace = true, features = ["sqlite"] }
 mpx-tower = { workspace = true, features = ["store"] }
 nix = { workspace = true, features = ["signal"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "logs", "trace"] }
+prost = "0.14"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
 signal-hook = { workspace = true, features = ["extended-siginfo"] }
 subtle = { workspace = true }
 tempfile = { workspace = true }

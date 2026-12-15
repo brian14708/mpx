@@ -3,19 +3,19 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
-use mpx_graph::{CallOutcome, CallRecord, Error, Result, Thread};
+use mpx_graph::{CallOutcome, CallRecord, Error, MessageGraph, Result, Thread};
 use mpx_protocol::{ContentBlock, Message, ModelResponse, Role, Tool, ToolArguments, ToolCallId};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{ATIF_SCHEMA, AtifExporter, agent_from_user_agent, media};
+use crate::events;
 
 impl AtifExporter<'_> {
     pub(super) fn project_atif(&self, thread: Thread<'_>) -> Result<ProjectedBranch> {
         let mut project = Projection::default();
         let mut agent = None;
-        let snapshot = self.graph.snapshot();
         for entry in thread.calls() {
             let record = entry.record();
             if let Some((name, version)) =
@@ -48,7 +48,7 @@ impl AtifExporter<'_> {
                 project.compaction(replacement.map(|(_, node)| &node.message), timestamp);
             }
             project.submitted(submitted.map(|(_, node)| &node.message));
-            if let Some(index) = project.outcome(record)
+            if let Some(index) = project.outcome(record, self.graph)
                 && let Some(timestamp) = timestamp
             {
                 project.steps[index]["timestamp"] = json!(timestamp);
@@ -56,7 +56,7 @@ impl AtifExporter<'_> {
         }
         let (name, version) = agent.unwrap_or(("unknown", "unknown"));
         let agent = json!({ "name": name, "version": version });
-        Ok(project.document(snapshot.session(), thread.tip(), agent))
+        Ok(project.document(self.graph.session(), thread.tip(), agent))
     }
 }
 
@@ -263,7 +263,9 @@ impl Projection {
                                 *observation = json!({"results": [result]});
                                 0
                             };
-                        if !is_error && let Some(launch) = call.launch {
+                        if *is_error != Some(true)
+                            && let Some(launch) = call.launch
+                        {
                             self.launches
                                 .entry(launch)
                                 .and_modify(|position| *position = None)
@@ -347,15 +349,15 @@ impl Projection {
         calls.pop()
     }
 
-    fn outcome(&mut self, record: &CallRecord) -> Option<usize> {
+    fn outcome(&mut self, record: &CallRecord, graph: &MessageGraph) -> Option<usize> {
         match &record.outcome {
             CallOutcome::Complete { response, reply } => {
-                Some(self.response(reply.as_ref(), response, record))
+                Some(self.response(reply.as_ref(), response, record, graph))
             }
             CallOutcome::Interrupted {
                 partial: Some(response),
                 ..
-            } => Some(self.response(None, response, record)),
+            } => Some(self.response(None, response, record, graph)),
             _ => {
                 self.omitted_calls = true;
                 None
@@ -368,6 +370,7 @@ impl Projection {
         reply: Option<&Message>,
         response: &ModelResponse,
         record: &CallRecord,
+        graph: &MessageGraph,
     ) -> usize {
         let blocks = reply.map_or(response.content.as_slice(), |message| {
             message.content.as_slice()
@@ -380,6 +383,23 @@ impl Projection {
             index
         });
         let step = &mut self.steps[index];
+        if let Some(events) = events::payload(graph.events_for_call(&record.id)) {
+            step["extra"][events::NAMESPACE] = Value::Array(events);
+        }
+        if let Some(calls) = step.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            // The v1 writer can rename repeated tool IDs. Match the original reply blocks.
+            let tools = blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, block)| matches!(block, ContentBlock::ToolCall { .. }));
+            for (call, (index, _)) in calls.iter_mut().zip(tools) {
+                if let Some(events) =
+                    events::payload(graph.events_for_reply_block(&record.id, index))
+                {
+                    call["extra"][events::NAMESPACE] = Value::Array(events);
+                }
+            }
+        }
         if !response.model.is_empty() {
             step["model_name"] = json!(response.model);
         }

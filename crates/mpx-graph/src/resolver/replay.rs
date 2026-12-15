@@ -4,7 +4,10 @@ use mpx_protocol::{ContentBlock, Extensions, Message, Protocol, Role};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::{Error, ObservedCall, ObservedMessageNode, Result, agents::Builtin};
+use crate::{
+    Error, ObservedCall, ObservedMessageNode, Result,
+    agents::{self, ReplayContext},
+};
 
 use super::compaction;
 
@@ -28,7 +31,7 @@ impl Prefix {
 pub(crate) struct PathNode<'a, 'nodes> {
     pub(crate) parent: Option<&'a str>,
     pub(crate) replacement: Option<compaction::Marker<'nodes>>,
-    contexts: std::rc::Rc<HashMap<&'static str, &'nodes str>>,
+    context: Option<ReplayContext<'nodes>>,
     prefix: Prefix,
     path_length: usize,
     message: Option<Fingerprint>,
@@ -47,14 +50,14 @@ pub(crate) fn index_paths<'a, 'nodes>(
         let mut prefix = Prefix::default();
         let mut path_length = 0;
         let mut replacement = None;
-        let mut contexts = std::rc::Rc::default();
+        let mut context = None;
         let mut last_instruction = None;
         while let Some(id) = next {
             if let Some(node) = paths.get(id) {
                 prefix = node.prefix;
                 path_length = node.path_length;
                 replacement = node.replacement;
-                contexts = std::rc::Rc::clone(&node.contexts);
+                context = node.context;
                 last_instruction = node.last_instruction;
                 break;
             }
@@ -72,11 +75,7 @@ pub(crate) fn index_paths<'a, 'nodes>(
         }
         while let Some((id, node)) = pending.pop() {
             replacement = compaction::replacement(replacement, &node.message, path_length);
-            for client in Builtin::all() {
-                if let Some(context) = client.context(&node.message) {
-                    std::rc::Rc::make_mut(&mut contexts).insert(client.namespace(), context);
-                }
-            }
+            context = ReplayContext::from_message(&node.message).or(context);
             let message = if node.message.is_request_instruction() {
                 last_instruction = Some(id);
                 None
@@ -97,7 +96,7 @@ pub(crate) fn index_paths<'a, 'nodes>(
                 PathNode {
                     parent: node.parent,
                     replacement,
-                    contexts: std::rc::Rc::clone(&contexts),
+                    context,
                     prefix,
                     path_length,
                     message,
@@ -139,7 +138,7 @@ fn replay_instructions(message: &Message) -> Option<Message> {
     if !message.role.is(Role::System) {
         return None;
     }
-    let rewritten = Builtin::all().find_map(|client| client.replay_instructions(text))?;
+    let rewritten = agents::replay_instructions(text)?;
     let mut normalized = message.clone();
     normalized.content = vec![ContentBlock::Text {
         text: rewritten,
@@ -173,10 +172,9 @@ pub(crate) fn link_replays(
             if call.previous_response_id.is_none()
                 && let Some(tip) = call.tip
                 && let Some(namespace) = call.client_namespace(thread)
-                && let Some(context) = paths[tip].contexts.get(namespace)
-                && let Some(format) = Builtin::named(namespace)
+                && let Some(context) = paths[tip].context.and_then(|ctx| ctx.for_agent(namespace))
             {
-                let echo = message_fingerprint(reply, Some((format, context)))?;
+                let echo = message_fingerprint(reply, Some(context))?;
                 if history.reply != Some(echo) {
                     replies.push(Reply {
                         prefix: paths[tip].prefix.append(echo),
@@ -358,7 +356,10 @@ fn continued_input<'a>(
     (input, offset)
 }
 
-fn message_fingerprint(message: &Message, replay: Option<(Builtin, &str)>) -> Result<Fingerprint> {
+fn message_fingerprint(
+    message: &Message,
+    replay: Option<ReplayContext<'_>>,
+) -> Result<Fingerprint> {
     let blocks = replay_content(message);
     let role = message.role.value();
     let blocks = if role == Some(&Role::Assistant) {
@@ -377,7 +378,7 @@ fn message_fingerprint(message: &Message, replay: Option<(Builtin, &str)>) -> Re
 
 fn assistant_replay_blocks(
     blocks: &[ContentBlock],
-    replay: Option<(Builtin, &str)>,
+    replay: Option<ReplayContext<'_>>,
 ) -> Result<Vec<Value>> {
     // Clients across protocols can omit unsigned reasoning and empty text on replay.
     // On Gemini, a text signature can also move from its own stream part onto the echoed text.
@@ -470,14 +471,17 @@ fn replay_message(message: &Message) -> bool {
     !replay_content(message).is_empty()
 }
 
-fn semantic_blocks(blocks: &[ContentBlock], replay: Option<(Builtin, &str)>) -> Result<Vec<Value>> {
+fn semantic_blocks(
+    blocks: &[ContentBlock],
+    replay: Option<ReplayContext<'_>>,
+) -> Result<Vec<Value>> {
     blocks
         .iter()
         .map(|block| semantic_block(block, replay))
         .collect()
 }
 
-fn semantic_block(block: &ContentBlock, replay: Option<(Builtin, &str)>) -> Result<Value> {
+fn semantic_block(block: &ContentBlock, replay: Option<ReplayContext<'_>>) -> Result<Value> {
     if let ContentBlock::Text {
         text, extensions, ..
     } = block
@@ -497,9 +501,7 @@ fn semantic_block(block: &ContentBlock, replay: Option<(Builtin, &str)>) -> Resu
             if !arguments.is_text()
                 && let Ok(mut parsed) = arguments.value()
             {
-                if let Some((format, context)) = replay
-                    && let Some(candidate) = format.replay_candidate(name, &parsed, context)
-                {
+                if let Some(candidate) = replay.and_then(|context| context.rewrite(name, &parsed)) {
                     parsed = candidate;
                 }
                 fields.insert("arguments".to_owned(), parsed);

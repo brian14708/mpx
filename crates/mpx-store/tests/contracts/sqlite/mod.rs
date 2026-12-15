@@ -1,5 +1,6 @@
 //! SQLite persistence and backend contracts.
 
+mod benchmark;
 mod concurrency;
 mod queries;
 mod raw;
@@ -7,11 +8,12 @@ mod storage;
 
 use std::{collections::BTreeMap, path::Path};
 
-use mpx_graph::{CallKind, CallOutcome, CallRecord, snapshot::Snapshot};
+use mpx_graph::{CallKind, CallOutcome, CallRecord, MessageGraph};
 use mpx_protocol::{ContentBlock, Message, ModelRequest, ModelResponse, Role, Tool};
 use mpx_store::{
-    AttemptLog, Bundle, ConversationKey, Cursor, Error, Event, HttpMetadata, Outcome, RawBody,
-    RawExchange, Recorder, RecorderConfig, RequestLog, RequestQuery, Sqlite, StoreBackend,
+    AttemptLog, Bundle, ConversationKey, Cursor, Error, HttpMetadata, Outcome, RawBody,
+    RawExchange, Recorder, RecorderConfig, RequestCompletion, RequestLog, RequestQuery, Sqlite,
+    StoreBackend,
 };
 use sqlx::{
     ConnectOptions as _,
@@ -30,7 +32,7 @@ fn key(owner: &str) -> ConversationKey {
 }
 
 fn bundle(scope: &ConversationKey, id: &str, sequence: u64, messages: Vec<Message>) -> Bundle {
-    let event = Event {
+    let event = RequestCompletion {
         started_at: sequence,
         observed_at: sequence + 1,
         duration_ns: 1,
@@ -108,15 +110,6 @@ fn transcript_tool() -> Tool {
     )
 }
 
-async fn read_zstd_json(
-    inspector: &mut SqliteConnection,
-    sql: &'static str,
-) -> mpx_store::Result<serde_json::Value> {
-    let (frame, size): (Vec<u8>, i64) = sqlx::query_as(sql).fetch_one(inspector).await?;
-    let payload = zstd::bulk::decompress(&frame, usize::try_from(size).unwrap())?;
-    Ok(serde_json::from_slice(&payload)?)
-}
-
 #[tokio::test]
 async fn scored_transcripts_round_trip_through_store() -> mpx_store::Result<()> {
     let db = Sqlite::memory().await?;
@@ -135,17 +128,14 @@ async fn scored_transcripts_round_trip_through_store() -> mpx_store::Result<()> 
     db.ingest(vec![complete.clone(), interrupted.clone()])
         .await?;
     assert_eq!(db.call(&scope, "complete").await?, complete.call);
-    let snapshot = Snapshot::from_calls(
+    let snapshot = MessageGraph::from_calls(
         &scope.conversation,
         [
             complete.call.clone().unwrap(),
             interrupted.call.clone().unwrap(),
         ],
     )?;
-    assert_eq!(
-        db.conversation(&scope).await?.transcript.snapshot(),
-        &snapshot
-    );
+    assert_eq!(db.conversation(&scope).await?.transcript, snapshot);
 
     let bundles = db.bundles("owner", RequestQuery::default()).await?;
     assert_eq!(bundles, vec![interrupted, complete]);
@@ -173,7 +163,7 @@ async fn shared_paths_support_exact_queries_and_pruning() -> mpx_store::Result<(
     db.ingest(vec![second.clone(), first.clone()]).await?;
     db.ingest(vec![first.clone()]).await?;
     let graph = db.conversation(&scope).await?;
-    assert_eq!(graph.transcript.snapshot().nodes().count(), 3);
+    assert_eq!(graph.transcript.nodes().count(), 3);
     assert_eq!(db.call(&scope, "b").await?, second.call);
     assert_eq!(db.request("other", "b").await?, None);
     assert_eq!(db.request("owner", "b").await?.unwrap().1, second.attempts);
@@ -206,22 +196,13 @@ async fn shared_paths_support_exact_queries_and_pruning() -> mpx_store::Result<(
     assert_eq!(db.conversations("owner", None, 10).await?[0].started_at, 2);
     assert_eq!(db.prune("owner", 2, 100).await?, 1);
     db.checkpoint().await?;
-    assert_eq!(
-        db.conversation(&scope)
-            .await?
-            .transcript
-            .snapshot()
-            .nodes()
-            .count(),
-        3
-    );
+    assert_eq!(db.conversation(&scope).await?.transcript.nodes().count(), 3);
     assert_eq!(db.prune("owner", 3, 100).await?, 1);
     db.checkpoint().await?;
     assert!(
         db.conversation(&scope)
             .await?
             .transcript
-            .snapshot()
             .nodes()
             .next()
             .is_none()
@@ -283,17 +264,17 @@ async fn call_reads_reject_a_mismatched_tip() -> mpx_store::Result<()> {
         vec![Message::text(Role::User, "content")],
     )])
     .await?;
-    sqlx::query("UPDATE calls SET tip = NULL")
+    sqlx::query("UPDATE calls SET message_count=2")
         .execute(&mut inspect(&path).await?)
         .await?;
 
     assert!(matches!(
         db.call(&scope, "saved").await,
-        Err(Error::Invalid("call key or tip mismatch"))
+        Err(Error::Invalid(_))
     ));
     assert!(matches!(
         db.conversation(&scope).await,
-        Err(Error::Invalid("call key or tip mismatch"))
+        Err(Error::Invalid(_))
     ));
     Ok(())
 }
@@ -337,7 +318,7 @@ async fn deleting_a_conversation_cascades_to_its_requests_and_graph() -> mpx_sto
     let mut inspector = inspect(&path).await?;
     let remaining: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM conversations) + (SELECT count(*) FROM calls)
-              + (SELECT count(*) FROM nodes) + (SELECT count(*) FROM raw_exchanges)
+              + (SELECT count(*) FROM messages)
               + (SELECT count(*) FROM attempts) - 1",
     )
     .fetch_one(&mut inspector)
@@ -353,7 +334,7 @@ async fn bundle_reads_reject_invalid_request_metadata() -> mpx_store::Result<()>
     let db = Sqlite::open(&path).await?;
     db.ingest(vec![bundle(&key("owner"), "id", 1, vec![])])
         .await?;
-    sqlx::query("UPDATE requests SET payload = jsonb('{}')")
+    sqlx::query("UPDATE requests SET metadata = jsonb_remove(metadata, '$.event.streaming')")
         .execute(&mut inspect(&path).await?)
         .await?;
 

@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use mpx_store::{Conversation, ConversationKey, Cursor, RequestQuery, Sqlite, StoreBackend};
+use mpx_store::{Conversation, ConversationKey, Sqlite, StoreBackend};
 use mpx_tower::BoxError;
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -52,9 +52,6 @@ pub(crate) async fn inspect(action: TraceAction) -> Result<(), BoxError> {
         TraceAction::List { path } => {
             list_sessions(&open(path).await?, &mut writer, terminal).await?;
         }
-        TraceAction::Requests { path } => {
-            list_requests(&open(path).await?, &mut writer, terminal).await?;
-        }
         TraceAction::Export {
             session_id,
             path,
@@ -92,12 +89,33 @@ async fn open(path: Option<PathBuf>) -> Result<Sqlite, BoxError> {
 #[derive(Debug)]
 pub(crate) struct AtifV2Session {
     conversation: Conversation,
-    enrichment: BTreeMap<String, mpx_atif::v2::CallMetricsEnrichment>,
     extensions: Vec<mpx_atif::v2::ExtensionRecord>,
 }
 
+fn annotation_payload(annotation: mpx_store::AnnotationRecord) -> mpx_atif::v2::ExtensionPayload {
+    use mpx_atif::v2::ExtensionPayload;
+
+    if annotation.target == mpx_store::AnnotationTarget::Session {
+        return ExtensionPayload {
+            namespace: annotation.namespace,
+            data: annotation.data,
+        };
+    }
+
+    // ATIF extension rows cannot address individual requests, calls, or actions.
+    ExtensionPayload {
+        namespace: "mpx.annotation".into(),
+        data: serde_json::Map::from_iter([
+            ("target".into(), annotation.target.as_str().into()),
+            ("target_id".into(), annotation.target_id.into()),
+            ("updated_at".into(), annotation.updated_at.into()),
+            ("namespace".into(), annotation.namespace.into()),
+            ("data".into(), Value::Object(annotation.data)),
+        ]),
+    }
+}
+
 impl AtifV2Session {
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn load(store: &Sqlite, session_id: &str) -> mpx_store::Result<Option<Self>> {
         let key = ConversationKey {
             owner: OWNER.to_owned(),
@@ -108,110 +126,20 @@ impl AtifV2Session {
             return Ok(None);
         }
 
-        let mut enrichment = BTreeMap::<String, mpx_atif::v2::CallMetricsEnrichment>::new();
-        for (call_id, nanos) in store.conversation_call_timestamps(&key).await? {
-            if nanos != 0
-                && conversation
-                    .transcript
-                    .snapshot()
-                    .call_path(&call_id)
-                    .is_some()
-            {
-                enrichment.insert(
-                    call_id,
-                    mpx_atif::v2::CallMetricsEnrichment::builder()
-                        .started_at_ns(nanos)
-                        .observed_at_ns(nanos)
-                        .build(),
-                );
-            }
-        }
-
-        // Enrich with RequestLog latency, TTFT, provider, and cost metadata when available.
-        let mut cursor = None;
-        loop {
-            let query = RequestQuery {
-                conversation: Some(key.clone()),
-                cursor,
-                limit: 1_000,
-                ..RequestQuery::default()
-            };
-            let Ok(requests) = store.requests(OWNER, query).await else {
-                break;
-            };
-            let Some(last) = requests.last() else {
-                break;
-            };
-            let next_cursor = Cursor {
-                started_at: last.event.started_at,
-                request_id: last.request_id.clone(),
-            };
-            let page_len = requests.len();
-            for req in requests {
-                let entry = if let Some(existing) = enrichment.get_mut(&req.request_id) {
-                    existing
-                } else if conversation
-                    .transcript
-                    .snapshot()
-                    .call_path(&req.request_id)
-                    .is_some()
-                {
-                    enrichment.entry(req.request_id.clone()).or_default()
-                } else {
-                    continue;
-                };
-                if req.event.started_at != 0 {
-                    entry.started_at_ns = Some(req.event.started_at);
-                }
-                if req.event.observed_at != 0 {
-                    entry.observed_at_ns = Some(req.event.observed_at);
-                }
-                if req.event.duration_ns != 0 {
-                    entry.duration_ns = Some(req.event.duration_ns);
-                }
-                entry.time_to_first_token_ns = req.event.time_to_first_token_ns;
-                entry.provider.clone_from(&req.event.provider);
-                entry.request_id = Some(req.request_id.clone());
-                if let Some(cost) = &req.event.cost
-                    && cost.partial == 0
-                    && cost.unavailable == 0
-                    && let Some(units) = cost.units
-                {
-                    #[allow(clippy::cast_precision_loss)]
-                    {
-                        entry.cost_usd = Some((units as f64) / 1_000_000_000.0);
-                    }
-                    entry.cost_source = cost.source.map(|s| match s {
-                        mpx_store::CostSource::Reported => "reported".to_owned(),
-                        mpx_store::CostSource::Estimated | _ => "estimated".to_owned(),
-                    });
-                }
-            }
-            if page_len < 1_000 {
-                break;
-            }
-            cursor = Some(next_cursor);
-        }
-
-        let stored_exts = store.extensions(&key, None, None).await.unwrap_or_default();
-        let extensions = stored_exts
+        let extensions = store
+            .annotations(&key, None, None)
+            .await?
             .into_iter()
-            .map(|ext| {
+            .map(|annotation| {
                 mpx_atif::v2::ExtensionRecord::builder()
-                    .session_id(session_id.to_owned())
-                    .extension(
-                        mpx_atif::v2::ExtensionPayload::builder()
-                            .namespace(ext.namespace)
-                            .data(ext.data)
-                            .build(),
-                    )
+                    .session_id(session_id)
+                    .extension(annotation_payload(annotation))
                     .build()
             })
             .collect();
 
         Ok(Some(Self {
             conversation,
-            enrichment,
             extensions,
         }))
     }
@@ -219,7 +147,6 @@ impl AtifV2Session {
     pub(crate) fn as_input(&self) -> mpx_atif::v2::SessionInput<'_> {
         mpx_atif::v2::SessionInput {
             graph: &self.conversation.transcript,
-            call_enrichment: &self.enrichment,
             extensions: &self.extensions,
         }
     }
@@ -346,7 +273,7 @@ impl AtifSession {
         if conversation.transcript.tips().len() == 0 {
             return Ok(None);
         }
-        let timestamps = atif_timestamps(store, &conversation).await?;
+        let timestamps = atif_timestamps(&conversation)?;
         Ok(Some(Self {
             conversation,
             timestamps,
@@ -385,18 +312,13 @@ fn format_timestamp(nanos: u64) -> Result<String, time::Error> {
     Ok(OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos))?.format(&Rfc3339)?)
 }
 
-async fn atif_timestamps(
-    store: &Sqlite,
-    conversation: &Conversation,
-) -> mpx_store::Result<BTreeMap<String, String>> {
-    store
-        .conversation_call_timestamps(&conversation.key)
-        .await?
-        .into_iter()
-        .filter(|(id, nanos)| {
-            *nanos != 0 && conversation.transcript.snapshot().call_path(id).is_some()
-        })
-        .map(|(id, nanos)| Ok((id, format_timestamp(nanos).map_err(io::Error::other)?)))
+fn atif_timestamps(conversation: &Conversation) -> mpx_store::Result<BTreeMap<String, String>> {
+    conversation
+        .transcript
+        .call_metrics()
+        .iter()
+        .filter_map(|(id, m)| m.observed_at_ns.filter(|n| *n != 0).map(|n| (id, n)))
+        .map(|(id, n)| Ok((id.clone(), format_timestamp(n).map_err(io::Error::other)?)))
         .collect()
 }
 
@@ -426,84 +348,12 @@ async fn list_sessions(
     }
 }
 
-const REQUEST_COLUMNS: [(&str, usize); 8] = [
-    ("SESSION ID", 36),
-    ("REQUEST ID", 36),
-    ("PROTOCOL", 12),
-    ("OPERATION", 11),
-    ("MODEL", 20),
-    ("STATUS", 6),
-    ("OUTCOME", 11),
-    ("DURATION (ms)", 13),
-];
-
-fn write_request_row(
-    writer: &mut impl Write,
-    fields: [&str; REQUEST_COLUMNS.len()],
-    terminal: bool,
-) -> io::Result<()> {
-    if terminal {
-        let (duration, fields) = fields.split_last().expect("list has columns");
-        for (field, (_, width)) in fields.iter().zip(REQUEST_COLUMNS) {
-            write!(writer, "{field:<width$}  ")?;
-        }
-        writeln!(
-            writer,
-            "{duration:>width$}",
-            width = REQUEST_COLUMNS[fields.len()].1
-        )
-    } else {
-        writeln!(writer, "{}", fields.join("\t"))
-    }
-}
-
-async fn list_requests(
-    store: &Sqlite,
-    writer: &mut impl Write,
-    terminal: bool,
-) -> Result<(), BoxError> {
-    write_request_row(writer, REQUEST_COLUMNS.map(|(name, _)| name), terminal)?;
-    let mut query = RequestQuery::default();
-    if terminal {
-        let divider = REQUEST_COLUMNS.map(|(_, width)| "-".repeat(width));
-        write_request_row(writer, divider.each_ref().map(String::as_str), terminal)?;
-    }
-    loop {
-        let page = store.request_summaries(OWNER, query.clone()).await?;
-        let Some(last) = page.last() else {
-            return Ok(());
-        };
-        for row in &page {
-            let status = row
-                .status
-                .map_or_else(|| "-".to_owned(), |status| status.to_string());
-            let duration = (row.duration_ns / 1_000_000).to_string();
-            write_request_row(
-                writer,
-                [
-                    row.session_id.as_deref().unwrap_or("-"),
-                    &row.request_id,
-                    row.protocol.as_deref().unwrap_or("-"),
-                    row.operation.as_deref().unwrap_or("-"),
-                    row.model.as_deref().unwrap_or("-"),
-                    &status,
-                    row.outcome.as_str(),
-                    &duration,
-                ],
-                terminal,
-            )?;
-        }
-        query.cursor = Some(Cursor {
-            started_at: last.started_at,
-            request_id: last.request_id.clone(),
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use mpx_protocol::Usage;
-    use mpx_store::{AttemptLog, Bundle, Event, HttpMetadata, Outcome, RequestLog, Sqlite};
+    use mpx_store::{
+        AttemptLog, Bundle, HttpMetadata, Outcome, RequestCompletion, RequestLog, Sqlite,
+    };
 
     use super::*;
 
@@ -513,7 +363,7 @@ mod tests {
         started_at: u64,
         model: Option<&str>,
     ) -> Bundle {
-        let event = Event {
+        let event = RequestCompletion {
             started_at,
             observed_at: started_at + 10_000_000,
             duration_ns: 42_000_000,
@@ -576,7 +426,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_sessions_and_list_requests_render_tsv_and_terminal_tables() {
+    async fn list_sessions_renders_tsv_and_terminal_tables() {
         let store = Sqlite::memory().await.unwrap();
         store
             .ingest(vec![
@@ -600,28 +450,5 @@ mod tests {
         assert!(tty.contains("SESSION ID"));
         assert!(tty.contains("sess-a"));
         assert!(tty.contains("gpt-5"));
-
-        let mut req_tsv = Vec::new();
-        list_requests(&store, &mut req_tsv, false).await.unwrap();
-        let req_tsv = String::from_utf8(req_tsv).unwrap();
-        let req_lines: Vec<_> = req_tsv.lines().collect();
-        assert_eq!(
-            req_lines[0],
-            "SESSION ID\tREQUEST ID\tPROTOCOL\tOPERATION\tMODEL\tSTATUS\tOUTCOME\tDURATION (ms)"
-        );
-        assert_eq!(
-            req_lines[1],
-            "sess-b\treq-2\tresponses\tgenerate\t-\t200\tcomplete\t42"
-        );
-        assert_eq!(
-            req_lines[2],
-            "sess-a\treq-1\tresponses\tgenerate\tgpt-5\t200\tcomplete\t42"
-        );
-
-        let mut req_tty = Vec::new();
-        list_requests(&store, &mut req_tty, true).await.unwrap();
-        let req_tty = String::from_utf8(req_tty).unwrap();
-        assert_eq!(req_tty.lines().count(), 4);
-        assert!(req_tty.lines().nth(1).unwrap().contains("----------"));
     }
 }

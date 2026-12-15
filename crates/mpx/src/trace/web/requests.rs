@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use mpx_protocol::{Diagnostic, DiagnosticKind, DiagnosticSeverity};
 use mpx_store::{
-    AttemptLog, BodyAvailability, Cursor, Event, HttpHeader, Outcome, RequestLog, RequestQuery,
-    StreamEnd,
+    AttemptLog, BodyAvailability, Cursor, HttpHeader, Outcome, RequestCompletion, RequestLog,
+    RequestQuery, StreamEnd,
 };
 use serde::Deserialize;
 use topcoat::{
@@ -549,7 +549,7 @@ fn diagnostic_card<'a>(cx: &'a Cx, diag: &'a Diagnostic) -> impl View + 'a {
     }
 }
 
-fn event_summary<'a>(cx: &'a Cx, event: &'a Event) -> impl View + 'a {
+fn event_summary<'a>(cx: &'a Cx, event: &'a RequestCompletion) -> impl View + 'a {
     let method_url = match (&event.http.method, &event.http.url) {
         (Some(m), Some(u)) => Some(format!("{m} {u}")),
         (None, Some(u)) => Some(u.clone()),

@@ -15,19 +15,17 @@ pub use io::{
     read_events_jsonl, read_trajectories_jsonl, write_archive_tar_zst, write_events_jsonl,
     write_trajectories_jsonl,
 };
-pub use project::{
-    CallMetricsEnrichment, MPX_EVIDENCE_NAMESPACE, ProjectOptions, SessionInput, project_sessions,
-};
+pub use project::{MPX_EVIDENCE_NAMESPACE, ProjectOptions, SessionInput, project_sessions};
 pub use truncate::{DEFAULT_INLINE_LIMIT_BYTES, OffloadedBlob, TruncationConfig, apply_truncation};
 pub use wire::{
     Action, AgentMetadata, ApprovalInfo, AtifEventsDocument, AtifRecord, AtifTrajectoriesDocument,
     CanonicalAction, CanonicalExtension, CanonicalFileRead, CanonicalFileWrite,
     CanonicalMcpProvenance, CanonicalMultiAction, CanonicalShellCommand, CanonicalSubagent,
     CanonicalTaskStatus, Citation, CompactionInfo, ContentPart, DocumentManifest, DocumentMeta,
-    DocumentType, EnvironmentDefinition, EventBranch, EventRecord, ExtensionPayload,
+    DocumentType, EnvironmentDefinition, ErrorInfo, EventBranch, EventRecord, ExtensionPayload,
     ExtensionRecord, FinalMetrics, GranularTokenUsage, McpServerDefinition, MediaSource,
     ModelMetadata, OutputContentPart, Principal, ReasoningContent, SCHEMA_VERSION, SandboxInfo,
     Session, SessionPatch, SessionRecord, SkillDefinition, Step, StepMetrics, SubagentDefinition,
     ToolDefinition, Trajectory, TrajectoryEvent, TrajectoryPatch, TrajectoryRecord,
-    TrajectoryWithSteps, VcsInfo,
+    TrajectoryWithSteps, TruncatedFields, TruncationInfo, TruncationStrategy, VcsInfo,
 };

@@ -8,11 +8,7 @@ use mpx_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{Action, ErrorInfo, LineageReason, Provenance, TruncatedFields};
-use crate::{
-    CallOutcome, Compaction, Locator, ThreadCall,
-    agents::{Builtin, codex_command_failed},
-};
+use crate::{Action, CallOutcome, Compaction, Locator, ThreadCall, agents::command_failed};
 
 /// Origin role of a consolidated [`Step`].
 #[non_exhaustive]
@@ -52,16 +48,11 @@ pub struct Step {
     /// Captured model call ID that produced or observed this step, when known.
     #[builder(into)]
     pub call_id: Option<String>,
-    /// Source thread ID when this step was copied from a parent/ancestor thread.
+    /// Verified native turn/interaction identifier, when resolved from headers or telemetry.
     #[builder(into)]
-    pub original_thread_id: Option<String>,
-    /// Reason this step was copied from [`Self::original_thread_id`].
-    pub original_reason: Option<LineageReason>,
+    pub turn_id: Option<String>,
     /// Turn source role.
     pub source: StepSource,
-    /// Step-level agent override when different from [`super::Trajectory::agent`].
-    #[builder(into)]
-    pub agent_name: Option<String>,
     /// Model identifier for agent turns, when known.
     #[builder(into)]
     pub model: Option<String>,
@@ -83,38 +74,23 @@ pub struct Step {
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub citations: Vec<Citation>,
-    /// Structured step-level error when the turn failed.
-    pub error: Option<ErrorInfo>,
     /// Normalized stop reason for agent turns, when observed.
     pub stop_reason: Option<EnumToken<StopReason>>,
     /// Token usage for agent turns, when observed.
     pub usage: Option<Usage>,
-    /// Provenance of this consolidated step.
-    #[builder(default)]
-    pub provenance: Provenance,
-    /// Local field-path truncation metadata.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "TruncatedFields::is_empty")]
-    pub truncated_fields: TruncatedFields,
     /// Namespaced step metadata.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Extensions::is_empty")]
     pub extensions: Extensions,
 }
 
+#[derive(Default)]
 struct ActionRegistry {
     used_ids: HashSet<String>,
-    by_raw_id: HashMap<String, Vec<(usize, usize)>>,
+    by_raw_id: HashMap<String, (usize, usize)>,
 }
 
 impl ActionRegistry {
-    fn new() -> Self {
-        Self {
-            used_ids: HashSet::new(),
-            by_raw_id: HashMap::new(),
-        }
-    }
-
     fn allocate(&mut self, raw_id: &str, step_id: usize, position: usize) -> String {
         let mut id = raw_id.to_owned();
         if id.is_empty() || !self.used_ids.insert(id.clone()) {
@@ -128,13 +104,11 @@ impl ActionRegistry {
 
     fn register(&mut self, raw_id: &str, step_idx: usize, act_idx: usize) {
         self.by_raw_id
-            .entry(raw_id.to_owned())
-            .or_default()
-            .push((step_idx, act_idx));
+            .insert(raw_id.to_owned(), (step_idx, act_idx));
     }
 
     fn resolve_latest(&self, raw_id: &str) -> Option<(usize, usize)> {
-        self.by_raw_id.get(raw_id)?.last().copied()
+        self.by_raw_id.get(raw_id).copied()
     }
 }
 
@@ -146,10 +120,14 @@ impl ActionRegistry {
 /// contain only already-joined tool results are folded into those actions rather
 /// than emitted as empty user steps.
 #[must_use]
-pub(crate) fn project_steps(calls: &[ThreadCall<'_>]) -> Vec<Step> {
+pub(crate) fn project_steps(
+    calls: &[ThreadCall<'_>],
+    annotations: &crate::annotation::Annotations,
+) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
-    let mut registry = ActionRegistry::new();
+    let mut registry = ActionRegistry::default();
     for &call in calls {
+        let from = steps.len();
         let mut submitted = call
             .projected_input(call.submitted_from)
             .expect("validated submitted suffix")
@@ -179,7 +157,6 @@ pub(crate) fn project_steps(calls: &[ThreadCall<'_>]) -> Vec<Step> {
                     .call_id(call.id)
                     .source(StepSource::System)
                     .compaction(compaction.clone())
-                    .provenance(Provenance::Observed)
                     .build(),
             );
             block.map(|block| (message, block))
@@ -207,6 +184,7 @@ pub(crate) fn project_steps(calls: &[ThreadCall<'_>]) -> Vec<Step> {
             );
             steps.push(step);
         }
+        annotations.apply(call.id, &mut steps[from..]);
     }
     steps
 }
@@ -242,7 +220,6 @@ fn project_submitted(
                             .map(|(_, block)| StepPart::Block(block.clone()))
                             .collect(),
                     )
-                    .provenance(Provenance::Observed)
                     .build(),
             );
         }
@@ -269,7 +246,6 @@ fn project_submitted(
                         .source(fallback_source)
                         .content(remaining)
                         .actions(unmatched_actions)
-                        .provenance(Provenance::Observed)
                         .build(),
                 );
             }
@@ -317,7 +293,6 @@ fn project_assistant_step<'a>(
                         call: cid.clone(),
                         block: Some(block_idx),
                     }))
-                    .provenance(Provenance::Observed)
                     .build(),
             );
             registry.register(id.as_str(), step_idx, act_idx);
@@ -337,7 +312,6 @@ fn project_assistant_step<'a>(
         .citations(response.map_or_else(Vec::new, |r| r.citations.clone()))
         .maybe_stop_reason(response.map(|r| r.stop_reason.clone()))
         .maybe_usage(response.map(|r| r.usage.clone()))
-        .provenance(Provenance::Observed)
         .build()
 }
 
@@ -351,13 +325,6 @@ fn fold_tool_results<'a>(
 ) -> (Vec<StepPart>, Vec<Action>) {
     let record = call.record();
     let protocol = protocol.or(record.request.protocol);
-    let is_codex = record.agent.as_deref().map_or_else(
-        || {
-            let thread = record.thread.as_ref().map(|thread| thread.id.as_str());
-            Builtin::observed_client(thread, record.user_agent.as_deref()) == Some(Builtin::Codex)
-        },
-        |agent| agent == Builtin::Codex.namespace(),
-    );
     let mut remaining = Vec::new();
     let mut unmatched_actions = Vec::new();
     for (index, block) in blocks {
@@ -379,19 +346,14 @@ fn fold_tool_results<'a>(
                 || name.as_deref().unwrap_or("observation"),
                 |(step, action)| steps[step].actions[action].name.as_str(),
             );
-            let errored = *is_error
-                || match protocol {
-                    Some(Protocol::GenerateContent) => antigravity_command_failed(tool, content),
-                    Some(Protocol::Responses) if is_codex => codex_command_failed(tool, content),
-                    _ => false,
-                };
+            let errored = (*is_error).max(command_failed(record, protocol, tool, content));
             if let Some((step_idx, act_idx)) = origin {
                 let action = &mut steps[step_idx].actions[act_idx];
                 if action.result_locator.is_none() {
                     action.result_locator = Some(locator);
                 }
                 action.output.extend(content.iter().cloned());
-                action.errored |= errored;
+                action.errored = action.errored.max(errored);
             } else {
                 let action_id =
                     registry.allocate(call_id.as_str(), next_step_id, unmatched_actions.len());
@@ -401,8 +363,7 @@ fn fold_tool_results<'a>(
                         .name(tool)
                         .output(content.clone())
                         .result_locator(locator)
-                        .errored(errored)
-                        .provenance(Provenance::Observed)
+                        .maybe_errored(errored)
                         .build(),
                 );
                 remaining.push(StepPart::ActionRef { action_id });
@@ -414,18 +375,105 @@ fn fold_tool_results<'a>(
     (remaining, unmatched_actions)
 }
 
-fn antigravity_command_failed(tool: &str, content: &[ContentBlock]) -> bool {
-    if tool != "run_command" {
-        return false;
+#[cfg(test)]
+mod tests {
+
+    use mpx_protocol::{ContentBlock, Message, ModelRequest, ModelResponse, Role, ToolExecutor};
+
+    use super::*;
+    use crate::{CallOutcome, CallRecord, MessageGraph};
+
+    #[test]
+    fn thread_steps_colocate_tool_calls_and_results_with_interleaved_markers() {
+        let user_msg = Message::text(Role::User, "Run tests");
+        let assistant_reply = ModelResponse::builder()
+            .id("resp_1")
+            .model("claude-sonnet-4-5")
+            .content(vec![
+                ContentBlock::text("Running pytest."),
+                ContentBlock::tool_call("call_1", "Bash", r#"{"command":"pytest"}"#),
+            ])
+            .build();
+        let tool_result_msg = Message::builder()
+            .role(Role::Tool)
+            .content(vec![ContentBlock::ToolResult {
+                call_id: "call_1".into(),
+                name: Some("Bash".to_owned()),
+                content: vec![ContentBlock::text("1 passed")],
+                discovered_tools: None,
+                is_error: Some(false),
+                extensions: Extensions::new(),
+            }])
+            .build();
+        let final_reply = ModelResponse::builder()
+            .id("resp_2")
+            .model("claude-sonnet-4-5")
+            .content(vec![ContentBlock::text("All tests pass.")])
+            .build();
+
+        let c1 = CallRecord::builder()
+            .id("c1")
+            .sequence(1)
+            .request(
+                ModelRequest::builder()
+                    .model("claude-sonnet-4-5")
+                    .messages(vec![user_msg.clone()])
+                    .build(),
+            )
+            .outcome(CallOutcome::complete(assistant_reply.clone()))
+            .build();
+        let c2 = CallRecord::builder()
+            .id("c2")
+            .sequence(2)
+            .request(
+                ModelRequest::builder()
+                    .model("claude-sonnet-4-5")
+                    .messages(vec![
+                        user_msg,
+                        assistant_reply.to_message(),
+                        tool_result_msg,
+                    ])
+                    .build(),
+            )
+            .outcome(CallOutcome::complete(final_reply))
+            .build();
+
+        let graph = MessageGraph::from_calls("sess-1", [c1, c2]).unwrap();
+        let tip = graph.thread("c2").unwrap();
+        let steps = tip.steps();
+        assert_eq!(steps[0].step_id, 1);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].source, StepSource::User);
+        assert_eq!(steps[1].source, StepSource::Agent);
+        assert_eq!(steps[1].call_id.as_deref(), Some("c1"));
+        assert_eq!(steps[1].content.len(), 2);
+        assert!(matches!(
+            &steps[1].content[1],
+            StepPart::ActionRef { action_id } if action_id == "call_1"
+        ));
+        assert_eq!(steps[1].actions.len(), 1);
+        let action = &steps[1].actions[0];
+        assert_eq!(action.action_id, "call_1");
+        assert_eq!(action.name, "Bash");
+        assert_eq!(action.executor, ToolExecutor::Client);
+        assert_eq!(action.errored, Some(false));
+        assert_eq!(action.output, vec![ContentBlock::text("1 passed")]);
+        assert_eq!(
+            action.result_locator,
+            Some(Locator::Input {
+                call: "c2".into(),
+                message: 2,
+                block: Some(0),
+            })
+        );
+        assert_eq!(
+            action.call_locator,
+            Some(Locator::Reply {
+                call: "c1".to_owned(),
+                block: Some(1),
+            })
+        );
+        assert_eq!(steps[2].source, StepSource::Agent);
+        assert_eq!(steps[2].call_id.as_deref(), Some("c2"));
     }
-    let Some(ContentBlock::Text { text, .. }) = content.first() else {
-        return false;
-    };
-    // The client puts the command's exit status on the first line, before stdout and stderr.
-    text.lines()
-        .next()
-        .and_then(|line| line.strip_prefix("Command exited with code "))
-        .and_then(|code| code.strip_suffix('.'))
-        .and_then(|code| code.parse::<i32>().ok())
-        .is_some_and(|code| code != 0)
 }

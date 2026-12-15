@@ -1224,7 +1224,8 @@ pub(super) fn decode_part(
         let is_error = response
             .response
             .as_object()
-            .is_some_and(|object| object.contains_key("error"));
+            .is_some_and(|object| object.contains_key("error"))
+            .then_some(true);
         let content = decode_function_result(
             response.response,
             response.parts,
@@ -1597,7 +1598,8 @@ pub(super) fn encode_part(
                     ),
                 });
             };
-            let (response, parts) = encode_function_result(content, *is_error, path, cx)?;
+            let (response, parts) =
+                encode_function_result(content, *is_error == Some(true), path, cx)?;
             let mut extra = take_extra(extensions, cx, &format!("{path}.extra"))?;
             part.function_response = Some(FunctionResponse {
                 id: nonempty(call_id.as_str()),

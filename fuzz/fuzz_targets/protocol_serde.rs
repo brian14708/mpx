@@ -4,7 +4,7 @@
 use std::fmt::Debug;
 
 use libfuzzer_sys::fuzz_target;
-use mpx_graph::{ErrorInfo, TruncationInfo};
+use mpx_atif::v2::{ErrorInfo, TruncationInfo};
 use mpx_protocol::{
     ApiError, BlobReference, BlockDelta, Citation, Extensions, ModelRequest, ModelResponse,
     PromptCachePolicy, StreamEvent, ToolMetadata,

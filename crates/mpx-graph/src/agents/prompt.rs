@@ -1,11 +1,21 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use mpx_protocol::{ContentBlock, Message, Role};
 use serde_json::Value;
 
 use crate::{Locator, ObservedCall, ObservedMessageNode};
 
-use super::{Builtin, LaunchPrompt, LinkEvidence, Observations, antigravity, unique};
+use super::{
+    Agent, LaunchPrompt, LinkEvidence, Observations, antigravity,
+    antigravity::Antigravity,
+    claude::{self, Claude},
+    unique,
+};
+
+// With no recorded namespace, the prompt itself can identify the client.
+fn allows_antigravity(known: Option<&str>) -> bool {
+    known.is_none_or(|id| id == Antigravity.namespace())
+}
 
 // These unwrapped launch conventions also occur in captures with no client metadata.
 fn plain_launch<'a>(name: &str, arguments: &'a Value) -> Option<&'a str> {
@@ -130,25 +140,20 @@ impl<'a, 'nodes> HistoryIndex<'a, 'nodes> {
         observed: &mut Observations,
     ) {
         let nodes = self.nodes;
-        let mut worker_clients = HashSet::new();
-        for (&root, call) in &self.latest {
+        let has_wrapped_worker = self.latest.iter().any(|(&root, call)| {
             let known = call.client_namespace(observed.by_call.get(call.id).map(String::as_str));
-            for text in user_text_blocks(&nodes[root].message) {
-                if let Some(client) =
-                    unique(Builtin::eligible(known).filter(|c| c.wrapped_prompt(text).is_some()))
-                {
-                    worker_clients.insert(client.namespace());
-                }
-            }
-        }
-        let mut main_histories = HashSet::new();
+            allows_antigravity(known)
+                && user_text_blocks(&nodes[root].message)
+                    .any(|text| antigravity::wrapped_prompt(text).is_some())
+        });
         for (call, root) in paths {
             let existing = observed.by_call.get(call.id);
             let known = call.client_namespace(existing.map(String::as_str));
+            let allow_antigravity = allows_antigravity(known);
             let search_query = if call.length == 2
                 && call.tip == Some(root)
                 && call.previous_response_id.is_none()
-                && known.is_none_or(|client| client == Builtin::Antigravity.namespace())
+                && allow_antigravity
             {
                 nodes[root].parent.and_then(|system| {
                     antigravity::search_worker_query(&nodes[system].message, &nodes[root].message)
@@ -170,19 +175,17 @@ impl<'a, 'nodes> HistoryIndex<'a, 'nodes> {
                 continue;
             }
             let id = existing.cloned().unwrap_or_else(|| {
-                let main_client = unique(Builtin::eligible(known).filter(|client| {
-                    worker_clients.contains(client.namespace())
-                        && user_text_blocks(&nodes[root].message)
-                            .any(|text| client.main_thread_hint(text))
-                }));
-                let id = main_client.map_or_else(
-                    || format!("history:{root}"),
-                    |client| {
-                        let id = format!("{}:{session_id}", client.namespace());
-                        main_histories.insert(id.clone());
-                        id
-                    },
-                );
+                let id = if has_wrapped_worker
+                    && allow_antigravity
+                    && user_text_blocks(&nodes[root].message).any(antigravity::main_thread_hint)
+                {
+                    let id = format!("{}:{session_id}", Antigravity.namespace());
+                    observed.identified.insert(id.clone());
+                    observed.main_history = Some(id.clone());
+                    id
+                } else {
+                    format!("history:{root}")
+                };
                 observed.call(&id, call, None);
                 id
             });
@@ -192,8 +195,6 @@ impl<'a, 'nodes> HistoryIndex<'a, 'nodes> {
                 *group = None;
             }
         }
-        observed.identified.extend(main_histories.iter().cloned());
-        observed.main_history = unique(main_histories.into_iter());
     }
 
     fn observe_named_launches(&self, observed: &mut Observations) {
@@ -208,16 +209,17 @@ impl<'a, 'nodes> HistoryIndex<'a, 'nodes> {
                 continue;
             };
             let known = self.latest[root].client_namespace(Some(parent));
+            if known.is_some_and(|id| id != Claude.namespace()) {
+                continue;
+            }
             for (block, content) in node.message.content.iter().enumerate() {
                 let ContentBlock::Text { text, .. } = content else {
                     continue;
                 };
-                let Some((child, label)) = unique(Builtin::eligible(known).filter_map(|client| {
-                    let (id, label) = client.client_launch(text)?;
-                    Some((format!("{}:{id}", client.namespace()), label))
-                })) else {
+                let Some((local_id, label)) = claude::client_launch(text) else {
                     continue;
                 };
+                let child = format!("{}:{local_id}", Claude.namespace());
                 let (launch, message) = self.first[id];
                 if observed.identified.contains(&child)
                     && observed.threads.get(&child).is_some_and(|thread| {
@@ -246,11 +248,12 @@ impl<'a, 'nodes> HistoryIndex<'a, 'nodes> {
             let Some(agent) = self.groups[&root].as_deref() else {
                 continue;
             };
-            let known = call.client_namespace(Some(agent));
+            let allow_antigravity = allows_antigravity(call.client_namespace(Some(agent)));
             let root_prompts = user_text_blocks(&self.nodes[root].message).flat_map(|text| {
-                let wrapped = unique(Builtin::eligible(known).filter_map(|client| {
-                    Some((Some(client.namespace()), client.wrapped_prompt(text)?))
-                }));
+                let wrapped = allow_antigravity
+                    .then(|| antigravity::wrapped_prompt(text))
+                    .flatten()
+                    .map(|prompt| (Some(Antigravity.namespace()), prompt));
                 std::iter::once((None, text)).chain(wrapped)
             });
             for (format, prompt) in root_prompts {
@@ -287,8 +290,9 @@ impl<'a, 'nodes> HistoryIndex<'a, 'nodes> {
             let Ok(arguments) = arguments.value() else {
                 continue;
             };
-            let known = self.latest[root].client_namespace(Some(parent));
-            let search = if known.is_none_or(|client| client == Builtin::Antigravity.namespace()) {
+            let allow_antigravity =
+                allows_antigravity(self.latest[root].client_namespace(Some(parent)));
+            let search = if allow_antigravity {
                 antigravity::search_query(name, &arguments).and_then(|query| {
                     let workers = self.search_workers.get(query.as_ref())?;
                     Some((query, workers))
@@ -296,13 +300,18 @@ impl<'a, 'nodes> HistoryIndex<'a, 'nodes> {
             } else {
                 None
             };
-            let custom = Builtin::eligible(known).filter_map(|c| {
-                let prompt = c.launch_prompt(name, &arguments)?.trim();
-                (!prompt.is_empty()).then_some((Some(c.namespace()), prompt))
-            });
-            let prompt_match =
-                unique(custom.chain(plain_launch(name, &arguments).map(|p| (None, p))))
-                    .and_then(|key| Some((key.1, prompts.get(&key)?.1?)));
+            let custom = allow_antigravity
+                .then(|| antigravity::launch_prompt(name, &arguments))
+                .flatten()
+                .map(str::trim)
+                .filter(|prompt| !prompt.is_empty())
+                .map(|prompt| (Some(Antigravity.namespace()), prompt));
+            let prompt_match = unique(
+                custom
+                    .into_iter()
+                    .chain(plain_launch(name, &arguments).map(|p| (None, p))),
+            )
+            .and_then(|key| Some((key.1, prompts.get(&key)?.1?)));
             if search.is_none() && prompt_match.is_none() {
                 continue;
             }
@@ -409,7 +418,7 @@ fn successful_launches<'a>(history: &HistoryIndex<'a, '_>) -> Vec<SuccessfulLaun
                 } => {
                     if let Some((node, index)) = calls.remove(call_id) {
                         changes.push((call_id, Some((node, index))));
-                        if !is_error {
+                        if *is_error != Some(true) {
                             let result_order = history.first[id].0.order();
                             let index_in_launches =
                                 *seen.entry((node, index)).or_insert(launches.len());

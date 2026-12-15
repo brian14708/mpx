@@ -17,12 +17,9 @@ Pass agent arguments after `--`. To run against a different model, put
 See `mpx run --help` for selectors and provider options. From the repository
 root, use `nix run . --` or `cargo run --locked -p mpx --` in place of `mpx`.
 
-For translated requests, MPX looks up model metadata for the standard provider
-endpoints and OpenRouter. Other upstreams use protocol defaults.
-
-Run with your usual agent setup. `mpx run claude` requests Claude Code gateway
-hints by default. Set `CLAUDE_CODE_GATEWAY_HINT_HEADERS=0` to opt out. Claude
-settings can also set this value.
+By default, `mpx run` captures the child agent's OTLP logs and traces alongside
+model traffic. Pass `--no-otel` to leave the agent's telemetry exporters
+untouched.
 
 ## Inspect traces
 
@@ -31,18 +28,12 @@ Run `mpx trace serve` and open the printed URL. The default database is
 `XDG_STATE_HOME` is absolute. To use a custom database, pass `--trace-db FILE`
 to `mpx run` and `--path FILE` to `mpx trace serve`.
 
-Search **Sessions** by ID and select a session to explore its steps.
-In **Branches**, choose a conversation by its prompt or search
-long lists by name, preview, or ID. Follow a child from its starting step
-and use the parent link to return. Select a step or action to inspect its source, or use **Calls**
-to browse model calls in sequence. **Tool request** and **Tool result** can
-point to different calls. **Raw** shows the selected item as JSON.
-Expand **Messages** inside a **Model call** to review its input history.
-Use **Chart** to explore the filtered trace and **Export** for session downloads.
-Sessions without normalized calls list available boundary requests. Reload the
-page to see newly captured requests.
-Traces and exports can contain prompts, replies,
-and tool content.
+This version requires a fresh database. If the default file uses the previous
+schema, keep it for use with the previous MPX version and pass a new path with
+`--trace-db`. Traces and exports can contain prompts, replies, and tool content.
+
+Search **Sessions** by ID, switch **Branches**, follow delegated subagents,
+inspect **Calls**, and download exports from the **Export** menu.
 
 ## Export traces
 
@@ -53,17 +44,20 @@ mpx trace export session-a --format v2-events > session-a.atif-e.jsonl
 mpx trace export session-a --format v1 > session-a.v1.jsonl
 ```
 
-Find a session ID with `mpx trace list`. Export one session as ATIF v2
-trajectories JSONL on standard output (default), use `-o` to write a new
-`.tar.zst` archive, pass `--format v2-events` for ATIF v2 events
-(`.atif-e.jsonl`), or pass `--format v1` for ATIF v1.8 JSONL. To export from
-a custom database, pass its path after the session ID.
+Find a session ID with `mpx trace list`. Export as ATIF v2 trajectories JSONL
+(default), a `.tar.zst` archive (`-o`), ATIF v2 events (`--format v2-events`),
+or ATIF v1.8 JSONL (`--format v1`). Pass a database path after the session ID
+to export from a custom file.
 
-For exports with embedded media, disable Harbor's local media-file check.
+Matched events appear in `extra["mpx.events"]` on ATIF v1.8 steps and
+tool calls, and in `extensions["mpx.events"]` on ATIF v2 steps and actions.
+Each entry includes an RFC 3339 UTC `timestamp` and any source-defined attributes.
+When known, `duration_ms` gives elapsed milliseconds, including fractional milliseconds.
+The optional `kind` is `instant` for a point in time or `interval` for a span of time.
+Each entry retains its `id` and `sequence`. The export includes `source` and `trace`
+when present and omits `trace.flags` when it is zero.
 
 ## Pricing
 
 The viewer estimates token costs in USD using provider list rates. Run
-`mpx pricing refresh` to force-download and validate the rate catalog. The command
-logs the download start and prints the refreshed catalog path. Running agents check
-the catalog at startup and refresh it weekly for the lifetime of the process.
+`mpx pricing refresh` to refresh the rate catalog on demand.

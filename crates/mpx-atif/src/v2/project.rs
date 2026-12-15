@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use base64::{Engine as _, engine::general_purpose};
 use bon::Builder;
 use mpx_graph::{
-    CallOutcome, Delegation, Locator, MessageGraph, Provenance, StepPart, StepSource, Thread,
+    CallMetrics, CallOutcome, Delegation, Locator, MessageGraph, StepPart, StepSource, Thread,
 };
 use mpx_protocol::{
     BlobReference, ContentBlock, EnumToken, Extensions, MediaSource as ProtoMediaSource,
@@ -30,33 +30,10 @@ use super::{
 
 /// Reverse-DNS namespace used to link ATIF v2.0 records back to MPX boundary evidence.
 pub const MPX_EVIDENCE_NAMESPACE: &str = "mpx.evidence";
+/// Reverse-DNS namespace for native turn identifiers and turn timing directory.
+pub const MPX_TURN_NAMESPACE: &str = "mpx.turn";
+use crate::events;
 const MPX_CONTEXT_NAMESPACE: &str = "mpx.context";
-
-/// Per-call timing, latency, retry, and cost metadata supplied by `mpx-store`.
-#[derive(Debug, Clone, Default, PartialEq, Builder)]
-pub struct CallMetricsEnrichment {
-    /// Request start timestamp in Unix nanoseconds.
-    pub started_at_ns: Option<u64>,
-    /// Request completion/observation timestamp in Unix nanoseconds.
-    pub observed_at_ns: Option<u64>,
-    /// Total inference wall time in nanoseconds.
-    pub duration_ns: Option<u64>,
-    /// Time to first token in nanoseconds, when streaming.
-    pub time_to_first_token_ns: Option<u64>,
-    /// Provider name (e.g. `"anthropic"`, `"openai"`, `"google"`).
-    #[builder(into)]
-    pub provider: Option<String>,
-    /// Cost in USD (when complete pricing was available).
-    pub cost_usd: Option<f64>,
-    /// Cost provenance (`"reported"` or `"estimated"`).
-    #[builder(into)]
-    pub cost_source: Option<String>,
-    /// Number of low-level transport retries (upstream attempts minus 1).
-    pub retry_count: Option<u64>,
-    /// Originating gateway request identifier.
-    #[builder(into)]
-    pub request_id: Option<String>,
-}
 
 /// Configuration for projecting MPX graphs into ATIF v2.0.
 #[derive(Debug, Clone, PartialEq, Eq, Builder)]
@@ -89,8 +66,7 @@ impl Default for ProjectOptions {
 pub struct SessionInput<'a> {
     /// Reconstructed message graph for the session.
     pub graph: &'a MessageGraph,
-    /// Per-call store enrichment keyed by `call_id`.
-    pub call_enrichment: &'a BTreeMap<String, CallMetricsEnrichment>,
+
     /// Out-of-band extension records to pass through at EOF.
     pub extensions: &'a [ExtensionRecord],
 }
@@ -182,8 +158,7 @@ fn project_single_session(
     media_blobs: &mut BTreeMap<String, OffloadedBlob>,
     used_ids: &mut HashSet<String>,
 ) -> Result<ProjectedSession> {
-    let snapshot = input.graph.snapshot();
-    let session_id_str = snapshot.session();
+    let session_id_str = input.graph.session();
     let session_id = (!session_id_str.is_empty()).then(|| session_id_str.to_owned());
 
     let tips: Vec<Thread<'_>> = input.graph.tips().collect();
@@ -287,7 +262,7 @@ fn project_single_session(
             plan.thread,
             &plan.trajectory_id,
             session_id.as_deref(),
-            input.call_enrichment,
+            input.graph,
             options,
             media_blobs,
         )?;
@@ -328,6 +303,7 @@ fn project_single_session(
                 entry.step_call_ids.drain(..shared_prefix);
                 entry.action_call_blocks.drain(..shared_prefix);
                 entry.tws.trajectory.parent_steps_excluded = Some(true);
+                prune_turn_directory(&mut entry.tws);
             } else {
                 for step in entry.tws.steps.iter_mut().take(shared_prefix) {
                     step.original_trajectory_id = Some(parent_id.clone());
@@ -411,10 +387,11 @@ fn project_thread_to_v2(
     thread: Thread<'_>,
     trajectory_id: &str,
     session_id: Option<&str>,
-    enrichment: &BTreeMap<String, CallMetricsEnrichment>,
+    graph: &MessageGraph,
     options: &ProjectOptions,
     media_blobs: &mut BTreeMap<String, OffloadedBlob>,
 ) -> Result<ProjectedThread> {
+    let enrichment = graph.call_metrics();
     let calls = thread.calls();
     let call_by_id: HashMap<&str, mpx_graph::ThreadCall<'_>> =
         calls.iter().map(|c| (c.id, *c)).collect();
@@ -478,14 +455,16 @@ fn project_thread_to_v2(
             }
         }
 
-        let start_time = enrich
-            .and_then(|e| e.started_at_ns)
+        let start_time = ir_step
+            .start_time_ns
             .filter(|&ns| ns != 0)
+            .or_else(|| enrich.and_then(|e| e.started_at_ns).filter(|&ns| ns != 0))
             .map(format_timestamp_ns)
             .transpose()?;
-        let end_time = enrich
-            .and_then(|e| e.observed_at_ns)
+        let end_time = ir_step
+            .end_time_ns
             .filter(|&ns| ns != 0)
+            .or_else(|| enrich.and_then(|e| e.observed_at_ns).filter(|&ns| ns != 0))
             .map(format_timestamp_ns)
             .transpose()?
             .or_else(|| start_time.clone());
@@ -535,11 +514,19 @@ fn project_thread_to_v2(
                 .collect();
 
             let mut act_ext = ir_act.extensions.clone();
+            if let Some(Locator::Reply {
+                call,
+                block: Some(block),
+            }) = &ir_act.call_locator
+                && let Some(data) = events::payload(graph.events_for_reply_block(call, *block))
+            {
+                events::extensions::insert(&mut act_ext, data);
+            }
             if options.include_evidence_extensions {
                 let mut ev = Map::new();
                 ev.insert(
                     "provenance".to_owned(),
-                    Value::String(provenance_str(ir_act.provenance).to_owned()),
+                    Value::String("observed".to_owned()),
                 );
                 if let Some(loc) = &ir_act.call_locator
                     && let Ok(v) = serde_json::to_value(loc)
@@ -558,18 +545,27 @@ fn project_thread_to_v2(
                 Action::builder()
                     .action_id(ir_act.action_id.clone())
                     .action_type("tool")
-                    .maybe_parent_action_id(ir_act.parent_action_id.clone())
                     .executor(executor_str(ir_act.executor))
-                    .maybe_environment_name(ir_act.environment_name.clone())
-                    .maybe_task_id(ir_act.task_id.clone())
-                    .maybe_task_detached(ir_act.task_detached.then_some(true))
-                    .maybe_errored(ir_act.errored.then_some(true))
-                    .maybe_error(ir_act.error.clone())
+                    .maybe_start_time(
+                        ir_act
+                            .start_time_ns
+                            .filter(|&ns| ns != 0)
+                            .map(format_timestamp_ns)
+                            .transpose()?,
+                    )
+                    .maybe_end_time(
+                        ir_act
+                            .end_time_ns
+                            .filter(|&ns| ns != 0)
+                            .map(format_timestamp_ns)
+                            .transpose()?,
+                    )
+                    .maybe_approval(ir_act.approval.as_ref().map(project_approval).transpose()?)
+                    .maybe_metrics(action_metrics(ir_act))
+                    .maybe_errored(ir_act.errored)
                     .name(ir_act.name.clone())
-                    .maybe_uri(ir_act.uri.clone())
                     .maybe_arguments(args)
                     .output(output)
-                    .truncated_fields(ir_act.truncated_fields.clone())
                     .extensions(act_ext)
                     .build(),
             );
@@ -630,6 +626,18 @@ fn project_thread_to_v2(
                 Map::from_iter([("is_copied_context".to_owned(), Value::Bool(true))]),
             );
         }
+        if let Some(turn_id) = &ir_step.turn_id {
+            step_ext.insert_namespace(
+                MPX_TURN_NAMESPACE,
+                Map::from_iter([("id".to_owned(), Value::String(turn_id.clone()))]),
+            );
+        }
+        if ir_step.source == StepSource::Agent
+            && let Some(call) = ir_step.call_id.as_deref()
+            && let Some(data) = events::payload(graph.events_for_call(call))
+        {
+            events::extensions::insert(&mut step_ext, data);
+        }
         if options.include_evidence_extensions {
             let mut ev = Map::new();
             if let Some(cid) = &ir_step.call_id {
@@ -640,7 +648,7 @@ fn project_thread_to_v2(
             }
             ev.insert(
                 "provenance".to_owned(),
-                Value::String(provenance_str(ir_step.provenance).to_owned()),
+                Value::String("observed".to_owned()),
             );
             step_ext.insert_namespace(MPX_EVIDENCE_NAMESPACE, ev);
         }
@@ -664,7 +672,6 @@ fn project_thread_to_v2(
                     StepSource::Agent => "agent",
                     StepSource::System | _ => "system",
                 })
-                .maybe_agent_name(ir_step.agent_name)
                 .maybe_start_time(start_time)
                 .maybe_end_time(end_time)
                 .maybe_model(model_override)
@@ -672,10 +679,8 @@ fn project_thread_to_v2(
                 .content(content)
                 .actions(actions)
                 .citations(citations)
-                .maybe_error(ir_step.error)
                 .maybe_stop_reason(stop_reason)
                 .maybe_metrics(metrics)
-                .truncated_fields(ir_step.truncated_fields)
                 .extensions(step_ext)
                 .build(),
         );
@@ -697,6 +702,32 @@ fn project_thread_to_v2(
 
     let status = derive_trajectory_status(&steps);
     let mut traj_ext = Extensions::new();
+    let mut directory = Map::new();
+    for step in &steps {
+        if let Some(id) = step
+            .extensions
+            .namespace(MPX_TURN_NAMESPACE)
+            .and_then(|m| m.get("id"))
+            .and_then(Value::as_str)
+            && !directory.contains_key(id)
+        {
+            let timing = thread.turn_timing(id).unwrap_or_default();
+            let mut data = Map::new();
+            if let Some(ns) = timing.start_ns.filter(|&ns| ns != 0) {
+                data.insert("start_time".into(), format_timestamp_ns(ns)?.into());
+            }
+            if let Some(ns) = timing.end_ns.filter(|&ns| ns != 0) {
+                data.insert("end_time".into(), format_timestamp_ns(ns)?.into());
+            }
+            directory.insert(id.into(), Value::Object(data));
+        }
+    }
+    if !directory.is_empty() {
+        traj_ext.insert_namespace(
+            MPX_TURN_NAMESPACE,
+            Map::from_iter([("turns".into(), Value::Object(directory))]),
+        );
+    }
     if options.include_evidence_extensions {
         let mut ev = Map::new();
         ev.insert(
@@ -855,7 +886,9 @@ fn roll_up_steps<'a>(
             }
         }
         for action in &step.actions {
-            if let Some(m) = &action.metrics {
+            if let Some(m) = &action.metrics
+                && action_is_llm_call(action, m)
+            {
                 total_llm_calls = total_llm_calls.saturating_add(1);
                 accumulate_step_metrics(
                     m,
@@ -1134,7 +1167,7 @@ pub(crate) fn update_latest(slot: &mut Option<(i128, String)>, ts: &str) {
 pub(crate) fn build_step_metrics(
     usage: Option<&Usage>,
     response: Option<&mpx_protocol::ModelResponse>,
-    enrich: Option<&CallMetricsEnrichment>,
+    enrich: Option<&CallMetrics>,
 ) -> Option<StepMetrics> {
     let mut m = StepMetrics::default();
     if let Some(u) = usage {
@@ -1189,7 +1222,7 @@ fn build_step_model(
     step_model: Option<&str>,
     default_model: Option<&str>,
     call: Option<mpx_graph::ThreadCall<'_>>,
-    enrich: Option<&CallMetricsEnrichment>,
+    enrich: Option<&CallMetrics>,
 ) -> Option<ModelMetadata> {
     let different_model = step_model.filter(|m| Some(*m) != default_model);
     let reasoning = call.and_then(|c| c.record().request.reasoning.as_ref());
@@ -1604,15 +1637,6 @@ pub(crate) const fn executor_str(executor: ToolExecutor) -> &'static str {
     }
 }
 
-const fn provenance_str(provenance: Provenance) -> &'static str {
-    match provenance {
-        Provenance::Observed => "observed",
-        Provenance::Supplied => "supplied",
-        Provenance::Inferred => "inferred",
-        Provenance::Unknown | _ => "unknown",
-    }
-}
-
 pub(crate) fn map_stop_reason(token: &EnumToken<StopReason>) -> String {
     match token.value() {
         Some(StopReason::EndTurn | StopReason::StopSequence) => "completed".to_owned(),
@@ -1622,4 +1646,88 @@ pub(crate) fn map_stop_reason(token: &EnumToken<StopReason>) -> String {
         Some(StopReason::Refusal(_)) => "refused".to_owned(),
         _ => token.text().to_owned(),
     }
+}
+
+fn project_approval(value: &mpx_graph::ApprovalInfo) -> Result<super::ApprovalInfo> {
+    use mpx_graph::{ApprovalAuthority, ApprovalDecision};
+    let decision = match value.decision {
+        ApprovalDecision::Approved => "approved",
+        ApprovalDecision::Rejected => "rejected",
+        ApprovalDecision::Timeout => "timeout",
+        _ => return Err(crate::Error::Invalid("unknown approval decision".into())),
+    };
+    let authority = match value.authority {
+        ApprovalAuthority::User => "user",
+        ApprovalAuthority::Agent => "agent",
+        ApprovalAuthority::Policy => "policy",
+        _ => return Err(crate::Error::Invalid("unknown approval authority".into())),
+    };
+    Ok(super::ApprovalInfo::builder()
+        .decision(decision)
+        .authority(authority)
+        .maybe_reason(value.reason.clone())
+        .maybe_reviewer(value.reviewer.clone())
+        .maybe_decision_time(
+            value
+                .decision_time_ns
+                .filter(|&ns| ns != 0)
+                .map(format_timestamp_ns)
+                .transpose()?,
+        )
+        .extensions(value.extensions.clone())
+        .build())
+}
+
+const fn action_is_llm_call(action: &Action, m: &StepMetrics) -> bool {
+    action.model.is_some()
+        || m.input_tokens.is_some()
+        || m.output_tokens.is_some()
+        || m.cache_read_tokens.is_some()
+        || m.cache_write_tokens.is_some()
+        || m.reasoning_tokens.is_some()
+        || m.cost_usd.is_some()
+        || m.response_id.is_some()
+}
+
+fn prune_turn_directory(tws: &mut TrajectoryWithSteps) {
+    let remaining: HashSet<String> = tws
+        .steps
+        .iter()
+        .filter_map(|step| {
+            step.extensions
+                .namespace(MPX_TURN_NAMESPACE)
+                .and_then(|m| m.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    let Some(mut turn_ns) = tws
+        .trajectory
+        .extensions
+        .namespace(MPX_TURN_NAMESPACE)
+        .cloned()
+    else {
+        return;
+    };
+    if let Some(Value::Object(turns)) = turn_ns.get_mut("turns") {
+        turns.retain(|id, _| remaining.contains(id));
+        if turns.is_empty() {
+            tws.trajectory
+                .extensions
+                .remove_namespace(MPX_TURN_NAMESPACE);
+        } else {
+            tws.trajectory
+                .extensions
+                .insert_namespace(MPX_TURN_NAMESPACE, turn_ns);
+        }
+    }
+}
+
+fn action_metrics(action: &mpx_graph::Action) -> Option<StepMetrics> {
+    let start = action.start_time_ns.filter(|&ns| ns != 0)?;
+    let end = action.end_time_ns.filter(|&ns| ns != 0)?;
+    let ns = end.checked_sub(start)?;
+    #[allow(clippy::cast_precision_loss)]
+    let ms = ns as f64 / 1e6;
+    Some(StepMetrics::builder().duration_ms(ms).build())
 }

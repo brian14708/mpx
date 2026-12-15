@@ -1,39 +1,77 @@
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     sync::OnceLock,
 };
 
 use mpx_protocol::Message;
 
-use crate::{CallKind, classifier::classify_record, lineage::Resolved, snapshot::Snapshot};
+use crate::{
+    CallKind, CallMetrics, Event, annotation::Annotations, classifier::classify_record,
+    lineage::Resolved,
+};
 
+mod capture;
 mod thread;
 mod tips;
 
+pub use capture::{CallPath, MessageNode};
 pub use thread::{Delegation, Thread, ThreadCall};
 
-/// Resolved message and call relationships for a captured session.
+/// A session's captured calls, shared message paths, and lazily resolved histories.
 #[derive(Debug)]
 pub struct MessageGraph {
-    snapshot: Snapshot,
-    resolved: OnceLock<Graph>,
+    session: String,
+    events: Vec<Event>,
+    event_ids: HashMap<String, usize>,
+    nodes: Vec<MessageNode>,
+    node_index: BTreeMap<String, usize>,
+    calls: BTreeMap<String, CallPath>,
+    metrics: BTreeMap<String, CallMetrics>,
+    resolved: OnceLock<ResolvedGraph>,
 }
 
 impl MessageGraph {
-    /// Build a graph over a validated compact capture using automatic classification.
-    /// Use [`Snapshot::from_calls`] to compact full call records first.
+    /// Attach call-level gateway measurements without copying message content.
     #[must_use]
-    pub const fn from_snapshot(snapshot: Snapshot) -> Self {
-        Self {
-            snapshot,
-            resolved: OnceLock::new(),
-        }
+    pub fn with_call_metrics(mut self, metrics: BTreeMap<String, CallMetrics>) -> Self {
+        self.metrics = metrics;
+        self.resolved.take();
+        self
+    }
+    /// Captured gateway measurements, keyed by call identity.
+    ///
+    /// Includes both store-supplied metrics attached via [`Self::with_call_metrics`]
+    /// and direct [`crate::Fact::Metrics`] annotations in the graph.
+    #[must_use]
+    pub fn call_metrics(&self) -> &BTreeMap<String, CallMetrics> {
+        &self.resolved().annotations.metrics
     }
 
-    /// Borrow the compact capture, including exact submitted message paths.
-    #[must_use]
-    pub const fn snapshot(&self) -> &Snapshot {
-        &self.snapshot
+    /// Events matched to the call itself, ordered by timestamp and ID.
+    /// Use [`Self::events`] for the full capture, including duplicates and unmatched events.
+    pub fn events_for_call(&self, call: &str) -> impl ExactSizeIterator<Item = &Event> {
+        self.matched_events(call, None)
+    }
+
+    /// Events matched to a zero-based reply block, ordered by timestamp and ID.
+    pub fn events_for_reply_block(
+        &self,
+        call: &str,
+        block: usize,
+    ) -> impl ExactSizeIterator<Item = &Event> {
+        self.matched_events(call, Some(block))
+    }
+
+    fn matched_events(
+        &self,
+        call: &str,
+        reply_block: Option<usize>,
+    ) -> impl ExactSizeIterator<Item = &Event> {
+        self.resolved()
+            .annotations
+            .events_for(call, reply_block)
+            .iter()
+            .map(|&i| &self.events[i])
     }
 
     /// Open a thread at the selected call, including nonterminal calls.
@@ -41,18 +79,18 @@ impl MessageGraph {
     /// A captured call has a view even when its thread identity is unknown.
     #[must_use]
     pub fn thread(&self, call_id: &str) -> Option<Thread<'_>> {
-        let graph = self.graph();
+        let graph = self.resolved();
         graph
             .lineage
             .index(call_id)
-            .map(|index| Thread::new(&self.snapshot, graph, index))
+            .map(|index| Thread::new(self, index))
     }
 
     /// Terminal conversation histories in descending capture order. Auxiliary calls, interrupted
     /// calls, and failures whose history another tip already covers are omitted.
     pub fn tips(&self) -> impl ExactSizeIterator<Item = Thread<'_>> + '_ {
-        let graph = self.graph();
-        Thread::from_indices(&self.snapshot, graph, graph.lineage.tip_indices())
+        let graph = self.resolved();
+        Thread::from_indices(self, graph.lineage.tip_indices())
     }
 
     /// Open the identified main thread at its latest tip.
@@ -60,80 +98,104 @@ impl MessageGraph {
     /// Returns `None` if the available evidence does not identify a main thread.
     #[must_use]
     pub fn main(&self) -> Option<Thread<'_>> {
-        let graph = self.graph();
+        let graph = self.resolved();
         graph
             .lineage
             .thread_graph()
             .main()
             .and_then(|id| graph.lineage.identified_tips(id).first())
-            .map(|&index| Thread::new(&self.snapshot, graph, index))
+            .map(|&index| Thread::new(self, index))
     }
 
-    fn graph(&self) -> &Graph {
+    /// Observations that could not be safely attached.
+    pub fn unresolved_events(&self) -> impl ExactSizeIterator<Item = &Event> {
+        self.resolved()
+            .annotations
+            .unresolved
+            .iter()
+            .map(|&i| &self.events()[i])
+    }
+    /// Counts of linked and unmatched runtime records.
+    #[must_use]
+    pub fn annotation_stats(&self) -> crate::AnnotationStats {
+        let unresolved = self.resolved().annotations.unresolved.len();
+        crate::AnnotationStats {
+            matched: self.events().len() - unresolved,
+            unresolved,
+        }
+    }
+    fn resolved(&self) -> &ResolvedGraph {
         self.resolved.get_or_init(|| self.build_graph())
     }
 
-    fn build_graph(&self) -> Graph {
-        let session = self.snapshot.session();
+    fn build_graph(&self) -> ResolvedGraph {
+        let session = self.session();
         let observations: Vec<_> = self
-            .snapshot
             .calls()
             .map(|path| {
                 let mut call = path.observe();
                 if call.agent.is_none() {
-                    let mut last = path.tip.as_deref().and_then(|id| self.snapshot.node(id));
+                    let mut last = path.tip.as_deref().and_then(|id| self.node(id));
                     let mut instruction = None;
                     while let Some(node) = last.filter(|node| node.message.is_request_instruction())
                     {
                         instruction = Some(&node.message);
-                        last = node.parent.as_deref().and_then(|id| self.snapshot.node(id));
+                        last = node.parent.as_deref().and_then(|id| self.node(id));
                     }
                     let first_message = instruction.or_else(|| {
                         let mut node = last?;
                         while let Some(parent) = node.parent.as_deref() {
-                            node = self.snapshot.node(parent)?;
+                            node = self.node(parent)?;
                         }
                         Some(&node.message)
                     });
                     let last_message = last.map(|node| &node.message);
-                    let facts = classify_record(&path.envelope, first_message, last_message);
+                    let (agent, kind) =
+                        classify_record(&path.envelope, first_message, last_message);
                     if call.kind == CallKind::Turn
                         && call.thread.is_none()
-                        && let Some(kind) = facts.kind
+                        && let Some(kind) = kind
                     {
                         call.kind = kind;
                     }
-                    call.agent = facts.agent;
+                    call.agent = agent;
                 }
                 call
             })
             .collect();
         let nodes = self
-            .snapshot
             .node_index
             .iter()
-            .map(|(id, &idx)| (id.as_str(), self.snapshot.nodes[idx].observe()))
+            .map(|(id, &idx)| (id.as_str(), self.nodes[idx].observe()))
             .collect();
         let lineage = crate::resolver::resolve(session, &observations, &nodes)
-            .expect("validated snapshot resolves without error");
-        Graph::build(lineage, &self.snapshot)
+            .expect("validated graph resolves without error");
+        ResolvedGraph::build(
+            lineage,
+            self,
+            Annotations::resolve(self, &observations, &self.metrics),
+        )
     }
 }
 
 impl Clone for MessageGraph {
     fn clone(&self) -> Self {
-        Self::from_snapshot(self.snapshot.clone())
-    }
-}
-
-impl PartialEq for MessageGraph {
-    fn eq(&self, other: &Self) -> bool {
-        self.snapshot == other.snapshot
+        Self {
+            session: self.session.clone(),
+            events: self.events.clone(),
+            event_ids: self.event_ids.clone(),
+            nodes: self.nodes.clone(),
+            node_index: self.node_index.clone(),
+            calls: self.calls.clone(),
+            metrics: self.metrics.clone(),
+            resolved: OnceLock::new(),
+        }
     }
 }
 
 #[derive(Debug)]
-struct Graph {
+struct ResolvedGraph {
+    annotations: Annotations,
     lineage: Resolved,
     outputs: Vec<Option<usize>>,
     messages: Vec<Node>,
@@ -151,16 +213,16 @@ enum GraphMessage {
     Reply(Message),
 }
 
-impl Graph {
-    fn build(mut lineage: Resolved, snapshot: &Snapshot) -> Self {
-        let mut outputs = Vec::with_capacity(snapshot.calls.len());
+impl ResolvedGraph {
+    fn build(mut lineage: Resolved, graph: &MessageGraph, annotations: Annotations) -> Self {
+        let mut outputs = Vec::with_capacity(graph.calls.len());
         let mut messages = Vec::new();
         let mut inputs = HashMap::new();
         let mut edges = HashMap::new();
         let mut digests = HashMap::new();
         let mut pending = Vec::new();
         for entry in lineage.entries() {
-            let call = &snapshot.calls[&entry.id];
+            let call = &graph.calls[&entry.id];
             let reset = entry.compaction.is_some() && entry.previous_response_id.is_none();
             let continuation = entry.parent.filter(|_| !reset);
             let from = entry.submitted_from;
@@ -169,7 +231,7 @@ impl Graph {
                 let digest = match digests.entry(node_idx) {
                     Entry::Occupied(entry) => *entry.get(),
                     Entry::Vacant(entry) => {
-                        *entry.insert(message_digest(&snapshot.nodes[node_idx].message))
+                        *entry.insert(message_digest(&graph.nodes[node_idx].message))
                     }
                 };
                 *edges.entry((parent, digest)).or_insert_with(|| {
@@ -185,13 +247,13 @@ impl Graph {
             let anchor = (parent, from);
             let mut path = call.tip.as_deref();
             for _ in from..call.length {
-                let id = path.expect("validated snapshot submitted suffix");
-                let node_idx = snapshot.node_index[id];
+                let id = path.expect("validated graph submitted suffix");
+                let node_idx = graph.node_index[id];
                 if let Some(&index) = inputs.get(&(anchor, node_idx)) {
                     parent = Some(index);
                     break;
                 }
-                let node = &snapshot.nodes[node_idx];
+                let node = &graph.nodes[node_idx];
                 if !node.message.is_request_instruction() {
                     pending.push(node_idx);
                 }
@@ -203,7 +265,7 @@ impl Graph {
                 parent = Some(index);
             }
             for (_, id) in &entry.request_instructions {
-                parent = Some(append(parent, snapshot.node_index[id]));
+                parent = Some(append(parent, graph.node_index[id]));
             }
             let input = parent;
             let reply = call.envelope.outcome.observed_reply().map(|message| {
@@ -216,8 +278,9 @@ impl Graph {
             });
             outputs.push(reply.or(input));
         }
-        tips::prune_failures(&mut lineage, snapshot, &outputs, &messages, &digests);
+        tips::prune_failures(&mut lineage, graph, &outputs, &messages, &digests);
         Self {
+            annotations,
             lineage,
             outputs,
             messages,
@@ -227,10 +290,10 @@ impl Graph {
 
 fn message_digest(message: &Message) -> [u8; 32] {
     let mut value =
-        serde_json::to_value(message).expect("validated snapshot message is JSON-serializable");
+        serde_json::to_value(message).expect("validated graph message is JSON-serializable");
     value.sort_all_objects();
     mpx_protocol::json::digest_counted(&value)
-        .expect("validated snapshot message is JSON-serializable")
+        .expect("validated graph message is JSON-serializable")
         .0
 }
 
@@ -320,8 +383,8 @@ mod tests {
         auxiliary.id = "aux".into();
         auxiliary.kind = CallKind::Auxiliary;
         let records = [ambiguous, continued, other_continuation, auxiliary, b, a];
-        let graph = MessageGraph::from_snapshot(Snapshot::from_calls("session", records.clone())?);
-        let resolved = graph.graph();
+        let graph = MessageGraph::from_calls("session", records.clone())?;
+        let resolved = graph.resolved();
         let output = |id| resolved.outputs[resolved.lineage.index(id).unwrap()].unwrap();
         let parent = |index: usize| resolved.messages[index].parent;
         let a = output("a");
@@ -349,7 +412,7 @@ mod tests {
         assert!(!graph.tips().any(|thread| thread.tip() == "aux"));
         assert!(graph.main().is_none());
         for record in records {
-            assert_eq!(graph.snapshot().call(&record.id), Some(record));
+            assert_eq!(graph.call(&record.id), Some(record));
         }
 
         // These failures have equal messages but belong to distinct unidentified roots.
@@ -416,7 +479,7 @@ mod tests {
             });
         }
         records[5].thread = Some(ThreadMetadata::new("codex:worker"));
-        let graph = MessageGraph::from_snapshot(Snapshot::from_calls("session", records)?);
+        let graph = MessageGraph::from_calls("session", records)?;
         assert_eq!(
             graph.tips().map(Thread::tip).collect::<Vec<_>>(),
             ["anonymous", "worker", "distinct", "alternate", "retry"]
@@ -433,7 +496,7 @@ mod tests {
                 ["distinct", "alternate", "retry"]
             );
             assert!(matches!(
-                graph.snapshot().call(id).unwrap().outcome,
+                graph.call(id).unwrap().outcome,
                 CallOutcome::Error { .. }
             ));
         }
@@ -473,10 +536,7 @@ mod tests {
         for record in [&mut first, &mut second, &mut failed, &mut success] {
             record.thread = Some(ThreadMetadata::new("thread"));
         }
-        let graph = MessageGraph::from_snapshot(Snapshot::from_calls(
-            "session",
-            [first, second, failed, success],
-        )?);
+        let graph = MessageGraph::from_calls("session", [first, second, failed, success])?;
         assert_eq!(
             graph.tips().map(Thread::tip).collect::<Vec<_>>(),
             ["success"]
@@ -500,7 +560,7 @@ mod tests {
         for record in &mut records {
             record.thread = Some(ThreadMetadata::new("thread"));
         }
-        let graph = MessageGraph::from_snapshot(Snapshot::from_calls("session", records)?);
+        let graph = MessageGraph::from_calls("session", records)?;
         assert_eq!(graph.tips().map(Thread::tip).collect::<Vec<_>>(), ["newer"]);
         Ok(())
     }
@@ -538,8 +598,7 @@ mod tests {
             vec![unmatched.clone()],
             CallOutcome::interrupted(None),
         );
-        let snapshot = Snapshot::from_calls("session", [source, linked, detached])?;
-        let graph = MessageGraph::from_snapshot(snapshot);
+        let graph = MessageGraph::from_calls("session", [source, linked, detached])?;
         let linked = graph.thread("linked").unwrap();
         assert_eq!(linked.messages(), [&replacement]);
         let calls = linked.calls();
@@ -600,7 +659,7 @@ mod tests {
             );
             tail
         };
-        let snapshot = Snapshot::from_calls(
+        let graph = MessageGraph::from_calls(
             "session",
             [
                 parent,
@@ -610,7 +669,6 @@ mod tests {
                 follow_up("worker-later", 5, "worker-reply"),
             ],
         )?;
-        let graph = MessageGraph::from_snapshot(snapshot);
         let worker = graph.thread("child").unwrap();
         assert_eq!(worker.label(), Some("Worker"));
         assert_eq!(worker.labels()["kind"], "thread_spawn");
@@ -711,10 +769,7 @@ mod tests {
             ..ThreadMetadata::new("codex:worker")
         });
 
-        let graph = MessageGraph::from_snapshot(Snapshot::from_calls(
-            "session",
-            [spawn, main_tail, worker],
-        )?);
+        let graph = MessageGraph::from_calls("session", [spawn, main_tail, worker])?;
         let worker = graph.thread("worker").unwrap();
 
         assert_eq!(worker.root().submitted_from, 4);
@@ -746,7 +801,7 @@ mod tests {
                     name: Some(name.into()),
                     content: vec![ContentBlock::text("result")],
                     discovered_tools: None,
-                    is_error,
+                    is_error: Some(is_error),
                     extensions: mpx_protocol::Extensions::new(),
                 }])
                 .build(),
@@ -755,7 +810,7 @@ mod tests {
 
     #[test]
     fn unidentified_client_pairs_delegation_results_with_calls_on_the_same_path() -> Result<()> {
-        let mut snapshot = Snapshot::empty("conversation");
+        let mut graph = MessageGraph::empty("conversation");
         let root = Message::text(Role::User, "main prompt");
         let capture = |id, sequence, messages| {
             let user_agent = "unrecognized-client/1.0";
@@ -787,12 +842,11 @@ mod tests {
                     is_error,
                 ))
                 .collect();
-            snapshot.push(capture(id, 1, messages))?;
+            graph.push_call(capture(id, 1, messages))?;
         }
         for id in ["failed worker", "successful worker"] {
-            snapshot.push(capture(id, 2, vec![Message::text(Role::User, id)]))?;
+            graph.push_call(capture(id, 2, vec![Message::text(Role::User, id)]))?;
         }
-        let graph = MessageGraph::from_snapshot(snapshot);
         assert_eq!(graph.thread("failed worker").and_then(Thread::id), None);
         let worker = graph
             .thread("successful worker")
@@ -823,7 +877,7 @@ mod tests {
             } else {
                 None
             };
-            let snapshot = Snapshot::from_calls(
+            let graph = MessageGraph::from_calls(
                 "conversation",
                 [
                     call(
@@ -849,7 +903,7 @@ mod tests {
                 ],
             )?;
             assert_eq!(
-                MessageGraph::from_snapshot(snapshot)
+                graph
                     .thread("worker")
                     .and_then(Thread::delegation)
                     .is_some(),
@@ -877,27 +931,26 @@ mod tests {
             )
         };
         let worker = |id, sequence| answer(id, sequence, vec![system.clone(), query.clone()]);
-        let mut snapshot = Snapshot::empty("session");
+        let mut graph = MessageGraph::empty("session");
         for (id, worker_id, sequence) in [("search-1", "worker-1", 1), ("search-2", "worker-2", 4)]
         {
             let [tool, result] = launch_messages(id, "search_web", &search, false);
             let mut response = reply(id, "");
             response.content.clone_from(&tool.content);
-            snapshot.push(call(
+            graph.push_call(call(
                 id,
                 sequence,
                 history.clone(),
                 CallOutcome::complete(response),
             ))?;
-            snapshot.push(worker(worker_id, sequence + 1))?;
+            graph.push_call(worker(worker_id, sequence + 1))?;
             history.extend([tool, result]);
         }
-        snapshot.push(answer("finished", 6, history))?;
-        snapshot.push(answer("ordinary-query", 3, vec![query.clone()]))?;
-        snapshot.push(worker("late-worker", 7))?;
+        graph.push_call(answer("finished", 6, history))?;
+        graph.push_call(answer("ordinary-query", 3, vec![query.clone()]))?;
+        graph.push_call(worker("late-worker", 7))?;
 
-        let assert_links = |snapshot, expected: &[(&str, Option<&str>)]| {
-            let graph = MessageGraph::from_snapshot(snapshot);
+        let assert_links = |graph: &MessageGraph, expected: &[(&str, Option<&str>)]| {
             for &(id, parent) in expected {
                 let link = graph.thread(id).expect("recorded call").delegation();
                 assert_eq!(link.as_ref().map(|link| link.parent.tip()), parent, "{id}");
@@ -913,7 +966,7 @@ mod tests {
             }
         };
         assert_links(
-            snapshot.clone(),
+            &graph,
             &[
                 ("worker-1", Some("search-1")),
                 ("worker-2", Some("search-2")),
@@ -922,9 +975,9 @@ mod tests {
             ],
         );
 
-        snapshot.push(worker("duplicate", 3))?;
+        graph.push_call(worker("duplicate", 3))?;
         assert_links(
-            snapshot,
+            &graph,
             &[
                 ("worker-1", None),
                 ("duplicate", None),

@@ -1,103 +1,44 @@
 //! Content-addressed blobs, append-only cooperative runtime events, and
-//! out-of-band namespaced extension records.
+//! out-of-band namespaced annotations.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{Error, Result, key_part};
 
-/// A content-addressed payload stored in the blob store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredBlob {
-    /// Content-addressed reference (`digest`, `media_type`, `size_bytes`, `filename`).
-    pub reference: mpx_protocol::BlobReference,
-    /// Uncompressed logical payload bytes.
-    pub bytes: Vec<u8>,
-}
-
-/// Kind of cooperative runtime event appended alongside captured model calls.
-#[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RuntimeEventKind {
-    /// Tool/action execution start, output, approval, or completion event.
-    Action,
-    /// Explicit rewind, retry, or branch jump event.
-    Branch,
-    /// Runtime environment/sandbox/VCS metadata patch.
-    Environment,
-    /// Agent harness metadata patch.
-    Agent,
-    /// Session-level metadata patch.
-    Session,
-    /// Custom harness event kind.
-    Custom(String),
-}
-
-impl RuntimeEventKind {
-    /// Stable string tag stored in SQLite.
-    #[must_use]
-    pub const fn as_str(&self) -> &str {
-        match self {
-            Self::Action => "action",
-            Self::Branch => "branch",
-            Self::Environment => "environment",
-            Self::Agent => "agent",
-            Self::Session => "session",
-            Self::Custom(name) => name.as_str(),
-        }
-    }
-}
-
-/// An append-only cooperative runtime event supplied by a host or agent harness.
+/// A sanitized OTLP protobuf batch stored alongside a conversation for replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuntimeEvent {
-    /// Event identifier unique within the conversation scope.
-    pub event_id: String,
-    /// Monotonic event sequence number within the scope.
-    pub sequence: u64,
-    /// Event timestamp in Unix nanoseconds.
-    pub timestamp_ns: u64,
-    /// Optional model call identifier correlated with this event.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call_id: Option<String>,
-    /// Optional action/tool-call identifier correlated with this event.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action_id: Option<String>,
-    /// Event category.
-    pub kind: RuntimeEventKind,
-    /// Schema-governed event payload.
-    pub payload: Value,
-    /// Transport- or event-scoped namespaced extensions.
-    #[serde(default, skip_serializing_if = "mpx_protocol::Extensions::is_empty")]
-    pub extensions: mpx_protocol::Extensions,
+pub struct OtlpArchive {
+    /// Stable content-addressed archive identifier.
+    pub id: String,
+    /// Agent namespace (e.g. `"claude"`, `"codex"`, `"antigravity"`).
+    pub agent: String,
+    /// OTLP signal (`"logs"` or `"traces"`).
+    pub signal: String,
+    /// Uncompressed sanitized OTLP protobuf bytes.
+    pub payload: Vec<u8>,
 }
 
-impl RuntimeEvent {
-    /// Validates identifiers on this runtime event.
+impl OtlpArchive {
+    /// Validates identifiers and signal kind on this OTLP archive.
     ///
     /// # Errors
-    /// Returns an error if `event_id` or any optional ID is empty or oversized.
+    /// Returns an error for invalid identifiers or unsupported signal names.
     pub fn validate(&self) -> Result<()> {
-        key_part(&self.event_id)?;
-        if let Some(call_id) = &self.call_id {
-            key_part(call_id)?;
-        }
-        if let Some(action_id) = &self.action_id {
-            key_part(action_id)?;
-        }
-        if let RuntimeEventKind::Custom(name) = &self.kind {
-            key_part(name)?;
+        key_part(&self.id)?;
+        key_part(&self.agent)?;
+        if !matches!(self.signal.as_str(), "logs" | "traces") {
+            return Err(Error::Invalid("unknown OTLP archive signal"));
         }
         Ok(())
     }
 }
 
-/// Entity kind targeted by an out-of-band [`ExtensionRecord`].
+/// Entity kind targeted by an out-of-band [`AnnotationRecord`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ExtensionTarget {
+pub enum AnnotationTarget {
     /// Targets the session/conversation as a whole.
     Session,
     /// Targets a gateway request by request ID.
@@ -108,7 +49,7 @@ pub enum ExtensionTarget {
     Action,
 }
 
-impl ExtensionTarget {
+impl AnnotationTarget {
     /// Stable SQLite column value.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -121,7 +62,7 @@ impl ExtensionTarget {
     }
 }
 
-impl std::str::FromStr for ExtensionTarget {
+impl std::str::FromStr for AnnotationTarget {
     type Err = Error;
 
     fn from_str(value: &str) -> Result<Self> {
@@ -130,17 +71,17 @@ impl std::str::FromStr for ExtensionTarget {
             "request" => Ok(Self::Request),
             "call" => Ok(Self::Call),
             "action" => Ok(Self::Action),
-            _ => Err(Error::Invalid("unknown extension target")),
+            _ => Err(Error::Invalid("unknown annotation target")),
         }
     }
 }
 
-/// Out-of-band namespaced extension record attached to a stored entity
+/// Out-of-band namespaced annotation attached to a stored entity
 /// (for example verifier grades, RL rewards, or human annotations).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExtensionRecord {
+pub struct AnnotationRecord {
     /// Entity kind being annotated.
-    pub target: ExtensionTarget,
+    pub target: AnnotationTarget,
     /// Entity identifier (conversation ID, request ID, call ID, or action ID).
     pub target_id: String,
     /// Reverse-DNS or RFC 3986 URI namespace (for example `"mpx.eval"`).
@@ -151,7 +92,7 @@ pub struct ExtensionRecord {
     pub data: Map<String, Value>,
 }
 
-impl ExtensionRecord {
+impl AnnotationRecord {
     /// Validates target ID and reverse-DNS/URI namespace.
     ///
     /// # Errors
@@ -161,7 +102,7 @@ impl ExtensionRecord {
         key_part(&self.namespace)?;
         if !mpx_protocol::Extensions::is_valid_namespace(&self.namespace) {
             return Err(Error::Invalid(
-                "extension namespace must be reverse-DNS or URI",
+                "annotation namespace must be reverse-DNS or URI",
             ));
         }
         Ok(())

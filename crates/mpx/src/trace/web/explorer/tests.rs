@@ -157,7 +157,7 @@ fn exchange() -> Vec<Bundle> {
             name: Some("shell".into()),
             content: vec![ContentBlock::text("21 tests passed")],
             discovered_tools: None,
-            is_error: false,
+            is_error: Some(false),
             extensions: Extensions::new(),
         }])
         .build();
@@ -183,19 +183,19 @@ async fn antigravity_commands_use_the_reported_exit_code() {
                 "failed",
                 "run_command",
                 "Command exited with code 1.\r\n\r\nSyntaxError",
-                true,
+                Some(true),
             ),
             (
                 "pipeline",
                 "run_command",
                 "Command exited with code 0.\n\ncurl: (23)",
-                false,
+                Some(false),
             ),
             (
                 "pending",
                 "run_command",
                 "Command is running.\nCommand exited with code 1.",
-                false,
+                None,
             ),
         ],
     )
@@ -212,33 +212,33 @@ async fn codex_commands_use_the_reported_exit_code() {
                 "exec-result",
                 "exec",
                 r#"{"chunk_id":"abc","wall_time_seconds":0.5,"exit_code":1,"output":"error\n"}"#,
-                true,
+                Some(true),
             ),
             (
                 "wait-result",
                 "wait",
                 r#"{"chunk_id":"abc","wall_time_seconds":0.5,"exit_code":-1,"output":"error"}"#,
-                true,
+                Some(true),
             ),
             (
                 "native-result",
                 "write_stdin",
                 "Chunk ID: abc\nWall time: 0.1 seconds\nProcess exited with code 2\nOutput:\nerror",
-                true,
+                Some(true),
             ),
             (
                 "native-success",
                 "exec_command",
                 "Wall time: 0.1 seconds\nProcess exited with code 0\nOutput:\nProcess exited with code 1",
-                false,
+                Some(false),
             ),
             (
                 "still-running",
                 "wait",
                 r#"{"chunk_id":"abc","wall_time_seconds":0.5,"session_id":42,"output":""}"#,
-                false,
+                None,
             ),
-            ("custom-value", "exec", r#"{"exit_code":1}"#, false),
+            ("custom-value", "exec", r#"{"exit_code":1}"#, None),
         ],
     ).await;
 }
@@ -246,7 +246,7 @@ async fn codex_commands_use_the_reported_exit_code() {
 async fn assert_command_results(
     protocol: Protocol,
     user_agent: Option<&str>,
-    results: &[(&str, &str, &str, bool)],
+    results: &[(&str, &str, &str, Option<bool>)],
 ) {
     let prompt = Message::text(Role::User, "Run the commands");
     let reply = ModelResponse::builder()
@@ -285,13 +285,24 @@ async fn assert_command_results(
         .skip(1)
         .filter_map(|card| card.split_once("</div>").map(|(header, _)| header))
         .collect();
-    for &(id, _, _, failed) in results {
+    let model = load(&Viewer::new(store).await, "session")
+        .await
+        .unwrap()
+        .unwrap();
+    let actions = &model.doc.trajectories[0].steps[1].actions;
+    assert_eq!(actions.len(), results.len());
+    for (action, &(id, _, _, failed)) in actions.iter().zip(results) {
+        assert_eq!(action.errored, failed, "{id}");
         let href_param = format!("action={id}\"");
         let header = headers
             .iter()
             .find(|header| header.contains(&href_param))
             .unwrap();
-        assert_eq!(header.contains(">Failed</span>"), failed, "{id}");
+        assert_eq!(
+            header.contains(">Failed</span>"),
+            failed == Some(true),
+            "{id}"
+        );
     }
     assert!(!html.contains(">Error</span>"));
     let calls = page(&router, "/session?id=session&tab=calls").await;
@@ -521,7 +532,7 @@ async fn projection_refreshes_after_an_external_commit() {
     ));
     store.ingest(vec![second]).await.unwrap();
     let after = load(&viewer, "session").await.unwrap().unwrap();
-    assert_eq!(after.snapshot().calls().len(), 2);
+    assert_eq!(after.graph().calls().len(), 2);
     assert!(!Arc::ptr_eq(&before, &after));
 }
 

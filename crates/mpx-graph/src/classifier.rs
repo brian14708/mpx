@@ -1,33 +1,13 @@
 use mpx_protocol::Message;
 
 use crate::{
-    CallKind, CallRecord, ThreadMetadata, ThreadRole,
-    agents::{Builtin, unique},
+    CallKind, CallRecord, ThreadRole,
+    agents::{
+        Agent,
+        builtin::{self, Capture, Prompt, RequestMetadata, system_text},
+        unique_max_by_key, user_text,
+    },
 };
-
-/// Request facts supplied by a built-in classifier.
-#[derive(Debug, Default)]
-pub(crate) struct Classification {
-    /// The call belongs to this client.
-    pub(crate) recognized: bool,
-    /// Purpose, when the classifier can determine one.
-    pub(crate) kind: Option<CallKind>,
-    /// Purpose inferred from the request when stronger evidence supplies no kind.
-    pub(crate) inferred_kind: Option<CallKind>,
-    /// Reported thread information with client-local IDs.
-    pub(crate) thread: Option<ThreadMetadata>,
-}
-
-/// Capture-ready facts with qualified thread IDs and the selected client namespace.
-#[derive(Debug, Default)]
-pub(crate) struct ClassifiedCall {
-    /// Reported thread membership in the session.
-    pub(crate) thread: Option<ThreadMetadata>,
-    /// Reported or inferred call purpose.
-    pub(crate) kind: Option<CallKind>,
-    /// Client namespace selected by the automatic classifier.
-    pub(crate) agent: Option<&'static str>,
-}
 
 /// Classify a capture using the available request headers and messages.
 ///
@@ -50,96 +30,382 @@ pub fn classify_call(
         .iter()
         .rev()
         .find(|message| !message.is_request_instruction());
-    let candidates = Builtin::ALL.map(|client| {
-        (
-            client.namespace(),
-            client.classify(session, headers, first_message, last_message),
-        )
-    });
-    let classified = select(&candidates);
-    if let Some(call) = call {
-        call.kind = classified.kind.unwrap_or_default();
-        call.thread = classified.thread;
-        call.agent = classified.agent.map(str::to_owned);
-    }
-    classified.kind
-}
-
-/// Fallback classification for a stored call record without HTTP headers.
-pub(crate) fn classify_record(
-    call: &CallRecord,
-    first_message: Option<&Message>,
-    last_message: Option<&Message>,
-) -> ClassifiedCall {
-    let known = call
-        .agent
-        .as_deref()
-        .or_else(|| {
-            call.thread
-                .as_ref()?
-                .id
-                .split_once(':')
-                .map(|(namespace, _)| namespace)
-        })
-        .or_else(|| {
-            Builtin::observed_client(None, call.user_agent.as_deref()).map(Builtin::namespace)
-        });
-    let user_agent = call.user_agent.as_deref();
-    let candidates = Builtin::ALL.map(|client| {
-        let facts = if known.is_none_or(|id| id == client.namespace()) {
-            client.classify_stored(user_agent, first_message, last_message)
-        } else {
-            Classification::default()
-        };
-        (client.namespace(), facts)
-    });
-    select(&candidates)
-}
-
-fn select(candidates: &[(&'static str, Classification)]) -> ClassifiedCall {
-    let known = unique(
-        candidates
-            .iter()
-            .filter(|(_, facts)| facts.recognized)
-            .map(|(namespace, _)| *namespace),
+    let capture = Capture { session, headers };
+    let (agent, facts) = classify(
+        None,
+        capture.header("user-agent"),
+        first_message,
+        last_message,
+        Some(capture),
     );
-    let explicit = candidates
-        .iter()
-        .filter(|(_, facts)| facts.kind.is_some() || facts.thread.is_some());
-    let explicit_count = explicit.clone().count();
-    let selected = match explicit_count {
-        0 => known.map_or_else(
-            || {
-                unique(
-                    candidates
-                        .iter()
-                        .filter(|(_, facts)| facts.inferred_kind.is_some()),
-                )
-            },
-            |namespace| candidates.iter().find(|(id, _)| *id == namespace),
-        ),
-        1 => explicit.clone().next(),
-        _ => known.and_then(|namespace| explicit.clone().find(|(id, _)| *id == namespace)),
-    };
-    selected.map_or_else(ClassifiedCall::default, |(namespace, facts)| {
-        qualified_classification(namespace, facts)
-    })
-}
-
-fn qualified_classification(
-    namespace: &'static str,
-    classification: &Classification,
-) -> ClassifiedCall {
-    ClassifiedCall {
-        thread: classification.thread.clone().and_then(|mut thread| {
+    if let Some(call) = call {
+        call.links.turn_id = facts.turn_id;
+        call.links.client_request_id = facts.client_request_id;
+        call.kind = facts.kind.unwrap_or_default();
+        call.thread = facts.thread.and_then(|mut thread| {
+            let namespace = agent?;
             thread.validate().ok()?;
             thread.id = format!("{namespace}:{}", thread.id);
             if let ThreadRole::Delegated { parent } = &mut thread.role {
                 *parent = format!("{namespace}:{parent}");
             }
             Some(thread)
-        }),
-        kind: classification.kind.or(classification.inferred_kind),
-        agent: Some(namespace),
+        });
+        call.agent = agent.map(str::to_owned);
+    }
+    facts.kind
+}
+
+/// Fallback for a stored record whose HTTP headers are no longer available.
+pub(crate) fn classify_record(
+    call: &CallRecord,
+    first_message: Option<&Message>,
+    last_message: Option<&Message>,
+) -> (Option<&'static str>, Option<CallKind>) {
+    let known = call
+        .agent
+        .as_deref()
+        .or_else(|| Some(call.thread.as_ref()?.id.split_once(':')?.0));
+    let (agent, facts) = classify(
+        known,
+        call.user_agent.as_deref(),
+        first_message,
+        last_message,
+        None,
+    );
+    (agent, facts.kind)
+}
+
+/// Explicit metadata wins. A recognized product breaks ties and prevents
+/// accidental matches on another client's prompt syntax.
+fn classify(
+    known: Option<&str>,
+    user_agent: Option<&str>,
+    first: Option<&Message>,
+    last: Option<&Message>,
+    capture: Option<Capture<'_>>,
+) -> (Option<&'static str>, RequestMetadata) {
+    let prompt = Prompt {
+        instructions: first.and_then(system_text),
+        user: last.and_then(user_text),
+    };
+    let product = builtin::observed_client(None, user_agent).map(Agent::namespace);
+    let candidates = builtin::ALL.into_iter().filter_map(|agent| {
+        let namespace = agent.namespace();
+        if known.is_some_and(|id| id != namespace) {
+            return None;
+        }
+        let mut facts = capture.map_or_else(RequestMetadata::default, |request| {
+            agent.request_metadata(request)
+        });
+        let explicit = facts.kind.is_some() || facts.thread.is_some();
+        let recognized = product == Some(namespace);
+        facts.kind = facts.kind.or_else(|| agent.infer_kind(prompt));
+        (explicit || recognized || facts.kind.is_some()).then_some((
+            (explicit, recognized),
+            namespace,
+            facts,
+        ))
+    });
+    unique_max_by_key(candidates, |(rank, ..)| *rank)
+        .map(|(_, namespace, facts)| (Some(namespace), facts))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use mpx_protocol::{ModelRequest, Role};
+
+    use crate::{CallOutcome, ThreadMetadata};
+
+    use super::*;
+
+    fn classify_request<'a>(
+        session: &str,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        request: Option<&ModelRequest>,
+    ) -> (CallRecord, Option<CallKind>) {
+        let request = request
+            .cloned()
+            .unwrap_or_else(|| ModelRequest::builder().model("fixture").build());
+        let mut call = CallRecord::builder()
+            .id("fixture")
+            .sequence(0)
+            .request(request)
+            .outcome(CallOutcome::interrupted(None))
+            .build();
+        let kind = classify_call(
+            session,
+            &headers.into_iter().collect::<Vec<_>>(),
+            Some(&mut call),
+        );
+        assert_eq!(call.kind, kind.unwrap_or_default());
+        (call, kind)
+    }
+
+    fn assert_auxiliary<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        let (call, kind) = classify_request("session", headers, None);
+        assert_eq!(kind, Some(CallKind::Auxiliary));
+        assert!(call.thread.is_none());
+    }
+
+    #[test]
+    fn codex_request_classifies_thread_roles() {
+        let metadata = (
+            "X-Codex-Turn-Metadata",
+            r#"{"thread_id":"child","thread_source":"subagent","parent_thread_id":"session","agent_name":"/root/check","agent_nickname":"Reviewer","subagent_kind":"thread_spawn"}"#,
+        );
+        let parent = ("x-codex-parent-thread-id", "other-parent");
+        let (call, kind) = classify_request("session", [metadata, parent], None);
+        assert_eq!(kind, None);
+        assert_eq!(
+            call.thread.unwrap(),
+            ThreadMetadata {
+                role: ThreadRole::Delegated {
+                    parent: "codex:session".into(),
+                },
+                labels: BTreeMap::from([
+                    ("agent_name".into(), "/root/check".into()),
+                    ("kind".into(), "thread_spawn".into()),
+                    ("name".into(), "Reviewer".into()),
+                    ("nickname".into(), "Reviewer".into()),
+                    ("source".into(), "subagent".into()),
+                ]),
+                ..ThreadMetadata::new("codex:child")
+            }
+        );
+
+        let header_kind = (
+            metadata.0,
+            r#"{"thread_id":"header-child","thread_source":"subagent","parent_thread_id":"session"}"#,
+        );
+        let (call, _) = classify_request(
+            "session",
+            [header_kind, ("x-openai-subagent", "collab_spawn")],
+            None,
+        );
+        assert_eq!(
+            call.thread.unwrap(),
+            ThreadMetadata {
+                role: ThreadRole::Delegated {
+                    parent: "codex:session".into(),
+                },
+                labels: BTreeMap::from([
+                    ("kind".into(), "collab_spawn".into()),
+                    ("name".into(), "Subagent".into()),
+                    ("source".into(), "subagent".into()),
+                ]),
+                ..ThreadMetadata::new("codex:header-child")
+            }
+        );
+
+        let source_omitted = (
+            metadata.0,
+            r#"{"thread_id":"source-omitted","parent_thread_id":"session","subagent_kind":"collab_spawn"}"#,
+        );
+        let (call, _) = classify_request("session", [source_omitted], None);
+        assert_eq!(
+            call.thread.unwrap(),
+            ThreadMetadata {
+                role: ThreadRole::Delegated {
+                    parent: "codex:session".into(),
+                },
+                labels: BTreeMap::from([
+                    ("kind".into(), "collab_spawn".into()),
+                    ("name".into(), "Subagent".into()),
+                ]),
+                ..ThreadMetadata::new("codex:source-omitted")
+            }
+        );
+
+        for side_call in [
+            r#"{"thread_id":"child","thread_source":"subagent","subagent_kind":"review"}"#,
+            r#"{"thread_id":"job","thread_source":"subagent","subagent_kind":"agent_job"}"#,
+            r#"{"thread_id":"unmarked","thread_source":"subagent"}"#,
+            r#"{"thread_source":"thread_title"}"#,
+        ] {
+            assert_auxiliary([(metadata.0, side_call)]);
+        }
+    }
+
+    #[test]
+    fn codex_title_metadata_must_be_single_and_structured() {
+        let metadata = "X-Codex-Turn-Metadata";
+        let title = (metadata, r#"{"thread_source":"thread_title"}"#);
+        let (call, kind) = classify_request("session", [title, title], None);
+        assert_eq!(kind, Some(CallKind::Auxiliary));
+        assert!(call.thread.is_none());
+        let conflicting = (
+            metadata,
+            r#"{"thread_id":"child","thread_source":"subagent","subagent_kind":"thread_spawn"}"#,
+        );
+        let (call, kind) = classify_request("session", [conflicting, title], None);
+        assert_eq!(kind, None);
+        assert!(call.thread.is_none());
+        let malformed = (metadata, "malformed thread_title metadata");
+        assert_eq!(classify_call("session", &[malformed], None), None);
+    }
+
+    #[test]
+    fn codex_reports_whether_a_user_thread_matches_the_session() {
+        let headers = [(
+            "x-codex-turn-metadata",
+            r#"{"thread_id":"user-thread","thread_source":"user","agent_name":"/root"}"#,
+        )];
+        for (session, matches) in [("user-thread", true), ("another-session", false)] {
+            let (call, _) = classify_request(session, headers, None);
+            let thread = call.thread.unwrap();
+            assert_eq!(thread.label(), Some("/root"));
+            assert_eq!(
+                thread.role,
+                ThreadRole::User {
+                    matches_session: matches,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn claude_request_observes_agent_only_within_its_declared_session() {
+        let headers = [
+            ("x-claude-code-session-id", "session"),
+            ("X-Claude-Code-Agent-Id", " reviewer "),
+        ];
+        let (call, kind) = classify_request("session", headers, None);
+        assert_eq!(kind, None);
+        assert_eq!(call.thread.unwrap().id, "claude:reviewer");
+        let (call, _) = classify_request("other-session", headers, None);
+        assert!(call.thread.is_none());
+    }
+
+    #[test]
+    fn correlation_ids_belong_to_the_selected_agent() {
+        let claude = ("user-agent", "claude-cli/2.0");
+        let request = ("X-Client-Request-Id", " request ");
+        let (mut call, _) = classify_request("session", [claude, request, request], None);
+        assert_eq!(call.links.client_request_id.as_deref(), Some("request"));
+        call.links.request_id = Some("provider".into());
+
+        let codex = (
+            "x-codex-turn-metadata",
+            r#"{"thread_id":"session","thread_source":"user","turn_id":"turn"}"#,
+        );
+        let _ = classify_call("session", &[claude, request, codex], Some(&mut call));
+        assert_eq!(call.agent.as_deref(), Some("codex"));
+        assert_eq!(call.links.turn_id.as_deref(), Some("turn"));
+        assert_eq!(call.links.client_request_id, None);
+        assert_eq!(call.links.request_id.as_deref(), Some("provider"));
+
+        let conflict = ("x-client-request-id", "different");
+        let _ = classify_call("session", &[claude, request, conflict], Some(&mut call));
+        assert_eq!(call.agent.as_deref(), Some("claude"));
+        assert_eq!(call.links.client_request_id, None);
+        assert_eq!(call.links.turn_id, None);
+    }
+
+    #[test]
+    fn stored_thread_limits_prompt_inference_to_its_own_agent() {
+        let (mut call, _) = classify_request("session", [], None);
+        call.user_agent = Some("codex-cli/1.0".into());
+        call.thread = Some(ThreadMetadata::new("claude:worker"));
+        let prompt = Message::text(
+            Role::User,
+            "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a summary.",
+        );
+        assert_eq!(classify_record(&call, None, Some(&prompt)), (None, None));
+        let prompt = Message::text(
+            Role::User,
+            "Your task is to create a detailed summary of the conversation so far",
+        );
+        assert_eq!(
+            classify_record(&call, None, Some(&prompt)),
+            (Some("claude"), Some(CallKind::Compaction))
+        );
+    }
+
+    #[test]
+    fn explicit_purpose_precedes_prompt_markers() {
+        let request = ModelRequest::builder()
+            .model("fixture")
+            .messages(vec![Message::text(
+                Role::User,
+                "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a summary.",
+            )])
+            .build();
+        let key = "x-claude-code-request-class";
+        let (explicit, kind) = classify_request("session", [(key, "auxiliary")], Some(&request));
+        assert_eq!(kind, Some(CallKind::Auxiliary));
+        assert_eq!(explicit.agent.as_deref(), Some("claude"));
+
+        let (explicit, kind) = classify_request("session", [(key, "compaction")], None);
+        assert_eq!(kind, Some(CallKind::Compaction));
+        assert_eq!(explicit.agent.as_deref(), Some("claude"));
+
+        let (inferred, kind) = classify_request("session", [], Some(&request));
+        assert_eq!(kind, Some(CallKind::Compaction));
+        assert_eq!(inferred.agent.as_deref(), Some("codex"));
+        let (foreign, kind) = classify_request(
+            "session",
+            [("user-agent", "claude-cli/2.0")],
+            Some(&request),
+        );
+        assert_eq!(kind, None);
+        assert_eq!(foreign.agent.as_deref(), Some("claude"));
+    }
+
+    #[test]
+    fn conflicting_client_metadata_requires_a_client_match() {
+        let headers = [
+            ("x-claude-code-request-class", "compaction"),
+            (
+                "x-codex-turn-metadata",
+                r#"{"thread_source":"thread_title"}"#,
+            ),
+        ];
+        let (ambiguous, kind) = classify_request("session", headers, None);
+        assert_eq!(kind, None);
+        assert_eq!(ambiguous.agent, None);
+
+        let (selected, kind) = classify_request(
+            "session",
+            headers.into_iter().chain([("user-agent", "codex-cli/1.0")]),
+            None,
+        );
+        assert_eq!(kind, Some(CallKind::Auxiliary));
+        assert_eq!(selected.agent.as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn antigravity_compaction_prompt_takes_priority_over_title_instructions() {
+        let mut request = ModelRequest::builder()
+            .model("gemini-3.1-flash-lite")
+            .messages(vec![
+                Message::text(
+                    Role::System,
+                    "You are a conversation title generator. Respond with ONLY a short conversation title.",
+                ),
+                Message::text(Role::User, "how to implement ATIF"),
+            ])
+            .build();
+        let (call, kind) = classify_request(
+            "session",
+            [("user-agent", "google-genai-sdk/1.82.0")],
+            Some(&request),
+        );
+        assert_eq!(kind, Some(CallKind::Auxiliary));
+        assert_eq!(call.agent.as_deref(), Some("antigravity"));
+
+        request.messages[1] = Message::text(
+            Role::User,
+            concat!(
+                "You have been working on the task described above but have not yet completed it. ",
+                "Wrap your response in <summary></summary> tags."
+            ),
+        );
+        let (call, kind) = classify_request("session", [], Some(&request));
+        assert_eq!(kind, Some(CallKind::Compaction));
+        assert_eq!(call.agent.as_deref(), Some("antigravity"));
     }
 }

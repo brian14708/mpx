@@ -7,8 +7,8 @@ mod replay;
 mod tests;
 
 use crate::{
-    CallKind, Error, ObservedCall, ObservedMessageNode, Result, ThreadRole,
-    agents::{Builtin, resolve_agents},
+    CallKind, Error, ObservedCall, ObservedMessageNode, Result,
+    agents::{inherited_history_start, inherits_history, resolve_agents},
     lineage::{Entry, Resolved},
 };
 
@@ -97,17 +97,10 @@ fn inherited_history_offsets(
         if parents[index].is_some_and(|parent| agent_ids[index] == agent_ids[parent]) {
             continue;
         }
-        let Some(thread) = &call.thread else {
-            continue;
-        };
-        if !matches!(thread.role, ThreadRole::Delegated { .. }) {
+        if !call.thread.as_deref().is_some_and(inherits_history) {
             continue;
         }
-        let Some(client) = Builtin::observed_client(Some(thread.id.as_str()), None) else {
-            continue;
-        };
-        let Some(submitted_from) = inherited_history_offset(call.tip, call.length, nodes, client)
-        else {
+        let Some(submitted_from) = inherited_history_offset(call.tip, call.length, nodes) else {
             continue;
         };
         offsets.push((index, submitted_from));
@@ -120,13 +113,12 @@ fn inherited_history_offset<'a>(
     mut next: Option<&'a str>,
     length: usize,
     nodes: &BTreeMap<&'a str, ObservedMessageNode<'a>>,
-    client: Builtin,
 ) -> Option<usize> {
     let mut steps = 0;
     let mut marker = None;
     while let Some(id) = next {
         let node = nodes.get(id)?;
-        if marker.is_none() && client.inherited_history_start(&node.message) {
+        if marker.is_none() && inherited_history_start(&node.message) {
             marker = Some(steps);
         }
         steps += 1;

@@ -81,7 +81,7 @@ fn tool_result(id: &str, text: &str) -> ContentBlock {
         call_id: ToolCallId::new(id),
         name: None,
         content: vec![ContentBlock::text(text)],
-        is_error: false,
+        is_error: Some(false),
         discovered_tools: None,
         extensions: Extensions::new(),
     }
@@ -991,4 +991,32 @@ fn thinking_tokens_are_reasoning_tokens() {
         event,
         StreamEvent::UsageUpdate { usage } if usage.reasoning_tokens == Some(710)
     )));
+}
+
+#[test]
+fn tool_result_status_round_trips_missing_success_and_failure() {
+    for status in [None, Some(false), Some(true)] {
+        let mut result = json!({"type":"tool_result","tool_use_id":"t1","content":"done"});
+        if let Some(flag) = status {
+            result["is_error"] = json!(flag);
+        }
+        let req = decode(&json!({
+            "model":"claude","max_tokens":128,
+            "messages":[
+                {"role":"user","content":"run"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"run","input":{}}]},
+                {"role":"user","content":[result]}
+            ]
+        }));
+        let block = &req.messages.last().unwrap().content[0];
+        let ContentBlock::ToolResult { is_error, .. } = block else {
+            panic!("missing tool result")
+        };
+        assert_eq!(*is_error, status);
+        let stored = serde_json::to_value(block).unwrap();
+        let wire = encode(&req);
+        for value in [&stored, &wire["messages"][2]["content"][0]] {
+            assert_eq!(value.get("is_error"), status.map(Value::Bool).as_ref());
+        }
+    }
 }

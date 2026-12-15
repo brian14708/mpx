@@ -34,7 +34,7 @@ pub(super) async fn legacy_conversation(cx: &Cx) -> Result<http::Response<Body>>
         let model = explorer::load(context::<Viewer>(cx), &id)
             .await?
             .ok_or_else(not_found)?;
-        if model.snapshot().call_path(&call).is_none() {
+        if model.graph().call_path(&call).is_none() {
             return Err(not_found().into());
         }
         url("/session", [("id", id.as_str()), ("call", call.as_str())])

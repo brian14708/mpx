@@ -4,7 +4,11 @@ use mpx_protocol::{ContentBlock, Message, NativeCompaction, Protocol, Role};
 
 use crate::{
     CallKind, Compaction, Locator, ObservedCall, ObservedMessageNode,
-    agents::{Builtin, unique, user_text},
+    agents::{
+        Builtin,
+        builtin::{self, Prompt, Summary},
+        unique, user_text,
+    },
 };
 
 use super::{parents::inherit_agent_ids, replay::PathNode};
@@ -47,7 +51,8 @@ pub(crate) fn replacement<'a>(
         })
         .or_else(|| {
             let text = user_text(message)?;
-            Builtin::all()
+            builtin::ALL
+                .into_iter()
                 .any(|client| summary_body(client, text, message_index).is_some())
                 .then_some((0, Evidence::Client(text)))
         });
@@ -84,11 +89,11 @@ fn retained_context(message: &Message) -> bool {
 
 fn summary_body(client: Builtin, text: &str, message_index: usize) -> Option<&str> {
     client
-        .replacement_summary(text, message_index)
+        .resumed_history(text, message_index)
         .filter(|body| !body.is_empty())
 }
 
-type SubmittedReplacement<'a> = Replacement<Evidence<'a, (Builtin, &'a str)>>;
+type SubmittedReplacement<'a> = Replacement<Evidence<'a, (&'static str, &'a str)>>;
 
 fn submitted_replacement<'a, 'nodes>(
     mut tip: Option<&'a str>,
@@ -105,10 +110,14 @@ fn submitted_replacement<'a, 'nodes>(
         let evidence = match marker.evidence {
             Evidence::Provider(item) => Some(Evidence::Provider(item)),
             Evidence::Client(text) if marker.message_index >= offset && !stateful => unique(
-                Builtin::all()
+                builtin::ALL
+                    .into_iter()
                     .filter(|client| known.is_none_or(|id| client.namespace() == id))
                     .filter_map(|client| {
-                        Some((client, summary_body(client, text, marker.message_index)?))
+                        Some((
+                            client.namespace(),
+                            summary_body(client, text, marker.message_index)?,
+                        ))
                     }),
             )
             .map(Evidence::Client),
@@ -207,7 +216,7 @@ struct Source {
 
 #[derive(Default)]
 struct Replies<'a> {
-    summaries: Vec<(Source, Builtin, &'a str)>,
+    summaries: Vec<(Source, &'static str, Summary<'a>)>,
     provider_items: HashMap<(Protocol, &'a str), Vec<Source>>,
 }
 
@@ -220,24 +229,15 @@ impl<'a> Replies<'a> {
         agent: Option<&str>,
         nodes: &BTreeMap<&str, ObservedMessageNode<'_>>,
     ) {
-        let summary_agent = (call.kind == CallKind::Compaction)
-            .then(|| {
-                if let Some(id) = agent {
-                    Builtin::named(id)
-                } else {
-                    let prompt = user_text(&nodes[call.tip?].message)?;
-                    unique(Builtin::all().filter(|c| c.is_summary_prompt(prompt)))
-                }
-            })
-            .flatten();
-        if let Some(client) = summary_agent
+        if call.kind == CallKind::Compaction
+            && let Some(client) = summary_agent(agent, call.tip, nodes)
             && let Some((block, body)) = produced_summary(reply, client)
         {
             let source = Source {
                 call: index,
                 block: Some(block),
             };
-            self.summaries.push((source, client, body));
+            self.summaries.push((source, client.namespace(), body));
         }
         for (block, content) in reply.content.iter().enumerate() {
             if let Some(item) = content.native_compaction()
@@ -288,12 +288,6 @@ impl Replacement<Option<Source>> {
                 call: calls[source.call].id.to_owned(),
                 block: source.block,
             }),
-            trigger: None,
-            boundary: Some(crate::CompactionBoundary::Replace),
-            tokens_before: None,
-            tokens_after: None,
-            provenance: crate::Provenance::Inferred,
-            extensions: mpx_protocol::Extensions::new(),
         }
     }
 }
@@ -314,16 +308,16 @@ fn provider_predecessor(
 }
 
 fn unique_match(
-    agent: Builtin,
+    agent: &str,
     body: &str,
-    summaries: &[(Source, Builtin, &str)],
+    summaries: &[(Source, &str, Summary<'_>)],
     agent_ids: &[Option<&str>],
     resume: usize,
 ) -> Option<Source> {
-    let mut matches = summaries.iter().filter(|&&(source, client, text)| {
-        client.namespace() == agent.namespace()
+    let mut matches = summaries.iter().filter(|&&(source, namespace, summary)| {
+        namespace == agent
             && compatible(agent_ids[resume], agent_ids[source.call])
-            && client.matches_summary(body, text)
+            && summary.matches(body)
     });
     let &(source, _, _) = matches.next()?;
     matches.next().is_none().then_some(source)
@@ -333,7 +327,26 @@ fn compatible(left: Option<&str>, right: Option<&str>) -> bool {
     left.is_none() || right.is_none() || left == right
 }
 
-fn produced_summary(reply: &Message, agent: Builtin) -> Option<(usize, &str)> {
+fn summary_agent(
+    namespace: Option<&str>,
+    tip: Option<&str>,
+    nodes: &BTreeMap<&str, ObservedMessageNode<'_>>,
+) -> Option<Builtin> {
+    if let Some(id) = namespace {
+        return builtin::named(id);
+    }
+    let prompt = Prompt {
+        user: Some(user_text(&nodes[tip?].message)?),
+        ..Prompt::default()
+    };
+    unique(
+        builtin::ALL
+            .into_iter()
+            .filter(|agent| agent.infer_kind(prompt) == Some(CallKind::Compaction)),
+    )
+}
+
+fn produced_summary(reply: &Message, agent: Builtin) -> Option<(usize, Summary<'_>)> {
     if !reply.role.is(Role::Assistant) {
         return None;
     }
@@ -345,6 +358,8 @@ fn produced_summary(reply: &Message, agent: Builtin) -> Option<(usize, &str)> {
     let (block, ContentBlock::Text { text, .. }) = visible.next()? else {
         return None;
     };
-    let summary = agent.produced_summary(text.trim())?;
-    (visible.next().is_none() && !summary.is_empty()).then_some((block, summary))
+    if visible.next().is_some() {
+        return None;
+    }
+    Some((block, agent.summary(text.trim())?))
 }

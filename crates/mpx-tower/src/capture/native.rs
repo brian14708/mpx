@@ -142,10 +142,47 @@ impl NativeRequest {
         self.transcoder
             .decode_http_request(Request::from_parts(head, body.clone()))
             .map(Request::into_body)
-            .map_err(|_| RequestDecodeError {
-                reason: "request_decode",
-                session: session_hint().ok().flatten(),
+            .or_else(|_| {
+                if protocol == Some(Protocol::GenerateContent)
+                    && let Some(request) = self.budget_capture(headers, &body)
+                {
+                    return Ok(request);
+                }
+                Err(RequestDecodeError {
+                    reason: "request_decode",
+                    session: session_hint().ok().flatten(),
+                })
             })
+    }
+
+    // The Google agent still sends a numeric budget. Keep that evidence on the
+    // captured request without changing wire forwarding or translation policy.
+    fn budget_capture(&self, headers: &HeaderMap, body: &Bytes) -> Option<ModelRequest> {
+        let mut json: serde_json::Value = serde_json::from_slice(body).ok()?;
+        let thinking = json
+            .pointer_mut("/generationConfig/thinkingConfig")?
+            .as_object_mut()?;
+        if thinking.contains_key("thinkingLevel") || thinking.contains_key("thinking_level") {
+            return None;
+        }
+        let budget = thinking
+            .remove("thinkingBudget")?
+            .as_i64()
+            .filter(|v| *v >= -1)?;
+        let mut head = self.head(headers);
+        let endpoint = self.detect_endpoint(&head)?;
+        head.extensions.insert(endpoint);
+        let bytes = Bytes::from(serde_json::to_vec(&json).ok()?);
+        let mut request = self
+            .transcoder
+            .decode_http_request(Request::from_parts(head, bytes))
+            .ok()?
+            .into_body();
+        request.extensions.insert_namespace(
+            "mpx.capture",
+            serde_json::Map::from_iter([("thinkingBudget".into(), budget.into())]),
+        );
+        Some(request)
     }
 
     pub(super) fn endpoint(&self, headers: &HeaderMap) -> Option<Endpoint> {
@@ -466,7 +503,7 @@ mod tests {
     use std::io::Write as _;
 
     use flate2::{Compression, write::GzEncoder};
-    use mpx_store::{Event, HttpHeader, HttpMetadata, Outcome, RawBody, RequestLog};
+    use mpx_store::{HttpHeader, HttpMetadata, Outcome, RawBody, RequestCompletion, RequestLog};
 
     use super::*;
     use crate::capture::CaptureLimits;
@@ -486,7 +523,7 @@ mod tests {
                 request_id: "request".into(),
                 conversation: None,
                 call_kind: None,
-                event: Event {
+                event: RequestCompletion {
                     started_at: 0,
                     observed_at: 1,
                     duration_ns: 1,

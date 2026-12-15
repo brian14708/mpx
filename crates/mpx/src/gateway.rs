@@ -33,6 +33,7 @@ use crate::{OWNER, provider::Target, trace::price_bundle};
 
 type Gateway = BoxCloneSyncService<Request<Incoming>, Response<Body>, Infallible>;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build(
     target: Target,
     protocol: Protocol,
@@ -41,6 +42,7 @@ pub(crate) fn build(
     recorder: Recorder,
     catalog: watch::Receiver<Catalog>,
     pricing: watch::Receiver<Pricing>,
+    scopes: Option<crate::otel::Scopes>,
 ) -> Result<Gateway, BoxError> {
     let mut token = HeaderValue::from_str(token)?;
     token.set_sensitive(true);
@@ -107,7 +109,7 @@ pub(crate) fn build(
             Ok::<_, mpx_tower::ServiceError>(response)
         }
     });
-    let capture = store_capture(&session, recorder, pricing);
+    let capture = store_capture(&session, recorder, pricing, scopes);
     let ingress = IngressLayer::new(transcoder.clone())
         .stream_passthrough_requests()
         .with_store_capture(capture)
@@ -167,8 +169,21 @@ fn store_capture(
     session: &Arc<str>,
     recorder: Recorder,
     pricing: watch::Receiver<Pricing>,
+    scopes: Option<crate::otel::Scopes>,
 ) -> StoreCapture {
     StoreCapture::from_sink(move |mut bundle| {
+        if bundle.call.is_some()
+            && let Some(scopes) = &scopes
+            && let Some(key) = &bundle.request.conversation
+        {
+            let span = bundle
+                .call
+                .as_ref()
+                .and_then(|c| c.links.trace)
+                .or(bundle.request.event.trace)
+                .and_then(|t| Some((t.trace_id, t.parent_span_id?)));
+            scopes.send_if_modified(|index| index.record(&key.conversation, span));
+        }
         price_bundle(&pricing.borrow(), &mut bundle);
         let _ = recorder.try_record(bundle);
     })
@@ -395,6 +410,7 @@ mod tests {
             recorder.clone(),
             capabilities,
             prices,
+            None,
         )
         .unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

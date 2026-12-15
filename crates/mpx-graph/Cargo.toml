@@ -11,7 +11,7 @@ bon.workspace = true
 mpx-protocol.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
-serde_with.workspace = true
+serde_with = { workspace = true, features = ["hex"] }
 sha2.workspace = true
 thiserror.workspace = true
 

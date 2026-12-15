@@ -11,6 +11,7 @@ sqlite = [
     "dep:futures-util",
     "dep:percent-encoding",
     "dep:sqlx",
+    "dep:tempfile",
     "dep:tokio",
     "dep:zstd",
     "tokio/sync",
@@ -29,6 +30,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 sqlx = { workspace = true, features = ["macros"], optional = true }
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 zstd = { workspace = true, optional = true }
@@ -46,7 +48,6 @@ http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 mpx-tower = { workspace = true, features = ["store"] }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
 tower = { workspace = true, features = ["util"] }
 

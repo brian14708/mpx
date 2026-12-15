@@ -4,18 +4,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bon::Builder;
-use mpx_graph::{CallOutcome, CallRecord, ErrorInfo, ThreadRole};
+use mpx_graph::{CallMetrics, CallOutcome, CallRecord, ThreadRole};
 use mpx_protocol::{ContentBlock, Extensions, Role};
 use serde_json::{Map, Value};
 
 use crate::Result;
 
 use super::{
+    ErrorInfo,
     io::format_timestamp_ns,
     project::{
-        CallMetricsEnrichment, ProjectOptions, SessionInput, build_step_metrics, executor_str,
-        map_stop_reason, parse_user_agent, project_content_block, project_output_block,
-        project_sessions, project_tool_definition,
+        ProjectOptions, SessionInput, build_step_metrics, executor_str, map_stop_reason,
+        parse_user_agent, project_content_block, project_output_block, project_sessions,
+        project_tool_definition,
     },
     truncate::TruncationConfig,
     wire::{
@@ -63,7 +64,7 @@ pub fn project_call_record_events(
     session_id: Option<&str>,
     trajectory_id: &str,
     record: &CallRecord,
-    enrichment: Option<&CallMetricsEnrichment>,
+    enrichment: Option<&CallMetrics>,
     options: &EventsOptions,
 ) -> Result<Vec<EventRecord>> {
     let _ = options;
@@ -207,7 +208,7 @@ pub fn project_call_record_events(
                         let mut act = Action::builder()
                             .action_id(aid)
                             .output(output)
-                            .maybe_errored((*is_error).then_some(true))
+                            .maybe_errored(*is_error)
                             .build();
                         if !is_known {
                             act.action_type = Some("tool".to_owned());
@@ -636,7 +637,7 @@ fn emit_step_events(
     let mut deferred_outputs: Vec<Action> = Vec::new();
     for act in &mut step_payload.actions {
         act.event_ids.clear();
-        if !act.output.is_empty() || act.errored == Some(true) || act.error.is_some() {
+        if !act.output.is_empty() || act.errored.is_some() || act.error.is_some() {
             deferred_outputs.push(
                 Action::builder()
                     .action_id(act.action_id.clone())
@@ -694,6 +695,11 @@ fn emit_step_events(
         last_ts.clone_from(&action_ts);
     }
     for out_action in deferred_outputs {
+        let action_ts = out_action
+            .end_time
+            .clone()
+            .unwrap_or_else(|| action_ts.clone());
+        last_ts.clone_from(&action_ts);
         *seq += 1;
         let act_eid = next_id("ev");
         events.push(

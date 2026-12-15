@@ -5,7 +5,7 @@ use std::{
     io::{self, BufRead, BufReader, Cursor, Read, Write},
 };
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 
 use crate::{Error, Result};
 
@@ -212,14 +212,20 @@ pub fn read_trajectories_jsonl(reader: impl Read) -> Result<AtifTrajectoriesDocu
             AtifRecord::Step {
                 trajectory_id,
                 step,
-                ..
+                session_id,
             } => {
                 let Some(&idx) = traj_index.get(&trajectory_id) else {
                     return Err(Error::Invalid(format!(
                         "step precedes trajectory header for {trajectory_id}"
                     )));
                 };
-                trajectories[idx].steps.push(step);
+                let parent = &mut trajectories[idx];
+                if session_id.is_some() && session_id != parent.session_id {
+                    return Err(Error::Invalid(format!(
+                        "step session_id does not match trajectory {trajectory_id}"
+                    )));
+                }
+                parent.steps.push(step);
             }
             AtifRecord::Extension {
                 session_id,
@@ -366,7 +372,7 @@ type PrefixedReader<R> = io::Chain<io::Take<Cursor<[u8; 4]>>, R>;
 
 enum AutoReader<R: Read> {
     Plain(PrefixedReader<R>),
-    Gzip(GzDecoder<PrefixedReader<R>>),
+    Gzip(MultiGzDecoder<PrefixedReader<R>>),
     Zstd(Box<zstd::stream::read::Decoder<'static, BufReader<PrefixedReader<R>>>>),
 }
 
@@ -397,7 +403,7 @@ fn auto_decompress<R: Read>(mut reader: R) -> Result<AutoReader<R>> {
         let decoder = zstd::stream::read::Decoder::new(chained)?;
         Ok(AutoReader::Zstd(Box::new(decoder)))
     } else if prefix.starts_with(&GZIP_MAGIC) {
-        Ok(AutoReader::Gzip(GzDecoder::new(chained)))
+        Ok(AutoReader::Gzip(MultiGzDecoder::new(chained)))
     } else {
         Ok(AutoReader::Plain(chained))
     }

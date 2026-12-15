@@ -253,6 +253,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -554,6 +564,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "mpx-atif"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bon",
+ "flate2",
+ "mpx-graph",
+ "mpx-protocol",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "sha2",
+ "tar",
+ "thiserror",
+ "time",
+ "zstd",
+]
+
+[[package]]
 name = "mpx-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -565,7 +594,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "libfuzzer-sys",
- "mpx-graph",
+ "mpx-atif",
  "mpx-protocol",
  "mpx-redact",
  "mpx-tower",
@@ -939,6 +968,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -969,6 +1008,7 @@ dependencies = [
  "powerfmt",
  "serde_core",
  "time-core",
+ "time-macros",
 ]
 
 [[package]]
@@ -976,6 +1016,16 @@ name = "time-core"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
+
+[[package]]
+name = "time-macros"
+version = "0.2.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
+dependencies = [
+ "num-conv",
+ "time-core",
+]
 
 [[package]]
 name = "tinyvec"

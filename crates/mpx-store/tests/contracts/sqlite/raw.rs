@@ -55,17 +55,8 @@ async fn raw_bodies_use_adaptive_compression_and_keep_wire_bytes() -> mpx_store:
     ));
 
     let mut inspector = inspect(&path).await?;
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT hex(substr(request_frame, 1, 1)), hex(substr(response_frame, 1, 1))
-         FROM raw_exchanges ORDER BY ordinal",
-    )
-    .fetch_all(&mut inspector)
-    .await?;
-    let codecs: Vec<_> = rows
-        .iter()
-        .map(|(request, response)| (request.as_str(), response.as_str()))
-        .collect();
-    assert_eq!(codecs, [("01", "00"), ("00", ""), ("", "")]);
+    let codecs:(String,String)=sqlx::query_as("SELECT x.compression,y.compression FROM requests r JOIN blobs x ON x.id=r.request_blob_id JOIN blobs y ON y.id=r.response_blob_id").fetch_one(&mut inspector).await?;
+    assert_eq!(codecs, ("zstd".into(), "none".into()));
     let reopened = Sqlite::open(&path).await?;
     assert_eq!(
         reopened.request("owner", "id").await?.unwrap(),
@@ -75,18 +66,18 @@ async fn raw_bodies_use_adaptive_compression_and_keep_wire_bytes() -> mpx_store:
         reopened.bundles("owner", RequestQuery::default()).await?,
         vec![record]
     );
-    sqlx::query("UPDATE raw_exchanges SET request_frame = x'ff' WHERE ordinal = -1")
+    sqlx::query("UPDATE blobs SET data = x'ff' WHERE id IN (SELECT request_blob_id FROM requests)")
         .execute(&mut inspector)
         .await?;
     assert!(matches!(
         db.request("owner", "id").await,
-        Err(Error::Invalid("stored raw body frame"))
+        Err(Error::Invalid("invalid blob encoding or size"))
     ));
     Ok(())
 }
 
 #[tokio::test]
-async fn repeated_raw_requests_reuse_only_the_preceding_capture() -> mpx_store::Result<()> {
+async fn repeated_raw_requests_share_content_across_retries() -> mpx_store::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store.sqlite3");
     let db = Sqlite::open(&path).await?;
@@ -127,23 +118,10 @@ async fn repeated_raw_requests_reuse_only_the_preceding_capture() -> mpx_store::
     db.ingest(vec![record.clone()]).await?;
 
     let mut inspector = inspect(&path).await?;
-    let rows: Vec<(i64, bool, Option<bool>)> = sqlx::query_as(
-        "SELECT ordinal, request_frame IS NULL, request_complete FROM raw_exchanges ORDER BY ordinal",
-    ).fetch_all(&mut inspector).await?;
-    assert_eq!(
-        rows,
-        [
-            (-1, false, Some(false)),
-            (0, true, Some(true)),
-            (1, true, Some(true)),
-            (3, false, Some(true)),
-            (4, false, Some(true)),
-            (5, false, Some(true)),
-            (6, true, None),
-            (7, false, Some(false)),
-            (8, true, Some(true)),
-        ]
-    );
+    let count: i64 = sqlx::query_scalar("SELECT count(DISTINCT request_blob_id) FROM attempts")
+        .fetch_one(&mut inspector)
+        .await?;
+    assert_eq!(count, 3);
     assert_eq!(
         db.request("owner", "id").await?,
         Some((record.request.clone(), record.attempts.clone())),
@@ -152,18 +130,17 @@ async fn repeated_raw_requests_reuse_only_the_preceding_capture() -> mpx_store::
         db.bundles("owner", RequestQuery::default()).await?,
         vec![record]
     );
-    sqlx::query("UPDATE raw_exchanges SET request_frame = NULL WHERE ordinal = 3")
-        .execute(&mut inspector)
-        .await?;
-    assert!(matches!(
-        db.request("owner", "id").await,
-        Err(Error::Invalid("missing previous raw request body"))
-    ));
+    assert!(
+        sqlx::query("UPDATE attempts SET request_blob_id = NULL WHERE ordinal = 3")
+            .execute(&mut inspector)
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn upstream_request_frames_can_reuse_the_gateway_request() -> mpx_store::Result<()> {
+async fn upstream_requests_are_independently_decodable() -> mpx_store::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store.sqlite3");
     let db = Sqlite::open(&path).await?;
@@ -192,10 +169,10 @@ async fn upstream_request_frames_can_reuse_the_gateway_request() -> mpx_store::R
     db.ingest(vec![record.clone()]).await?;
 
     let size: i64 =
-        sqlx::query_scalar("SELECT length(request_frame) FROM raw_exchanges WHERE ordinal = 0")
+        sqlx::query_scalar("SELECT length(data) FROM blobs WHERE id=(SELECT request_blob_id FROM attempts WHERE ordinal=0)")
             .fetch_one(&mut inspect(&path).await?)
             .await?;
-    assert!(usize::try_from(size).unwrap() < upstream.len() / 8);
+    assert_eq!(usize::try_from(size).unwrap(), upstream.len());
     let retry = db.request_exchange("owner", "id", Some(1)).await?.unwrap();
     assert_eq!(retry.raw, record.attempts[1].raw);
     assert_eq!(

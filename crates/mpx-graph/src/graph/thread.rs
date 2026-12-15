@@ -3,15 +3,11 @@ use std::{collections::BTreeMap, fmt};
 use mpx_protocol::Message;
 
 use crate::{
-    BranchLineage, CallRecord, Compaction, LineageReason, Locator, Provenance, Result, Step,
-    Trajectory,
-    agents::ThreadInfo,
-    lineage::Entry,
-    snapshot::{CallPath, MessageNode, Snapshot},
-    trajectory::project_steps,
+    CallPath, CallRecord, Compaction, Locator, MessageNode, Result, Step, agents::ThreadInfo,
+    lineage::Entry, step::project_steps,
 };
 
-use super::{Graph, GraphMessage};
+use super::{GraphMessage, MessageGraph};
 
 static EMPTY_LABELS: BTreeMap<String, String> = BTreeMap::new();
 
@@ -25,19 +21,19 @@ pub struct ThreadCall<'a> {
     pub submitted_from: usize,
     /// A replacement of the model-visible context at this call.
     pub compaction: Option<&'a Compaction>,
-    snapshot: &'a Snapshot,
+    graph: &'a MessageGraph,
     path: &'a CallPath,
     request_instructions: &'a [(usize, String)],
 }
 
 impl<'a> ThreadCall<'a> {
-    fn new(snapshot: &'a Snapshot, entry: &'a Entry) -> Self {
-        let path = &snapshot.calls[&entry.id];
+    fn new(graph: &'a MessageGraph, entry: &'a Entry) -> Self {
+        let path = &graph.calls[&entry.id];
         Self {
             id: &entry.id,
             submitted_from: entry.submitted_from,
             compaction: entry.compaction.as_deref(),
-            snapshot,
+            graph,
             path,
             request_instructions: &entry.request_instructions,
         }
@@ -49,7 +45,7 @@ impl<'a> ThreadCall<'a> {
         self.path
     }
 
-    /// Borrow the call envelope (with messages stored in the shared snapshot path).
+    /// Borrow the call envelope (with messages stored in the shared graph path).
     #[must_use]
     pub const fn record(self) -> &'a CallRecord {
         &self.path.envelope
@@ -60,7 +56,7 @@ impl<'a> ThreadCall<'a> {
     /// # Errors
     /// Returns an error if `from` exceeds the call's submitted message count.
     pub fn submitted(self, from: usize) -> Result<Vec<&'a MessageNode>> {
-        self.snapshot
+        self.graph
             .message_path(self.path.tip.as_deref(), self.path.length, from)
     }
 
@@ -71,7 +67,7 @@ impl<'a> ThreadCall<'a> {
     /// Returns an error if `from` exceeds the call's submitted message count.
     ///
     /// # Panics
-    /// Panics if a resolved instruction node is missing from the validated snapshot.
+    /// Panics if a resolved instruction node is missing from the validated graph.
     pub fn projected_input(
         self,
         from: usize,
@@ -79,7 +75,7 @@ impl<'a> ThreadCall<'a> {
         let instructions = self.request_instructions.iter().map(move |(index, id)| {
             (
                 *index,
-                self.snapshot.node(id).expect("validated instruction node"),
+                self.graph.node(id).expect("validated instruction node"),
             )
         });
         Ok(self
@@ -116,50 +112,43 @@ impl Eq for ThreadCall<'_> {}
 /// A conversation thread viewed through a selected call.
 #[derive(Clone, Copy)]
 pub struct Thread<'a> {
-    snapshot: &'a Snapshot,
-    graph: &'a Graph,
+    graph: &'a MessageGraph,
     index: usize,
 }
 
 impl<'a> Thread<'a> {
-    pub(super) const fn new(snapshot: &'a Snapshot, graph: &'a Graph, index: usize) -> Self {
-        Self {
-            snapshot,
-            graph,
-            index,
-        }
+    pub(super) const fn new(graph: &'a MessageGraph, index: usize) -> Self {
+        Self { graph, index }
     }
 
     pub(super) fn from_indices(
-        snapshot: &'a Snapshot,
-        graph: &'a Graph,
+        graph: &'a MessageGraph,
         indices: &'a [usize],
     ) -> impl ExactSizeIterator<Item = Self> + 'a {
-        indices
-            .iter()
-            .map(move |&index| Self::new(snapshot, graph, index))
+        indices.iter().map(move |&index| Self::new(graph, index))
     }
 
     /// ID of the call ending this history.
     #[must_use]
     pub fn tip(self) -> &'a str {
-        &self.graph.lineage.entries()[self.index].id
+        &self.graph.resolved().lineage.entries()[self.index].id
     }
 
     /// First call in this history.
     #[must_use]
     pub fn root(self) -> ThreadCall<'a> {
-        ThreadCall::new(self.snapshot, self.graph.lineage.root(self.index))
+        ThreadCall::new(self.graph, self.graph.resolved().lineage.root(self.index))
     }
 
     /// Calls in order from the root through the selected call.
     #[must_use]
     pub fn calls(self) -> Vec<ThreadCall<'a>> {
         self.graph
+            .resolved()
             .lineage
             .calls(self.index)
             .into_iter()
-            .map(|entry| ThreadCall::new(self.snapshot, entry))
+            .map(|entry| ThreadCall::new(self.graph, entry))
             .collect()
     }
 
@@ -167,6 +156,7 @@ impl<'a> Thread<'a> {
     #[must_use]
     pub fn external_parent(self) -> Option<&'a str> {
         self.graph
+            .resolved()
             .lineage
             .root(self.index)
             .previous_response_id
@@ -177,11 +167,12 @@ impl<'a> Thread<'a> {
     #[must_use]
     pub fn messages(self) -> Vec<&'a Message> {
         let mut messages = Vec::new();
-        let mut next = self.graph.outputs[self.index];
+        let resolved = self.graph.resolved();
+        let mut next = resolved.outputs[self.index];
         while let Some(index) = next {
-            let node = &self.graph.messages[index];
+            let node = &resolved.messages[index];
             messages.push(match &node.message {
-                GraphMessage::Submitted(node_idx) => &self.snapshot.nodes[*node_idx].message,
+                GraphMessage::Submitted(node_idx) => &self.graph.nodes[*node_idx].message,
                 GraphMessage::Reply(message) => message,
             });
             next = node.parent;
@@ -212,14 +203,14 @@ impl<'a> Thread<'a> {
     #[must_use]
     pub fn is_main(self) -> bool {
         self.id()
-            .is_some_and(|id| self.graph.lineage.thread_graph().main() == Some(id))
+            .is_some_and(|id| self.graph.resolved().lineage.thread_graph().main() == Some(id))
     }
 
     /// The delegating parent thread and launch locations for this worker, when known.
     #[must_use]
     pub fn delegation(self) -> Option<Delegation<'a>> {
         let parent = self.info()?.parent?;
-        let lineage = &self.graph.lineage;
+        let lineage = &self.graph.resolved().lineage;
         let threads = lineage.thread_graph();
         let parent_id = parent.thread_id.as_str();
         let launch_call = parent.launches.first().map(Locator::call_id).filter(|&id| {
@@ -231,7 +222,7 @@ impl<'a> Thread<'a> {
             .or_else(|| lineage.identified_tips(parent_id).first().copied())
             .or_else(|| lineage.index(threads.latest_observed_call(parent_id)?))?;
         Some(Delegation {
-            parent: Self::new(self.snapshot, self.graph, index),
+            parent: Self::new(self.graph, index),
             launches: &parent.launches,
         })
     }
@@ -240,63 +231,19 @@ impl<'a> Thread<'a> {
     /// contiguous [`Step`]s with colocated [`crate::Action`]s.
     #[must_use]
     pub fn steps(self) -> Vec<Step> {
-        project_steps(&self.calls())
+        project_steps(&self.calls(), &self.graph.resolved().annotations)
     }
 
-    /// Project this thread into a consolidated [`Trajectory`] carrying steps,
-    /// derived status, and unified lineage.
+    /// Native interaction timing without projecting the thread again.
     #[must_use]
-    pub fn to_trajectory(self) -> Trajectory {
-        let steps = self.steps();
-        let status = Trajectory::derive_status(&steps);
-        let first_step_id = steps.first().map(|step| step.step_id);
-        let session_id = self.snapshot.session();
-        let trajectory_id = self.id().unwrap_or_else(|| self.tip()).to_owned();
-        Trajectory::builder()
-            .trajectory_id(trajectory_id)
-            .maybe_session_id((!session_id.is_empty()).then(|| session_id.to_owned()))
-            .maybe_title(self.label())
-            .status(status)
-            .maybe_lineage(self.lineage())
-            .maybe_first_step_id(first_step_id)
-            .steps(steps)
-            .build()
+    pub fn turn_timing(self, id: &str) -> Option<crate::Timing> {
+        self.graph.resolved().annotations.turn_timing(id)
     }
 
-    /// Unified lineage descriptor for this thread when it has a resolved parent.
+    /// Verified interaction groups in first occurrence order.
     #[must_use]
-    pub fn lineage(self) -> Option<BranchLineage> {
-        let delegation = self.delegation()?;
-        let mut ancestors = Vec::new();
-        let mut cursor = Some(delegation.parent);
-        let mut guard = 0usize;
-        while let Some(parent) = cursor {
-            if guard > 64 {
-                break;
-            }
-            guard += 1;
-            if let Some(id) = parent.id() {
-                ancestors.push(id.to_owned());
-            }
-            cursor = parent.delegation().map(|d| d.parent);
-        }
-        ancestors.reverse();
-        let depth = ancestors.len().max(1);
-        Some(
-            BranchLineage::builder()
-                .parent_call_id(delegation.parent.tip())
-                .maybe_parent_thread_id(delegation.parent.id())
-                .reason(LineageReason::Subagent)
-                .maybe_anchor(delegation.launches.first().cloned())
-                .ancestor_thread_ids(ancestors)
-                .depth(depth)
-                .provenance(if delegation.launches.is_empty() {
-                    Provenance::Supplied
-                } else {
-                    Provenance::Inferred
-                })
-                .build(),
-        )
+    pub fn turns(self) -> Vec<crate::Turn> {
+        self.graph.resolved().annotations.group(self.steps())
     }
 
     /// Terminal histories for this thread or, without an identity, this call-history root.
@@ -304,14 +251,13 @@ impl<'a> Thread<'a> {
     /// Tips are ordered by descending capture order.
     pub fn tips(self) -> impl ExactSizeIterator<Item = Self> + 'a {
         Self::from_indices(
-            self.snapshot,
             self.graph,
-            self.graph.lineage.thread_tips(self.index),
+            self.graph.resolved().lineage.thread_tips(self.index),
         )
     }
 
     fn info(self) -> Option<ThreadInfo<'a>> {
-        self.graph.lineage.thread_for_call(self.tip())
+        self.graph.resolved().lineage.thread_for_call(self.tip())
     }
 }
 

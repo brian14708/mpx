@@ -2,12 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use mpx_graph::{TruncatedFields, TruncationInfo, TruncationStrategy, truncate_utf8_preview};
 use mpx_protocol::BlobReference;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 
-use super::wire::{AtifTrajectoriesDocument, ContentPart, OutputContentPart};
+use super::wire::{
+    AtifTrajectoriesDocument, ContentPart, OutputContentPart, TruncatedFields, TruncationInfo,
+    TruncationStrategy,
+};
 
 /// Recommended RFC 0004 default inline preview threshold (16 KiB).
 pub const DEFAULT_INLINE_LIMIT_BYTES: usize = 16 * 1024;
@@ -327,4 +329,61 @@ pub(crate) fn offload_bytes(
             bytes: bytes.to_vec(),
         });
     reference
+}
+
+/// Produces a UTF-8-safe inline preview and its metadata when the text exceeds the byte limit.
+#[must_use]
+fn truncate_utf8_preview(
+    text: &str,
+    max_bytes: usize,
+    strategy: TruncationStrategy,
+) -> Option<(String, TruncationInfo)> {
+    if text.len() <= max_bytes {
+        return None;
+    }
+    let preview = match strategy {
+        TruncationStrategy::Head => text[..text.floor_char_boundary(max_bytes)].to_owned(),
+        TruncationStrategy::Tail => {
+            let start = text.ceil_char_boundary(text.len() - max_bytes);
+            text[start..].to_owned()
+        }
+        TruncationStrategy::HeadTail => {
+            let half = max_bytes / 2;
+            let head_end = text.floor_char_boundary(half);
+            let tail_start = text.ceil_char_boundary(text.len() - (max_bytes - half));
+            let mut out = String::with_capacity(head_end + (text.len() - tail_start));
+            out.push_str(&text[..head_end]);
+            out.push_str(&text[tail_start..]);
+            out
+        }
+    };
+    let info = TruncationInfo::builder()
+        .original_bytes(u64::try_from(text.len()).unwrap_or(u64::MAX))
+        .strategy(strategy)
+        .build();
+    Some((preview, info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_utf8_preview_respects_char_boundaries() {
+        let text = "hello 🌍 world!";
+        assert!(truncate_utf8_preview(text, text.len(), TruncationStrategy::Head).is_none());
+        let (head, info) =
+            truncate_utf8_preview(text, 8, TruncationStrategy::Head).expect("truncated");
+        assert_eq!(head, "hello ");
+        assert_eq!(info.original_bytes, Some(text.len() as u64));
+        assert_eq!(info.strategy, Some(TruncationStrategy::Head));
+
+        let (tail, _) =
+            truncate_utf8_preview(text, 7, TruncationStrategy::Tail).expect("truncated");
+        assert_eq!(tail, " world!");
+
+        let (both, _) =
+            truncate_utf8_preview(text, 8, TruncationStrategy::HeadTail).expect("truncated");
+        assert_eq!(both, "hellrld!");
+    }
 }

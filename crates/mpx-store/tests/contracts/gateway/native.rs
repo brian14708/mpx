@@ -527,10 +527,7 @@ async fn assert_hashed_claude_observation(claude: Bundle) -> mpx_store::Result<(
     assert_eq!(claude.request.call_kind, Some(captured.kind));
     db.ingest(vec![claude]).await?;
     let snapshot = db.conversation(&key).await?;
-    assert_eq!(
-        snapshot.transcript.snapshot().call(&request_id),
-        Some(captured)
-    );
+    assert_eq!(snapshot.transcript.call(&request_id), Some(captured));
     let stored_session = key.conversation;
     let requests = db
         .requests(

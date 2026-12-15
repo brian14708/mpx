@@ -170,12 +170,6 @@ fn trace_and_pricing_subcommands_smoke_test() -> Result<(), Box<dyn std::error::
     assert!(list.status.success());
     assert!(String::from_utf8_lossy(&list.stdout).contains("SESSION ID\tMODEL"));
 
-    let requests = std::process::Command::new(env!("CARGO_BIN_EXE_mpx"))
-        .args(["trace", "requests", trace_db.to_str().unwrap()])
-        .output()?;
-    assert!(requests.status.success());
-    assert!(String::from_utf8_lossy(&requests.stdout).contains("SESSION ID\tREQUEST ID"));
-
     let pricing_help = std::process::Command::new(env!("CARGO_BIN_EXE_mpx"))
         .args(["pricing", "--help"])
         .output()?;
