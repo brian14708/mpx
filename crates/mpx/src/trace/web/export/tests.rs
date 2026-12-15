@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use http::{StatusCode, header};
 use mpx_graph::{CallKind, CallOutcome, ThreadMetadata, ThreadRole};
-use mpx_protocol::{ContentBlock, Message, ModelResponse, Role};
+use mpx_model::{Block, Message, ModelResponse, Role};
 use mpx_store::{Bundle, Sqlite, StoreBackend as _};
 use serde_json::{Value, json};
 use topcoat::router::{Router, to_bytes};
@@ -19,6 +19,118 @@ const CODEX_SUMMARY_PREFIX: &str = concat!(
     "Use this to build on the work that has already been done and avoid duplicating work. ",
     "Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:\n",
 );
+
+#[tokio::test]
+async fn downloads_match_direct_exports_and_refresh_after_a_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("traces.sqlite3");
+    let writer = Sqlite::open(&path).await.unwrap();
+    let reader = Sqlite::open_read_only(&path).await.unwrap();
+    let prompt = format!(
+        "{}full ending",
+        "x".repeat(mpx_atif::v2::DEFAULT_INLINE_LIMIT_BYTES)
+    );
+    writer
+        .ingest(vec![bundle(
+            "first",
+            1,
+            vec![Message::user(prompt.clone())],
+        )])
+        .await
+        .unwrap();
+    let router = viewer_router(&reader).await;
+    let atif = format!("{ATIF_PATH}&format=v2");
+    let events = format!("{ATIF_PATH}&format=v2-events");
+    let markdown = "/conversation/markdown?id=session";
+    let preview = page(&router, &atif).await;
+    let full = page(&router, &events).await;
+    assert!(!preview.contains("full ending"));
+    assert!(full.contains("full ending"));
+
+    assert!(
+        page(&router, "/session?id=session")
+            .await
+            .contains("full ending")
+    );
+    assert_eq!(page(&router, &atif).await, preview);
+    assert_eq!(page(&router, &events).await, full);
+    assert!(page(&router, markdown).await.contains(&prompt));
+    let archive = router
+        .handle(get(&format!("{ATIF_PATH}&format=v2-archive")))
+        .await;
+    let bytes = to_bytes(archive.into_body(), usize::MAX).await.unwrap();
+    let archive = mpx_atif::v2::read_archive_tar_zst(bytes.as_ref()).unwrap();
+    assert!(archive.blobs.values().any(|blob| blob == prompt.as_bytes()));
+    assert_eq!(
+        archive.events.unwrap(),
+        mpx_atif::v2::read_events_jsonl(full.as_bytes()).unwrap()
+    );
+
+    writer
+        .ingest(vec![bundle("second", 2, vec![Message::user("new input")])])
+        .await
+        .unwrap();
+    for url in [atif.as_str(), events.as_str(), markdown] {
+        assert!(page(&router, url).await.contains("new input"));
+    }
+}
+
+#[tokio::test]
+async fn archives_resolve_uploaded_media_in_the_session_owner_scope() {
+    use mpx_model::{ImageBlock, MediaSource};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Sqlite::memory().await.unwrap();
+    let bytes = b"image payload";
+    let blob = store
+        .put_blob("another-owner", bytes, "image/png", None)
+        .await
+        .unwrap();
+    let digest = blob.digest.clone().unwrap();
+    let image = Block::Image(ImageBlock::new(MediaSource::blob(blob)));
+    store
+        .ingest(vec![bundle(
+            "first",
+            1,
+            vec![Message::new(Role::User, [image.clone(), image])],
+        )])
+        .await
+        .unwrap();
+    let dest = dir.path().join("session.atif.tar.zst");
+    let error = export_atif(&store, "session", Some(&dest), &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(&digest));
+    assert!(!dest.exists());
+
+    store
+        .put_blob(crate::OWNER, bytes, "image/png", None)
+        .await
+        .unwrap();
+    assert!(store.release_blob(crate::OWNER, &digest).await.unwrap());
+    store.compact().await.unwrap();
+    export_atif(&store, "session", Some(&dest), &mut Vec::new())
+        .await
+        .unwrap();
+    let cli = mpx_atif::v2::read_archive_tar_zst(std::fs::File::open(dest).unwrap()).unwrap();
+    assert_eq!(cli.blobs.len(), 1);
+    assert_eq!(cli.blobs.values().next().unwrap(), bytes);
+    assert!(cli.events.is_some());
+
+    let router = viewer_router(&store).await;
+    for cached in [false, true] {
+        if cached {
+            page(&router, "/session?id=session").await;
+        }
+        let download = router
+            .handle(get(&format!("{ATIF_PATH}&format=v2-archive")))
+            .await;
+        assert_eq!(download.status(), StatusCode::OK);
+        let body = to_bytes(download.into_body(), usize::MAX).await.unwrap();
+        let web = mpx_atif::v2::read_archive_tar_zst(body.as_ref()).unwrap();
+        assert_eq!(web, cli);
+    }
+}
 
 #[tokio::test]
 async fn conversation_download_serves_one_document_as_json() {
@@ -64,6 +176,13 @@ async fn conversation_download_rejects_invalid_or_unavailable_sessions() {
     ] {
         let path = format!("/conversation/atif?id={id}");
         assert_eq!(router.handle(get(&path)).await.status(), status);
+    }
+    for format in ["", "unknown", "atif-v2"] {
+        let path = format!("{ATIF_PATH}&format={format}");
+        assert_eq!(
+            router.handle(get(&path)).await.status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 }
 
@@ -157,7 +276,7 @@ fn reply_with_id(id: &str, text: &str) -> CallOutcome {
         ModelResponse::builder()
             .id(id)
             .model("test")
-            .content(vec![ContentBlock::text(text)])
+            .content(vec![Block::text(text)])
             .build(),
     )
 }
@@ -186,6 +305,7 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
     let replacement = format!("{CODEX_SUMMARY_PREFIX}Captured work.");
     let context = vec![
         Message::text(Role::System, "Persistent instructions"),
+        Message::text(Role::User, "Shared history"),
         Message::text(Role::System, "Retained context prefix"),
         Message::text(Role::User, &replacement),
         Message::text(Role::Assistant, "Retained reply"),
@@ -241,6 +361,11 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
     ];
     call.outcome = reply_with_id("summary-response", "Captured work.");
     store.ingest(vec![summary]).await.unwrap();
+    let linked = page(&router, continuation_url).await;
+    assert!(linked.contains("1 message carried forward"));
+    assert!(linked.contains("Open original step 1"));
+
+    // The v1 audit export includes the submitted context in the boundary observation.
     let body = atif_download(&router, "json").await;
     let latest: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(latest["trajectory_id"], "later");
@@ -256,6 +381,7 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
         step["observation"]["results"],
         json!([
             {"content": "Persistent instructions"},
+            {"content": "Shared history"},
             {"content": "Retained context prefix"},
             {"content": replacement},
             {"content": "Retained reply"},
@@ -266,56 +392,6 @@ async fn pinned_compaction_links_survive_new_calls_and_a_late_summary() {
     assert_eq!(steps[boundary + 2]["is_copied_context"], true);
     assert_eq!(steps[boundary + 3]["message"], "First resumed reply");
     assert_eq!(steps[boundary + 3]["timestamp"], step["timestamp"]);
-}
-
-#[tokio::test]
-async fn old_bookmarks_open_the_session_inspector() {
-    let store = Sqlite::memory().await.unwrap();
-    let mut title = bundle(
-        "title",
-        2,
-        vec![Message::text(Role::User, "Generate a title")],
-    );
-    title.call.as_mut().unwrap().kind = CallKind::Auxiliary;
-    store
-        .ingest(vec![
-            bundle(
-                "original",
-                1,
-                vec![Message::text(Role::User, "Original user request")],
-            ),
-            title,
-        ])
-        .await
-        .unwrap();
-    let router = viewer_router(&store).await;
-    for (old, new) in [
-        ("/conversation?id=session", "/session?id=session"),
-        (
-            "/conversation?id=session&branch=original",
-            "/session?id=session&call=original",
-        ),
-    ] {
-        let response = router.handle(get(old)).await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        assert_eq!(response.headers()[header::LOCATION], new);
-        assert!(page(&router, new).await.contains("Original user request"));
-    }
-    let initial = page(&router, "/session?id=session").await;
-    assert!(initial.contains("Original user request"));
-    assert!(!initial.contains("conversation-sidebar"));
-    for path in [
-        "/conversation?branch=original",
-        "/conversation?id=session&agent=original",
-        "/conversation?id=session&from=original",
-    ] {
-        assert_eq!(
-            router.handle(get(path)).await.status(),
-            StatusCode::BAD_REQUEST
-        );
-    }
-    let missing = get("/conversation?id=session&branch=missing");
-    assert_eq!(router.handle(missing).await.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -418,11 +494,31 @@ async fn antigravity_main_stays_selected_as_subagents_advance() {
     let parent = page(&router, "/session?id=session").await;
     assert!(parent.contains("Main conversation"));
     assert!(parent.contains(">Reviewer</span>"));
+    // The earlier launch history has its own user turn, so it stays navigable
+    // as an off-trunk branch. The current main conversation still never owns
+    // the Reviewer launch link.
+    assert!(parent.contains(">Rewind 1</span>"));
+    assert!(!parent.contains(">Interrupted 1</span>"));
     assert!(!parent.contains("↳ Reviewer"));
     assert!(!parent.contains(r#"class="x-snippet">Reviewer</span>"#));
     let worker = page(&router, "/session?id=session&trajectory=child").await;
     assert!(worker.contains("class=\"x-parent\""));
-    assert!(worker.contains("← Main conversation"));
+    // The current main branch never launched the worker. Follow the back-link
+    // to the submitted invocation on the earlier history.
+    let back_link = worker
+        .split_once("class=\"x-parent\"")
+        .unwrap()
+        .1
+        .split_once("href=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    assert!(back_link.contains("step=3&amp;action=launch"));
+    let launch = page(&router, &back_link.replace("&amp;", "&")).await;
+    assert!(launch.contains("↳ Reviewer · 3 steps"));
+    assert!(launch.contains("invoke_subagent"));
     assert!(parent.contains("Summarize the findings"));
 
     let body = atif_download(&router, "jsonl").await;
@@ -472,19 +568,18 @@ async fn antigravity_main_stays_selected_as_subagents_advance() {
 }
 
 fn antigravity_calls(instructions: &Message) -> ([Bundle; 4], Message) {
-    let launch = ContentBlock::tool_call(
+    let launch = Block::tool_call(
         "launch",
         "invoke_subagent",
         r#"{"Prompt":"Review the code.\nCheck edge cases.","Role":"Reviewer","TypeName":"research"}"#,
     );
-    let result = ContentBlock::ToolResult {
+    let result = Block::ToolResult(mpx_model::ToolResultBlock {
         call_id: "launch".into(),
         name: Some("invoke_subagent".into()),
-        content: vec![ContentBlock::text("Subagent started")],
-        discovered_tools: None,
-        is_error: Some(false),
-        extensions: mpx_protocol::Extensions::new(),
-    };
+        output: mpx_model::ToolOutput::text("Subagent started"),
+        status: mpx_model::ToolResultStatus::Success,
+        extensions: mpx_model::Extensions::new(),
+    });
     let child = Message::text(
         Role::User,
         "The following is a <SYSTEM_MESSAGE> provided by the system.\n\n\

@@ -2,20 +2,46 @@ use std::collections::HashMap;
 
 use crate::ObservedCall;
 
-fn match_parents<Key: std::hash::Hash + Eq>(
-    calls: impl IntoIterator<Item = (Option<Key>, Option<Key>)>,
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum ProtocolKey {
+    All,
+    Exact(Option<mpx_model::Protocol>),
+}
+
+fn match_parents(
+    calls: &[&ObservedCall<'_>],
+    threads: Option<&[Option<&str>]>,
 ) -> Vec<Option<usize>> {
+    // Unknown protocols can only match a unique compatible response. Track
+    // ambiguity separately from absence, including before a thread is inferred.
     let mut responses = HashMap::new();
     calls
-        .into_iter()
+        .iter()
         .enumerate()
-        .map(|(index, (previous, response))| {
-            let parent = previous.and_then(|id| responses.get(&id).copied().flatten());
-            if let Some(id) = response {
-                responses
-                    .entry(id)
-                    .and_modify(|entry| *entry = None)
-                    .or_insert(Some(index));
+        .map(|(index, call)| {
+            let thread = threads.and_then(|ids| ids[index]);
+            let scope = call.links.response_scope.as_deref();
+            let key = |id, protocol| (thread, scope, id, protocol);
+            let exact = ProtocolKey::Exact(call.protocol);
+            let parent = call.previous_response_id.and_then(|id| {
+                if call.protocol.is_none() {
+                    return responses.get(&key(id, ProtocolKey::All)).copied().flatten();
+                }
+                match (
+                    responses.get(&key(id, exact)),
+                    responses.get(&key(id, ProtocolKey::Exact(None))),
+                ) {
+                    (Some(known), None) | (None, Some(known)) => *known,
+                    _ => None,
+                }
+            });
+            if let Some(id) = call.response_id {
+                for protocol in [exact, ProtocolKey::All] {
+                    responses
+                        .entry(key(id, protocol))
+                        .and_modify(|entry| *entry = None)
+                        .or_insert(Some(index));
+                }
             }
             parent
         })
@@ -26,28 +52,17 @@ pub(super) fn resolve_continuations(
     calls: &[&ObservedCall<'_>],
     agent_ids: &mut [Option<&str>],
 ) -> Vec<Option<usize>> {
-    let mut parents = match_parents(calls.iter().zip(agent_ids.iter()).map(|(call, &agent_id)| {
-        (
-            call.previous_response_id.map(|id| (agent_id, id)),
-            call.response_id.map(|id| (agent_id, id)),
-        )
-    }));
+    let mut parents = match_parents(calls, Some(agent_ids));
     let identified = agent_ids.iter().flatten().count();
     let mixed = identified != 0 && identified != calls.len();
     if mixed {
-        let unscoped = match_parents(
-            calls
-                .iter()
-                .map(|call| (call.previous_response_id, call.response_id)),
-        );
+        let unscoped = match_parents(calls, None);
         for (index, (parent, fallback)) in parents.iter_mut().zip(unscoped).enumerate() {
             *parent = match agent_ids[index] {
                 Some(_) => parent.or(fallback.filter(|&candidate| agent_ids[candidate].is_none())),
                 None => fallback,
             };
         }
-    }
-    if mixed {
         inherit_agent_ids(agent_ids, &parents);
         for (index, parent) in parents.iter_mut().enumerate() {
             if parent.is_some_and(|parent| agent_ids[index] != agent_ids[parent]) {

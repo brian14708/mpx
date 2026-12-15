@@ -11,3 +11,13 @@ pub mod v1;
 pub mod v2;
 
 pub use error::{Error, Result};
+
+/// Parses a `(name, version)` pair from the first `product/version` token of a `User-Agent` header.
+#[must_use]
+pub fn agent_from_user_agent(user_agent: &str) -> Option<(&str, &str)> {
+    let (name, version) = user_agent
+        .split_ascii_whitespace()
+        .next()?
+        .split_once('/')?;
+    (!name.is_empty() && !version.is_empty()).then_some((name, version))
+}

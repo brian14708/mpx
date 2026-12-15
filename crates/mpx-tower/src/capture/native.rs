@@ -3,11 +3,12 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, Uri, request::Parts};
+use mpx_codec::{
+    Endpoint, Error, ModelResponseBody, ResponseStreamDecoder, Transcoder, WireResponseBody,
+};
 use mpx_graph::CallOutcome;
-use mpx_protocol::{
-    ApiError, ApiErrorKind, Endpoint, Error, ModelRequest, ModelResponse, ModelResponseBody,
-    Protocol, ResponseAccumulator, ResponseStreamDecoder, StreamEvent, Transcoder,
-    WireResponseBody,
+use mpx_model::{
+    ApiError, ApiErrorKind, ModelRequest, ModelResponse, Protocol, ResponseAccumulator, StreamEvent,
 };
 use mpx_store::{Bundle, HttpHeader, RawBody, StreamEnd};
 
@@ -94,8 +95,7 @@ impl NativeRequest {
         let endpoint = self.detect_endpoint(&head);
         let protocol = endpoint.as_ref().map(Endpoint::protocol).or(self.protocol);
         let header_session = || {
-            self.transcoder
-                .session_id_from_headers(protocol, headers)
+            mpx_codec::session_id_from_headers(protocol, headers)
                 .ok()
                 .flatten()
         };
@@ -125,8 +125,7 @@ impl NativeRequest {
             let Ok(json) = serde_json::from_slice(&body) else {
                 return Ok(None);
             };
-            self.transcoder
-                .session_id_from_wire(protocol, headers, json)
+            mpx_codec::session_id_from_wire(protocol, headers, json)
         };
         let Some(endpoint) = endpoint.filter(Endpoint::is_generation) else {
             let session = session_hint()
@@ -218,31 +217,24 @@ enum NativeResponseState {
 }
 
 impl NativeResponse {
-    fn new(
-        transcoder: Transcoder,
-        protocol: Protocol,
-        head: http::response::Parts,
-    ) -> mpx_protocol::Result<Self> {
+    fn new(transcoder: Transcoder, protocol: Protocol, head: http::response::Parts) -> Self {
         let state = if head.status.is_success() && is_event_stream(&head.headers) {
-            Self::stream(&transcoder, protocol)?
+            Self::stream(&transcoder, protocol)
         } else {
             NativeResponseState::Buffered(ResponseBuffer::new(head.status.is_success()))
         };
-        Ok(Self {
+        Self {
             transcoder,
             protocol,
             head,
             state,
-        })
+        }
     }
 
-    fn stream(
-        transcoder: &Transcoder,
-        protocol: Protocol,
-    ) -> mpx_protocol::Result<NativeResponseState> {
-        let framing = SseFramer::new(transcoder.codec_options().max_sse_event_bytes);
-        let decoder = transcoder.response_stream_decoder(protocol)?;
-        Ok(NativeResponseState::Stream(Box::new((framing, decoder))))
+    fn stream(transcoder: &Transcoder, protocol: Protocol) -> NativeResponseState {
+        let framing = SseFramer::new(transcoder.response_limits().max_sse_event_bytes);
+        let decoder = transcoder.response_stream_decoder(protocol);
+        NativeResponseState::Stream(Box::new((framing, decoder)))
     }
 
     const fn is_stream(&self) -> bool {
@@ -256,15 +248,15 @@ impl NativeResponse {
         &mut self,
         mut bytes: Bytes,
         mut observe: impl FnMut(StreamEvent),
-    ) -> mpx_protocol::Result<()> {
+    ) -> mpx_codec::Result<()> {
         if let NativeResponseState::Buffered(buffer) = &mut self.state {
             let Some(tail) =
-                buffer.push(bytes, self.transcoder.codec_options().max_response_bytes)?
+                buffer.push(bytes, self.transcoder.response_limits().max_response_bytes)?
             else {
                 return Ok(());
             };
             let prefix = std::mem::take(buffer).into_bytes();
-            self.state = Self::stream(&self.transcoder, self.protocol)?;
+            self.state = Self::stream(&self.transcoder, self.protocol);
             self.push_frames(prefix, &mut observe)?;
             bytes = tail;
         }
@@ -275,13 +267,13 @@ impl NativeResponse {
         &mut self,
         bytes: Bytes,
         mut observe: impl FnMut(StreamEvent),
-    ) -> mpx_protocol::Result<()> {
+    ) -> mpx_codec::Result<()> {
         if let NativeResponseState::Stream(stream) = &mut self.state {
             let (framing, decoder) = stream.as_mut();
             if framing.push(bytes, |frame| {
                 decoder
                     .push(frame, &mut observe)
-                    .map(mpx_protocol::StreamStatus::is_terminal)
+                    .map(mpx_codec::StreamStatus::is_terminal)
             })? {
                 self.state = NativeResponseState::Terminal;
             }
@@ -293,7 +285,7 @@ impl NativeResponse {
         self,
         eof: bool,
         mut observe: impl FnMut(StreamEvent),
-    ) -> mpx_protocol::Result<DecodedResponse> {
+    ) -> mpx_codec::Result<DecodedResponse> {
         match self.state {
             NativeResponseState::Terminal => Ok(DecodedResponse::Stream),
             NativeResponseState::Stream(stream) => {
@@ -302,7 +294,7 @@ impl NativeResponse {
                     if !framing.finish(|frame| {
                         decoder
                             .push(frame, &mut observe)
-                            .map(mpx_protocol::StreamStatus::is_terminal)
+                            .map(mpx_codec::StreamStatus::is_terminal)
                     })? {
                         decoder.finish(observe)?;
                     }
@@ -358,13 +350,13 @@ impl NativeDecoding {
         protocol: Protocol,
         head: http::response::Parts,
         allocation: Reservation,
-    ) -> mpx_protocol::Result<Self> {
-        Ok(Self {
-            decoder: NativeResponse::new(transcoder, protocol, head)?,
+    ) -> Self {
+        Self {
+            decoder: NativeResponse::new(transcoder, protocol, head),
             failure: None,
             transcript: Ok(ResponseAccumulator::new()),
             allocation,
-        })
+        }
     }
 
     pub(super) const fn is_stream(&self) -> bool {
@@ -433,7 +425,7 @@ impl NativeDecoding {
         let outcome = match result {
             Ok(DecodedResponse::Complete(response)) => CallOutcome::complete(*response),
             Ok(DecodedResponse::Error(error)) => CallOutcome::Error { error },
-            Err(Error::Interrupted { .. }) => {
+            Err(error) if error.is_interrupted() => {
                 outcome_from_accumulator(accumulator, Some(ApiErrorKind::Interrupted))
             }
             Err(_) if complete && streaming => {
@@ -488,8 +480,7 @@ fn observe_response(
         protocol,
         head.into_parts().0,
         allocation,
-    )
-    .map_err(|_| "response_decode")?;
+    );
     decoding.push(bytes, |_| {});
     decoding.finish(
         body.complete,
@@ -547,11 +538,11 @@ mod tests {
                     error: None,
                     streaming: true,
                     stream_end: Some(StreamEnd::ClientCancelled),
-                    usage: mpx_protocol::Usage::default(),
+                    usage: mpx_model::Usage::default(),
                     cost: None,
                     trace: None,
                     attributes: std::collections::BTreeMap::new(),
-                    extensions: mpx_protocol::Extensions::new(),
+                    extensions: mpx_model::Extensions::new(),
                     source: None,
                 },
                 diagnostics: Vec::new(),

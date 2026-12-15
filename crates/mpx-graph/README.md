@@ -1,32 +1,26 @@
 # MPX Graph
 
-`MessageGraph` reconstructs call histories, messages, delegation, and runtime
-telemetry from a captured session.
+`mpx-graph` reconstructs a conversation from recorded model calls. Use it to
+follow a thread, compare branches, and see which tool results informed a reply.
 
-## Read a session
+You can inspect the exact messages sent to a model or follow the full history
+across retries, interruptions, and context compaction. Optional runtime events
+add timing and agent activity to the conversation.
 
-```rust
-use mpx_graph::{CallRecord, MessageGraph, Result};
+For conversation navigation, `MessageGraph::tips()` skips interrupted calls.
+To inspect terminal attempts, including partial responses, use
+`tips_with_policy(TipPolicy::IncludeInterrupted)`. Both the graph and a single
+thread support this choice.
 
-fn main_message_count(calls: impl IntoIterator<Item = CallRecord>) -> Result<Option<usize>> {
-    let graph = MessageGraph::from_calls("session", calls)?;
-    Ok(graph.main().map(|thread| thread.messages().len()))
-}
-```
+A continuation resolves only to a unique earlier response in a compatible
+protocol and the same `CallLinks::response_scope`. Use a non-secret scope
+for the account or provider that issued the ID. `Thread::external_parent()`
+returns the full `ResponseKey` for an unresolved continuation so a retry
+can be distinguished from a branch in another account.
 
-- `graph.main()` opens the identified main thread at its latest tip.
-- `graph.thread(call_id)` opens a thread at any captured call.
-- `thread.calls()`, `thread.messages()`, `thread.steps()`, and `thread.turns()`
-  read the resolved history.
-- `thread.delegation()` returns the parent `Thread` and launch `Locator`s for a
-  delegated worker.
-- `graph.tips()` and `thread.tips()` list terminal histories newest first.
+When comparing snapshots,
+check `call_metrics()` separately. Graph equality covers calls, messages and
+events, and excludes external measurements.
 
-## Capture and runtime events
-
-Use `MessageGraph::empty`, `push_call`, and `push_event` for incremental capture.
-Read all captured events with `graph.events()`. Use `graph.events_for_call(call_id)`
-for a model call or `graph.events_for_reply_block(call_id, block_index)` for a tool invocation.
-
-Use `Event::annotation` to attach timing, usage, or another fact to a known call
-or tool invocation. `graph.unresolved_events()` lists events that could not be matched.
+The crate works in memory with messages from `mpx-model`. It requires
+neither a database nor an async runtime.

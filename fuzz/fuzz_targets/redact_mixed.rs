@@ -51,9 +51,9 @@ fuzz_target!(|input: Input| {
                 Permanent::Template => Replacement::template("[permanent-{}]", [Slot::base32(12)])
                     .unwrap()
                     .permanent(),
-                Permanent::Collision => Replacement::template("<{}>", shared())
-                    .unwrap()
-                    .permanent(),
+                Permanent::Collision => {
+                    Replacement::template("<{}>", shared()).unwrap().permanent()
+                }
             },
         ),
         (

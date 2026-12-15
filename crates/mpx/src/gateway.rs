@@ -10,10 +10,8 @@ use hyper_util::{
     server::graceful::GracefulShutdown,
 };
 use mpx_catalog::{Catalog, Pricing};
-use mpx_protocol::{
-    ApiError, ApiErrorKind, Endpoint, ModelCatalog, ModelRequest, Operation, Protocol,
-    RequestExt as _, TokenCountPolicy, Transcoder,
-};
+use mpx_codec::{Endpoint, ModelCatalog, RequestExt as _, TokenCountPolicy, Transcoder};
+use mpx_model::{ApiError, ApiErrorKind, ModelRequest, Protocol, capability::ModelCapabilities};
 use mpx_store::Recorder;
 use mpx_tower::{
     BoxError, CapturePath, CaptureProtocol, CaptureProvider, CaptureScope, ClientLayer,
@@ -29,11 +27,20 @@ use tokio::{
 };
 use tower::{Layer, ServiceExt, service_fn, util::BoxCloneSyncService};
 
-use crate::{OWNER, provider::Target, trace::price_bundle};
+use crate::{
+    OWNER,
+    provider::{Target, client_catalog_provider},
+    trace::price_bundle,
+};
+
+mod continuations;
 
 type Gateway = BoxCloneSyncService<Request<Incoming>, Response<Body>, Infallible>;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "gateway construction accepts each independent runtime dependency directly"
+)]
 pub(crate) fn build(
     target: Target,
     protocol: Protocol,
@@ -59,15 +66,14 @@ pub(crate) fn build(
     connector.enforce_http(false);
     connector.set_connect_timeout(Some(Duration::from_secs(15)));
     let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+        .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())?
         .https_or_http()
         .enable_http1()
         .enable_http2()
         .wrap_connector(connector);
     let http = Client::builder(TokioExecutor::new()).build::<_, Body>(connector);
-    let catalog_route = catalog_provider
-        .map(Arc::<str>::from)
-        .zip(target.upstream.protocol);
+    let catalog_provider = catalog_provider.map(Arc::<str>::from);
+    let upstream_protocol = target.upstream.protocol;
     let provider = target.provider;
     let (name, value) = target.credential;
     let transport = service_fn(move |mut request: Request<Body>| {
@@ -75,6 +81,9 @@ pub(crate) fn build(
         StoreCapture::record_upstream_headers(&mut request);
         http.request(request)
     });
+    let origins = continuations::Registry::new(protocol, &target.upstream);
+    let response_scope = origins.as_ref().map(|r| r.scope().to_owned());
+    let upstream_prefix = Arc::<str>::from(target.upstream.base_uri.path().trim_end_matches('/'));
     let client = ClientLayer::new()
         .with_transcoder(transcoder.clone())
         .default_upstream(target.upstream)
@@ -87,29 +96,31 @@ pub(crate) fn build(
     });
     let redirect_session = Arc::clone(&session);
     let model_service = service_fn(move |mut request: Request<ModelRequest>| {
-        if let Some(model) = &model
-            && request.body().model != **model
-        {
-            model.as_ref().clone_into(&mut request.body_mut().model);
+        if let (Some(model), Some(protocol)) = (&model, upstream_protocol) {
+            select_model(
+                &mut request,
+                model,
+                &catalog.borrow(),
+                catalog_provider.as_deref(),
+                protocol,
+            );
         }
-        if let Some((provider, protocol)) = &catalog_route {
-            let model = &request.body().model;
-            let profile = catalog
-                .borrow()
-                .model_capabilities(provider, model, *protocol);
-            request.context_mut().set_model_capabilities(profile);
-        }
+        let pending = origins.as_ref().and_then(|r| r.prepare(&mut request));
         let response = client.clone().oneshot(request);
         let session = Arc::clone(&redirect_session);
+        let prefix = Arc::clone(&upstream_prefix);
         async move {
             let mut response = response.await?;
+            if let Some(pending) = pending {
+                pending.observe(&mut response);
+            }
             if !translated && matches!(response.body(), ResponseBody::Passthrough(_)) {
-                rewrite_native_redirect(&mut response, &session);
+                rewrite_native_redirect(&mut response, &session, &prefix);
             }
             Ok::<_, mpx_tower::ServiceError>(response)
         }
     });
-    let capture = store_capture(&session, recorder, pricing, scopes);
+    let capture = store_capture(&session, recorder, pricing, scopes, response_scope);
     let ingress = IngressLayer::new(transcoder.clone())
         .stream_passthrough_requests()
         .with_store_capture(capture)
@@ -141,7 +152,34 @@ pub(crate) fn build(
     })))
 }
 
-fn rewrite_native_redirect<B>(response: &mut Response<B>, session: &str) {
+/// Resolve each attempt against the original client model, even after a reroute.
+fn select_model(
+    request: &mut Request<ModelRequest>,
+    model: &str,
+    catalog: &Catalog,
+    provider: Option<&str>,
+    protocol: Protocol,
+) {
+    let client = request
+        .context()
+        .and_then(|context| context.client_context());
+    let profile = if let (Some(provider), Some(client)) = (provider, client) {
+        let source = client_catalog_provider(client.endpoint().protocol());
+        catalog.model_capabilities_for_route(
+            (source, client.request_model()),
+            (provider, model),
+            protocol,
+        )
+    } else {
+        ModelCapabilities::for_protocol(protocol)
+    };
+    request.context_mut().set_model_capabilities(profile);
+    if request.body().model != model {
+        model.clone_into(&mut request.body_mut().model);
+    }
+}
+
+fn rewrite_native_redirect<B>(response: &mut Response<B>, session: &str, prefix: &str) {
     if !response.status().is_redirection() {
         return;
     }
@@ -159,7 +197,14 @@ fn rewrite_native_redirect<B>(response: &mut Response<B>, session: &str) {
     {
         return;
     }
-    if let Ok(mut rewritten) = HeaderValue::from_str(&format!("/{session}{reference}")) {
+    // Upstream::apply adds the base path again on the redirected request.
+    // Strip it only at a path segment boundary, preserving query and fragment.
+    let suffix = reference
+        .strip_prefix(prefix)
+        .filter(|rest| rest.starts_with('/') || path == prefix)
+        .unwrap_or(reference);
+    let separator = if suffix.starts_with('/') { "" } else { "/" };
+    if let Ok(mut rewritten) = HeaderValue::from_str(&format!("/{session}{separator}{suffix}")) {
         rewritten.set_sensitive(location.is_sensitive());
         *location = rewritten;
     }
@@ -170,8 +215,12 @@ fn store_capture(
     recorder: Recorder,
     pricing: watch::Receiver<Pricing>,
     scopes: Option<crate::otel::Scopes>,
+    response_scope: Option<String>,
 ) -> StoreCapture {
     StoreCapture::from_sink(move |mut bundle| {
+        if let (Some(call), Some(scope)) = (&mut bundle.call, &response_scope) {
+            call.links.response_scope = Some(scope.clone());
+        }
         if bundle.call.is_some()
             && let Some(scopes) = &scopes
             && let Some(key) = &bundle.request.conversation
@@ -251,12 +300,18 @@ fn prepare<B>(
         .insert(CaptureProvider(provider.to_owned()));
     if let Some(discovery) = discovery {
         let endpoint = transcoder.detect(&parts).ok_or_else(unsupported_route)?;
-        let endpoint = match endpoint.operation() {
-            Some(operation @ (Operation::ListModels | Operation::GetModel { .. })) => {
+        let endpoint = match endpoint {
+            Endpoint::ListModels { .. } => {
                 parts.extensions.insert(discovery);
-                Endpoint::from(protocol).with_operation(operation.clone())
+                Endpoint::ListModels { protocol }
             }
-            Some(Operation::Generate | Operation::CountTokens)
+            Endpoint::GetModel { id, .. } => {
+                parts.extensions.insert(discovery);
+                Endpoint::GetModel { protocol, id }
+            }
+            Endpoint::Generate { .. }
+            | Endpoint::ResponsesCompaction
+            | Endpoint::CountTokens { .. }
                 if endpoint.protocol() == protocol =>
             {
                 endpoint
@@ -319,6 +374,142 @@ mod tests {
     use super::*;
 
     #[test]
+    fn custom_routes_use_only_unambiguous_openrouter_profiles() {
+        let catalog = Catalog::from_models_dev_json(
+            br#"{
+            "openai":{"models":{"deepseek-v4-pro":{
+                "reasoning_options":[{"type":"effort","values":["low"]}]
+            }}},
+            "openrouter":{"models":{
+                "deepseek/deepseek-v4-pro":{
+                    "reasoning_options":[{"type":"effort","values":["none","high","xhigh"]}]
+                },
+                "deepseek/deepseek-v3.2":{"reasoning_options":[{"type":"toggle"}]},
+                "a/shared":{"reasoning_options":[{"type":"effort","values":["low"]}]},
+                "b/shared":{"reasoning_options":[{"type":"effort","values":["high"]}]}
+            }}
+        }"#,
+        )
+        .unwrap();
+        let transcoder = Transcoder::default();
+        let reasoning = json!({"effort":"disabled", "context":"all_turns"});
+        let input =
+            json!({"model":"client-model", "input":"hi", "reasoning":reasoning, "stream":true});
+        let wire = Request::post("/v1/responses")
+            .body(input.to_string())
+            .unwrap();
+        let protocol = Protocol::Responses;
+        for (model, effort) in [
+            ("deepseek-v4-pro", "high"),
+            ("deepseek/deepseek-v4-pro", "high"),
+            ("deepseek-v3.2", "disabled"),
+            ("shared", "disabled"),
+            ("other/deepseek-v4-pro", "disabled"),
+            ("upstream-model", "disabled"),
+        ] {
+            let target = Target::resolve(
+                protocol,
+                Some(format!("openai/{model}").parse().unwrap()),
+                Some("https://gateway.example/v1".into()),
+                Some("CARGO_PKG_NAME".into()),
+            )
+            .unwrap();
+            let mut request = transcoder.decode_json_request(wire.clone()).unwrap();
+            select_model(
+                &mut request,
+                target.model.as_deref().unwrap(),
+                &catalog,
+                target.catalog_provider(),
+                protocol,
+            );
+            let prepared = transcoder.encode_request(&request, protocol).unwrap();
+            let output: serde_json::Value =
+                serde_json::from_str(prepared.wire.body().get()).unwrap();
+            assert_eq!(output["model"], model);
+            assert_eq!(
+                output["reasoning"],
+                json!({"effort":effort, "context":"all_turns"}),
+                "{model}"
+            );
+            assert_eq!(
+                prepared.reply.diagnostics().is_empty(),
+                effort == "disabled"
+            );
+        }
+    }
+
+    #[test]
+    fn model_aliases_use_destination_efforts_and_reresolve_on_change() {
+        use mpx_codec::LossPolicy;
+        use serde_json::Value;
+
+        let catalog = Catalog::from_models_dev_json(
+            br#"{
+            "openai":{"models":{"model-1.2":{}}},
+            "openrouter":{"models":{
+                "vendor/alias":{"canonical_model_id":"openai/model-1.2","temperature":false,
+                    "reasoning_options":[{"type":"effort","values":["custom:light"]}]},
+                "vendor/other":{"temperature":false,
+                    "reasoning_options":[{"type":"effort","values":["low"]}]}
+            }}
+        }"#,
+        )
+        .unwrap();
+        let transcoder = Transcoder::default();
+        let strict = Transcoder::builder()
+            .loss_policy(LossPolicy::Reject)
+            .build();
+        let input = json!({"model":"model-1-2-2026-12-04","input":"hi","temperature":0.25,
+            "reasoning":{"effort":"high","summary":"hidden","context":"all_turns"}});
+        let wire = Request::post("/v1/responses")
+            .body(serde_json::value::to_raw_value(&input).unwrap())
+            .unwrap();
+        let mut request = transcoder.decode_request(wire).unwrap();
+        let target = Protocol::Responses;
+        let route = Some("openrouter");
+        select_model(&mut request, "vendor/alias", &catalog, route, target);
+        let prepared = transcoder.encode_request(&request, target).unwrap();
+        let output: Value = serde_json::from_str(prepared.wire.body().get()).unwrap();
+        assert_eq!(output["model"], "vendor/alias");
+        assert_eq!(
+            output["reasoning"],
+            json!({"effort":"light","summary":"hidden","context":"all_turns"})
+        );
+        assert_eq!(output["temperature"], input["temperature"]);
+        let diagnostics = prepared.reply.diagnostics().entries();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].path, "reasoning.effort");
+        assert!(diagnostics[0].message.contains("`light`"));
+        assert_eq!(request.body().reasoning_effort_label(), Some("high"));
+
+        select_model(&mut request, "vendor/other", &catalog, route, target);
+        assert!(
+            matches!(strict.encode_request(&request, target), Err(mpx_codec::Error::LossPolicy { message })
+            if message.contains("reasoning.effort"))
+        );
+        select_model(&mut request, "vendor/alias", &catalog, route, target);
+        let retry = transcoder.encode_request(&request, target).unwrap();
+        assert_eq!(retry.wire.body().get(), prepared.wire.body().get());
+        for provider in [route, None] {
+            select_model(
+                &mut request,
+                "model-1-2-2026-12-04",
+                &catalog,
+                provider,
+                target,
+            );
+            assert_eq!(
+                request.context().unwrap().model_capabilities(),
+                Some(&ModelCapabilities::for_protocol(target))
+            );
+            let prepared = transcoder.encode_request(&request, target).unwrap();
+            let output: Value = serde_json::from_str(prepared.wire.body().get()).unwrap();
+            assert_eq!(output["reasoning"]["effort"], "high");
+            assert_eq!(output["temperature"], input["temperature"]);
+        }
+    }
+
+    #[test]
     fn rewrites_only_root_relative_redirect_locations() {
         use http::StatusCode;
 
@@ -354,7 +545,25 @@ mod tests {
                 .header(header::LOCATION, location)
                 .body(())
                 .unwrap();
-            rewrite_native_redirect(&mut response, "session");
+            rewrite_native_redirect(&mut response, "session", "");
+            assert_eq!(response.headers()[header::LOCATION], expected);
+        }
+    }
+
+    #[test]
+    fn redirect_strips_only_whole_upstream_path_segments() {
+        for (location, expected) in [
+            ("/proxy?redirect=1#top", "/session/?redirect=1#top"),
+            ("/proxy/", "/session/"),
+            ("/proxy2/files", "/session/proxy2/files"),
+            ("/v1/files", "/session/v1/files"),
+        ] {
+            let mut response = Response::builder()
+                .status(307)
+                .header(header::LOCATION, location)
+                .body(())
+                .unwrap();
+            rewrite_native_redirect(&mut response, "session", "/proxy");
             assert_eq!(response.headers()[header::LOCATION], expected);
         }
     }
@@ -373,10 +582,10 @@ mod tests {
             let service = hyper::service::service_fn(|request: Request<Incoming>| async move {
                 assert_eq!(request.headers()[header::AUTHORIZATION], "Bearer upstream");
                 let response = match request.uri().path_and_query().unwrap().as_str() {
-                    "/v1/files/%2F?tag=fixture" => Response::builder()
+                    "/proxy/v1/files/%2F?tag=fixture" => Response::builder()
                         .status(StatusCode::TEMPORARY_REDIRECT)
-                        .header(header::LOCATION, "/v1/files/next?offset=1"),
-                    "/v1/files/next?offset=1" => Response::builder().status(StatusCode::OK),
+                        .header(header::LOCATION, "/proxy/v1/files/next?offset=1"),
+                    "/proxy/v1/files/next?offset=1" => Response::builder().status(StatusCode::OK),
                     other => panic!("unexpected upstream target: {other}"),
                 };
                 Ok::<_, Infallible>(response.body(Empty::<bytes::Bytes>::new()).unwrap())
@@ -394,7 +603,7 @@ mod tests {
         let gateway = build(
             Target {
                 upstream: Upstream::passthrough(
-                    format!("http://{upstream_address}").parse().unwrap(),
+                    format!("http://{upstream_address}/proxy/").parse().unwrap(),
                 ),
                 provider: "openai",
                 model: None,
@@ -461,7 +670,7 @@ mod tests {
         let outbound = &redirect.attempts[0].event.http;
         assert_eq!(
             outbound.url.as_deref(),
-            Some(format!("http://{upstream_address}/v1/files/%2F").as_str())
+            Some(format!("http://{upstream_address}/proxy/v1/files/%2F").as_str())
         );
     }
 

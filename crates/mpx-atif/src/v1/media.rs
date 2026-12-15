@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use base64::{Engine as _, engine::general_purpose};
-use mpx_protocol::MediaSource;
+use mpx_model::MediaSource;
 use serde_json::{Value, json};
 
 fn canonical_mime(kind: &str, mime: &str) -> Option<&'static str> {

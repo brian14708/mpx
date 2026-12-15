@@ -31,7 +31,10 @@ impl<'a> From<&'a Event> for ExportEvent<'a> {
                 if ns.is_multiple_of(1_000_000) {
                     (ns / 1_000_000).into()
                 } else {
-                    #[allow(clippy::cast_precision_loss)]
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "sub-millisecond durations are intentionally serialized as floating-point milliseconds"
+                    )]
                     serde_json::Number::from_f64(ns as f64 / 1_000_000.0).expect("finite duration")
                 }
             }),
@@ -67,7 +70,7 @@ pub(crate) fn payload<'a>(events: impl ExactSizeIterator<Item = &'a Event>) -> O
 // Protocol extensions group fields in objects. Only ATIF step and action JSON
 // use a bare array for the reserved mpx.events namespace.
 pub(crate) mod extensions {
-    use mpx_protocol::Extensions;
+    use mpx_model::Extensions;
     use serde::{
         Deserialize, Deserializer, Serializer,
         ser::{Error as _, SerializeMap},

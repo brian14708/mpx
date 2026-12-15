@@ -106,6 +106,19 @@ impl<'a> Redactor<'a> {
         }
     }
 
+    /// Reserve a field that must pass through unchanged, such as a resource URL.
+    ///
+    /// # Errors
+    /// Returns [`Error::Blocked`] for any unallowlisted match, including one
+    /// that would normally be masked. Detector failures propagate unchanged.
+    pub fn reserve_unmasked(&mut self, text: &str) -> Result<(), Error> {
+        if !self.rules.find_matches(text)?.is_empty() {
+            return Err(Error::Blocked);
+        }
+        self.reserve(text);
+        Ok(())
+    }
+
     /// Masks matches from the configured rules, borrowing `text` when nothing matched.
     ///
     /// Reserves `text` if it was not already reserved. The masked output is

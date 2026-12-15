@@ -3,7 +3,8 @@ use std::convert::Infallible;
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
-use mpx_protocol::{ModelCatalog, Protocol, RequestExt as _, TokenCountPolicy, Transcoder};
+use mpx_codec::{ModelCatalog, RequestExt as _, TokenCountPolicy, Transcoder};
+use mpx_model::Protocol;
 use mpx_tower::{IngressLayer, transport::Body};
 use serde_json::{Value, json};
 use tower::{Layer, ServiceExt, service_fn};
@@ -13,7 +14,7 @@ use super::{collect_json, model_ingress, post_json, unexpected_dispatch};
 #[tokio::test]
 async fn model_discovery_returns_the_authorized_catalog() {
     let ingress = IngressLayer::new(Transcoder::default()).layer(service_fn(
-        async |_: Request<mpx_protocol::ModelRequest>| -> Result<Response<mpx_tower::ResponseBody>, Infallible> {
+        async |_: Request<mpx_model::ModelRequest>| -> Result<Response<mpx_tower::ResponseBody>, Infallible> {
             panic!("model discovery must not call the upstream service");
         },
     ));
@@ -28,6 +29,44 @@ async fn model_discovery_returns_the_authorized_catalog() {
         collect_json(response.into_body()).await["data"][0]["id"],
         "visible"
     );
+}
+
+#[tokio::test]
+async fn discovery_validates_common_session_headers_before_serving_the_catalog() {
+    for path in ["/v1/models", "/v1/models/visible", "/v1beta/models"] {
+        for (affinity, expected) in [
+            ("shared", StatusCode::OK),
+            ("other", StatusCode::BAD_REQUEST),
+        ] {
+            let mut request = Request::get(path)
+                .header("session-id", "provider-only")
+                .header("x-session-id", "shared")
+                .header("x-session-affinity", affinity)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ModelCatalog(vec![json!({"id":"visible"})]));
+            let response = model_ingress(
+                Transcoder::default(),
+                service_fn(unexpected_dispatch),
+                Protocol::Responses,
+            )
+            .oneshot(request)
+            .await
+            .unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+            if expected == StatusCode::BAD_REQUEST {
+                let body = collect_json(response.into_body()).await;
+                assert!(
+                    body["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("conflicting session identifiers")
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -167,7 +206,7 @@ async fn chat_token_counting_needs_both_estimate_policy_and_route_support() {
         (strict, None),
         (
             opted_in,
-            Some(mpx_protocol::capability::RouteCapabilities::default()),
+            Some(mpx_model::capability::RouteCapabilities::default()),
         ),
     ] {
         let ingress = model_ingress(transcoder, transport, Protocol::ChatCompletions);

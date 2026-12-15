@@ -1,12 +1,12 @@
 //! Resolve external identities against exact captured calls and reply blocks.
 use crate::{
-    Annotation, ApprovalInfo, CallMetrics, Event, Fact, Locator, MessageGraph, ObservedCall, Step,
+    Annotation, ApprovalInfo, CallMetrics, CallOutcome, Event, Fact, Locator, MessageGraph, Step,
     StepSource,
     agents::{
         Interpreted, ObservationKind, ObservationLinks, deduplicate_matched_events, interpret_event,
     },
 };
-use mpx_protocol::ContentBlock;
+use mpx_model::Block;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -86,10 +86,10 @@ struct Facts {
     timing: Timing,
     turn: Option<String>,
     approval: Option<Box<ApprovalInfo>>,
-    extra: mpx_protocol::Extensions,
+    extra: mpx_model::Extensions,
     events: Vec<usize>,
     failed: Option<bool>,
-    usage: Option<Box<mpx_protocol::Usage>>,
+    usage: Option<Box<mpx_model::Usage>>,
 }
 
 impl Facts {
@@ -145,30 +145,19 @@ struct Target<'a> {
 
 type Bindings<'a> = HashMap<Link<'a>, Vec<Target<'a>>>;
 
-fn bind<'a>(
-    calls: &'a [ObservedCall<'_>],
-    graph: &'a MessageGraph,
-    out: &mut Annotations,
-) -> Bindings<'a> {
-    let events = graph.events();
-    let direct = events
+fn bind(graph: &MessageGraph) -> Bindings<'_> {
+    let direct = graph
+        .events()
         .iter()
         .any(|e| e.annotation.is_some() || e.attributes.contains_key("mpx.call_id"));
-    let mut links = Bindings::with_capacity(if events.is_empty() { 0 } else { calls.len() });
-    // Observations are built in graph order. Header turns also work
-    // when telemetry is disabled, without building a correlation index.
-    for (call, path) in calls.iter().zip(graph.calls()) {
-        let call_links = &path.envelope.links;
-        if let Some(id) = call_links.turn_id.as_deref().filter(|s| !s.is_empty()) {
-            out.calls.entry(call.id.into()).or_default().turn = Some(id.into());
-        }
-        if events.is_empty() {
-            continue;
-        }
+    let calls = graph.classified_calls();
+    let mut links = Bindings::with_capacity(calls.len());
+    for (path, agent, _) in calls {
+        let call = &path.envelope;
         let target = Target {
-            call: call.id,
+            call: &call.id,
             block: None,
-            agent: call.agent,
+            agent,
             thread: call
                 .thread
                 .as_ref()
@@ -176,33 +165,37 @@ fn bind<'a>(
         };
         let mut add = |link| links.entry(link).or_default().push(target);
         if direct {
-            add(Link::Call(call.id));
+            add(Link::Call(&call.id));
         }
-        if let Some(id) = call.response_id {
-            add(Link::Response(id));
+        if let Some(id) = call.outcome.response_id() {
+            add(Link::Response(id.as_str()));
         }
-        if let Some(id) = call_links.request_id.as_deref() {
+        if let Some(id) = call.links.request_id.as_deref() {
             add(Link::Request(id));
         }
-        if let Some(id) = call_links.client_request_id.as_deref() {
+        if let Some(id) = call.links.client_request_id.as_deref() {
             add(Link::Client(id));
         }
-        if let Some(span) = call_links
+        if let Some(span) = call
+            .links
             .trace
             .and_then(|t| Some((t.trace_id, t.parent_span_id?)))
         {
             add(Link::Span(span));
         }
-        if let Some(reply) = &call.reply {
-            for (i, block) in reply.content.iter().enumerate() {
-                if let ContentBlock::ToolCall { id, .. } = block {
+        // Partial output has no replayable reply locator.
+        if matches!(call.outcome, CallOutcome::Complete { .. })
+            && let Some(blocks) = call.outcome.observed_blocks()
+        {
+            for (i, block) in blocks.iter().enumerate() {
+                if let Block::ToolCall(mpx_model::ToolCallBlock { id, .. }) = block {
                     let action = Target {
                         block: Some(i),
                         ..target
                     };
                     if direct {
                         links
-                            .entry(Link::Block(call.id, i))
+                            .entry(Link::Block(&call.id, i))
                             .or_default()
                             .push(action);
                     }
@@ -440,20 +433,25 @@ impl Annotations {
         facts.observe(obs, mirrored_span);
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn resolve(
         graph: &MessageGraph,
-        calls: &[ObservedCall<'_>],
         external_metrics: &BTreeMap<String, CallMetrics>,
     ) -> Self {
         let mut out = Self {
             metrics: external_metrics.clone(),
             ..Self::default()
         };
-        let links = bind(calls, graph, &mut out);
+        // A header alone can establish turn membership, even without events.
+        for path in graph.call_paths() {
+            let call = &path.envelope;
+            if let Some(id) = call.links.turn_id.as_ref().filter(|id| !id.is_empty()) {
+                out.calls.entry(call.id.clone()).or_default().turn = Some(id.clone());
+            }
+        }
         if graph.events().is_empty() {
             return out;
         }
+        let links = bind(graph);
         let mut ordered: Vec<_> = graph.events().iter().enumerate().collect();
         ordered.sort_unstable_by_key(|(_, e)| (e.is_interval(), e.timestamp_ns, &e.id));
         let mut observations = Vec::with_capacity(graph.events().len());

@@ -8,7 +8,7 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 bon.workspace = true
-mpx-protocol.workspace = true
+mpx-model.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde_with = { workspace = true, features = ["hex"] }
@@ -16,7 +16,6 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-http.workspace = true
 proptest = { workspace = true, features = ["std"] }
 
 [lints]

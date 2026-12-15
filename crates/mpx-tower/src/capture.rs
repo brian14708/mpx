@@ -18,12 +18,12 @@ use http::{
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt as _;
+use mpx_codec::{Diagnostics, Endpoint, ModelResponseBody, Operation, RequestContext, Transcoder};
 use mpx_graph::{CallKind, CallOutcome, CallRecord, classify_call};
-use mpx_protocol::json::encoded_size_within as measure;
-use mpx_protocol::{
-    ApiError, ApiErrorKind, BlockDelta, ContentBlock, Diagnostics, Endpoint, ModelRequest,
-    ModelResponse, ModelResponseBody, Operation, Protocol, RequestContext, RequestUsageHints,
-    ResponseAccumulator, StopReason, StreamEvent, Transcoder, Usage,
+use mpx_model::json::encoded_size_within as measure;
+use mpx_model::{
+    ApiError, ApiErrorKind, Block, BlockDelta, ModelRequest, ModelResponse, Protocol,
+    RequestUsageHints, ResponseAccumulator, StopReason, StreamEvent, Usage,
 };
 use mpx_store::{
     AttemptLog, Bundle, ConversationKey, HttpHeader, HttpMetadata, LogSource, Outcome, RawExchange,
@@ -59,6 +59,9 @@ impl CapturePath {
 }
 
 /// Trusted provider label attached by the host's routing middleware.
+///
+/// Supplies the default non-secret response ID scope for graph resolution.
+/// Hosts routing multiple accounts can set a finer scope on the captured call.
 #[derive(Debug, Clone)]
 pub struct CaptureProvider(pub String);
 
@@ -69,6 +72,24 @@ pub struct CaptureProtocol(pub Protocol);
 type Project = dyn Fn(&mut CallRecord) -> bool + Send + Sync;
 
 /// Attaches HTTP exchanges and normalized conversation calls to a store recorder.
+///
+/// Enable `mpx-tower/store` and `mpx-store/sqlite` to record to a local file.
+/// Attach a [`CaptureScope`] with the authenticated owner to each request.
+/// Keep the recorder so you can drain it with [`Recorder::shutdown`] on exit.
+///
+/// ```
+/// use mpx_codec::Transcoder;
+/// use mpx_store::{Recorder, RecorderConfig, Sqlite};
+/// use mpx_tower::{IngressLayer, StoreCapture};
+///
+/// async fn setup_capture() -> mpx_store::Result<(Sqlite, Recorder, IngressLayer)> {
+///     let db = Sqlite::open("requests.sqlite3").await?;
+///     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
+///     let ingress = IngressLayer::new(Transcoder::default())
+///         .with_store_capture(StoreCapture::new(recorder.clone()));
+///     Ok((db, recorder, ingress))
+/// }
+/// ```
 #[derive(Clone)]
 pub struct StoreCapture {
     sink: Arc<dyn Fn(Bundle) + Send + Sync>,
@@ -210,17 +231,12 @@ impl StoreCapture {
             .get_or_insert_default::<RequestContext>()
             .diagnostics()
             .clone();
-        let log = RequestLog {
-            owner: scope.owner,
-            request_id: uuid::Uuid::new_v4().to_string(),
-            conversation: scope.conversation,
-            call_kind: None,
-            event: new_event(trace, self.source.clone(), http),
-            diagnostics: Vec::new(),
-            transcript_omission: None,
-            raw: None,
-            raw_omission: None,
-        };
+        let mut log = RequestLog::new(
+            scope.owner,
+            uuid::Uuid::new_v4().to_string(),
+            new_event(trace, self.source.clone(), http),
+        );
+        log.conversation = scope.conversation;
         Some(RequestGuard {
             started: Instant::now(),
             diagnostics,
@@ -408,7 +424,7 @@ impl RequestState {
                 .or_else(|| {
                     let protocol = wire_protocol?;
                     let json = serde_json::from_slice(wire.body()).ok()?;
-                    Some(protocol.request_usage_hints(json))
+                    Some(mpx_codec::request_usage_hints(protocol, json))
                 })
                 .unwrap_or_default()
         } else {
@@ -496,8 +512,8 @@ impl RequestGuard {
             }
             event.operation = Some(
                 endpoint
-                    .and_then(Endpoint::operation)
-                    .map_or("passthrough", Operation::as_str)
+                    .map_or(Operation::Passthrough, Endpoint::operation)
+                    .as_str()
                     .into(),
             );
         });
@@ -846,6 +862,9 @@ impl RequestGuard {
                 .maybe_user_agent(bundle.request.event.http.user_agent.clone())
                 .build();
             let inferred_kind = classify_capture(session, &self.headers, Some(&mut call));
+            call.links
+                .response_scope
+                .clone_from(&bundle.request.event.provider);
             call.links.trace = bundle.request.event.trace.or_else(|| {
                 self.headers
                     .get("traceparent")
@@ -976,7 +995,7 @@ impl Unpin for ObservedBody {}
 
 impl HttpBody for ObservedBody {
     type Data = Bytes;
-    type Error = mpx_protocol::Error;
+    type Error = mpx_codec::Error;
 
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -1036,7 +1055,7 @@ struct StreamCapture {
 }
 
 impl StreamCapture {
-    fn observe(&mut self, event: &mpx_protocol::Result<StreamEvent>) {
+    fn observe(&mut self, event: &mpx_codec::Result<StreamEvent>) {
         self.metadata.observe_result(event, self.started);
         let (Ok(event), Some((recording, transcript))) = (event, &mut self.transcript) else {
             return;
@@ -1072,16 +1091,22 @@ fn outcome_from_accumulator(
     accumulator: ResponseAccumulator,
     error: Option<ApiErrorKind>,
 ) -> CallOutcome {
-    if accumulator.is_complete() && error.is_none() {
-        return CallOutcome::complete(accumulator.finish());
-    }
+    let complete = accumulator.is_complete() && error.is_none();
     let error = accumulator
         .error()
         .cloned()
         .or_else(|| error.map(|kind| ApiError::new(kind, kind.as_str())));
-    let mut response = accumulator.finish();
-    if response != ModelResponse::default() {
-        response.stop_reason = StopReason::Incomplete.into();
+    let mut response = accumulator.into_partial();
+    if complete {
+        return CallOutcome::complete(response);
+    }
+    // An interrupted stream can end before any response data arrives.
+    response.stop_reason = StopReason::Incomplete.into();
+    if response
+        != ModelResponse::builder()
+            .stop_reason(StopReason::Incomplete)
+            .build()
+    {
         return CallOutcome::Interrupted {
             partial: Some(response),
             error,
@@ -1129,7 +1154,7 @@ struct StreamMetadata {
 }
 
 impl StreamMetadata {
-    fn finish_native(&mut self, result: &mpx_protocol::Result<DecodedResponse>) {
+    fn finish_native(&mut self, result: &mpx_codec::Result<DecodedResponse>) {
         let end = match result {
             Ok(DecodedResponse::Complete(response)) => {
                 self.model = label(&response.model);
@@ -1142,13 +1167,13 @@ impl StreamMetadata {
                 self.complete = true;
                 StreamEnd::Complete
             }
-            Err(mpx_protocol::Error::Interrupted { .. }) => StreamEnd::UpstreamTruncated,
+            Err(error) if error.is_interrupted() => StreamEnd::UpstreamTruncated,
             _ => StreamEnd::ObservationIncomplete,
         };
         self.end.get_or_insert(end);
     }
 
-    fn observe_result(&mut self, event: &mpx_protocol::Result<StreamEvent>, started: Instant) {
+    fn observe_result(&mut self, event: &mpx_codec::Result<StreamEvent>, started: Instant) {
         match event {
             Ok(event) => self.observe(event, started),
             Err(error) => self.failed(error.to_api_error().kind),
@@ -1228,20 +1253,20 @@ impl StreamMetadata {
 fn has_generated_text(event: &StreamEvent) -> bool {
     match event {
         StreamEvent::BlockStart { block, .. } => match block {
-            ContentBlock::Text { text, .. } | ContentBlock::Refusal { text, .. } => {
-                !text.is_empty()
+            Block::Text(part) => !part.text().is_empty(),
+            Block::Refusal(mpx_model::RefusalBlock { text, .. }) => !text.is_empty(),
+            Block::Reasoning(block) => {
+                let (text, summary) = block.content().parts();
+                !text.is_empty() || summary.iter().any(|part| !part.text.is_empty())
             }
-            ContentBlock::Reasoning { text, summary, .. } => {
-                !text.is_empty() || summary.iter().any(|part| !part.is_empty())
-            }
-            ContentBlock::ToolCall { arguments, .. } => !arguments.is_trivial(),
+            Block::ToolCall(mpx_model::ToolCallBlock { arguments, .. }) => !arguments.is_trivial(),
             _ => false,
         },
         StreamEvent::BlockDelta {
             delta:
                 BlockDelta::Text(text)
                 | BlockDelta::Reasoning(text)
-                | BlockDelta::ReasoningSummary(text)
+                | BlockDelta::SummaryPart { text, .. }
                 | BlockDelta::Refusal(text)
                 | BlockDelta::ToolArguments(text),
             ..
@@ -1388,8 +1413,7 @@ impl AttemptGuard {
             self.native?,
             response.into_parts().0,
             limits.reservation(),
-        )
-        .ok()?;
+        );
         if decoding.is_stream() {
             self.edit(|event| event.streaming = true);
         }
@@ -1464,7 +1488,7 @@ impl Drop for UpstreamBody {
 
 impl HttpBody for UpstreamBody {
     type Data = Bytes;
-    type Error = mpx_protocol::Error;
+    type Error = mpx_codec::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -1544,7 +1568,7 @@ impl Drop for AttemptGuard {
                     cache_write,
                 } = serde_json::from_slice(&body.bytes).map_or_else(
                     |_| RequestUsageHints::default(),
-                    |json| protocol.request_usage_hints(json),
+                    |json| mpx_codec::request_usage_hints(protocol, json),
                 );
                 attempt.event.model = model.filter(|value| valid_label(value));
                 attempt.sent_tier = service_tier
@@ -1562,28 +1586,10 @@ fn new_event(
     http: HttpMetadata,
 ) -> RequestCompletion {
     RequestCompletion {
-        started_at: unix_ns(),
-        observed_at: 0,
-        duration_ns: 0,
-        time_to_first_token_ns: None,
-        time_per_output_token_ns: None,
-        protocol: None,
-        operation: None,
-        provider: None,
-        model: None,
-        response_model: None,
-        service_tier: None,
         http,
-        outcome: Outcome::Interrupted,
-        error: None,
-        streaming: false,
-        stream_end: None,
-        usage: Usage::default(),
-        cost: None,
         trace,
-        attributes: std::collections::BTreeMap::new(),
-        extensions: mpx_protocol::Extensions::new(),
         source,
+        ..RequestCompletion::new(unix_ns(), 0, Outcome::Interrupted)
     }
 }
 
@@ -1696,7 +1702,7 @@ fn record_response_head<B>(event: &mut RequestCompletion, response: &Response<B>
         event.outcome = Outcome::Error;
         event
             .error
-            .get_or_insert_with(|| ApiErrorKind::from_status(status).as_str().into());
+            .get_or_insert_with(|| mpx_codec::error_kind(status).as_str().into());
         if event.streaming {
             event.stream_end.get_or_insert(StreamEnd::ProviderError);
         }

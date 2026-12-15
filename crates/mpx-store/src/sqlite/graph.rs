@@ -1,12 +1,98 @@
 use super::*;
 use blobs::{Batch, Cache, Hash, Pending};
-use mpx_graph::{CallPath, MessageGraph, MessageNode};
+use mpx_graph::{CallOutcome, CallPath, Event, MessageGraph, MessageNode};
+use mpx_model::{Block, MediaSource, ToolCatalog, Traversal};
+
+// Only typed media can retain an upload. Arbitrary JSON, wire captures,
+// and text containing the same digest do not grant access to its bytes.
+fn media_digests<'a>(blocks: impl Iterator<Item = &'a Block>) -> Vec<Hash> {
+    let mut media = Vec::new();
+    for block in blocks {
+        block.visit(Traversal::IncludeFallbacks, &mut |part| {
+            if let Some(MediaSource::Blob(reference)) = part.media_source()
+                && let Ok(Some(hash)) = reference.local_sha256()
+            {
+                media.push(hash);
+            }
+        });
+    }
+    media.sort_unstable();
+    media.dedup();
+    media
+}
+
+fn outcome_media(outcome: &CallOutcome) -> Vec<Hash> {
+    let reply = match outcome {
+        CallOutcome::Complete {
+            reply: Some(message),
+            ..
+        } => message.content.as_slice(),
+        _ => &[],
+    };
+    let response = outcome.observed_response().map_or(&[][..], |r| &r.content);
+    media_digests(response.iter().chain(reply))
+}
+
+// A foreign key proves that the parent exists, but cannot prove that all
+// edges agree with the media inside its compressed payload. Check those
+// relationships during offline verification, before a backup is published.
+pub(super) async fn verify_media(
+    db: &mut Connection,
+    scope: i64,
+    graph: &MessageGraph,
+) -> Result<()> {
+    let mut inputs = BTreeMap::<String, Vec<Hash>>::new();
+    let mut rows = sqlx::query(
+        "SELECT m.path_sha256,r.sha256 FROM messages m JOIN message_media r ON r.message_id=m.id
+         WHERE m.conversation_id=? ORDER BY r.sha256",
+    )
+    .bind(scope)
+    .fetch(&mut *db);
+    while let Some(row) = rows.try_next().await? {
+        let key = metadata::path_key(row.try_get("path_sha256")?);
+        inputs
+            .entry(key)
+            .or_default()
+            .push(blobs::array(row.try_get("sha256")?)?);
+    }
+    drop(rows);
+    // Nodes pending collection can be absent from the live graph.
+    for node in graph.nodes() {
+        if inputs.remove(&node.id).unwrap_or_default() != media_digests(node.message.content.iter())
+        {
+            return Err(Error::Invalid(
+                "message media references do not match content",
+            ));
+        }
+    }
+    let mut outputs = BTreeMap::<String, Vec<Hash>>::new();
+    let mut rows = sqlx::query(
+        "SELECT c.external_id,r.sha256 FROM calls c JOIN call_media r ON r.call_id=c.id
+         WHERE c.conversation_id=? ORDER BY r.sha256",
+    )
+    .bind(scope)
+    .fetch(db);
+    while let Some(row) = rows.try_next().await? {
+        outputs
+            .entry(row.try_get("external_id")?)
+            .or_default()
+            .push(blobs::array(row.try_get("sha256")?)?);
+    }
+    for path in graph.call_paths() {
+        let call = &path.envelope;
+        if outputs.remove(&call.id).unwrap_or_default() != outcome_media(&call.outcome) {
+            return Err(Error::Invalid("call media references do not match outcome"));
+        }
+    }
+    Ok(())
+}
 
 struct Node {
     path: Hash,
     parent: Option<Hash>,
     role: String,
     content: Hash,
+    media: Vec<Hash>,
 }
 struct Call {
     id: String,
@@ -18,63 +104,99 @@ struct Call {
     length: i64,
     tools: Option<Hash>,
     output: Hash,
+    media: Vec<Hash>,
     links: String,
     metadata: String,
+    metrics: Option<String>,
 }
 pub(super) struct Transcript {
-    pub(super) key: ConversationKey,
+    key: ConversationKey,
+    events: Vec<Event>,
     nodes: Vec<Node>,
     calls: Vec<Call>,
 }
 impl Transcript {
     pub(super) fn prepare(
         key: ConversationKey,
-        s: &MessageGraph,
+        graph: MessageGraph,
         pending: &mut Pending,
     ) -> Result<Self> {
         let owner = &key.owner;
-        let mut nodes = Vec::new();
-        for n in s.nodes() {
+        let mut parts = graph.into_parts();
+        let mut nodes = Vec::with_capacity(parts.nodes.len());
+        for n in parts.nodes {
             nodes.push(Node {
                 path: metadata::path(&n.id)?,
                 parent: n.parent.as_deref().map(metadata::path).transpose()?,
                 role: n.message.role.text().to_owned(),
                 content: pending.add(owner, serde_json::to_vec(&n.message)?)?,
+                media: media_digests(n.message.content.iter()),
             });
         }
-        let mut calls = Vec::new();
-        for c in s.calls() {
-            let e = &c.envelope;
-            let (metadata, links) = metadata::split(e)?;
+        let mut calls = Vec::with_capacity(parts.calls.len());
+        let mut previous_tools: Option<(ToolCatalog, Hash)> = None;
+        for c in parts.calls {
+            let (e, links, outcome, tools) = metadata::split(c.envelope);
+            let tools = if tools.is_empty() {
+                None
+            } else if let Some((previous, hash)) = &previous_tools
+                && std::ptr::eq(previous.as_slice(), tools.as_slice())
+            {
+                // Only shared storage guarantees identical bytes, including
+                // JSON number representations and extension field order.
+                Some(*hash)
+            } else {
+                let hash = pending.add(owner, serde_json::to_vec(&tools)?)?;
+                previous_tools = Some((tools, hash));
+                Some(hash)
+            };
+            let output = pending.add(owner, serde_json::to_vec(&outcome)?)?;
+            let metadata = metadata::encode(&e)?;
+            let links = metadata::encode(&links)?;
+            let metrics = parts.metrics.remove(&e.id);
+            if let Some(saved) = &metrics {
+                // This JSON field is also indexed as a signed SQLite integer.
+                if let Some(started) = saved.started_at_ns {
+                    number(started)?;
+                }
+                if saved.cost_usd.is_some_and(|cost| !cost.is_finite()) {
+                    return Err(Error::Invalid("non-finite call cost"));
+                }
+            }
             calls.push(Call {
-                id: e.id.clone(),
+                metrics: metrics.as_ref().map(metadata::encode).transpose()?,
+                media: outcome_media(&outcome),
+                id: e.id,
                 sequence: number(e.sequence)?,
                 kind: e.kind,
-                agent: e.agent.clone(),
-                model: e.request.model.clone(),
+                agent: e.agent,
+                model: e.request.model,
                 tip: c.tip.as_deref().map(metadata::path).transpose()?,
                 length: sql_size(c.length),
-                tools: if e.request.tools.is_empty() {
-                    None
-                } else {
-                    Some(pending.add(owner, serde_json::to_vec(&e.request.tools)?)?)
-                },
-                output: pending.add(owner, serde_json::to_vec(&e.outcome)?)?,
+                tools,
+                output,
                 links,
                 metadata,
             });
         }
-        Ok(Self { key, nodes, calls })
+        if !parts.metrics.is_empty() {
+            return Err(Error::Invalid("metrics reference a missing call"));
+        }
+        Ok(Self {
+            key,
+            nodes,
+            calls,
+            events: parts.events,
+        })
     }
 
-    pub(super) async fn write(
+    async fn write_nodes(
         &self,
         db: &mut Connection,
         batch: &Batch,
-        links: Option<&BTreeMap<(String, String), i64>>,
-    ) -> Result<i64> {
+        scope: i64,
+    ) -> Result<BTreeMap<Hash, i64>> {
         let owner = &self.key.owner;
-        let scope = ensure_scope(db, &self.key, Some(0)).await?;
         let mut ids = BTreeMap::<Hash, i64>::new();
         for chunk in self.nodes.chunks(256) {
             let mut q =
@@ -125,10 +247,32 @@ impl Transcript {
                 )
                 .execute(&mut *db)
                 .await?.last_insert_rowid();
+                for digest in &n.media {
+                    sqlx::query!(
+                        "INSERT INTO message_media(message_id,sha256) VALUES(?,?)",
+                        id,
+                        digest.as_slice()
+                    )
+                    .execute(&mut *db)
+                    .await?;
+                }
                 ids.insert(n.path, id);
                 parent = Some(id);
             }
         }
+        Ok(ids)
+    }
+
+    pub(super) async fn write(
+        &self,
+        db: &mut Connection,
+        batch: &Batch,
+        links: Option<&BTreeMap<(String, String), i64>>,
+    ) -> Result<()> {
+        let owner = &self.key.owner;
+        let scope = ensure_scope(db, &self.key, Some(0)).await?;
+        let ids = self.write_nodes(db, batch, scope).await?;
+        let mut has_snapshot_time = false;
         for c in &self.calls {
             let request = links.and_then(|m| m.get(&(owner.clone(), c.id.clone())).copied());
             if links.is_some() && request.is_none() {
@@ -137,14 +281,18 @@ impl Transcript {
             let tip = c.tip.map(|h| ids[&h]);
             let tools = c.tools.map(|h| batch.id(owner, h));
             let output = batch.id(owner, c.output);
-            let result = sqlx::query!(
-                "INSERT INTO calls(owner,conversation_id,request_id,external_id,sequence,kind,agent,model,last_message_id,
-                 message_count,tools_blob_id,output_blob_id,links,metadata)
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,jsonb(?),jsonb(?))
-                 ON CONFLICT(conversation_id,external_id) DO UPDATE SET request_id=coalesce(calls.request_id,excluded.request_id)
-                 WHERE calls.last_message_id IS excluded.last_message_id AND calls.message_count=excluded.message_count
+            let row = sqlx::query!(
+                r#"INSERT INTO calls(owner,conversation_id,request_id,external_id,sequence,kind,agent,model,last_message_id,
+                 message_count,tools_blob_id,output_blob_id,links,metadata,metrics)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,jsonb(?),jsonb(?),jsonb(?))
+                 ON CONFLICT(conversation_id,external_id) DO UPDATE SET
+                    request_id=coalesce(calls.request_id,excluded.request_id),
+                    metrics=coalesce(calls.metrics,excluded.metrics)
+                 WHERE (calls.request_id IS NOT NULL OR calls.metrics IS NULL OR excluded.metrics IS NULL OR calls.metrics=excluded.metrics)
+                 AND calls.last_message_id IS excluded.last_message_id AND calls.message_count=excluded.message_count
                  AND calls.tools_blob_id IS excluded.tools_blob_id AND calls.output_blob_id=excluded.output_blob_id
-                 AND calls.links=excluded.links AND calls.metadata=excluded.metadata",
+                 AND calls.links=excluded.links AND calls.metadata=excluded.metadata
+                 RETURNING id, snapshot_started_at_ns AS "started!: i64""#,
                 owner,
                 scope,
                 request,
@@ -159,14 +307,26 @@ impl Transcript {
                 output,
                 c.links,
                 c.metadata,
+                c.metrics,
             )
-            .execute(&mut *db)
-            .await?;
-            if result.rows_affected() == 0 {
-                return Err(Error::Conflict(c.id.clone()));
+            .fetch_optional(&mut *db)
+            .await?.ok_or_else(|| Error::Conflict(c.id.clone()))?;
+            has_snapshot_time |= row.started > 0;
+            let id = row.id;
+            for digest in &c.media {
+                sqlx::query!(
+                    "INSERT INTO call_media(call_id,sha256) VALUES(?,?) ON CONFLICT DO NOTHING",
+                    id,
+                    digest.as_slice()
+                )
+                .execute(&mut *db)
+                .await?;
             }
         }
-        Ok(scope)
+        if has_snapshot_time {
+            maintenance::refresh_activity(db, &[scope]).await?;
+        }
+        events::write_events(db, scope, &self.events).await
     }
 }
 
@@ -223,13 +383,15 @@ async fn read_paths(
     while !remaining.is_empty() {
         let chunk = payload_chunk(remaining)?;
         remaining = &remaining[chunk.len()..];
-        let mut ids = Vec::new();
-        for row in chunk {
-            ids.push(row.try_get("output_blob_id")?);
-            ids.extend(row.try_get::<Option<i64>, _>("tools_blob_id")?);
+        let mut last_use = BTreeMap::<i64, usize>::new();
+        for (i, row) in chunk.iter().enumerate() {
+            last_use.insert(row.try_get("output_blob_id")?, i);
+            if let Some(id) = row.try_get("tools_blob_id")? {
+                last_use.insert(id, i);
+            }
         }
-        cache.load(db, ids).await?;
-        for row in chunk {
+        cache.load(db, last_use.keys().copied()).await?;
+        for (i, row) in chunk.iter().enumerate() {
             let tip = row
                 .try_get::<Option<&[u8]>, _>("tip")?
                 .map(metadata::path_key);
@@ -239,6 +401,12 @@ async fn read_paths(
                 length,
                 envelope: metadata::join(row, cache)?,
             });
+            // Release each reply's JSON after the last call using it in this
+            // batch. Keep shared tool catalogs available for subsequent batches.
+            let id = row.try_get("output_blob_id")?;
+            if last_use.get(&id) == Some(&i) {
+                cache.discard(id);
+            }
         }
         cache.trim();
     }
@@ -309,7 +477,7 @@ async fn read_nodes(
             )
             .await?;
         for row in chunk {
-            let message: mpx_protocol::Message = cache.json(row.try_get("content_blob_id")?)?;
+            let message: mpx_model::Message = cache.json(row.try_get("content_blob_id")?)?;
             if message.role.text() != row.try_get::<&str, _>("role")? {
                 return Err(Error::Invalid("message role mismatch"));
             }
@@ -334,7 +502,7 @@ pub(super) async fn selected_calls(
     cache: &mut Cache,
 ) -> Result<MessageGraph> {
     let (calls, nodes) = read_paths(db, scope, Some(ids), cache).await?;
-    MessageGraph::new(&key.conversation, nodes, calls, []).map_err(Into::into)
+    MessageGraph::from_parts(&key.conversation, nodes, calls, []).map_err(Into::into)
 }
 
 pub(super) async fn exact_call(
@@ -346,7 +514,7 @@ pub(super) async fn exact_call(
         return Ok(None);
     };
     let (calls, nodes) = read_paths(db, scope, Some(&[id]), &mut Cache::default()).await?;
-    Ok(MessageGraph::new(&key.conversation, nodes, calls, [])?.call(id))
+    Ok(MessageGraph::from_parts(&key.conversation, nodes, calls, [])?.into_call(id))
 }
 pub(super) async fn read_conversation(
     db: &mut Connection,
@@ -354,12 +522,12 @@ pub(super) async fn read_conversation(
 ) -> Result<Conversation> {
     let Some(scope) = scope_id(db, &key).await? else {
         return Ok(Conversation {
-            transcript: MessageGraph::empty(&key.conversation),
+            transcript: MessageGraph::new(&key.conversation),
             key,
         });
     };
     let (calls, nodes) = read_paths(db, scope, None, &mut Cache::default()).await?;
-    let transcript = MessageGraph::new(
+    let transcript = MessageGraph::from_parts(
         &key.conversation,
         nodes,
         calls,
@@ -367,16 +535,27 @@ pub(super) async fn read_conversation(
     )?;
     let mut metrics = BTreeMap::new();
     let mut rows = sqlx::query(
-        "SELECT c.external_id AS id,r.started_at_ns AS started,r.observed_at_ns AS observed,r.duration_ns,
+        "SELECT c.external_id AS id,json(c.metrics) AS snapshot,r.started_at_ns AS started,r.observed_at_ns AS observed,r.duration_ns,
          r.ttft_ns,json(r.cost) AS cost,r.provider,
          (SELECT count(*)
-         FROM attempts WHERE request_id=r.id) AS attempts FROM calls c JOIN requests r ON c.request_id=r.id WHERE c.conversation_id=?",
+         FROM attempts WHERE request_id=r.id) AS attempts FROM calls c LEFT JOIN requests r ON c.request_id=r.id
+         WHERE c.conversation_id=? AND (c.metrics IS NOT NULL OR c.request_id IS NOT NULL)",
     )
     .bind(scope)
     .fetch(db);
     while let Some(row) = rows.try_next().await? {
         let id: String = row.try_get("id")?;
-        let started = time(row.try_get("started")?);
+        let snapshot: Option<mpx_graph::CallMetrics> = row
+            .try_get::<Option<&str>, _>("snapshot")?
+            .map(serde_json::from_str)
+            .transpose()?;
+        let Some(started) = row.try_get::<Option<i64>, _>("started")? else {
+            if let Some(saved) = snapshot {
+                metrics.insert(id, saved);
+            }
+            continue;
+        };
+        let started = time(started);
         let observed = row.try_get::<i64, _>("observed")?.cast_unsigned();
         let duration = row.try_get::<i64, _>("duration_ns")?.cast_unsigned();
         let mut metrics_for_call = mpx_graph::CallMetrics {
@@ -397,14 +576,8 @@ pub(super) async fn read_conversation(
         };
         if let Some(raw) = row.try_get::<Option<&str>, _>("cost")? {
             let cost: CostSummary = serde_json::from_str(raw)?;
-            if cost.partial == 0
-                && cost.unavailable == 0
-                && let Some(units) = cost.units
-            {
-                #[allow(clippy::cast_precision_loss)]
-                {
-                    metrics_for_call.cost_usd = Some((units as f64) / 1e9);
-                }
+            if let Some(usd) = cost.complete_usd() {
+                metrics_for_call.cost_usd = Some(usd);
                 metrics_for_call.cost_source = cost.source.map(|s| {
                     if s == crate::CostSource::Reported {
                         "reported".into()
@@ -413,6 +586,12 @@ pub(super) async fn read_conversation(
                     }
                 });
             }
+        }
+        // A subsequently attached log is authoritative for measured fields.
+        // Runtime annotations are applied by the graph after this merge.
+        if let Some(mut saved) = snapshot {
+            saved.merge(&metrics_for_call);
+            metrics_for_call = saved;
         }
         metrics.insert(id, metrics_for_call);
     }

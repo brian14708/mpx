@@ -2,10 +2,10 @@
 //!
 //! Use [`IngressLayer`] with [`ClientLayer`] to translate client HTTP and dispatch
 //! requests with upstream retries and turn continuation. Share the
-//! [`mpx_protocol::Transcoder`] so both layers use the same codecs and policies.
+//! [`mpx_codec::Transcoder`] so both layers share route policies and learned cache constraints.
 //! Ingress uses the caller's configured upstream to forward unmatched HTTP
 //! requests. Hosts can reject them before ingress using
-//! [`mpx_protocol::Transcoder::classify`], or attach [`Passthrough`] to
+//! [`mpx_codec::Transcoder::classify`], or attach [`Passthrough`] to
 //! force HTTP forwarding. Use [`Upstream::passthrough`] for an upstream dedicated
 //! to opaque HTTP traffic.
 //!
@@ -14,7 +14,8 @@
 //!
 //! use bytes::Bytes;
 //! use http_body_util::Full;
-//! use mpx_protocol::{Protocol, Transcoder};
+//! use mpx_codec::Transcoder;
+//! use mpx_model::Protocol;
 //! use mpx_tower::{Body, ClientLayer, IngressLayer, Upstream};
 //! use tower::{Layer, ServiceExt, service_fn};
 //!
@@ -40,7 +41,14 @@
 //! ```
 //!
 //! Use [`UpstreamService`] for direct dispatch. Insert [`RedactionLayer`] between
-//! ingress and dispatch to mask normalized traffic.
+//! ingress and dispatch to mask normalized traffic. Redaction controls
+//! upstream disclosure. Trace capture can retain the original client
+//! request and restored response, so configure storage access separately.
+//!
+//! For a client-supplied previous response ID, a host must verify the caller's
+//! right to continue that resource and attach [`ContinuationOrigin`] and
+//! [`UpstreamIdentity`] before dispatch. A matching ID in a trace alone does
+//! not authorize access.
 
 #[cfg(feature = "store")]
 mod capture;

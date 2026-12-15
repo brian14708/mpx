@@ -7,10 +7,8 @@ use std::{
 use bytes::Bytes;
 use http::{Request, Response, Uri};
 use http_body_util::Full;
-use mpx_protocol::{
-    ContentBlock, DiagnosticKind, Diagnostics, ModelRequest, ModelResponseBody, Protocol,
-    Transcoder,
-};
+use mpx_codec::{Diagnostics, ModelResponseBody, Transcoder};
+use mpx_model::{Block, DiagnosticKind, ModelRequest, Protocol};
 use mpx_tower::{
     BoxError, ClientLayer, ContinuationOrigin, ServiceError, Upstream, UpstreamIdentity,
     UpstreamService,
@@ -47,7 +45,7 @@ async fn upstream_service_rewrites_uri_and_decodes_transport_response() {
     else {
         panic!("expected complete response");
     };
-    assert_eq!(response.content, vec![ContentBlock::text("pong")]);
+    assert_eq!(response.content, vec![Block::text("pong")]);
 }
 
 #[tokio::test]

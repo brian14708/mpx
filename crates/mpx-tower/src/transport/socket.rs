@@ -3,7 +3,9 @@ use futures_util::{Stream, StreamExt};
 use http::{Method, StatusCode, header, request::Parts};
 use serde_json::{Map, Value, json};
 
-use mpx_protocol::{Error, Protocol, Result, headers::strip_connection_headers};
+use mpx_codec::headers::strip_connection_headers;
+use mpx_codec::{Error, Result};
+use mpx_model::Protocol;
 
 #[derive(Debug, Clone, Copy)]
 struct SocketTurn {
@@ -33,20 +35,20 @@ impl ResponsesSocket {
     /// Answers a socket's `generate: false` warmup without calling a provider.
     #[must_use]
     pub fn warmup_response(
-        request: &http::Request<mpx_protocol::ModelRequest>,
-    ) -> Option<http::Response<mpx_protocol::ModelResponseBody>> {
+        request: &http::Request<mpx_model::ModelRequest>,
+    ) -> Option<http::Response<mpx_codec::ModelResponseBody>> {
         request
             .extensions()
             .get::<SocketTurn>()
             .filter(|turn| turn.warmup)?;
-        let response = mpx_protocol::ModelResponse::builder()
+        let response = mpx_model::ModelResponse::builder()
             .id(String::new())
             .model(request.body().model.clone())
-            .stop_reason(mpx_protocol::StopReason::EndTurn)
+            .stop_reason(mpx_model::StopReason::EndTurn)
             .build();
-        Some(http::Response::new(
-            mpx_protocol::ModelResponseBody::Complete(response),
-        ))
+        Some(http::Response::new(mpx_codec::ModelResponseBody::Complete(
+            response,
+        )))
     }
 
     /// Sets the maximum size of a WebSocket JSON frame.

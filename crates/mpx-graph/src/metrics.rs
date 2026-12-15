@@ -31,7 +31,7 @@ pub struct CallMetrics {
 
 impl CallMetrics {
     /// Apply supplied measurements, keeping existing fields when an update omits them.
-    pub(crate) fn merge(&mut self, incoming: &Self) {
+    pub fn merge(&mut self, incoming: &Self) {
         self.started_at_ns = incoming.started_at_ns.or(self.started_at_ns);
         self.observed_at_ns = incoming.observed_at_ns.or(self.observed_at_ns);
         self.duration_ns = incoming.duration_ns.or(self.duration_ns);

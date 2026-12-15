@@ -19,7 +19,9 @@ CREATE TABLE blobs (
     compression TEXT NOT NULL CHECK(compression IN ('none','zstd')),
     original_size INTEGER NOT NULL CHECK(original_size BETWEEN 0 AND 67108864),
     data BLOB NOT NULL,
-    pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+    -- Only bytes explicitly uploaded may be exposed through the media API.
+    uploaded INTEGER NOT NULL DEFAULT 0 CHECK(uploaded IN (0,1)),
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned BETWEEN 0 AND uploaded),
     UNIQUE(owner,sha256),
     UNIQUE(owner,id),
     CHECK((compression='none' AND length(data)=original_size)
@@ -54,17 +56,17 @@ CREATE TABLE requests (
     usage BLOB AS (jsonb_extract(metadata,'$.event.usage')) STORED NOT NULL,
     cost BLOB AS (jsonb_extract(metadata,'$.event.cost')) STORED,
     captured INTEGER NOT NULL CHECK(captured IN (0,1)),
-    request_blob_id INTEGER,
+    chunks_sha256 BLOB CHECK(length(chunks_sha256)=32),
     response_blob_id INTEGER,
     request_complete INTEGER CHECK(request_complete IN (0,1)),
     response_complete INTEGER CHECK(response_complete IN (0,1)),
-    CHECK((request_blob_id IS NULL) = (request_complete IS NULL)),
+    CHECK((chunks_sha256 IS NULL) = (request_complete IS NULL)),
     CHECK((response_blob_id IS NULL) = (response_complete IS NULL)),
-    CHECK(captured=1 OR (request_blob_id IS NULL AND response_blob_id IS NULL)),
-    FOREIGN KEY(owner,request_blob_id) REFERENCES blobs(owner,id),
+    CHECK(captured=1 OR (chunks_sha256 IS NULL AND response_blob_id IS NULL)),
     FOREIGN KEY(owner,response_blob_id) REFERENCES blobs(owner,id),
     CHECK(owner IS (metadata ->> '$.owner')),
     UNIQUE(owner,external_id),
+    UNIQUE(owner,id),
     UNIQUE(conversation_id,external_id,id),
     FOREIGN KEY(owner,conversation_id) REFERENCES conversations(owner,id) ON DELETE CASCADE
 ) STRICT;
@@ -95,14 +97,13 @@ CREATE TABLE attempts (
     usage BLOB AS (jsonb_extract(metadata,'$.event.usage')) VIRTUAL NOT NULL,
     cost BLOB AS (jsonb_extract(metadata,'$.event.cost')) VIRTUAL,
     captured INTEGER NOT NULL CHECK(captured IN (0,1)),
-    request_blob_id INTEGER,
+    chunks_sha256 BLOB CHECK(length(chunks_sha256)=32),
     response_blob_id INTEGER,
     request_complete INTEGER CHECK(request_complete IN (0,1)),
     response_complete INTEGER CHECK(response_complete IN (0,1)),
-    CHECK((request_blob_id IS NULL) = (request_complete IS NULL)),
+    CHECK((chunks_sha256 IS NULL) = (request_complete IS NULL)),
     CHECK((response_blob_id IS NULL) = (response_complete IS NULL)),
-    CHECK(captured=1 OR (request_blob_id IS NULL AND response_blob_id IS NULL)),
-    FOREIGN KEY(owner,request_blob_id) REFERENCES blobs(owner,id),
+    CHECK(captured=1 OR (chunks_sha256 IS NULL AND response_blob_id IS NULL)),
     FOREIGN KEY(owner,response_blob_id) REFERENCES blobs(owner,id),
     UNIQUE(request_id,ordinal)
 ) STRICT;
@@ -114,6 +115,27 @@ WHEN NOT EXISTS (SELECT 1 FROM requests WHERE id=NEW.request_id AND owner=NEW.ow
 BEGIN
     SELECT RAISE(ABORT,'attempt parent mismatch');
 END;
+
+-- A gateway request uses attempt -1. Upstream attempts use their dispatch
+-- ordinal. Only the ordered references are repeated as a history grows.
+CREATE TABLE request_chunks (
+    request_id INTEGER NOT NULL,
+    attempt INTEGER NOT NULL CHECK(attempt>=-1),
+    position INTEGER NOT NULL CHECK(position>=0),
+    owner TEXT NOT NULL,
+    blob_id INTEGER NOT NULL,
+    PRIMARY KEY(request_id,attempt,position),
+    FOREIGN KEY(owner,request_id) REFERENCES requests(owner,id) ON DELETE CASCADE,
+    FOREIGN KEY(owner,blob_id) REFERENCES blobs(owner,id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX request_chunks_blob ON request_chunks(blob_id);
+
+CREATE VIEW gateway_captures AS
+    SELECT r.*, (SELECT json_group_array(blob_id ORDER BY position) FROM request_chunks
+                WHERE request_id=r.id AND attempt=-1) AS chunks FROM requests r;
+CREATE VIEW attempt_captures AS
+    SELECT a.*, (SELECT json_group_array(blob_id ORDER BY position) FROM request_chunks
+                WHERE request_id=a.request_id AND attempt=a.ordinal) AS chunks FROM attempts a;
 
 CREATE TABLE messages (
     id INTEGER PRIMARY KEY,
@@ -148,6 +170,10 @@ CREATE TABLE calls (
     tools_blob_id INTEGER,
     output_blob_id INTEGER NOT NULL,
     links BLOB NOT NULL CHECK(json_valid(links,8)),
+    -- Measurements imported without a gateway log. Runtime events stay separate.
+    metrics BLOB CHECK(metrics IS NULL OR json_valid(metrics,8)),
+    snapshot_started_at_ns INTEGER AS (coalesce(metrics ->> '$.started_at_ns',0))
+        CHECK(snapshot_started_at_ns >= 0),
     metadata BLOB NOT NULL CHECK(json_valid(metadata,8)),
     UNIQUE(conversation_id,external_id),
     CHECK((message_count=0)=(last_message_id IS NULL)),
@@ -159,35 +185,65 @@ CREATE TABLE calls (
 ) STRICT;
 CREATE INDEX calls_order ON calls(conversation_id,sequence,external_id);
 CREATE INDEX calls_last ON calls(last_message_id);
+CREATE INDEX calls_snapshot_activity ON calls(conversation_id,snapshot_started_at_ns,sequence,external_id)
+    WHERE request_id IS NULL;
 
-CREATE TABLE events (
+-- Digest edges belong to the exact message or output that carried them.
+-- A snapshot may arrive before its uploads, so the target is resolved by
+-- owner and digest when enumerating live media, never by digest alone.
+CREATE TABLE message_media (
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    sha256 BLOB NOT NULL CHECK(length(sha256)=32),
+    PRIMARY KEY(message_id,sha256)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX message_media_by_digest ON message_media(sha256);
+CREATE TABLE call_media (
+    call_id INTEGER NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    sha256 BLOB NOT NULL CHECK(length(sha256)=32),
+    PRIMARY KEY(call_id,sha256)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX call_media_by_digest ON call_media(sha256);
+CREATE VIEW media_references AS
+    SELECT b.id AS blob_id FROM message_media r JOIN messages m ON m.id=r.message_id
+    JOIN blobs b ON b.owner=m.owner AND b.sha256=r.sha256 WHERE b.uploaded=1
+    UNION ALL
+    SELECT b.id FROM call_media r JOIN calls c ON c.id=r.call_id
+    JOIN blobs b ON b.owner=c.owner AND b.sha256=r.sha256 WHERE b.uploaded=1;
+CREATE VIEW available_uploads AS
+    SELECT * FROM blobs WHERE uploaded=1 AND
+    (pinned=1 OR EXISTS(SELECT 1 FROM media_references WHERE blob_id=blobs.id));
+
+-- Runtime events are read together by conversation. Keep just the ID lookup
+-- outside of each checksummed zstd frame for idempotent append and replay.
+CREATE TABLE event_batches (
     id INTEGER PRIMARY KEY,
-    owner TEXT NOT NULL,
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    data BLOB NOT NULL,
+    UNIQUE(conversation_id,id)
+) STRICT;
+CREATE TABLE event_ids (
     conversation_id INTEGER NOT NULL,
     external_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('observation','annotation','otlp_logs','otlp_traces')),
-    timestamp_ns INTEGER CHECK(timestamp_ns>=0),
-    duration_ns INTEGER CHECK(duration_ns>=0),
-    agent TEXT,
-    trace_id BLOB CHECK(length(trace_id)=16),
-    span_id BLOB CHECK(length(span_id)=8),
-    parent_span_id BLOB CHECK(length(parent_span_id)=8),
-    trace_flags INTEGER CHECK(trace_flags BETWEEN 0 AND 255),
-    metadata BLOB CHECK(metadata IS NULL OR json_valid(metadata,8)),
-    payload_blob_id INTEGER,
-    CHECK((trace_id IS NULL)=(trace_flags IS NULL)),
-    CHECK((kind IN ('observation','annotation') AND payload_blob_id IS NULL
-        AND timestamp_ns IS NOT NULL AND metadata IS NOT NULL)
-       OR (kind IN ('otlp_logs','otlp_traces') AND payload_blob_id IS NOT NULL
-        AND agent IS NOT NULL AND metadata IS NULL AND timestamp_ns IS NULL)),
+    batch_id INTEGER NOT NULL,
+    PRIMARY KEY(conversation_id,external_id),
+    FOREIGN KEY(conversation_id,batch_id) REFERENCES event_batches(conversation_id,id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE INDEX event_ids_batch ON event_ids(batch_id);
+CREATE VIEW runtime_events AS
+    SELECT b.*, (SELECT json_group_array(external_id ORDER BY external_id)
+                 FROM event_ids WHERE batch_id=b.id) AS ids FROM event_batches b;
+
+CREATE TABLE otlp_archives (
+    conversation_id INTEGER NOT NULL,
+    external_id TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    signal TEXT NOT NULL CHECK(signal IN ('logs','traces')),
+    agent TEXT NOT NULL,
+    payload_blob_id INTEGER NOT NULL,
+    PRIMARY KEY(conversation_id,external_id),
     FOREIGN KEY(owner,conversation_id) REFERENCES conversations(owner,id) ON DELETE CASCADE,
     FOREIGN KEY(owner,payload_blob_id) REFERENCES blobs(owner,id)
-) STRICT;
-CREATE INDEX events_session ON events(conversation_id);
-CREATE UNIQUE INDEX runtime_identity ON events(conversation_id,external_id) WHERE payload_blob_id IS NULL;
-CREATE UNIQUE INDEX archive_identity ON events(conversation_id,external_id) WHERE payload_blob_id IS NOT NULL;
-CREATE INDEX event_order ON events(conversation_id,timestamp_ns,external_id) WHERE payload_blob_id IS NULL;
-CREATE INDEX event_trace ON events(trace_id) WHERE trace_id IS NOT NULL;
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE annotations (
     conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -205,22 +261,20 @@ END;
 CREATE TRIGGER release_tip AFTER DELETE ON calls BEGIN
     UPDATE messages SET gc_pending=1 WHERE id=OLD.last_message_id;
 END;
-CREATE INDEX requests_request_blob_id ON requests(request_blob_id) WHERE request_blob_id IS NOT NULL;
 CREATE INDEX requests_response_blob_id ON requests(response_blob_id) WHERE response_blob_id IS NOT NULL;
-CREATE INDEX attempts_request_blob_id ON attempts(request_blob_id) WHERE request_blob_id IS NOT NULL;
 CREATE INDEX attempts_response_blob_id ON attempts(response_blob_id) WHERE response_blob_id IS NOT NULL;
 CREATE INDEX calls_tools_blob_id ON calls(tools_blob_id) WHERE tools_blob_id IS NOT NULL;
 CREATE INDEX calls_output_blob_id ON calls(output_blob_id) WHERE output_blob_id IS NOT NULL;
-CREATE INDEX events_payload_blob_id ON events(payload_blob_id) WHERE payload_blob_id IS NOT NULL;
+CREATE INDEX archives_payload_blob_id ON otlp_archives(payload_blob_id);
 CREATE INDEX messages_content_blob_id ON messages(content_blob_id) WHERE content_blob_id IS NOT NULL;
 CREATE VIEW blob_references AS
-    SELECT request_blob_id AS blob_id FROM requests WHERE request_blob_id IS NOT NULL
+    SELECT blob_id FROM media_references
+    UNION ALL SELECT blob_id FROM request_chunks
     UNION ALL SELECT response_blob_id AS blob_id FROM requests WHERE response_blob_id IS NOT NULL
-    UNION ALL SELECT request_blob_id AS blob_id FROM attempts WHERE request_blob_id IS NOT NULL
     UNION ALL SELECT response_blob_id AS blob_id FROM attempts WHERE response_blob_id IS NOT NULL
     UNION ALL SELECT tools_blob_id AS blob_id FROM calls WHERE tools_blob_id IS NOT NULL
     UNION ALL SELECT output_blob_id AS blob_id FROM calls WHERE output_blob_id IS NOT NULL
-    UNION ALL SELECT payload_blob_id AS blob_id FROM events WHERE payload_blob_id IS NOT NULL
+    UNION ALL SELECT payload_blob_id AS blob_id FROM otlp_archives
     UNION ALL SELECT content_blob_id AS blob_id FROM messages WHERE content_blob_id IS NOT NULL;
 
 -- Indexed reachability check shared by statistics and offline maintenance.

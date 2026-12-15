@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
-use mpx_protocol::{Error, Result};
+use mpx_codec::{Error, Result};
 use std::{
     pin::Pin,
     task::{Context, Poll},

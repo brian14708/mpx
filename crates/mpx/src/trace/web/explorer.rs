@@ -8,8 +8,8 @@ use mpx_atif::v2::{
     self, AtifTrajectoriesDocument, MPX_EVIDENCE_NAMESPACE, Step, TrajectoryWithSteps,
 };
 use mpx_graph::{CallOutcome, CallRecord, Locator, MessageGraph};
-use mpx_protocol::Extensions;
-use mpx_store::{Cursor, Error, RequestQuery, UsageSummary};
+use mpx_model::Extensions;
+use mpx_store::{CostSummary, Cursor, Error, RequestQuery, UsageSummary};
 use serde::{Deserialize, Serialize};
 use topcoat::{
     Result,
@@ -19,11 +19,13 @@ use topcoat::{
 };
 
 use super::{
-    EXPLORER_SCRIPT, SNAPSHOT_CAPACITY, Viewer, cache_hit_label, compact_duration_ms,
-    compact_number, cost_label, document, identifier, query, url, usage_prompt_tokens,
+    EXPLORER_SCRIPT, SNAPSHOT_CAPACITY, TURNS_PER_PAGE, Viewer, cache_hit_label,
+    compact_duration_ms, compact_number, cost_label, document, identifier, query, url,
+    usage_prompt_tokens,
 };
 use crate::{OWNER, trace::AtifV2Session};
 
+pub(super) mod feed;
 mod inspector;
 mod navigation;
 #[cfg(test)]
@@ -33,8 +35,9 @@ pub(super) type Cache = LinkedHashMap<String, (i64, Arc<Model>)>;
 
 #[derive(Debug)]
 pub(super) struct Model {
-    session: AtifV2Session,
-    doc: AtifTrajectoriesDocument,
+    pub(super) session: AtifV2Session,
+    pub(super) has_viewer_estimates: bool,
+    pub(super) doc: AtifTrajectoriesDocument,
     trajectories: HashMap<String, usize>,
     sources: HashMap<String, Vec<Source>>,
     branches: Vec<navigation::Branch>,
@@ -43,6 +46,7 @@ pub(super) struct Model {
     usage: UsageSummary,
     request_summaries: HashMap<String, CallSummary>,
     warning_count: usize,
+    revision: String,
 }
 
 #[derive(Debug)]
@@ -75,11 +79,29 @@ fn locator(ext: &Extensions, field: &str) -> Option<Locator> {
 
 impl Model {
     fn project(
-        session: AtifV2Session,
+        mut session: AtifV2Session,
         usage: UsageSummary,
+        estimates: HashMap<String, CostSummary>,
         request_summaries: HashMap<String, CallSummary>,
     ) -> mpx_store::Result<Self> {
+        let has_viewer_estimates = !estimates.is_empty();
+        if has_viewer_estimates {
+            let mut metrics = session.conversation.transcript.call_metrics().clone();
+            for (id, cost) in estimates {
+                if let Some(call) = metrics.get_mut(&id)
+                    && call.cost_usd.is_none()
+                    && let Some(usd) = cost.complete_usd()
+                {
+                    call.cost_usd = Some(usd);
+                    call.cost_source = Some("estimated".into());
+                }
+            }
+            session.conversation.transcript =
+                session.conversation.transcript.with_call_metrics(metrics);
+        }
         let options = v2::ProjectOptions::builder()
+            .tip_policy(mpx_graph::TipPolicy::Conversation)
+            .include_interrupted_branches(true)
             .truncation(v2::TruncationConfig::disabled())
             .build();
         let (doc, _) = v2::project_sessions(&[session.as_input()], &options)
@@ -130,16 +152,26 @@ impl Model {
         }
         let branches = navigation::branches(&doc, &session);
         let graph = &session.conversation.transcript;
-        let mut calls: Vec<_> = graph.calls().map(|path| &path.envelope).collect();
-        calls.sort_by_key(|c| (c.sequence, &c.id));
-        let calls: Vec<String> = calls.into_iter().map(|c| c.id.clone()).collect();
+        let calls: Vec<_> = graph
+            .call_paths()
+            .map(|path| path.envelope.id.clone())
+            .collect();
         let call_numbers = calls
             .iter()
             .enumerate()
             .map(|(i, id)| (id.clone(), i + 1))
             .collect();
+        let warning_count = calls
+            .iter()
+            .filter(|id| {
+                request_summaries
+                    .get(*id)
+                    .is_some_and(|s| s.has_translation_warnings)
+            })
+            .count();
         Ok(Self {
             session,
+            has_viewer_estimates,
             doc,
             trajectories,
             sources,
@@ -147,16 +179,18 @@ impl Model {
             calls,
             call_numbers,
             usage,
-            warning_count: request_summaries
-                .values()
-                .filter(|r| r.has_translation_warnings)
-                .count(),
+            revision: uuid::Uuid::new_v4().to_string(),
+            warning_count,
             request_summaries,
         })
     }
 
     pub(super) const fn graph(&self) -> &MessageGraph {
         &self.session.conversation.transcript
+    }
+
+    fn visible_branch_count(&self) -> usize {
+        self.branches.iter().filter(|branch| branch.visible).count()
     }
 
     fn id(&self) -> &str {
@@ -173,7 +207,11 @@ impl Model {
             .collect();
         let mut rows = Vec::new();
         while let Some(t) = stack.pop() {
-            rows.push(t);
+            if self.branch(t).visible {
+                rows.push(t);
+            }
+            // Keep walking hidden rewind branches so visible children such
+            // as subagents remain reachable from the tree.
             stack.extend(
                 t.trajectory
                     .child_trajectory_ids
@@ -231,37 +269,57 @@ async fn call_summaries(
     }
 }
 
+// All consumers of the explorer snapshot, including downloads, check the same
+// connection's SQLite change counter. Without a counter always read afresh.
+pub(super) async fn cached(viewer: &Viewer, id: &str) -> Result<(Option<i64>, Option<Arc<Model>>)> {
+    let Some(changes) = &viewer.changes else {
+        return Ok((None, None));
+    };
+    let version = changes.data_version().await?;
+    let model = viewer
+        .explorers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .to_back(id)
+        .filter(|(cached, _)| *cached == version)
+        .map(|(_, model)| Arc::clone(model));
+    Ok((Some(version), model))
+}
+
 pub(super) async fn load(viewer: &Viewer, id: &str) -> Result<Option<Arc<Model>>> {
-    let version = match &viewer.changes {
-        Some(changes) => Some(changes.data_version().await?),
-        None => None,
-    };
-    let cache = || {
-        viewer
-            .explorers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    };
-    if let Some((cached, model)) = cache().to_back(id)
-        && Some(*cached) == version
-    {
-        return Ok(Some(Arc::clone(model)));
+    let (version, cached) = cached(viewer, id).await?;
+    if cached.is_some() {
+        return Ok(cached);
     }
     let Some(session) = AtifV2Session::load(&viewer.store, id).await? else {
         return Ok(None);
     };
+    // An interrupted-only session still has a request log, but no conversation to select.
+    if session.conversation.transcript.tips().len() == 0 {
+        return Ok(None);
+    }
     let query = RequestQuery {
         session_id: Some(id.to_owned()),
         ..RequestQuery::default()
     };
-    let usage = viewer.store.usage_summary(OWNER, query.clone()).await?;
+    let mut estimates = HashMap::new();
+    let usage = viewer
+        .usage_with_estimates(query.clone(), |id, cost| {
+            estimates.insert(id.to_owned(), cost.clone());
+        })
+        .await?;
     let request_summaries = call_summaries(viewer, query).await?;
     let model = Arc::new(
-        tokio::task::spawn_blocking(move || Model::project(session, usage, request_summaries))
-            .await??,
+        tokio::task::spawn_blocking(move || {
+            Model::project(session, usage, estimates, request_summaries)
+        })
+        .await??,
     );
     if let Some(version) = version {
-        let mut cache = cache();
+        let mut cache = viewer
+            .explorers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         cache.insert(id.to_owned(), (version, Arc::clone(&model)));
         while cache.len() > SNAPSHOT_CAPACITY {
             cache.pop_front();
@@ -282,6 +340,7 @@ struct Selection {
     tab: Option<String>,
     pane: Option<String>,
     raw: Option<String>,
+    messages: Option<usize>,
 }
 
 fn link(
@@ -350,9 +409,8 @@ fn resolve_selection(model: &Model, q: &mut Selection) -> Result<(usize, Option<
         .step
         .map(|n| {
             t.steps
-                .iter()
-                .position(|s| s.step_id == Some(n))
-                .ok_or_else(not_found)
+                .binary_search_by_key(&Some(n), |s| s.step_id)
+                .map_err(|_| not_found())
         })
         .transpose()?;
     if let Some(id) = &q.action
@@ -370,11 +428,7 @@ async fn load_boundary(
     q: &Selection,
 ) -> Option<inspector::BoundaryData> {
     let call_id = inspector::linked_call_id(t, step, q)?;
-    let (request, attempts) = viewer
-        .store
-        .request_metadata(OWNER, &call_id)
-        .await
-        .ok()??;
+    let (request, attempts) = viewer.request_metadata(&call_id).await.ok()??;
     let bodies = viewer
         .store
         .request_bodies(OWNER, &call_id)
@@ -401,7 +455,6 @@ pub(super) async fn inspect_fragment(cx: &Cx) -> Result<impl View> {
     })
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) async fn workspace(cx: &Cx, model: Arc<Model>) -> Result<BoxView<'_>> {
     let mut q: Selection = query(cx)?;
     let (idx, step) = resolve_selection(&model, &mut q)?;
@@ -414,10 +467,10 @@ pub(super) async fn workspace(cx: &Cx, model: Arc<Model>) -> Result<BoxView<'_>>
         None
     };
 
-    let branches = model.doc.trajectories.len() > 1 && !calls;
+    let branches = model.visible_branch_count() > 1 && !calls;
     let id = model.id().to_owned();
     let selected = model.doc.trajectories[idx].trajectory_id.clone();
-    let step_count = model.doc.trajectories[idx].steps.len();
+    let filter = query(cx)?;
     let cache_pct = cache_hit_label(model.usage.prompt_tokens(), model.usage.cache_read_tokens);
     let warnings = model.warning_count;
 
@@ -432,59 +485,44 @@ pub(super) async fn workspace(cx: &Cx, model: Arc<Model>) -> Result<BoxView<'_>>
                 data-mode=(if calls { "calls" } else { "steps" })
                 if inspecting { data-inspecting="true" }>
                 <header class="wb-header">
-                    <div class="wb-header-top">
-                        (super::primary_nav(cx, "sessions").boxed())
-                        <nav class="wb-nav" aria-label="Session views">
-                            if branches {
-                                <button type="button" class="btn btn-sm" data-tree-toggle="true" aria-controls="tree">"Branches"</button>
-                            }
-                            <a href=(link(&id, &selected, None, None, None)) if !calls { aria-current="page" }>"Trajectory"</a>
-                            <a href=(url("/session", [("id", id.as_str()), ("trajectory", &selected), ("tab", "calls")])) if calls { aria-current="page" }>
-                                "Calls (" (model.calls.len()) ")"
-                            </a>
-                        </nav>
-                        <details class="x-export">
-                            <summary>"Export ▾"</summary>
-                            <div class="x-export-menu">
-                                <a href=(url("/conversation/atif", [("id", id.as_str()), ("format", "v2")]))>"Session (JSONL)"</a>
-                                <a href=(url("/conversation/atif", [("id", id.as_str()), ("format", "v2-events")]))>"Events (JSONL)"</a>
-                                <a href=(url("/conversation/atif", [("id", id.as_str()), ("format", "v2-archive")]))>"Session archive (.tar.zst)"</a>
-                                <hr>
-                                <a href=(url("/conversation/markdown", [("id", id.as_str())]))>"Markdown transcript (.md)"</a>
-                                <a href=(url("/conversation/atif", [("id", id.as_str()), ("format", "v1")]))>"Legacy format (v1)"</a>
-                            </div>
-                        </details>
-                    </div>
+                    (super::primary_nav(cx, "sessions").boxed())
+                    <nav class="wb-nav" aria-label="Session views">
+                        <a href=(link(&id, &selected, None, None, None)) if !calls { aria-current="page" }>"Trajectory"</a>
+                        <a href=(url("/session", [("id", id.as_str()), ("trajectory", &selected), ("tab", "calls")])) if calls { aria-current="page" }>
+                            "Calls " <span>(model.calls.len())</span>
+                        </a>
+                    </nav>
                     <div class="wb-telemetry" aria-label="Session telemetry">
-                        <span class="wb-stat">"Steps " <strong>(step_count)</strong></span>
-                        if model.doc.trajectories.len() > 1 {
-                            <span class="wb-stat-sep">"·"</span>
-                            <span class="wb-stat">"Branches " <strong>(model.doc.trajectories.len())</strong></span>
+                        <span title="Input tokens"><strong>(compact_number(model.usage.prompt_tokens()))</strong> " in"</span>
+                        <span title="Output tokens"><strong>(compact_number(model.usage.output_tokens))</strong> " out"</span>
+                        if let Some(pct) = &cache_pct {
+                            <span>(pct) " cached"</span>
                         }
-                        <span class="wb-stat-sep">"·"</span>
-                        <span class="wb-stat">
-                            <strong class="text-metric-in">(compact_number(model.usage.prompt_tokens()))</strong>
-                            " / "
-                            <strong class="text-metric-out">(compact_number(model.usage.output_tokens))</strong>
-                            if let Some(pct) = &cache_pct {
-                                <span class="text-metric-cache ml-1">(pct) " cached"</span>
-                            }
-                        </span>
-                        <span class="wb-stat-sep">"·"</span>
-                        <span class="wb-stat"><strong class="text-metric-cost">(cost_label(Some(&model.usage.cost)))</strong></span>
+                        if model.usage.cost.units.is_some() || super::has_incomplete_attempts(&model.usage.cost) {
+                            <strong title="Session cost">(cost_label(Some(&model.usage.cost)))</strong>
+                        }
                         if model.usage.errors > 0 {
-                            <span class="wb-stat-sep">"·"</span>
-                            <button type="button" class="pill pill-failure cursor-pointer" data-quick-filter="error">
+                            <a class="pill pill-failure" title="Show failed requests" href=(url("/requests", [("session", id.as_str()), ("outcome", "error")]))>
                                 (model.usage.errors) " error" (if model.usage.errors == 1 { "" } else { "s" })
-                            </button>
+                            </a>
                         }
                         if warnings > 0 {
-                            <span class="wb-stat-sep">"·"</span>
-                            <a class="pill pill-warning" href=(url("/session", [("id", id.as_str()), ("trajectory", &selected), ("tab", "calls")]))>
-                                (warnings) " warn"
+                            <a class="pill pill-warning" title="Show calls with translation warnings" href=(url("/session", [("id", id.as_str()), ("trajectory", &selected), ("tab", "calls"), ("flags", "warning")]))>
+                                (warnings) " warning" (if warnings == 1 { "" } else { "s" })
                             </a>
                         }
                     </div>
+                    <details class="x-export">
+                        <summary>"Export"</summary>
+                        <div class="x-export-menu">
+                            <a href=(url("/conversation/atif", [("id", id.as_str()), ("format", "v2")]))>"Session (JSONL)"</a>
+                            <a href=(url("/conversation/atif", [("id", id.as_str()), ("format", "v2-events")]))>"Events (JSONL)"</a>
+                            <a href=(url("/conversation/atif", [("id", id.as_str()), ("format", "v2-archive")]))>"Session archive (.tar.zst)"</a>
+                            <hr>
+                            <a href=(url("/conversation/markdown", [("id", id.as_str())]))>"Markdown transcript (.md)"</a>
+                            <a href=(url("/conversation/atif", [("id", id.as_str()), ("format", "v1")]))>"Legacy format (v1)"</a>
+                        </div>
+                    </details>
                 </header>
 
                 <div class="wb-body">
@@ -494,11 +532,14 @@ pub(super) async fn workspace(cx: &Cx, model: Arc<Model>) -> Result<BoxView<'_>>
                     }
                     <section id="feed" class="wb-pane" tabindex="-1" aria-label=(if calls { "Model calls" } else { "Trajectory" })>
                         <div class="wb-feed-inner">
+                            let t = &model.doc.trajectories[idx];
+                            let feed = feed::Feed::new(&filter, &model, t, &q);
                             if calls {
-                                (directory(cx, &model, &q).boxed())
+                                (call_header(cx, &model).boxed())
                             } else {
-                                (timeline(cx, &model, &model.doc.trajectories[idx], &q).boxed())
+                                (timeline(cx, &model, t).boxed())
                             }
+                            (feed.render(cx, &model, t, &q).boxed())
                         </div>
                     </section>
                     <div class="wb-resizer" data-resize="inspect" aria-hidden="true"></div>
@@ -521,25 +562,66 @@ const fn outcome(call: &CallRecord) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn directory<'a>(cx: &'a Cx, model: &'a Model, q: &'a Selection) -> impl View + 'a {
+fn toolbar(cx: &Cx, model: &Model, calls: bool) -> impl View + use<> {
+    let cx = cx.clone();
+    let branches = !calls && model.visible_branch_count() > 1;
+    let search = if calls {
+        "Search calls"
+    } else {
+        "Search steps"
+    };
+    view! {
+        <div class="wb-toolbar" data-feed-filter=(if calls { "calls" } else { "steps" })>
+            if branches {
+                <button type="button" class="btn" data-tree-toggle="true" aria-controls="tree" aria-label="Branches" aria-keyshortcuts="[" title="Show or hide branches">
+                    "Branches"
+                </button>
+            }
+            <label class="x-search">
+                <input type="search" class="filter-input" data-filter-text="true" placeholder=(search) aria-label=(search) aria-keyshortcuts="/">
+                <kbd aria-hidden="true">"/"</kbd>
+            </label>
+            <button type="button" class="btn" aria-controls="feed-filters" aria-expanded="false">
+                "Filters" <span data-filter-count="true"></span>
+            </button>
+            if !calls {
+                <button type="button" class="btn" data-expand-all="true" title="Expand page">"Expand"</button>
+            }
+            <div id="feed-filters" role="group" aria-label="Filters" hidden="hidden">
+                <button type="button" class="btn btn-sm" data-filter-flag="error" aria-pressed="false">"Errors"</button>
+                if calls {
+                    <button type="button" class="btn btn-sm" data-filter-flag="warning" aria-pressed="false">"Warnings"</button>
+                } else {
+                    <button type="button" class="btn btn-sm" data-filter-flag="tools" aria-pressed="false">"Tool calls"</button>
+                    <button type="button" class="btn btn-sm" data-filter-flag="compaction" aria-pressed="false">"Compactions"</button>
+                    <button type="button" class="btn btn-sm" data-filter-flag="hide-system" aria-pressed="false"
+                        title="Keep compactions, tools and errors visible">"Hide system"</button>
+                }
+            </div>
+        </div>
+    }
+}
+
+fn call_header<'a>(cx: &'a Cx, model: &'a Model) -> impl View + 'a {
     view! {
         <div class="wb-feed-head">
-            <div class="wb-feed-title">
-                <h2>"Model calls"</h2>
-                <span class="pill">(model.calls.len()) " in capture order"</span>
-            </div>
-            <div class="flex items-center gap-2">
-                <a class="btn btn-sm" href=(url("/requests", [("session", model.id())]))>"Boundary log ↗"</a>
-            </div>
+            <h2 class="wb-feed-title">"Model calls"</h2>
+            <a class="btn btn-sm" href=(url("/requests", [("session", model.id())]))>"Request log ↗"</a>
         </div>
-        <div class="wb-toolbar" data-feed-filter="calls">
-            <input type="search" class="filter-input" data-filter-text="true" placeholder="Search calls…" aria-label="Filter calls">
-            <button type="button" class="btn btn-sm" data-filter-flag="error" aria-pressed="false">"Errors"</button>
-            <button type="button" class="btn btn-sm" data-filter-flag="warning" aria-pressed="false">"Warnings"</button>
-        </div>
+        (toolbar(cx, model, true).boxed())
+    }
+}
+
+fn directory<'a>(
+    cx: &'a Cx,
+    model: &'a Model,
+    q: &'a Selection,
+    feed: &'a feed::Feed,
+) -> impl View + 'a {
+    view! {
         <div class="x-list">
-            for (pos, id) in model.calls.iter().enumerate() {
+            for pos in feed.rows() {
+                let id = &model.calls[pos];
                 let ordinal = pos + 1;
                 let c = &model.graph().call_path(id).expect("indexed call").envelope;
                 let timing = model.session.conversation.transcript.call_metrics().get(&c.id);
@@ -552,20 +634,14 @@ fn directory<'a>(cx: &'a Cx, model: &'a Model, q: &'a Selection) -> impl View + 
                 let has_warn = summary.is_some_and(|s| s.has_translation_warnings);
                 <a class="x-call"
                     data-call-id=(&c.id)
-                    if let Some(n) = prompt_toks { data-input=(n) }
-                    if let Some(n) = cache_read { data-cache-read=(n) }
-                    if let Some(n) = out_toks { data-output=(n) }
                     data-inspect-link="true"
                     href=(navigation::call_url(model, q, id))
                     if q.call.as_ref() == Some(&c.id) { aria-current="location" }
                     data-index=(ordinal)
                     data-role=(out_str)
-                    if out_str == "Error" { data-error="true" }
-                    if has_warn { data-warning="true" }
                     if let Some(ns) = timing.and_then(|m| m.started_at_ns) { data-start-ns=(ns) }
                     if let Some(ns) = timing.and_then(|m| m.duration_ns) { data-duration-ns=(ns) }
-                    if let Some(ns) = timing.and_then(|m| m.time_to_first_token_ns) { data-first-ns=(ns) }
-                    if let Some(cost) = timing.and_then(|m| m.cost_usd) { data-cost=(cost) }>
+                    if let Some(ns) = timing.and_then(|m| m.time_to_first_token_ns) { data-first-ns=(ns) }>
                     <span class="x-call-seq" title=(format!("Sequence {}", c.sequence))>"#" (ordinal)</span>
                     <div class="x-call-main" title=(&c.id)>
                         <div class="x-call-model">
@@ -592,13 +668,11 @@ fn directory<'a>(cx: &'a Cx, model: &'a Model, q: &'a Selection) -> impl View + 
                             }
                         </div>
                     </div>
-                    <div class="x-call-tokens">
+                    <div class="x-call-tokens" title="Input / output tokens">
                         if prompt_toks.is_some() || out_toks.is_some() {
-                            <span class="text-metric-in">(compact_number(prompt_toks))</span>
-                            <span class="text-muted">"/"</span>
-                            <span class="text-metric-out">(compact_number(out_toks))</span>
+                            <span>(compact_number(prompt_toks)) " / " (compact_number(out_toks))</span>
                             if let Some(pct) = &cache_pct {
-                                <span class="block text-[10px] text-metric-cache">(pct) " cache"</span>
+                                <span class="block text-[11px] text-muted">(pct) " cached"</span>
                             }
                         } else {
                             <span class="text-muted">"—"</span>
@@ -617,12 +691,7 @@ fn directory<'a>(cx: &'a Cx, model: &'a Model, q: &'a Selection) -> impl View + 
     }
 }
 
-fn timeline<'a>(
-    cx: &'a Cx,
-    model: &'a Model,
-    t: &'a TrajectoryWithSteps,
-    q: &'a Selection,
-) -> impl View + 'a {
+fn timeline<'a>(cx: &'a Cx, model: &'a Model, t: &'a TrajectoryWithSteps) -> impl View + 'a {
     let parent = t
         .trajectory
         .parent_trajectory_id
@@ -641,17 +710,9 @@ fn timeline<'a>(
                     <span class="pill">(status)</span>
                 }
             </div>
-            <div class="flex items-center gap-2">
-                <a class="btn btn-sm" data-inspect-link="true" href=(branch_details_href)>"Branch details"</a>
-            </div>
+            <a class="btn btn-sm" data-inspect-link="true" href=(branch_details_href)>"Details"</a>
         </div>
-        <div class="wb-toolbar" data-feed-filter="steps">
-            <input type="search" class="filter-input" data-filter-text="true" placeholder="Search steps…" aria-label="Search steps">
-            <button type="button" class="btn btn-sm" data-filter-flag="error" aria-pressed="false">"Errors"</button>
-            <button type="button" class="btn btn-sm" data-filter-flag="tools" aria-pressed="false">"Tools"</button>
-            <button type="button" class="btn btn-sm" data-filter-flag="compaction" aria-pressed="false">"Compactions"</button>
-            <button type="button" class="btn btn-sm btn-ghost" data-expand-all="true">"Expand all"</button>
-        </div>
+        (toolbar(cx, model, false).boxed())
         if let Some(parent) = parent {
             <div class="x-parent">
                 <a class="trace-link" href=(link(model.id(), &parent.trajectory_id, t.trajectory.parent_step_id, t.trajectory.parent_action_id.as_deref(), None))>
@@ -659,29 +720,27 @@ fn timeline<'a>(
                     if let Some(n) = t.trajectory.parent_step_id { " · Step " (n) }
                 </a>
                 if t.trajectory.parent_steps_excluded == Some(true) && let Some(count) = t.trajectory.parent_step_id {
-                    <details class="mt-2">
-                        <summary class="text-xs text-muted hover:text-ink">(count) " shared parent steps"</summary>
-                        <div class="x-steps">
-                            for s in parent.steps.iter().take(count) {
-                                (row(cx, model, parent, s, false).boxed())
-                            }
-                        </div>
-                    </details>
+                    if count > TURNS_PER_PAGE {
+                        <span class="ml-2">(count) " shared parent steps"</span>
+                    } else {
+                        <details class="mt-2">
+                            <summary class="text-xs text-muted hover:text-ink">(count) " shared parent steps"</summary>
+                            <div class="x-steps">
+                                for s in parent.steps.iter().take(count) {
+                                    (row(cx, model, parent, s, false).boxed())
+                                }
+                            </div>
+                        </details>
+                    }
                 }
             </div>
         }
         if t.steps.is_empty() {
             <p class="py-10 text-center text-sm text-muted">"No steps in this branch."</p>
         }
-        <div class="x-steps x-list">
-            for s in &t.steps {
-                (row(cx, model, t, s, q.step == s.step_id).boxed())
-            }
-        </div>
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn row<'a>(
     cx: &'a Cx,
     model: &'a Model,
@@ -714,17 +773,10 @@ fn row<'a>(
             data-role=(&s.source)
             if selected { aria-current="location" }
             data-index=(s.step_id.unwrap_or_default())
-            data-actions=(s.actions.len())
             if s.compaction.is_some() { data-compaction="true" }
-            if has_err { data-error="true" }
-            if let Some(n) = s.metrics.as_ref().and_then(|m| m.input_tokens) { data-input=(n) }
-            if let Some(n) = s.metrics.as_ref().and_then(|m| m.cache_read_tokens) { data-cache-read=(n) }
-            if let Some(n) = s.metrics.as_ref().and_then(|m| m.output_tokens) { data-output=(n) }
-            if let Some(ms) = s.metrics.as_ref().and_then(|m| m.duration_ms) { data-duration=(ms) }
-            if let Some(ms) = s.metrics.as_ref().and_then(|m| m.time_to_first_token_ms) { data-first=(ms) }
-            if let Some(cost) = s.metrics.as_ref().and_then(|m| m.cost_usd) { data-cost=(cost) }>
+            if has_err { data-error="true" }>
             <header class="x-step-head">
-                <a class="x-select" data-inspect-link="true" href=(target(None, None))>
+                <a class="x-select" data-inspect-link="true" href=(target(None, None)) title="Open step details">
                     <span class="x-step-num">(format!("{:02}", s.step_id.unwrap_or_default()))</span>
                     <span class="x-role-badge">(&s.source)</span>
                 </a>
@@ -739,7 +791,7 @@ fn row<'a>(
                 }
                 <div class="x-step-meta">
                     if let Some(toks) = &tok_label {
-                        <span>(toks)</span>
+                        <span title="Input / output tokens">(toks)</span>
                     }
                     if let Some(dur) = &dur_label {
                         <span>(dur)</span>
@@ -753,19 +805,7 @@ fn row<'a>(
             </header>
             <div class="x-step-body">
                 if let Some(c) = &s.compaction {
-                    <details class="x-compaction-box">
-                        <summary>"Context compaction summary"</summary>
-                        <div class="mt-2 space-y-2">
-                            if let (Some(start), Some(end)) = (c.step_id_start, c.step_id_end) {
-                                <p class="text-muted">"Compacted steps " (start) "–" (end)</p>
-                            }
-                            if let Some(summary) = c.summary.as_deref() {
-                                <div class="x-step-text">(summary)</div>
-                            } else {
-                                <p class="text-muted">"Summary unavailable"</p>
-                            }
-                        </div>
-                    </details>
+                    (compaction(cx, model, t, c).boxed())
                 }
                 (step_content(cx, model, t, s).boxed())
                 for action in s.actions.iter().filter(|a| !s.content.iter().any(|part| part.action_id.as_ref() == Some(&a.action_id))) {
@@ -777,7 +817,7 @@ fn row<'a>(
                         <pre class="text-failure">(pretty(e))</pre>
                     </div>
                 }
-                for child in t.trajectory.child_trajectory_ids.iter().filter_map(|id| model.get(id)).filter(|c| c.trajectory.parent_step_id == s.step_id) {
+                for child in t.trajectory.child_trajectory_ids.iter().filter_map(|id| model.get(id)).filter(|c| model.branch(c).visible && c.trajectory.parent_step_id == s.step_id) {
                     <a class="x-child" href=(link(model.id(), &child.trajectory_id, None, None, None))>
                         "↳ " (&model.branch(child).label) " · " (navigation::count(child))
                     </a>
@@ -787,6 +827,58 @@ fn row<'a>(
                 }
             </div>
         </article>
+    }
+}
+
+fn compaction<'a>(
+    cx: &'a Cx,
+    model: &'a Model,
+    t: &'a TrajectoryWithSteps,
+    c: &'a v2::CompactionInfo,
+) -> impl View + 'a {
+    let replayed: Vec<_> = c.replayed_step_ids().collect();
+    let original = move |step| {
+        // A delta branch omits the shared prefix from its own list of steps.
+        let trajectory = t
+            .trajectory
+            .parent_trajectory_id
+            .as_deref()
+            .filter(|_| {
+                t.trajectory.parent_steps_excluded == Some(true)
+                    && t.trajectory.parent_step_id.is_some_and(|end| step <= end)
+            })
+            .unwrap_or(&t.trajectory_id);
+        link(model.id(), trajectory, Some(step), None, None)
+    };
+    view! {
+        <details class="x-compaction-box">
+            <summary>
+                "Context compaction summary"
+                if !replayed.is_empty() {
+                    " · " (replayed.len()) (if replayed.len() == 1 { " message" } else { " messages" }) " carried forward"
+                }
+            </summary>
+            <div class="mt-2 space-y-2">
+                if let (Some(start), Some(end)) = (c.step_id_start, c.step_id_end) {
+                    <p class="text-muted">"Compacted steps " (start) "–" (end)</p>
+                }
+                if !replayed.is_empty() {
+                    <div class="flex flex-wrap items-center gap-2">
+                        <span class="text-muted">"Original steps"</span>
+                        for &id in &replayed {
+                            <a class="trace-link inline-flex min-h-6 min-w-6 items-center justify-center"
+                                aria-label=(format!("Open original step {id}"))
+                                data-inspect-link="true" href=(original(id))>"#" (id)</a>
+                        }
+                    </div>
+                }
+                if let Some(summary) = c.summary.as_deref() {
+                    <div class="x-step-text">(summary)</div>
+                } else {
+                    <p class="text-muted">"Summary unavailable"</p>
+                }
+            </div>
+        </details>
     }
 }
 
@@ -901,7 +993,7 @@ fn tool_card<'a>(cx: &'a Cx, a: &'a v2::Action, href: String) -> impl View + 'a 
                             <div>
                                 <span class="x-io-label">"Output"</span>
                                 for p in &a.output {
-                                    <pre>(p.text.clone().unwrap_or_else(|| pretty(p)))</pre>
+                                    <pre>if let Some(text) = &p.text { (text) } else { (pretty(p)) }</pre>
                                     if !p.truncated_fields.is_empty() {
                                         <span class="pill pill-warning">"Truncated output"</span>
                                     }

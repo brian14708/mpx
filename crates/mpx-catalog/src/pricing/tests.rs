@@ -1,4 +1,4 @@
-use mpx_protocol::CacheWrite;
+use mpx_model::CacheWrite;
 
 use super::{models_dev::ULTRAFAST_RATE_CHANGE, *};
 
@@ -21,7 +21,7 @@ const CATALOG: &[u8] = br#"{
                 "provider": {"body": {"service_tier": "fast"}},
                 "cost": {"input": 3, "output": 15}
             }}}},
-        "shared": {"cost": {"input": 1, "output": 2}}
+        "shared": {"cost": {"input": 1, "output": 2, "cache_read": 0.1}}
     }},
     "anthropic": {"models": {
         "claude-opus-5-5": {"cost": {"input": 4, "output": 20, "cache_read": 0.2, "cache_write": 5},
@@ -37,16 +37,16 @@ const CATALOG: &[u8] = br#"{
         "free": {"cost": {"input": 0, "output": 0}}
     }},
     "openrouter": {"models": {
-        "deepseek/deepseek-v4.1-flash": {"cost": {"input": 0.0503, "output": 0.48, "cache_read": 0.018}},
-        "deepseek/deepseek-v4.1-flash:free": {"cost": {"input": 0, "output": 0}},
+        "vendor/model-v1.2-small": {"cost": {"input": 0.0503, "output": 0.48, "cache_read": 0.018}},
+        "vendor/model-v1.2-small:free": {"cost": {"input": 0, "output": 0}},
         "openrouter/free": {"cost": {"input": 0, "output": 0}},
         "other/free": {"cost": {"input": 0.1, "output": 0.2}},
-        "openai/gpt-6.2-sol": {"cost": {"input": 1, "output": 9, "cache_read": 0.05}}
+        "openai/shared": {"cost": {"input": 1, "output": 9, "cache_read": 0.05}}
     }}
 }"#;
 
 fn parse(bytes: &[u8]) -> Result<Pricing, PricingError> {
-    Pricing::from_models_dev(&serde_json::from_slice(bytes)?, bytes)
+    crate::ModelsDev::parse(bytes)?.pricing
 }
 
 fn input<'a>(usage: &'a Usage, model: &'a str) -> PriceRequest<'a> {
@@ -60,15 +60,6 @@ fn input<'a>(usage: &'a Usage, model: &'a str) -> PriceRequest<'a> {
         sent_tier: None,
         cache_write_hint: CacheWriteHint::Unknown,
     }
-}
-
-#[test]
-fn ranking_rejects_only_ties_at_the_highest_rank() {
-    assert_eq!(
-        unique_max([(1, "a"), (1, "b"), (2, "c")].into_iter()),
-        Some("c")
-    );
-    assert_eq!(unique_max([(2, "a"), (2, "b"), (1, "c")].into_iter()), None);
 }
 
 #[test]
@@ -288,32 +279,93 @@ fn prices_anthropic_cache_lifetimes_and_fast_mode() -> Result<(), PricingError> 
 }
 
 #[test]
+fn rates_follow_the_serving_listing_even_when_aliases_and_names_overlap() -> Result<(), PricingError>
+{
+    let snapshot = crate::ModelsDev::parse(
+        br#"{
+        "openai":{"models":{
+            "shared":{"cost":{"input":1,"output":1}},
+            "team/shared":{"cost":{"input":5,"output":1}},
+            "free/shared":{}
+        }},
+        "relay":{"models":{
+            "shared":{"canonical_model_id":"openai/shared","cost":{"input":10,"output":1}},
+            "id-1.2":{"cost":{"input":2,"output":1}},
+            "id-1-2":{},
+            "unpriced":{"cost":{"input":"opaque"}}
+        }}
+    }"#,
+    )?;
+    let pricing = snapshot.pricing?;
+    let usage = Usage::builder()
+        .input_tokens(1_000_000)
+        .output_tokens(0)
+        .build();
+    for (provider, name, price) in [
+        ("openai", "shared", 1),
+        ("openai", "team/shared", 5),
+        ("relay", "shared", 10),
+        ("relay", "openai/shared", 10),
+        ("relay", "id-1.2", 2),
+    ] {
+        let cost = pricing
+            .estimate(PriceRequest {
+                provider,
+                ..input(&usage, name)
+            })
+            .unwrap();
+        assert_eq!(cost.provider, provider);
+        assert_eq!(
+            cost.model,
+            snapshot.catalog.lookup(provider, name).unwrap().listed_id
+        );
+        assert_eq!(cost.units, price * 1_000_000_000);
+        assert!(!cost.partial);
+    }
+    for (provider, name) in [
+        ("openai", "free/shared"),
+        ("relay", "id-1-2"),
+        ("relay", "id-1p2"),
+        ("relay", "unpriced"),
+        ("missing", "shared"),
+        ("relay", "team/shared"),
+    ] {
+        assert!(
+            pricing
+                .estimate(PriceRequest {
+                    provider,
+                    ..input(&usage, name)
+                })
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn resolves_catalog_names_and_preserves_zero_cost() -> Result<(), PricingError> {
     let pricing = parse(CATALOG)?;
     let usage = Usage::builder().input_tokens(1).output_tokens(1).build();
-    let mut attempt = input(&usage, "gpt-6.2-sol");
-    for (name, model, units) in [
-        ("gpt-6.2-sol", "gpt-6.2-sol", 12_000),
-        ("gpt-6.2-sol-2026-12-04", "gpt-6.2-sol", 12_000),
-        ("gpt-6.2-sol-healthcare", "gpt-6.2-sol-healthcare", 14_000),
-        ("google/gemini", "gemini", 3_000),
-        ("relay/gpt-6.2-sol", "gpt-6.2-sol", 12_000),
-        ("relay/team/claude-opus-5-5", "claude-opus-5-5", 24_000),
-        ("custom_claude-opus-5-5", "claude-opus-5-5", 24_000),
-        ("gpt-6.2-sol-fast", "gpt-6.2-sol", 12_000),
-        ("gpt-6.2-sol-2026-99-99", "gpt-6.2-sol", 12_000),
+    for (provider, name, model, units) in [
+        ("openai", "gpt-6.2-sol", "gpt-6.2-sol", 12_000),
+        ("openai", "gpt-6.2-sol-2026-12-04", "gpt-6.2-sol", 12_000),
         (
-            "relay/custom_gpt-6.2-sol-healthcare-v2",
+            "openai",
+            "gpt-6.2-sol-healthcare",
             "gpt-6.2-sol-healthcare",
             14_000,
         ),
-        ("relay/custom_shared_v2", "shared", 3_000),
-        ("anthropic/shared@20261204", "shared", 7_000),
-        ("anthropic/custom_shared_v2", "shared", 7_000),
-        ("google/free", "free", 0),
+        ("google", "google/gemini", "gemini", 3_000),
+        ("anthropic", "anthropic/shared@20261204", "shared", 7_000),
+        ("google", "google/free", "free", 0),
+        ("gemini", "shared", "shared", 9_000),
     ] {
-        attempt.model = name;
-        let cost = pricing.estimate(attempt).unwrap();
+        let cost = pricing
+            .estimate(PriceRequest {
+                provider,
+                ..input(&usage, name)
+            })
+            .unwrap();
         assert_eq!(
             (cost.model.as_str(), cost.units, cost.partial),
             (model, units, false),
@@ -324,18 +376,59 @@ fn resolves_catalog_names_and_preserves_zero_cost() -> Result<(), PricingError> 
         "opaque-id",
         "openai/claude-opus-5-5",
         "openai/custom_claude-opus-5-5",
+        "relay/gpt-6.2-sol",
+        "custom_claude-opus-5-5",
+        "gpt-6.2-sol-2026-99-99",
+        "relay/custom_shared_v2",
+        "google/free",
     ] {
-        attempt.model = name;
-        assert!(pricing.estimate(attempt).is_none(), "{name}");
+        assert!(pricing.estimate(input(&usage, name)).is_none(), "{name}");
     }
-    attempt.provider = "relay";
-    attempt.model = "relay/custom_shared_v2";
-    assert!(pricing.estimate(attempt).is_none());
-    for provider in ["google", "gemini"] {
-        attempt.provider = provider;
-        attempt.model = "shared";
-        assert_eq!(pricing.estimate(attempt).unwrap().units, 9_000);
+    Ok(())
+}
+
+#[test]
+fn prices_delimited_model_variants_from_the_base_listing() -> Result<(), PricingError> {
+    let pricing = parse(
+        br#"{
+        "openai": {"models": {
+            "base-model": {"cost": {"input": 2, "output": 3}},
+            "base-model-mini": {"cost": {"input": 5, "output": 7}}
+        }}
+    }"#,
+    )?;
+    let usage = Usage::builder()
+        .input_tokens(1_000_000)
+        .output_tokens(0)
+        .build();
+    for (model, expected) in [
+        ("base-model-suffix", 2_000_000_000),
+        ("route-tenant-base-model-serving-node", 2_000_000_000),
+        ("ft:tenant:base-model:customer", 2_000_000_000),
+        ("base-model-mini-serving-node", 5_000_000_000),
+    ] {
+        let cost = pricing
+            .estimate(PriceRequest {
+                provider: "openai",
+                model,
+                ..input(&usage, model)
+            })
+            .unwrap();
+        assert_eq!(cost.units, expected, "{model}");
+        assert_eq!(
+            cost.model,
+            if model.contains("mini") {
+                "base-model-mini"
+            } else {
+                "base-model"
+            }
+        );
     }
+    assert!(
+        pricing
+            .estimate(input(&usage, "route/base-modelx-serving"))
+            .is_none()
+    );
     Ok(())
 }
 
@@ -347,52 +440,46 @@ fn prices_openrouter_models_and_preserves_direct_provider_rates() -> Result<(), 
         .output_tokens(1)
         .cached_input_tokens(1)
         .build();
-    let mut attempt = input(&usage, "deepseek-v4.1-flash");
+    let mut attempt = input(&usage, "model-v1.2-small");
     attempt.protocol = Protocol::ChatCompletions;
+    attempt.provider = "openrouter";
     for model in [
-        "deepseek/deepseek-v4.1-flash",
-        "openrouter/deepseek/deepseek-v4.1-flash",
+        "model-v1.2-small",
+        "model-v1.2-small-suffix",
+        "team-model-v1.2-small",
+        "team-model-v1.2-small-suffix",
+        "vendor/model-v1.2-small-suffix",
+        "vendor/model-v1.2-small",
+        "openrouter/vendor/model-v1.2-small",
     ] {
         attempt.model = model;
         let cost = pricing.estimate(attempt).unwrap();
-        assert_eq!(cost.model, "deepseek/deepseek-v4.1-flash");
+        assert_eq!(cost.model, "vendor/model-v1.2-small");
         assert_eq!((cost.units, cost.partial), (548, false));
     }
-
-    attempt.model = "other/deepseek-v4.1-flash";
+    attempt.model = "other/model-v1.2-small";
     assert!(pricing.estimate(attempt).is_none());
-    assert_eq!(
-        pricing.resolve("openai", "openrouter/free").unwrap().model,
-        "openrouter/free"
-    );
-    attempt.model = "openai/gpt-6.2-sol";
+    attempt.model = "openrouter/free";
+    assert_eq!(pricing.estimate(attempt).unwrap().units, 0);
+    attempt.provider = "openai";
+    assert!(pricing.estimate(attempt).is_none());
+    attempt.model = "openai/shared";
     let direct = pricing.estimate(attempt).unwrap();
-    assert_eq!(
-        (direct.model.as_str(), direct.units),
-        ("gpt-6.2-sol", 12_100)
-    );
+    assert_eq!((direct.model.as_str(), direct.units), ("shared", 3_100));
 
     attempt.provider = "openrouter";
     let routed = pricing.estimate(attempt).unwrap();
     assert_eq!(
         (routed.model.as_str(), routed.units),
-        ("openai/gpt-6.2-sol", 10_050)
+        ("openai/shared", 10_050)
     );
     Ok(())
 }
 
 #[test]
-fn parse_rejects_missing_providers_and_invalid_rates() {
-    // Missing required provider (google).
-    assert!(
-        parse(
-            br#"{
-                "anthropic": {"models": {"claude": {"cost": {"input": 3, "output": 15}}}},
-                "openai": {"models": {"gpt": {"cost": {"input": 2, "output": 10}}}}
-            }"#
-        )
-        .is_err()
-    );
+fn parse_rejects_empty_catalogs_and_invalid_rates() {
+    assert!(parse(br#"{"relay":{"models":{"unknown":{}}}}"#).is_err());
+    assert!(parse(br#"{"":{"models":{"free":{"cost":{"input":0,"output":0}}}}}"#).is_err());
 
     // Negative rate.
     assert!(

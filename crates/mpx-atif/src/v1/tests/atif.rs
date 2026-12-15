@@ -1,17 +1,16 @@
+use mpx_codec::{ModelResponseBody, Transcoder, WireResponseBody};
 use mpx_graph::{CallOutcome, MessageGraph, Result};
-use mpx_protocol::{
-    ApiError, ApiErrorKind, CacheWrite, ContentBlock, Extensions, MediaSource, Message,
-    ModelResponse, ModelResponseBody, Protocol, ReasoningSeal, Role, SearchResult, StopReason,
-    Transcoder, Usage, WireResponseBody,
+use mpx_model::{
+    ApiError, ApiErrorKind, Block, CacheWrite, Extensions, MediaSource, Message, ModelResponse,
+    Protocol, ReasoningSeal, Role, SearchResult, StopReason, Usage,
 };
-use mpx_tower::transport::HttpTranscoder as _;
 use serde_json::{Value, json};
 
 use super::support::{atif_branches, record, request, response};
 
 #[test]
 fn atif_reports_only_known_token_counts_and_totals() -> Result<()> {
-    let mut graph = MessageGraph::empty("conversation");
+    let mut graph = MessageGraph::new("conversation");
     for (sequence, id, previous, usage) in [
         (
             1,
@@ -94,7 +93,7 @@ fn atif_reports_only_known_token_counts_and_totals() -> Result<()> {
 #[test]
 fn atif_reemits_instructions_after_an_empty_instruction_request() -> Result<()> {
     let instruction = Message::text(Role::System, "stable instructions");
-    let mut transcript = MessageGraph::empty("conversation");
+    let mut transcript = MessageGraph::new("conversation");
     for (sequence, id, previous, messages) in [
         (
             1,
@@ -143,12 +142,12 @@ fn atif_moves_prepended_request_instructions_after_new_input() -> Result<()> {
     let turn = |id, sequence, instructions, input, reply| {
         let wire = json!({"model": "gpt-6.1", "instructions": instructions, "input": input});
         let wire = http::Request::post("/v1/responses")
-            .body(wire.to_string().into())
+            .body(wire.to_string())
             .unwrap();
         record(
             id,
             sequence,
-            transcoder.decode_http_request(wire).unwrap().into_body(),
+            transcoder.decode_json_request(wire).unwrap().into_body(),
             CallOutcome::complete(response(id, reply)),
         )
     };
@@ -197,7 +196,7 @@ fn atif_moves_prepended_request_instructions_after_new_input() -> Result<()> {
 
 #[test]
 fn atif_exports_partial_replies_and_skips_calls_without_responses() -> Result<()> {
-    let mut graph = MessageGraph::empty("conversation");
+    let mut graph = MessageGraph::new("conversation");
     let error = ApiError::builder()
         .kind(ApiErrorKind::RateLimit)
         .message("Rate limited")
@@ -247,15 +246,23 @@ fn atif_exports_partial_replies_and_skips_calls_without_responses() -> Result<()
     assert_eq!(partial["steps"][0]["llm_call_count"], 1);
     assert!(partial["steps"][0].get("extra").is_none());
     assert!(partial["steps"][0].get("metrics").is_none());
+    let mut replies = Vec::new();
+    crate::v1::visit_session::<mpx_graph::Error>(&graph, None, |doc| {
+        replies.push(doc["steps"][0]["message"].clone());
+        Ok(())
+    })?;
+    assert!(replies.contains(&json!("until disconnect")));
     Ok(())
 }
 
 #[test]
 fn atif_preserves_repeated_supported_media() -> Result<()> {
-    let image = |source| ContentBlock::Image {
-        source,
-        detail: None,
-        extensions: Extensions::new(),
+    let image = |source| {
+        Block::Image(mpx_model::ImageBlock {
+            source,
+            detail: None,
+            extensions: Extensions::new(),
+        })
     };
     let png = image(MediaSource::Base64 {
         media_type: "image/png".into(),
@@ -264,7 +271,7 @@ fn atif_preserves_repeated_supported_media() -> Result<()> {
     let message = Message::builder()
         .role(Role::User)
         .content(vec![
-            ContentBlock::text("Compare these images"),
+            Block::text("Compare these images"),
             png.clone(),
             png,
             image(MediaSource::File {
@@ -282,7 +289,7 @@ fn atif_preserves_repeated_supported_media() -> Result<()> {
             }),
         ])
         .build();
-    let mut snapshot = MessageGraph::empty("conversation");
+    let mut snapshot = MessageGraph::new("conversation");
     snapshot.push_call(record(
         "main",
         1,
@@ -373,7 +380,7 @@ fn atif_emits_replayed_replies_once_and_marks_copied_context() -> Result<()> {
 
 #[test]
 fn atif_renders_readable_and_opaque_provider_compaction() -> Result<()> {
-    let mut snapshot = MessageGraph::empty("conversation");
+    let mut snapshot = MessageGraph::new("conversation");
     let cases = [
         (
             "readable",
@@ -389,18 +396,10 @@ fn atif_renders_readable_and_opaque_provider_compaction() -> Result<()> {
     for (sequence, (id, protocol, item)) in (1..).zip(cases) {
         let context = Message::builder()
             .role(Role::Assistant)
-            .content(vec![ContentBlock::native(protocol, item, vec![])])
+            .content(vec![Block::native(protocol, item, vec![])])
             .build();
         let next = if protocol == Protocol::Responses {
-            Message::builder()
-                .role(Role::System)
-                .protocol(protocol)
-                .extensions(Extensions::from_wire_fields(
-                    protocol,
-                    [("instructions", json!({}))],
-                ))
-                .content(vec![ContentBlock::text("Current instruction")])
-                .build()
+            Message::request_instruction([Block::text("Current instruction")])
         } else {
             Message::text(Role::User, "Continue")
         };
@@ -442,24 +441,22 @@ fn atif_projects_visible_content_without_mpx_metadata() -> Result<()> {
     let user = Message::builder()
         .role(Role::User)
         .content(vec![
-            ContentBlock::Text {
-                text: "visible".into(),
-                extensions: extra.clone(),
-            },
-            ContentBlock::Json {
+            Block::Text(mpx_model::TextBlock::new("visible").with_extensions(extra.clone())),
+            Block::Json(mpx_model::JsonBlock {
                 value: json!({"answer": 42}),
                 extensions: Extensions::new(),
-            },
-            ContentBlock::File {
+            }),
+            Block::File(mpx_model::FileBlock {
                 source: MediaSource::File {
                     file_id: "file-1".into(),
                     media_type: Some("application/pdf".into()),
-                    owner: Some(Protocol::Responses),
+                    owner: Some(Protocol::Responses.file_store()),
                 },
                 filename: Some("report.pdf".into()),
                 extensions: Extensions::new(),
-            },
-            ContentBlock::WebSearchResult {
+            }),
+            Block::WebSearchResult(mpx_model::WebSearchResultBlock {
+                call_id: None,
                 query: Some("weather".into()),
                 results: vec![
                     SearchResult::builder()
@@ -469,27 +466,20 @@ fn atif_projects_visible_content_without_mpx_metadata() -> Result<()> {
                         .build(),
                 ],
                 extensions: Extensions::new(),
-            },
-            ContentBlock::native(Protocol::Messages, native.clone(), vec![]),
+            }),
+            Block::native(Protocol::Messages, native.clone(), vec![]),
         ])
         .extensions(extra.clone())
         .build();
-    let reasoning = ContentBlock::Reasoning {
-        text: String::new(),
-        summary: vec![],
-        seal: Some(Box::new(ReasoningSeal::new(
-            Protocol::Messages,
-            "signature",
-        ))),
-        redacted: true,
-        extensions: Extensions::new(),
-    };
+    let reasoning = Block::Reasoning(mpx_model::ReasoningBlock::redacted(Some(
+        ReasoningSeal::new(Protocol::Messages, "signature"),
+    )));
     let answer = ModelResponse::builder()
         .id("answer")
         .model("model")
-        .content(vec![reasoning, ContentBlock::text("answer")])
+        .content(vec![reasoning, Block::text("answer")])
         .build();
-    let mut graph = MessageGraph::empty("conversation");
+    let mut graph = MessageGraph::new("conversation");
     graph.push_call(record(
         "call",
         1,
@@ -541,9 +531,9 @@ fn atif_exports_stored_tool_names_and_definitions() -> Result<()> {
     });
     let transcoder = Transcoder::default();
     let wire = ::http::Request::post("/v1/responses")
-        .body(wire.to_string().into())
+        .body(wire.to_string())
         .unwrap();
-    let input = transcoder.decode_http_request(wire).unwrap().into_body();
+    let input = transcoder.decode_json_request(wire).unwrap().into_body();
     let wire_response = json!({
         "id": "reply", "model": "model", "status": "completed", "output": [
             {"type": "function_call", "name": "lookup", "call_id": "lookup", "arguments": "{}"},
@@ -564,7 +554,7 @@ fn atif_exports_stored_tool_names_and_definitions() -> Result<()> {
     else {
         panic!("expected a complete Responses reply");
     };
-    let mut transcript = MessageGraph::empty("conversation");
+    let mut transcript = MessageGraph::new("conversation");
     transcript.push_call(record("call", 1, input, CallOutcome::complete(reply)))?;
 
     let document = crate::v1::at_tip(&transcript, "call")?;
@@ -617,17 +607,15 @@ fn atif_includes_definitions_from_tool_search_results() -> Result<()> {
         ]
     });
     let wire = http::Request::post("/v1/responses")
-        .body(wire.to_string().into())
+        .body(wire.to_string())
         .unwrap();
     let input = Transcoder::default()
-        .decode_http_request(wire)
+        .decode_json_request(wire)
         .unwrap()
         .into_body();
     let mut reply = response("reply", "Found it");
-    reply
-        .content
-        .push(ContentBlock::tool_call("file", "read", "{}"));
-    let mut transcript = MessageGraph::empty("conversation");
+    reply.content.push(Block::tool_call("file", "read", "{}"));
+    let mut transcript = MessageGraph::new("conversation");
     transcript.push_call(record("call", 1, input, CallOutcome::complete(reply)))?;
 
     let document = crate::v1::at_tip(&transcript, "call")?;

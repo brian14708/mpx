@@ -4,10 +4,9 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use mpx_protocol::{
-    ClientContext, Endpoint, Extensions, LossPolicy, ModelResponse, Protocol, Transcoder,
-};
-use mpx_tower::transport::Body;
+use mpx_codec::{ClientContext, Endpoint, LossPolicy, Transcoder};
+use mpx_model::{Extensions, ModelResponse, Protocol};
+use mpx_tower::transport::{Body, SseFramer};
 
 pub mod protocol_input;
 pub mod redact;
@@ -24,30 +23,20 @@ pub const PROTOCOLS: [Protocol; 5] = [
 
 /// Bit meanings shared by the protocol fuzz inputs and corpus generator.
 pub mod flags {
-    use bitflags::bitflags;
+    /// Transcoder option bits.
+    pub const REJECT_LOSS: u8 = 1;
+    pub const DISABLE_HISTORY_REPAIR: u8 = 2;
+    pub const DISABLE_REASONING_SEALS: u8 = 4;
+    pub const DISABLE_CONTENT_FALLBACKS: u8 = 8;
+    pub const SMALL_SEALED_IDS: u8 = 16;
 
-    bitflags! {
-        #[derive(Clone, Copy)]
-        pub struct TranscoderFlags: u8 {
-            const REJECT_LOSS = 1;
-            const DISABLE_HISTORY_REPAIR = 2;
-            const DISABLE_REASONING_SEALS = 4;
-            const DISABLE_CONTENT_FALLBACKS = 8;
-            const SMALL_SEALED_IDS = 16;
-        }
+    /// Selector bit for a streaming endpoint.
+    pub const STREAM_SELECTOR: u8 = 0x80;
 
-        #[derive(Clone, Copy)]
-        pub struct SelectorFlags: u8 {
-            const STREAM = 0x80;
-        }
-
-        #[derive(Clone, Copy)]
-        pub struct RoundtripFlags: u8 {
-            const STREAM_REQUEST = 32;
-            const TOOL_RESPONSE = 64;
-            const TOOL_BEFORE_TEXT = 128;
-        }
-    }
+    /// Roundtrip case bits.
+    pub const STREAM_REQUEST: u8 = 32;
+    pub const TOOL_RESPONSE: u8 = 64;
+    pub const TOOL_BEFORE_TEXT: u8 = 128;
 }
 
 /// Picks a protocol from a selector byte.
@@ -59,7 +48,7 @@ pub fn protocol(selector: u8) -> Protocol {
 /// Whether a selector byte requests streaming.
 #[must_use]
 pub const fn streams(selector: u8) -> bool {
-    flags::SelectorFlags::from_bits_retain(selector).contains(flags::SelectorFlags::STREAM)
+    selector & flags::STREAM_SELECTOR != 0
 }
 
 /// Builds the client context a selector byte describes.
@@ -98,28 +87,23 @@ pub const fn status_selector(index: usize, status: usize) -> u8 {
     selector(index, (status as u8) << 5)
 }
 
-/// Builds a transcoder whose options are selected by the bits of `flags`.
+/// Builds a transcoder whose options are selected by `bits`.
 #[must_use]
-pub fn transcoder_from_flags(flags: u8) -> Transcoder {
-    let flags = flags::TranscoderFlags::from_bits_retain(flags);
+pub fn transcoder_from_flags(bits: u8) -> Transcoder {
     Transcoder::builder()
-        .loss_policy(if flags.contains(flags::TranscoderFlags::REJECT_LOSS) {
+        .loss_policy(if bits & flags::REJECT_LOSS != 0 {
             LossPolicy::Reject
         } else {
             LossPolicy::Warn
         })
-        .repair_history(!flags.contains(flags::TranscoderFlags::DISABLE_HISTORY_REPAIR))
-        .seal_reasoning_in_tool_ids(
-            !flags.contains(flags::TranscoderFlags::DISABLE_REASONING_SEALS),
-        )
-        .content_fallbacks(!flags.contains(flags::TranscoderFlags::DISABLE_CONTENT_FALLBACKS))
-        .max_sealed_id_bytes(
-            if flags.contains(flags::TranscoderFlags::SMALL_SEALED_IDS) {
-                64
-            } else {
-                2048
-            },
-        )
+        .repair_history(bits & flags::DISABLE_HISTORY_REPAIR == 0)
+        .seal_reasoning_in_tool_ids(bits & flags::DISABLE_REASONING_SEALS == 0)
+        .content_fallbacks(bits & flags::DISABLE_CONTENT_FALLBACKS == 0)
+        .max_sealed_id_bytes(if bits & flags::SMALL_SEALED_IDS != 0 {
+            64
+        } else {
+            2048
+        })
         .forward_headers(vec![http::HeaderName::from_static("x-session-id")])
         .build()
 }
@@ -138,34 +122,98 @@ pub fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+/// The wire decoder already bounded nesting. Normalization can add container
+/// layers around vendor fields, so use the relaxed limit only on our own bytes.
+pub fn assert_model_roundtrip<T>(model: &T)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    let bytes = serde_json::to_vec(model).expect("decoded model serializes");
+    let mut reader = serde_json::Deserializer::from_slice(&bytes);
+    reader.disable_recursion_limit();
+    let restored = T::deserialize(&mut reader).expect("serialized model decodes");
+    reader.end().expect("no trailing data");
+    assert_eq!(&restored, model);
+}
+
+/// Internal keys must never appear on the wire unless the caller supplied
+/// them. Compare decoded JSON keys so escapes and ordinary text are harmless.
+pub fn assert_no_internal_keys(input: &[u8], output: &[u8]) {
+    use serde_json::Value;
+    use std::collections::HashSet;
+
+    fn keys(value: &Value, names: &mut HashSet<String>) {
+        match value {
+            Value::Array(items) => items.iter().for_each(|item| keys(item, names)),
+            Value::Object(fields) => {
+                for (name, value) in fields {
+                    if name.starts_with("__mpx") {
+                        names.insert(name.clone());
+                    }
+                    keys(value, names);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if find(output, b"\"__mpx").is_none() {
+        return;
+    }
+    let mut supplied = HashSet::new();
+    if let Ok(original) = serde_json::from_slice::<Value>(input) {
+        keys(&original, &mut supplied);
+    }
+    let mut framer = SseFramer::new(usize::MAX);
+    let mut collect_event = |event: mpx_codec::SseEvent| {
+        if let Ok(encoded) = serde_json::from_str::<Value>(&event.data) {
+            keys(&encoded, &mut supplied);
+        }
+        Ok(false)
+    };
+    let _ = framer.push(Bytes::copy_from_slice(input), &mut collect_event);
+    let _ = framer.finish(&mut collect_event);
+    for line in output.split(|&byte| byte == b'\n') {
+        // Encoders produce compact JSON or one JSON object per SSE data line.
+        let data = line.strip_prefix(b"data:").unwrap_or(line);
+        if let Ok(encoded) = serde_json::from_slice::<Value>(data) {
+            let mut emitted = HashSet::new();
+            keys(&encoded, &mut emitted);
+            assert!(
+                emitted.is_subset(&supplied),
+                "internal key leaked: {emitted:?}"
+            );
+        }
+    }
+}
+
 /// Collects an encoded body, preserving failures for the target's oracle.
-pub fn collect(body: Body) -> mpx_protocol::Result<Bytes> {
+pub fn collect(body: Body) -> mpx_codec::Result<Bytes> {
     block_on(body.collect()).map(http_body_util::Collected::to_bytes)
 }
 
-/// Accepts explicit input/translation rejections while rejecting internal or I/O failures.
-pub fn assert_data_error(error: &mpx_protocol::Error) {
-    assert!(
-        matches!(
-            error,
-            mpx_protocol::Error::Protocol { .. }
-                | mpx_protocol::Error::InvalidRequest { .. }
-                | mpx_protocol::Error::LossPolicy { .. }
-        ),
-        "unexpected translation failure: {error}"
-    );
-}
-
 /// Returns the success value, or asserts the failure is a data error and returns `None`.
-pub fn data_ok<T>(result: mpx_protocol::Result<T>) -> Option<T> {
-    result.inspect_err(assert_data_error).ok()
+pub fn data_ok<T>(result: mpx_codec::Result<T>) -> Option<T> {
+    result
+        .inspect_err(|error| {
+            assert!(
+                matches!(
+                    error,
+                    mpx_codec::Error::Protocol { .. }
+                        | mpx_codec::Error::InvalidRequest { .. }
+                        | mpx_codec::Error::LossPolicy { .. }
+                ),
+                "unexpected translation failure: {error}"
+            );
+        })
+        .ok()
 }
 
 /// Clears unmodeled provider fields before checking the portable response object.
 pub fn clear_response_extra(response: &mut ModelResponse) {
     response.extensions = Extensions::new();
     response.usage.extensions = Extensions::new();
-    response.visit_blocks_mut(|block| {
+    response.visit_blocks_mut(|mut block| {
         if let Some(extensions) = block.extensions_mut() {
             *extensions = Extensions::new();
         }

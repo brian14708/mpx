@@ -2,20 +2,21 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use mpx_codec::{ClientContext, Endpoint, ModelResponseBody, RequestContext, WireResponseBody};
 use mpx_fuzz::{
     block_on, clear_response_extra, flags, protocol, protocol_input::RoundtripInput,
     transcoder_from_flags,
 };
-use mpx_protocol::{
-    ClientContext, ContentBlock, Endpoint, Message, ModelRequest, ModelResponse, ModelResponseBody,
-    Protocol, RequestContext, ResponseAccumulator, Role, StopReason, Usage, WireResponseBody,
+use mpx_model::{
+    Block, Message, ModelRequest, ModelResponse, Protocol, ResponseAccumulator, Role, StopReason,
+    Usage,
 };
 use serde_json::{Value, json, value::to_raw_value};
 
 fn assert_response(actual: &ModelResponse, expected: &ModelResponse) {
     // Messages rewrites foreign response ids to its `msg_` form.
     let bare = |id: &str| id.strip_prefix("msg_").unwrap_or(id).to_owned();
-    assert_eq!(bare(&actual.id), bare(&expected.id));
+    assert_eq!(bare(actual.id.as_str()), bare(expected.id.as_str()));
     assert_eq!(actual.model, expected.model);
     assert_eq!(actual.stop_reason.value(), expected.stop_reason.value());
     assert_eq!(actual.usage.input_tokens, expected.usage.input_tokens);
@@ -25,10 +26,12 @@ fn assert_response(actual: &ModelResponse, expected: &ModelResponse) {
             .content
             .iter()
             .map(|block| match block {
-                ContentBlock::Text { text, .. } => (0, text.clone(), None),
-                ContentBlock::ToolCall {
-                    name, arguments, ..
-                } => (
+                Block::Text(part) => (0, part.text().to_owned(), None),
+                Block::ToolCall(mpx_model::ToolCallBlock {
+                    name: mpx_model::ToolName { local: name, .. },
+                    arguments,
+                    ..
+                }) => (
                     1,
                     name.clone(),
                     Some(arguments.value().expect("generated tool JSON")),
@@ -43,14 +46,14 @@ fn assert_response(actual: &ModelResponse, expected: &ModelResponse) {
 #[derive(Debug, PartialEq)]
 struct PortableMessage<'a> {
     role: Option<Role>,
-    content: &'a [ContentBlock],
+    content: &'a [Block],
 }
 
 #[derive(Debug, PartialEq)]
 struct PortableRequest<'a> {
     model: &'a str,
     session_id: Option<&'a str>,
-    instructions: Vec<&'a ContentBlock>,
+    instructions: Vec<&'a Block>,
     messages: Vec<PortableMessage<'a>>,
     stream: bool,
     max_output_tokens: Option<u32>,
@@ -97,7 +100,6 @@ fuzz_target!(|input: RoundtripInput| {
     let origin = protocol(input.origin);
     let target = protocol(input.target);
     let transcoder = transcoder_from_flags(input.flags);
-    let roundtrip_flags = flags::RoundtripFlags::from_bits_retain(input.flags);
     let value = String::from_utf8_lossy(&input.text);
     let mut request = ModelRequest::builder()
         .model("fuzz-model")
@@ -108,7 +110,7 @@ fuzz_target!(|input: RoundtripInput| {
             Message::text(Role::Assistant, format!("answer {value}")),
             Message::text(Role::User, format!("followup {value}")),
         ])
-        .stream(roundtrip_flags.contains(flags::RoundtripFlags::STREAM_REQUEST))
+        .stream(input.flags & flags::STREAM_REQUEST != 0)
         .build();
     request.sampling.max_output_tokens = Some(128);
     let source = http::Request::builder()
@@ -142,7 +144,7 @@ fuzz_target!(|input: RoundtripInput| {
         .expect("re-encoded native request decodes");
     assert_eq!(expected, *actual.body());
     // Unknown native fields are intentionally omitted from this supported-subset test.
-    decoded.body_mut().extensions = mpx_protocol::Extensions::new();
+    decoded.body_mut().extensions = mpx_model::Extensions::new();
     decoded.body_mut().metadata.clear();
     let encoded = transcoder
         .encode_request(&decoded, target)
@@ -157,7 +159,7 @@ fuzz_target!(|input: RoundtripInput| {
     let mut response = ModelResponse::builder()
         .id("fuzz-response")
         .model("fuzz-model")
-        .content(vec![ContentBlock::text(format!("output {value}"))])
+        .content(vec![Block::text(format!("output {value}"))])
         .usage(
             Usage::builder()
                 .input_tokens(u64::from(input.flags) + 1)
@@ -165,8 +167,8 @@ fuzz_target!(|input: RoundtripInput| {
                 .build(),
         )
         .build();
-    if roundtrip_flags.contains(flags::RoundtripFlags::TOOL_RESPONSE) {
-        let tool = ContentBlock::tool_call(
+    if input.flags & flags::TOOL_RESPONSE != 0 {
+        let tool = Block::tool_call(
             "call-fuzz",
             "lookup",
             json!({
@@ -177,7 +179,7 @@ fuzz_target!(|input: RoundtripInput| {
             })
             .to_string(),
         );
-        if !roundtrip_flags.contains(flags::RoundtripFlags::TOOL_BEFORE_TEXT)
+        if input.flags & flags::TOOL_BEFORE_TEXT == 0
             || origin == Protocol::ChatCompletions
             || target == Protocol::ChatCompletions
         {
@@ -189,7 +191,7 @@ fuzz_target!(|input: RoundtripInput| {
     }
     let mut accumulator = ResponseAccumulator::new();
     accumulator.extend(response.to_stream_events());
-    assert_eq!(accumulator.finish(), response);
+    assert_eq!(accumulator.finish().unwrap(), response);
 
     let native = transcoder
         .encode_reply(
@@ -225,17 +227,8 @@ fuzz_target!(|input: RoundtripInput| {
             .expect("translated response decodes");
         let actual = match decoded.into_body() {
             ModelResponseBody::Complete(response) => response,
-            ModelResponseBody::Stream(events) => {
-                let events = block_on(events.into_events()).expect("generated SSE events");
-                assert!(
-                    !events
-                        .iter()
-                        .any(|event| matches!(event, mpx_protocol::StreamEvent::Error { .. }))
-                );
-                let mut accumulator = ResponseAccumulator::new();
-                accumulator.extend(events);
-                accumulator.finish()
-            }
+            ModelResponseBody::Stream(events) => block_on(events.into_response())
+                .expect("generated SSE events form a complete reply"),
             body => panic!("generated response failed: {body:?}"),
         };
         if origin == target {

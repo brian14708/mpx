@@ -8,8 +8,6 @@ use topcoat::{
 
 use super::{identifier, url};
 
-pub(in crate::trace::web) const PAGE_SIZE: usize = 20;
-
 #[derive(Debug, Default, Deserialize)]
 pub(in crate::trace::web) struct PageQuery {
     before: Option<String>,
@@ -81,12 +79,13 @@ pub(in crate::trace::web) struct Pagination {
 impl Pagination {
     pub(in crate::trace::web) fn new<T>(
         rows: &mut Vec<T>,
+        page_size: usize,
         boundary: Option<&Boundary>,
         key: impl Fn(&T) -> (u64, &str),
         make_url: impl Fn(Option<Position<'_>>) -> String,
     ) -> Self {
-        let more = rows.len() > PAGE_SIZE;
-        rows.truncate(PAGE_SIZE);
+        let more = rows.len() > page_size;
+        rows.truncate(page_size);
         let (has_newer, has_older) = match boundary.map(|boundary| boundary.direction) {
             Some(Direction::Newer) => {
                 rows.reverse();

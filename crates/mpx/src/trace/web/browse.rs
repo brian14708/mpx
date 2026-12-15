@@ -1,4 +1,4 @@
-use mpx_atif::v1::agent_from_user_agent;
+use mpx_atif::agent_from_user_agent;
 use mpx_store::{Outcome, RequestQuery};
 use serde::Deserialize;
 use topcoat::{
@@ -8,10 +8,10 @@ use topcoat::{
     view::{View, ViewExt, view},
 };
 
-use self::pagination::{Direction, PAGE_SIZE, PageQuery, Pagination, page_url};
+use self::pagination::{Direction, PageQuery, Pagination, page_url};
 use super::{
-    Viewer, cache_hit_label, compact_duration, compact_number, cost_label, document, identifier,
-    query, recorded_time, requests, topbar, url,
+    TURNS_PER_PAGE, Viewer, cache_hit_label, compact_duration, compact_number, cost_label,
+    document, identifier, query, recorded_time, requests, topbar, url,
 };
 use crate::OWNER;
 
@@ -39,15 +39,15 @@ pub(super) async fn session_page(cx: &Cx) -> Result<impl View> {
     // Fallback for log-only sessions (e.g., failed/non-transcript requests).
     let filter = RequestQuery {
         session_id: Some(id.clone()),
-        limit: PAGE_SIZE + 1,
+        limit: TURNS_PER_PAGE + 1,
         ..RequestQuery::default()
     };
     let mut captured = viewer
         .store
         .request_summaries(OWNER, filter.clone())
         .await?;
-    let total = if captured.len() > PAGE_SIZE {
-        captured.truncate(PAGE_SIZE);
+    let total = if captured.len() > TURNS_PER_PAGE {
+        captured.truncate(TURNS_PER_PAGE);
         match viewer.store.session_summary(OWNER, &id).await? {
             Some(session) => session.requests,
             // Auxiliary-only sessions aren't listed in the directory.
@@ -130,21 +130,27 @@ struct Search {
     page: PageQuery,
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "directory rendering combines session aggregation, pagination, and markup generation"
+)]
 async fn directory(cx: &Cx) -> Result<impl View> {
+    const SESSIONS_PER_PAGE: usize = 20;
+
     let Search { q, page } = query(cx)?;
     let term = q.unwrap_or_default();
     let boundary = page.boundary()?;
-    let store = &context::<Viewer>(cx).store;
+    let viewer = context::<Viewer>(cx);
 
-    let overall = store.usage_summary(OWNER, RequestQuery::default()).await?;
+    let overall = viewer.usage(RequestQuery::default()).await?;
 
-    let mut sessions = store
+    let mut sessions = viewer
+        .store
         .search_sessions(
             OWNER,
             &term,
             boundary.as_ref().map(|b| (b.started_at, b.id.clone())),
-            PAGE_SIZE + 1,
+            SESSIONS_PER_PAGE + 1,
             boundary
                 .as_ref()
                 .is_some_and(|b| b.direction == Direction::Newer),
@@ -152,20 +158,18 @@ async fn directory(cx: &Cx) -> Result<impl View> {
         .await?;
     let pagination = Pagination::new(
         &mut sessions,
+        SESSIONS_PER_PAGE,
         boundary.as_ref(),
         |session| (session.started_at, &session.id),
         |cursor| page_url("/sessions", [("q", term.as_str())], cursor),
     );
     let mut rows = Vec::with_capacity(sessions.len());
     for session in sessions {
-        let usage = store
-            .usage_summary(
-                OWNER,
-                RequestQuery {
-                    session_id: Some(session.id.clone()),
-                    ..RequestQuery::default()
-                },
-            )
+        let usage = viewer
+            .usage(RequestQuery {
+                session_id: Some(session.id.clone()),
+                ..RequestQuery::default()
+            })
             .await?;
         rows.push((session, usage));
     }
@@ -174,7 +178,7 @@ async fn directory(cx: &Cx) -> Result<impl View> {
     let search_term = term.clone();
     let search_form = view! {
         <form action="/sessions" class="session-search">
-            <input type="search" class="filter-input w-48 sm:w-64" name="q" value=(&search_term) placeholder="Search session IDs…" aria-label="Search session IDs">
+            <input type="search" class="filter-input" name="q" value=(&search_term) placeholder="Search session IDs…" aria-label="Search session IDs">
             <button class="sr-only" type="submit">"Search"</button>
             if !search_term.is_empty() {
                 <a class="btn btn-sm btn-ghost" href="/sessions">"Clear"</a>
@@ -245,11 +249,11 @@ async fn directory(cx: &Cx) -> Result<impl View> {
                                 </td>
                                 <td data-label="Requests" class="font-mono text-xs text-secondary">(session.requests)</td>
                                 <td data-label="Tokens" class="font-mono text-xs">
-                                    <span class="text-metric-in" if let Some(n) = usage.prompt_tokens() { title=(n) }>(compact_number(usage.prompt_tokens()))</span>
+                                    <span if let Some(n) = usage.prompt_tokens() { title=(n) }>(compact_number(usage.prompt_tokens()))</span>
                                     <span class="text-muted">" / "</span>
-                                    <span class="text-metric-out" if let Some(n) = usage.output_tokens { title=(n) }>(compact_number(usage.output_tokens))</span>
+                                    <span if let Some(n) = usage.output_tokens { title=(n) }>(compact_number(usage.output_tokens))</span>
                                     if let Some(pct) = &row_cache {
-                                        <span class="block text-[11px] text-metric-cache">(pct) " cached"</span>
+                                        <span class="block text-[11px] text-muted">(pct) " cached"</span>
                                     }
                                 </td>
                                 <td data-label="Cost" class="font-mono text-xs text-secondary">(cost_label(Some(&usage.cost)))</td>

@@ -7,7 +7,10 @@ use super::{Agent, builtin};
 use crate::{ApprovalInfo, Event, Timing};
 
 /// Correlation identifiers derived from an external runtime observation.
-#[allow(clippy::struct_field_names)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "fields intentionally mirror external correlation identifier names"
+)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ObservationLinks {
     /// Captured model call ID, when known by the emitter.
@@ -34,7 +37,7 @@ pub(crate) enum ObservationKind {
     /// A model inference span or log event.
     Inference {
         timing: Timing,
-        usage: Option<Box<mpx_protocol::Usage>>,
+        usage: Option<Box<mpx_model::Usage>>,
         failed: Option<bool>,
     },
     /// A tool/action execution span or log event.
@@ -95,15 +98,18 @@ fn duration_ms_to_ns(attrs: &BTreeMap<String, Value>, key: &str) -> Option<u64> 
         .or_else(|| v.as_str()?.parse::<f64>().ok())
         .filter(|n| n.is_finite() && *n >= 0.0)?;
     let ns = ms * 1_000_000.0;
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "conversion to `f64` is required for the floating-point duration range check"
     )]
     if ns >= (u64::MAX as f64) {
         return None;
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the value is finite, non-negative, and checked below `u64::MAX` before rounding"
+    )]
     Some(ns.round() as u64)
 }
 
@@ -170,7 +176,10 @@ fn telemetry_approval(timestamp_ns: u64, attrs: &BTreeMap<String, Value>) -> Opt
 
 /// Derive correlation links and semantic observation kind from sanitized runtime
 /// evidence, delegating agent-specific conventions to [`Agent`].
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "event interpretation keeps built-in provider mappings and correlation extraction together"
+)]
 pub(crate) fn interpret_event(index: usize, event: &Event) -> Interpreted<'_> {
     let builtin = event.source.as_deref().and_then(builtin::named);
     let attrs = &event.attributes;
@@ -259,7 +268,7 @@ pub(crate) fn interpret_event(index: usize, event: &Event) -> Interpreted<'_> {
                 .or_else(|| attr_u64(attrs, "output_tokens"));
             let usage = (input.is_some() || output.is_some()).then(|| {
                 Box::new(
-                    mpx_protocol::Usage::builder()
+                    mpx_model::Usage::builder()
                         .maybe_input_tokens(input)
                         .maybe_output_tokens(output)
                         .build(),

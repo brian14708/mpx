@@ -3,11 +3,15 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
-    sync::Mutex,
+    sync::{Mutex, PoisonError},
 };
 
+use hashlink::LinkedHashMap;
 use http::{HeaderValue, header};
-use mpx_store::{CostSummary, Sqlite, SqliteChangeReader};
+use mpx_catalog::Pricing;
+use mpx_store::{
+    AttemptLog, CostSummary, RequestLog, RequestQuery, Sqlite, SqliteChangeReader, UsageSummary,
+};
 use mpx_tower::BoxError;
 use serde::de::DeserializeOwned;
 use tokio::{net::TcpListener, signal};
@@ -30,6 +34,7 @@ mod requests;
 #[cfg(test)]
 mod test_support;
 
+use crate::{OWNER, trace::cost::fill_missing};
 use assets::{ASSET_CACHE, asset_route};
 
 const STYLESHEET: &str = env!("MPX_STYLESHEET_URL");
@@ -41,21 +46,83 @@ const TRACE_CACHE: HeaderValue = HeaderValue::from_static("no-store");
 #[derive(Debug)]
 struct Viewer {
     store: Sqlite,
+    pricing: Option<Pricing>,
+    // A viewer keeps one immutable catalog. A changed or reimported request
+    // gets a different bundle digest even if the request ID is reused.
+    prices: Mutex<LinkedHashMap<[u8; 32], CostSummary>>,
     changes: Option<SqliteChangeReader>,
     explorers: Mutex<explorer::Cache>,
 }
 
 impl Viewer {
-    async fn new(store: Sqlite) -> Self {
+    async fn new(store: Sqlite, pricing: Option<Pricing>) -> Self {
         Self {
             changes: store.change_reader().await.ok(),
             store,
+            pricing,
+            prices: Mutex::default(),
             explorers: Mutex::default(),
         }
+    }
+
+    async fn usage(&self, query: RequestQuery) -> mpx_store::Result<UsageSummary> {
+        self.usage_with_estimates(query, |_, _| {}).await
+    }
+
+    async fn usage_with_estimates(
+        &self,
+        query: RequestQuery,
+        mut record: impl FnMut(&str, &CostSummary),
+    ) -> mpx_store::Result<UsageSummary> {
+        let Some(pricing) = &self.pricing else {
+            return self.store.usage_summary(OWNER, query).await;
+        };
+        self.store
+            .usage_summary_with_fallback(OWNER, query, |request, cost| {
+                let key = request.bundle_sha256;
+                let cached = self
+                    .prices
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .to_back(&key)
+                    .cloned();
+                let unavailable = cost.unavailable;
+                if let Some(summary) = cached {
+                    *cost = summary;
+                } else {
+                    fill_missing(pricing, cost, &mut request.attempts()?);
+                    let mut prices = self.prices.lock().unwrap_or_else(PoisonError::into_inner);
+                    prices.insert(key, cost.clone());
+                    if prices.len() > PRICE_CAPACITY {
+                        prices.pop_front();
+                    }
+                }
+                if unavailable != cost.unavailable {
+                    record(request.request_id, cost);
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    async fn request_metadata(
+        &self,
+        id: &str,
+    ) -> mpx_store::Result<Option<(RequestLog, Vec<AttemptLog>)>> {
+        let mut logs = self.store.request_metadata(OWNER, id).await?;
+        if let Some(pricing) = &self.pricing
+            && let Some((request, attempts)) = &mut logs
+            && let Some(total) = &mut request.event.cost
+        {
+            fill_missing(pricing, total, attempts);
+        }
+        Ok(logs)
     }
 }
 
 const SNAPSHOT_CAPACITY: usize = 4;
+const PRICE_CAPACITY: usize = 16_384;
+const TURNS_PER_PAGE: usize = 50;
 
 pub(super) async fn serve(path: &Path, address: SocketAddr) -> std::result::Result<(), BoxError> {
     let store = Sqlite::open_read_only(path)
@@ -64,7 +131,8 @@ pub(super) async fn serve(path: &Path, address: SocketAddr) -> std::result::Resu
     let listener = TcpListener::bind(address).await?;
     let address = listener.local_addr()?;
     let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
-    let router = viewer_router(store).await;
+    let pricing = tokio::task::spawn_blocking(crate::models_dev::cached_pricing).await?;
+    let router = viewer_router(store, pricing).await;
 
     let browser_ip = match address.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
@@ -83,9 +151,9 @@ pub(super) async fn serve(path: &Path, address: SocketAddr) -> std::result::Resu
     Ok(())
 }
 
-async fn viewer_router(store: Sqlite) -> Router {
+async fn viewer_router(store: Sqlite, pricing: Option<Pricing>) -> Router {
     let mut router = Router::builder()
-        .with(Viewer::new(store).await)
+        .with(Viewer::new(store, pricing).await)
         .layer(LayerFn::new(None::<&str>, viewer_headers))
         .page(browse::home)
         .page(browse::sessions_page)
@@ -93,8 +161,8 @@ async fn viewer_router(store: Sqlite) -> Router {
         .page(requests::requests_page)
         .page(requests::request_detail_page)
         .page(explorer::inspect_fragment)
+        .page(explorer::feed::fragment)
         .route(payload::body_endpoint)
-        .route(export::legacy_conversation)
         .route(export::download_atif)
         .route(export::download_markdown)
         .route(asset_route(
@@ -228,7 +296,11 @@ fn compact_duration(nanos: u64) -> String {
 
 fn compact_duration_ms(ms: f64) -> String {
     if ms >= 60_000.0 {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the compact duration display intentionally discards subsecond precision"
+        )]
         let secs = (ms / 1_000.0) as u64;
         format!("{}m {}s", secs / 60, secs % 60)
     } else if ms >= 1_000.0 {
@@ -278,7 +350,10 @@ fn document(
 }
 
 fn usd(nano: u128) -> String {
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "USD display intentionally converts nanodollar totals to floating-point dollars"
+    )]
     let dollars = (nano as f64) / 1_000_000_000.0;
     format_usd(dollars)
 }
@@ -302,14 +377,18 @@ const fn has_incomplete_attempts(cost: &CostSummary) -> bool {
 }
 
 fn cost_label(cost: Option<&CostSummary>) -> String {
-    match cost.and_then(|cost| cost.units.map(|amount| (cost, amount))) {
-        Some((cost, amount)) if has_incomplete_attempts(cost) => {
-            format!("{} · Partial", usd(amount))
-        }
-        Some((_, amount)) => usd(amount),
-        None if cost.is_some_and(|cost| cost.unavailable > 0) => "Unavailable".into(),
-        None => "—".into(),
+    let Some(amount) = cost.and_then(|cost| cost.units) else {
+        return if cost.is_some_and(|cost| cost.unavailable > 0) {
+            "Unavailable".into()
+        } else {
+            "—".into()
+        };
+    };
+    let mut label = usd(amount);
+    if cost.is_some_and(has_incomplete_attempts) {
+        label.push_str(" · Partial");
     }
+    label
 }
 
 fn cache_hit_label(prompt: Option<u128>, cached: Option<u128>) -> Option<String> {
@@ -319,7 +398,7 @@ fn cache_hit_label(prompt: Option<u128>, cached: Option<u128>) -> Option<String>
     Some(format!("{pct}%"))
 }
 
-fn usage_prompt_tokens(usage: &mpx_protocol::Usage) -> Option<u128> {
+fn usage_prompt_tokens(usage: &mpx_model::Usage) -> Option<u128> {
     usage.reported_prompt_tokens().map(u128::from)
 }
 

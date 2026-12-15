@@ -1,7 +1,10 @@
+use std::{borrow::Cow, sync::Arc};
+
 use futures_util::TryStreamExt as _;
 use http::header;
 use http_body_util::StreamBody;
 use hyper::body::Frame;
+use mpx_atif::v2;
 use mpx_store::Error;
 use serde::Deserialize;
 use tokio_util::io::ReaderStream;
@@ -11,92 +14,118 @@ use topcoat::{
     router::{Body, error::not_found, route},
 };
 
-use super::{Viewer, explorer, identifier, query, url};
+use super::{Viewer, explorer, identifier, query};
 use crate::trace::{AtifSession, AtifV2Session, atif_output, finish_atif_output};
 
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConversationQuery {
-    id: String,
-    branch: Option<String>,
-}
-
-// Old branch bookmarks pin a call, not the current tip of its session.
-#[route(GET "/conversation")]
-pub(super) async fn legacy_conversation(cx: &Cx) -> Result<http::Response<Body>> {
-    let ConversationQuery { id, branch } = query(cx)?;
-    identifier(&id)?;
-    let destination = if let Some(call) = branch {
-        identifier(&call)?;
-        let model = explorer::load(context::<Viewer>(cx), &id)
-            .await?
-            .ok_or_else(not_found)?;
-        if model.graph().call_path(&call).is_none() {
-            return Err(not_found().into());
-        }
-        url("/session", [("id", id.as_str()), ("call", call.as_str())])
-    } else {
-        url("/session", [("id", id.as_str())])
-    };
-    Ok(http::Response::builder()
-        .status(http::StatusCode::SEE_OTHER)
-        .header(header::LOCATION, destination)
-        .body(Body::empty())?)
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum AtifFormat {
+    #[default]
+    V1,
+    V2,
+    V2Events,
+    V2Archive,
 }
 
 #[derive(Debug, Deserialize)]
 struct AtifQuery {
     id: String,
     #[serde(default)]
-    format: Option<String>,
+    format: AtifFormat,
+}
+
+// A direct download needs only the graph. When the explorer is already open,
+// reuse its immutable graph and untruncated projection.
+enum ExportSession {
+    Cached(Arc<explorer::Model>),
+    Direct(Box<AtifV2Session>),
+}
+
+impl ExportSession {
+    async fn load(viewer: &Viewer, id: &str) -> Result<Self> {
+        // Downloads always use the recorded metrics, even after viewing a new estimate.
+        if let (_, Some(model)) = explorer::cached(viewer, id).await?
+            && !model.has_viewer_estimates
+        {
+            return Ok(Self::Cached(model));
+        }
+        let session = AtifV2Session::load(&viewer.store, id)
+            .await?
+            .ok_or_else(not_found)?;
+        Ok(Self::Direct(Box::new(session)))
+    }
+
+    fn input(&self) -> v2::SessionInput<'_> {
+        match self {
+            Self::Cached(model) => model.session.as_input(),
+            Self::Direct(session) => session.as_input(),
+        }
+    }
+
+    fn document(
+        &self,
+        truncation: v2::TruncationConfig,
+    ) -> mpx_store::Result<(
+        Cow<'_, v2::AtifTrajectoriesDocument>,
+        Vec<v2::OffloadedBlob>,
+    )> {
+        // Reproject archives for media offloading and sessions with interruptions
+        // because the explorer omits interrupted tips from conversation navigation.
+        if !truncation.offload_blobs
+            && let Self::Cached(model) = self
+            && !model.graph().call_paths().any(|path| {
+                matches!(
+                    path.envelope.outcome,
+                    mpx_graph::CallOutcome::Interrupted { .. }
+                )
+            })
+        {
+            let mut doc = Cow::Borrowed(&model.doc);
+            if truncation.max_inline_bytes.is_some() {
+                let _ = v2::apply_truncation(doc.to_mut(), &truncation);
+            }
+            return Ok((doc, Vec::new()));
+        }
+        let options = v2::ProjectOptions::builder().truncation(truncation).build();
+        let (doc, blobs) = v2::project_sessions(&[self.input()], &options)
+            .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+        Ok((Cow::Owned(doc), blobs))
+    }
 }
 
 #[route(GET "/conversation/atif")]
 pub(super) async fn download_atif(cx: &Cx) -> Result<([(header::HeaderName, String); 3], Body)> {
     let AtifQuery { id, format } = query(cx)?;
     identifier(&id)?;
-    if matches!(
-        format.as_deref(),
-        Some("v2" | "atif-v2" | "atif-v2.0" | "v2-archive" | "v2-events")
-    ) {
-        let archive = format.as_deref() == Some("v2-archive");
-        let events_only = format.as_deref() == Some("v2-events");
-        let session = AtifV2Session::load(&context::<Viewer>(cx).store, &id)
-            .await?
-            .ok_or_else(not_found)?;
+    if !matches!(format, AtifFormat::V1) {
+        let archive = matches!(format, AtifFormat::V2Archive);
+        let events_only = matches!(format, AtifFormat::V2Events);
+        let viewer = context::<Viewer>(cx);
+        let session = ExportSession::load(viewer, &id).await?;
+        let store = viewer.store.clone();
         let (file, size) = tokio::task::spawn_blocking(move || -> mpx_store::Result<_> {
-            let input = [session.as_input()];
+            let input = [session.input()];
             let mut staged = atif_output()?;
             if events_only {
-                let doc = mpx_atif::v2::project_session_events(
-                    &input,
-                    &mpx_atif::v2::EventsOptions::default(),
-                )
-                .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
-                mpx_atif::v2::write_events_jsonl(&doc, &mut staged)
+                let doc = v2::project_session_events(&input, &v2::EventsOptions::default())
+                    .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+                v2::write_events_jsonl(&doc, &mut staged)
                     .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
             } else {
-                let options = mpx_atif::v2::ProjectOptions::builder()
-                    .truncation(mpx_atif::v2::TruncationConfig {
-                        offload_blobs: archive,
-                        ..mpx_atif::v2::TruncationConfig::default()
-                    })
-                    .build();
-                let (doc, blobs) = mpx_atif::v2::project_sessions(&input, &options)
-                    .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+                let (doc, blobs) = session.document(v2::TruncationConfig {
+                    offload_blobs: archive,
+                    ..v2::TruncationConfig::default()
+                })?;
                 if archive {
-                    let events = mpx_atif::v2::project_session_events(
-                        &input,
-                        &mpx_atif::v2::EventsOptions::default(),
-                    )
-                    .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
-                    mpx_atif::v2::write_archive_tar_zst(&doc, &blobs, Some(&events), &mut staged)
+                    let events = v2::project_session_events(&input, &v2::EventsOptions::default())
+                        .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+                    crate::trace::write_archive(&store, &doc, &blobs, &events, &mut staged)
                         .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
                 } else {
-                    mpx_atif::v2::write_trajectories_jsonl(&doc, &mut staged)
+                    v2::write_trajectories_jsonl(&doc, &mut staged)
                         .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
                 }
             }
@@ -112,7 +141,8 @@ pub(super) async fn download_atif(cx: &Cx) -> Result<([(header::HeaderName, Stri
         } else {
             ("application/jsonl", "session.atif.jsonl")
         };
-        let chunks = ReaderStream::new(tokio::fs::File::from_std(file)).map_ok(Frame::data);
+        let chunks = ReaderStream::with_capacity(tokio::fs::File::from_std(file), 128 * 1024)
+            .map_ok(Frame::data);
         return Ok((
             [
                 (header::CONTENT_TYPE, content_type.to_owned()),
@@ -137,7 +167,8 @@ pub(super) async fn download_atif(cx: &Cx) -> Result<([(header::HeaderName, Stri
     })
     .await??;
     let extension = if documents == 1 { "json" } else { "jsonl" };
-    let chunks = ReaderStream::new(tokio::fs::File::from_std(file)).map_ok(Frame::data);
+    let chunks = ReaderStream::with_capacity(tokio::fs::File::from_std(file), 128 * 1024)
+        .map_ok(Frame::data);
     Ok((
         [
             (header::CONTENT_TYPE, format!("application/{extension}")),
@@ -164,25 +195,41 @@ pub(super) async fn download_markdown(
 
     let MarkdownQuery { id } = query(cx)?;
     identifier(&id)?;
-    let session = AtifV2Session::load(&context::<Viewer>(cx).store, &id)
-        .await?
-        .ok_or_else(not_found)?;
+    let session = ExportSession::load(context::<Viewer>(cx), &id).await?;
     let md = tokio::task::spawn_blocking(move || -> mpx_store::Result<String> {
-        let options = mpx_atif::v2::ProjectOptions::builder()
-            .truncation(mpx_atif::v2::TruncationConfig::disabled())
-            .build();
-        let (doc, _) = mpx_atif::v2::project_sessions(&[session.as_input()], &options)
-            .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+        let (doc, _) = session.document(v2::TruncationConfig::disabled())?;
         let mut out = String::new();
+        let write_data = |out: &mut String, data: &serde_json::Map<String, serde_json::Value>| {
+            if let Ok(pretty) = serde_json::to_string_pretty(data) {
+                let _ = writeln!(out, "```json\n{pretty}\n```\n");
+            }
+        };
         let _ = writeln!(out, "# Session `{id}`\n");
         for traj in &doc.trajectories {
             let _ = writeln!(out, "## Trajectory `{}`\n", traj.trajectory_id);
             for step in &traj.steps {
                 let num = step.step_id.unwrap_or_default();
                 let _ = writeln!(out, "### Step {num} ({})\n", step.source);
+                if let Some(compaction) = &step.compaction {
+                    let _ = writeln!(out, "**Context compacted**\n");
+                    if let Some(summary) = &compaction.summary {
+                        let _ = writeln!(out, "{summary}\n");
+                    }
+                }
+                if let Some(error) = &step.error {
+                    let _ = writeln!(out, "**Error**\n");
+                    if let Some(code) = &error.code {
+                        let _ = writeln!(out, "`{code}`\n");
+                    }
+                    if let Some(message) = &error.message {
+                        let _ = writeln!(out, "{message}\n");
+                    }
+                }
                 for part in &step.content {
                     if let Some(text) = &part.text {
                         let _ = writeln!(out, "{text}\n");
+                    } else if let Some(data) = &part.data {
+                        write_data(&mut out, data);
                     } else if let Some(reasoning) = &part.reasoning {
                         let body = reasoning.text.as_deref().unwrap_or("Unavailable");
                         let _ = writeln!(
@@ -199,14 +246,14 @@ pub(super) async fn download_markdown(
                         ""
                     };
                     let _ = writeln!(out, "#### Tool `{name}`{status}\n");
-                    if let Some(args) = &action.arguments
-                        && let Ok(pretty) = serde_json::to_string_pretty(args)
-                    {
-                        let _ = writeln!(out, "```json\n{pretty}\n```\n");
+                    if let Some(args) = &action.arguments {
+                        write_data(&mut out, args);
                     }
                     for p in &action.output {
                         if let Some(text) = &p.text {
                             let _ = writeln!(out, "```text\n{text}\n```\n");
+                        } else if let Some(data) = &p.data {
+                            write_data(&mut out, data);
                         }
                     }
                 }

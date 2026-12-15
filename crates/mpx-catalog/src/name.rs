@@ -58,6 +58,60 @@ pub(crate) fn normalize(provider: &str, id: &str) -> String {
         .collect()
 }
 
+/// Delimited base IDs and whether they have a valid serving suffix. Limit
+/// each scan to the longest indexed ID and preserve any vendor namespace.
+pub(crate) fn variant_bases(model: &str, max_len: usize) -> impl Iterator<Item = (&str, bool)> {
+    let vendor_end = model.rfind('/');
+    // A bare separator is not a prefix or suffix. Compute these boundaries
+    // once so repeated separators don't cause rescans of the entire name.
+    let first = model.bytes().position(|b| !is_variant_separator(b));
+    let last = model.bytes().rposition(|b| !is_variant_separator(b));
+    let starts = model
+        .bytes()
+        .enumerate()
+        .take_while(|&(_, b)| b != b'/')
+        .filter_map(|(i, b)| is_variant_separator(b).then_some(i + 1));
+    std::iter::once(0).chain(starts).flat_map(move |start| {
+        let tail = &model[start..];
+        let ends = tail
+            .bytes()
+            .enumerate()
+            .take(max_len.saturating_add(1))
+            .filter_map(|(i, b)| is_variant_separator(b).then_some(i))
+            .chain((tail.len() <= max_len).then_some(tail.len()));
+        ends.filter_map(move |end| {
+            if end == 0 || vendor_end.is_some_and(|slash| start + end <= slash) {
+                return None;
+            }
+            let (base, suffix) = tail.split_at(end);
+            let has_affix =
+                first.is_some_and(|i| start > i) || last.is_some_and(|i| start + end <= i);
+            has_affix.then(|| (base, !looks_like_date_suffix(suffix)))
+        })
+    })
+}
+
+fn looks_like_date_suffix(suffix: &str) -> bool {
+    let bytes = suffix.as_bytes();
+    let four = |range: std::ops::Range<usize>| {
+        bytes
+            .get(range)
+            .is_some_and(|digits| digits.iter().all(u8::is_ascii_digit))
+    };
+    (bytes.len() >= 11
+        && is_variant_separator(bytes[0])
+        && four(1..5)
+        && bytes[5] == b'-'
+        && four(6..8)
+        && bytes[8] == b'-'
+        && four(9..11))
+        || (bytes.len() >= 9 && is_variant_separator(bytes[0]) && four(1..9))
+}
+
+const fn is_variant_separator(byte: u8) -> bool {
+    matches!(byte, b'-' | b'_' | b'/' | b':' | b'@' | b'+' | b'.')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +126,31 @@ mod tests {
             normalize("relay", "maker/Model-1p2:free"),
             "maker/model-1-2:free"
         );
+    }
+
+    #[test]
+    fn recognizes_delimited_model_variants() {
+        let matches = |model| variant_bases(model, 32).any(|item| item == ("model-1.2-base", true));
+        for model in [
+            "tenant-model-1.2-base",
+            "model-1.2-base-serving",
+            "tenant-model-1.2-base-serving",
+            "route-tenant-model-1.2-base",
+            "model-1.2-base-serving-node",
+            "ft:tenant:model-1.2-base:customer",
+        ] {
+            assert!(matches(model), "{model}");
+        }
+        for model in [
+            "model-1.2-baseline",
+            "prefixmodel-1.2-base",
+            "model-1.2-basetenant",
+            "route/model-1.2-base",
+            "model-1.2-base/other",
+            "model-1.2-base-",
+            "model-1.2-base-2026-99-99",
+        ] {
+            assert!(!matches(model), "{model}");
+        }
     }
 }

@@ -8,10 +8,11 @@ use serde_json::Value;
 use crate::Result;
 
 use super::{
-    events::MPX_EVENT_NAMESPACE,
+    events::{MPX_EVENT_NAMESPACE, ProjectedBranch},
+    persistent::{PersistentMap, PersistentSteps},
     project::{
         build_manifest, build_session_record, compute_final_metrics, compute_step_time_bounds,
-        derive_trajectory_status, update_earliest, update_latest,
+        derive_trajectory_status, prune_turn_directory, update_earliest, update_latest,
     },
     truncate::{OffloadedBlob, TruncationConfig, apply_truncation},
     wire::{
@@ -50,22 +51,72 @@ impl Default for ConsolidateOptions {
     }
 }
 
+// Establish ownership before any event deduplication. Both files in an
+// archive share the trajectory ID space. An omitted session can be supplied
+// later, including by another copy of an otherwise identical event.
+pub(super) fn trajectory_owners<'a>(
+    events: Option<&'a AtifEventsDocument>,
+    trajectories: Option<&'a AtifTrajectoriesDocument>,
+) -> Result<HashMap<&'a str, &'a str>> {
+    let rows = events
+        .into_iter()
+        .flat_map(|doc| &doc.events)
+        .filter_map(|row| Some((row.trajectory_id.as_deref()?, row.session_id.as_deref()?)));
+    let entries = trajectories
+        .into_iter()
+        .flat_map(|doc| &doc.trajectories)
+        .filter_map(|entry| Some((entry.trajectory_id.as_str(), entry.session_id.as_deref()?)));
+    let targets = events
+        .into_iter()
+        .flat_map(|doc| &doc.extensions)
+        .chain(trajectories.into_iter().flat_map(|doc| &doc.extensions))
+        .filter_map(|row| Some((row.trajectory_id.as_deref()?, row.session_id.as_deref()?)));
+    let mut owners = HashMap::new();
+    for (tid, sid) in entries.chain(rows).chain(targets) {
+        if !sid.trim().is_empty() && owners.insert(tid, sid).is_some_and(|owner| owner != sid) {
+            return Err(crate::Error::Invalid(format!(
+                "conflicting session_id for trajectory {tid}"
+            )));
+        }
+    }
+    Ok(owners)
+}
+
+impl AtifTrajectoriesDocument {
+    // Some IDs, such as retry branches, exist only after projection or consolidation.
+    pub(super) fn validate_extension_targets(&self) -> Result<()> {
+        if self
+            .extensions
+            .iter()
+            .any(|row| row.trajectory_id.is_some())
+        {
+            trajectory_owners(None, Some(self))?;
+        }
+        Ok(())
+    }
+}
+
 /// Deterministically consolidates an ATIF v2.0 `events` document into a `trajectories` document.
 ///
 /// Implements RFC 0004 Phases 1–3:
-/// 1. DAG Linearization (winning trunk + off-trunk rewind/retry branches)
+/// 1. DAG Linearization (winning trunk and off-trunk rewind, retry, or interrupted branches)
 /// 2. 3-State Turn Machine (`IDLE`, `GENERATING`, `OBSERVED`) with `R2`–`R10` folding
 /// 3. Derived fields (`type` discriminators, `step_id`, lineage, status, metrics, truncation, manifest)
 ///
 /// # Errors
-/// Returns an error if consolidation encounters an unrecoverable structural error.
-#[allow(clippy::too_many_lines)]
+/// Returns an error for cycles in trajectory lineage or a trajectory ID
+/// claimed by different sessions, even when the conflicting event ID repeats.
+#[expect(
+    clippy::too_many_lines,
+    reason = "event consolidation coordinates document ordering, lineage checks, and trajectory assembly"
+)]
 pub fn consolidate_events(
     events_doc: &AtifEventsDocument,
     options: &ConsolidateOptions,
 ) -> Result<(AtifTrajectoriesDocument, Vec<OffloadedBlob>)> {
-    let mut seen_session_events: HashSet<(String, String)> = HashSet::new();
-    let mut seen_traj_events: HashSet<(String, String)> = HashSet::new();
+    let owners = trajectory_owners(Some(events_doc), None)?;
+    let mut seen_session_events = HashSet::new();
+    let mut seen_traj_events = HashSet::new();
     let mut session_patches: BTreeMap<String, SessionPatch> = BTreeMap::new();
     let mut traj_states: Vec<(String, TrajectoryStreamState)> = Vec::new();
     let mut traj_idx_by_id: HashMap<String, usize> = HashMap::new();
@@ -77,7 +128,7 @@ pub fn consolidate_events(
         // Session patch event.
         if let Some(sp) = &ev.session {
             if let Some(sid) = &rec.session_id
-                && seen_session_events.insert((sid.clone(), ev.event_id.clone()))
+                && seen_session_events.insert((sid, &ev.event_id))
             {
                 let entry = session_patches.entry(sid.clone()).or_default();
                 merge_session_patch(entry, sp);
@@ -88,10 +139,9 @@ pub fn consolidate_events(
         let Some(tid) = rec.trajectory_id.as_ref() else {
             continue;
         };
-        if !seen_traj_events.insert((tid.clone(), ev.event_id.clone())) {
+        if !seen_traj_events.insert((tid, &ev.event_id)) {
             continue;
         }
-
         let idx = if let Some(&idx) = traj_idx_by_id.get(tid) {
             idx
         } else {
@@ -99,25 +149,23 @@ pub fn consolidate_events(
             traj_idx_by_id.insert(tid.clone(), idx);
             traj_states.push((
                 tid.clone(),
-                TrajectoryStreamState::new(rec.session_id.clone()),
+                TrajectoryStreamState::new(owners.get(tid.as_str()).copied().map(str::to_owned)),
             ));
             idx
         };
 
-        let state = &mut traj_states[idx].1;
-        if state.session_id.is_none() && rec.session_id.is_some() {
-            state.session_id.clone_from(&rec.session_id);
-        }
-        state.ingest_event(ev);
+        traj_states[idx].1.ingest_event(ev);
     }
 
     // Collect all trajectory IDs so extracted branch IDs never collide.
     let mut used_ids: HashSet<String> = traj_states.iter().map(|(id, _)| id.clone()).collect();
     let mut all_trajectories: Vec<TrajectoryWithSteps> = Vec::new();
-    let mut event_to_step: HashMap<(String, String), usize> = HashMap::new();
-    let mut action_to_step: HashMap<(String, String), usize> = HashMap::new();
     let mut moved_event_owner: HashMap<(String, String), String> = HashMap::new();
     let mut moved_action_owner: HashMap<(String, String), String> = HashMap::new();
+    let mut trajectory_updates: Vec<Option<std::sync::Arc<StepUpdate>>> = Vec::new();
+    let mut trajectory_event_indices: Vec<PersistentMap<String, usize>> = Vec::new();
+    let mut trajectory_action_indices: Vec<PersistentMap<String, (usize, usize)>> = Vec::new();
+    let mut trajectory_ids: Vec<String> = Vec::new();
     let mut pre_step_events: HashMap<String, HashSet<String>> = HashMap::new();
     let mut branch_counters: HashMap<(String, String), usize> = HashMap::new();
 
@@ -126,22 +174,26 @@ pub fn consolidate_events(
 
         // Winning trunk event chain.
         let trunk_chain = state.extract_chain(state.head.as_deref(), None);
-        let mut trunk_machine = TurnMachine::new();
-        let mut trunk_event_snaps: Vec<(String, TurnMachine)> =
-            Vec::with_capacity(trunk_chain.len());
+        let extracted_branches = state.extract_branches(&trunk_chain);
+        let needed_fork_targets: HashSet<&str> = extracted_branches
+            .iter()
+            .filter_map(|branch| branch.fork_event_id.as_deref())
+            .collect();
+        let trunk_idx = all_trajectories.len();
+        let mut trunk_machine = TurnMachine::new(trunk_idx);
+        // Only fork points that actually feed a branch need a resumable snapshot.
+        let mut node_snapshots = HashMap::new();
 
         for eid in &trunk_chain {
             if let Some(ev) = state.events.get(eid) {
                 trunk_machine.fold(ev);
-                trunk_event_snaps.push((eid.clone(), trunk_machine.clone()));
+                if needed_fork_targets.contains(eid.as_str()) {
+                    node_snapshots.insert(eid.clone(), (trunk_idx, trunk_machine.clone()));
+                }
             }
         }
-        let mut trunk_steps = trunk_machine.finish();
-        assign_step_ids(&mut trunk_steps);
+        let mut trunk_steps = materialize_range(&trunk_machine.steps, 0);
         populate_discriminators(&mut trunk_steps);
-
-        // Index trunk event_id -> step_id and action_id -> step_id.
-        index_steps(tid, &trunk_steps, &mut event_to_step, &mut action_to_step);
 
         let trunk_traj = build_trajectory_from_patch(
             &state.base_patch,
@@ -149,7 +201,6 @@ pub fn consolidate_events(
             &trunk_steps,
             &state.event_timestamps,
         );
-        let trunk_idx = all_trajectories.len();
         all_trajectories.push(
             TrajectoryWithSteps::builder()
                 .maybe_session_id(state.session_id.clone())
@@ -158,99 +209,102 @@ pub fn consolidate_events(
                 .steps(trunk_steps)
                 .build(),
         );
+        trajectory_updates.push(trunk_machine.updates.clone());
+        trajectory_event_indices.push(trunk_machine.events_by_id.clone());
+        trajectory_action_indices.push(trunk_machine.actions_by_id.clone());
+        trajectory_ids.push(tid.clone());
 
-        // Map every visited event_id -> (owning_trajectory_id, all_trajectories idx, TurnMachine snapshot).
-        let mut node_snapshots: HashMap<String, (String, usize, TurnMachine)> = HashMap::new();
-        for (eid, snap) in trunk_event_snaps {
-            node_snapshots.insert(eid, (tid.clone(), trunk_idx, snap));
-        }
-
-        // Extract off-trunk displaced branches in chronological order.
-        let trunk_set: HashSet<String> = trunk_chain.iter().cloned().collect();
-        let mut visited_nodes: HashSet<String> = trunk_set;
-
-        for (leaf_id, branch_reason) in &state.displaced_tips {
-            if visited_nodes.contains(leaf_id) {
-                continue;
-            }
-            let (fork_event_id, branch_events) =
-                state.extract_branch_to_ancestor(leaf_id, &visited_nodes);
-            if branch_events.is_empty() {
-                continue;
-            }
-            for eid in &branch_events {
-                visited_nodes.insert(eid.clone());
-            }
+        for branch in &extracted_branches {
+            let fork_event_id = branch.fork_event_id.clone();
+            let branch_events = &branch.branch_events;
+            let branch_idx = all_trajectories.len();
 
             // Clone Phase 2 machine state at E_fork (on trunk or an earlier branch), or fresh at root.
-            let (parent_tid, parent_traj_idx, mut branch_machine, prefix_step_count) =
-                if let Some(ref fork_id) = fork_event_id
-                    && let Some((owner_tid, owner_idx, snap)) = node_snapshots.get(fork_id)
-                {
-                    let mut cloned = snap.clone();
-                    let prefix_count = cloned.closed_and_open_count();
-                    cloned.mark_existing_copied(owner_tid);
-                    (owner_tid.clone(), *owner_idx, cloned, prefix_count)
-                } else {
-                    (tid.clone(), trunk_idx, TurnMachine::new(), 0)
-                };
+            let (
+                parent_tid,
+                parent_traj_idx,
+                mut branch_machine,
+                prefix_step_count,
+                origin_updates,
+            ) = if let Some(ref fork_id) = fork_event_id
+                && let Some((owner_idx, snap)) = node_snapshots.get(fork_id)
+            {
+                let owner_tid = &all_trajectories[*owner_idx].trajectory_id;
+                let mut cloned = snap.clone();
+                let prefix_count = cloned.steps.len();
+                let origin_updates = cloned.updates.clone();
+                cloned.owner = branch_idx;
+                (
+                    owner_tid.clone(),
+                    *owner_idx,
+                    cloned,
+                    prefix_count,
+                    origin_updates,
+                )
+            } else {
+                (
+                    tid.clone(),
+                    trunk_idx,
+                    TurnMachine::new(branch_idx),
+                    0,
+                    None,
+                )
+            };
 
-            let mut branch_event_snaps: Vec<(String, TurnMachine)> =
-                Vec::with_capacity(branch_events.len());
             let mut branch_timestamps: Vec<String> = Vec::new();
-            for eid in &branch_events {
+            for eid in branch_events {
                 if let Some(ev) = state.events.get(eid) {
                     if !ev.timestamp.is_empty() {
                         branch_timestamps.push(ev.timestamp.clone());
                     }
                     branch_machine.fold(ev);
-                    branch_event_snaps.push((eid.clone(), branch_machine.clone()));
+                    if needed_fork_targets.contains(eid.as_str()) {
+                        node_snapshots.insert(eid.clone(), (branch_idx, branch_machine.clone()));
+                    }
                 }
             }
-            let mut full_branch_steps = branch_machine.finish();
-            assign_step_ids(&mut full_branch_steps);
-            populate_discriminators(&mut full_branch_steps);
 
             // Determine parent_reason: explicit or "retry" (single replaced agent step) vs "rewind".
-            let diverged_slice =
-                &full_branch_steps[prefix_step_count.min(full_branch_steps.len())..];
-            let reason = branch_reason.clone().unwrap_or_else(|| {
-                if diverged_slice.len() == 1 && diverged_slice[0].source == "agent" {
+            let diverged_start = prefix_step_count.min(branch_machine.steps.len());
+            let reason = branch.reason.clone().unwrap_or_else(|| {
+                if branch_machine.steps.len() - diverged_start == 1
+                    && branch_machine
+                        .steps
+                        .get(diverged_start)
+                        .is_some_and(|step| step.source == "agent")
+                {
                     "retry".to_owned()
                 } else {
                     "rewind".to_owned()
                 }
             });
 
-            // Stamp copied reason on pre-fork steps.
-            let prefix_len = prefix_step_count.min(full_branch_steps.len());
-            for step in full_branch_steps.iter_mut().take(prefix_len) {
-                if step.original_trajectory_id.is_some() {
-                    step.original_trajectory_reason = Some(reason.clone());
+            // Projection orders branches by recency, but emits them in fork
+            // order. Preserve their original IDs when crossing that boundary.
+            let metadata = state
+                .events
+                .get(&branch_events[0])
+                .and_then(ProjectedBranch::from_event);
+            let branch_tid = if let Some(meta) = &metadata
+                && !meta.trajectory_id.is_empty()
+                && used_ids.insert(meta.trajectory_id.clone())
+            {
+                meta.trajectory_id.clone()
+            } else {
+                let counter = branch_counters
+                    .entry((parent_tid.clone(), reason.clone()))
+                    .or_insert(0);
+                loop {
+                    *counter += 1;
+                    let id = format!("{parent_tid}#{reason}-{counter}");
+                    if used_ids.insert(id.clone()) {
+                        break id;
+                    }
                 }
-            }
-
-            let counter = branch_counters
-                .entry((parent_tid.clone(), reason.clone()))
-                .or_insert(0);
-            *counter += 1;
-            let mut branch_tid = format!("{parent_tid}#{reason}-{counter}");
-            while !used_ids.insert(branch_tid.clone()) {
-                *counter += 1;
-                branch_tid = format!("{parent_tid}#{reason}-{counter}");
-            }
-
-            // Compaction events can refer to inherited steps omitted from the Delta.
-            index_steps(
-                &branch_tid,
-                &full_branch_steps,
-                &mut event_to_step,
-                &mut action_to_step,
-            );
-
+            };
+            pre_step_events.insert(branch_tid.clone(), state.pre_step_trajectory_events.clone());
             // Apply Delta Mode if enabled and pre-fork steps exist.
-            let mut parent_steps_excluded = None;
-            let branch_steps = if options.delta_mode && prefix_step_count > 0 {
+            let unchanged_prefix = if options.delta_mode && prefix_step_count > 0 {
                 // Keep from first diverged step (comparing against parent's finalized steps).
                 let parent_steps = &all_trajectories[parent_traj_idx].steps;
                 let parent_offset = all_trajectories[parent_traj_idx]
@@ -258,39 +312,64 @@ pub fn consolidate_events(
                     .first_step_id
                     .unwrap_or(1)
                     .saturating_sub(1);
-                let unchanged_prefix = full_branch_steps
-                    .iter()
-                    .take(prefix_step_count)
-                    .enumerate()
-                    .take_while(|(idx, b)| {
-                        if *idx < parent_offset {
-                            // Inherited from parent's own omitted Delta prefix; unchanged by construction.
-                            true
-                        } else {
-                            parent_steps
-                                .get(*idx - parent_offset)
-                                .is_some_and(|p| steps_equal_ignoring_provenance(p, b))
-                        }
-                    })
-                    .count();
-                if unchanged_prefix > 0 {
-                    parent_steps_excluded = Some(true);
-                    full_branch_steps.split_off(unchanged_prefix)
-                } else {
-                    full_branch_steps
-                }
+                let mut updated_indices = Vec::new();
+                collect_update_indices(
+                    trajectory_updates[parent_traj_idx].as_ref(),
+                    origin_updates.as_ref(),
+                    &mut updated_indices,
+                );
+                collect_update_indices(
+                    branch_machine.updates.as_ref(),
+                    origin_updates.as_ref(),
+                    &mut updated_indices,
+                );
+                unchanged_delta_prefix(
+                    &branch_machine.steps,
+                    prefix_step_count,
+                    parent_steps,
+                    parent_offset,
+                    updated_indices,
+                )
             } else {
-                full_branch_steps
+                0
             };
+            let parent_steps_excluded =
+                (options.delta_mode && prefix_step_count > 0 && unchanged_prefix > 0)
+                    .then_some(true);
+            let emit_start = if parent_steps_excluded.is_some() {
+                unchanged_prefix
+            } else {
+                0
+            };
+            let mut branch_steps = materialize_range(&branch_machine.steps, emit_start);
+            for (offset, step) in branch_steps.iter_mut().enumerate() {
+                let idx = emit_start + offset;
+                if idx < prefix_step_count {
+                    if let Some(record) = branch_machine.steps.get_record(idx)
+                        && step.original_trajectory_id.is_none()
+                    {
+                        step.original_trajectory_id = Some(
+                            trajectory_ids
+                                .get(record.owner)
+                                .cloned()
+                                .unwrap_or_else(|| parent_tid.clone()),
+                        );
+                    }
+                    if step.original_trajectory_id.is_some() {
+                        step.original_trajectory_reason = Some(reason.clone());
+                    }
+                }
+            }
+            populate_discriminators(&mut branch_steps);
 
             let parent_step_id = fork_event_id.as_ref().and_then(|feid| {
-                event_to_step
-                    .get(&(parent_tid.clone(), feid.clone()))
+                trajectory_event_indices[parent_traj_idx]
+                    .get(feid)
                     .copied()
                     .or_else(|| (prefix_step_count > 0).then_some(prefix_step_count))
             });
 
-            for eid in &branch_events {
+            for eid in branch_events {
                 moved_event_owner.insert((tid.clone(), eid.clone()), branch_tid.clone());
             }
             for step in &branch_steps {
@@ -312,31 +391,40 @@ pub fn consolidate_events(
             branch_traj.parent_step_id = parent_step_id;
             branch_traj.parent_steps_excluded = parent_steps_excluded;
 
-            let branch_idx = all_trajectories.len();
-            for (eid, snap) in branch_event_snaps {
-                node_snapshots.insert(eid, (branch_tid.clone(), branch_idx, snap));
+            let mut branch = TrajectoryWithSteps::builder()
+                .maybe_session_id(state.session_id.clone())
+                .trajectory_id(branch_tid.clone())
+                .trajectory(branch_traj)
+                .steps(branch_steps)
+                .build();
+            if let Some(meta) = metadata {
+                branch.trajectory.title = meta.title;
+                if meta.agent.is_some() {
+                    branch.trajectory.agent = meta.agent;
+                }
+                branch.trajectory.extensions = meta.extensions;
+                if parent_steps_excluded == Some(true) {
+                    prune_turn_directory(&mut branch);
+                }
             }
-
-            all_trajectories.push(
-                TrajectoryWithSteps::builder()
-                    .maybe_session_id(state.session_id.clone())
-                    .trajectory_id(branch_tid)
-                    .trajectory(branch_traj)
-                    .steps(branch_steps)
-                    .build(),
-            );
+            all_trajectories.push(branch);
+            trajectory_updates.push(branch_machine.updates.clone());
+            trajectory_event_indices.push(branch_machine.events_by_id.clone());
+            trajectory_action_indices.push(branch_machine.actions_by_id.clone());
+            trajectory_ids.push(branch_tid);
         }
     }
 
     // Phase 3: Resolve transitive lineage, parent_step_id, compaction ranges, and rollups.
     resolve_lineage_and_compaction(
         &mut all_trajectories,
-        &event_to_step,
-        &action_to_step,
+        &trajectory_ids,
+        &trajectory_event_indices,
+        &trajectory_action_indices,
         &moved_event_owner,
         &moved_action_owner,
         &pre_step_events,
-    );
+    )?;
 
     // Build SessionRecords when requested or when session patches appeared.
     let mut session_ids: Vec<String> = Vec::new();
@@ -395,6 +483,7 @@ pub fn consolidate_events(
         .extensions(events_doc.extensions.clone())
         .build();
 
+    doc.validate_extension_targets()?;
     let blobs = apply_truncation(&mut doc, &options.truncation);
     if options.include_manifest {
         doc.meta.manifest = Some(build_manifest(&doc.sessions, &doc.trajectories));
@@ -412,7 +501,7 @@ struct TrajectoryStreamState {
     head: Option<String>,
     displaced_tips: Vec<(String, Option<String>)>,
     branch_aliases: HashMap<String, Option<String>>,
-    action_decl_event: HashMap<String, String>,
+    action_declarations: HashMap<String, Vec<String>>,
     pre_step_trajectory_events: HashSet<String>,
     seen_execution_event: bool,
     event_timestamps: Vec<String>,
@@ -429,7 +518,7 @@ impl TrajectoryStreamState {
             head: None,
             displaced_tips: Vec::new(),
             branch_aliases: HashMap::new(),
-            action_decl_event: HashMap::new(),
+            action_declarations: HashMap::new(),
             pre_step_trajectory_events: HashSet::new(),
             seen_execution_event: false,
             event_timestamps: Vec::new(),
@@ -455,14 +544,20 @@ impl TrajectoryStreamState {
         if let Some(action) = &ev.action {
             self.seen_execution_event = true;
             self.events.insert(ev.event_id.clone(), ev.clone());
-            if let Some(decl_id) = self.action_decl_event.get(&action.action_id).cloned()
-                && !self.is_on_active_chain(&decl_id)
+            // Alternate results for the same invocation can redeclare its ID
+            // on a sibling branch. Prefer a declaration on the current chain.
+            if let Some(declarations) = self.action_declarations.get(&action.action_id)
+                && !declarations
+                    .iter()
+                    .rev()
+                    .any(|id| self.is_on_active_chain(id))
+                && let Some(decl_id) = declarations.last()
             {
                 // Attach to displaced branch owning `decl_id` without moving trunk head.
                 if let Some(tip_idx) = self
                     .displaced_tips
                     .iter()
-                    .position(|(tip, _)| self.is_ancestor_of(&decl_id, tip))
+                    .position(|(tip, _)| self.is_ancestor_of(decl_id, tip))
                 {
                     let old_tip = self.displaced_tips[tip_idx].0.clone();
                     self.prev.insert(ev.event_id.clone(), Some(old_tip));
@@ -472,9 +567,9 @@ impl TrajectoryStreamState {
             }
             self.prev.insert(ev.event_id.clone(), self.head.clone());
             self.head = Some(ev.event_id.clone());
-            self.action_decl_event
+            self.action_declarations
                 .entry(action.action_id.clone())
-                .or_insert_with(|| ev.event_id.clone());
+                .or_insert_with(|| vec![ev.event_id.clone()]);
             return;
         }
 
@@ -519,9 +614,10 @@ impl TrajectoryStreamState {
             self.prev.insert(ev.event_id.clone(), self.head.clone());
             self.head = Some(ev.event_id.clone());
             for action in &step.actions {
-                self.action_decl_event
+                self.action_declarations
                     .entry(action.action_id.clone())
-                    .or_insert_with(|| ev.event_id.clone());
+                    .or_default()
+                    .push(ev.event_id.clone());
             }
         }
     }
@@ -592,6 +688,36 @@ impl TrajectoryStreamState {
         branch_events.reverse();
         (fork_ancestor, branch_events)
     }
+
+    fn extract_branches(&self, trunk_chain: &[String]) -> Vec<ExtractedBranch> {
+        let mut visited_nodes: HashSet<String> = trunk_chain.iter().cloned().collect();
+        let mut branches = Vec::new();
+        for (leaf_id, reason) in &self.displaced_tips {
+            if visited_nodes.contains(leaf_id) {
+                continue;
+            }
+            let (fork_event_id, branch_events) =
+                self.extract_branch_to_ancestor(leaf_id, &visited_nodes);
+            if branch_events.is_empty() {
+                continue;
+            }
+            for event_id in &branch_events {
+                visited_nodes.insert(event_id.clone());
+            }
+            branches.push(ExtractedBranch {
+                fork_event_id,
+                branch_events,
+                reason: reason.clone(),
+            });
+        }
+        branches
+    }
+}
+
+struct ExtractedBranch {
+    fork_event_id: Option<String>,
+    branch_events: Vec<String>,
+    reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -601,56 +727,148 @@ enum TurnState {
     Observed,
 }
 
+#[derive(Debug)]
+struct StepUpdate {
+    index: usize,
+    previous: Option<std::sync::Arc<Self>>,
+}
+
 #[derive(Debug, Clone)]
 struct TurnMachine {
+    owner: usize,
     state: TurnState,
-    steps: Vec<Step>,
+    steps: PersistentSteps,
+    updates: Option<std::sync::Arc<StepUpdate>>,
     current_step: Option<usize>,
-    actions_by_id: HashMap<String, (usize, usize)>,
-    steps_by_response_id: HashMap<String, usize>,
+    events_by_id: PersistentMap<String, usize>,
+    step_events_by_id: PersistentMap<String, usize>,
+    actions_by_id: PersistentMap<String, (usize, usize)>,
+    steps_by_response_id: PersistentMap<String, usize>,
 }
 
 impl TurnMachine {
-    fn new() -> Self {
+    fn new(owner: usize) -> Self {
         Self {
+            owner,
             state: TurnState::Idle,
-            steps: Vec::new(),
+            steps: PersistentSteps::default(),
+            updates: None,
             current_step: None,
-            actions_by_id: HashMap::new(),
-            steps_by_response_id: HashMap::new(),
+            events_by_id: PersistentMap::default(),
+            step_events_by_id: PersistentMap::default(),
+            actions_by_id: PersistentMap::default(),
+            steps_by_response_id: PersistentMap::default(),
         }
     }
 
-    const fn closed_and_open_count(&self) -> usize {
-        self.steps.len()
+    fn push_step(&mut self, mut step: Step, ev: &TrajectoryEvent) {
+        if step.event_ids.is_empty() {
+            step.event_ids.push(ev.event_id.clone());
+        }
+        let index = self.steps.len();
+        for (i, action) in step.actions.iter_mut().enumerate() {
+            if action.event_ids.is_empty() {
+                action.event_ids.push(ev.event_id.clone());
+            }
+            self.actions_by_id
+                .insert(action.action_id.clone(), (index, i));
+        }
+        if step.source == "agent" {
+            self.current_step = Some(index);
+            self.state = TurnState::Generating;
+            if let Some(id) = &ev.response_id {
+                self.steps_by_response_id.insert(id.clone(), index);
+            }
+        } else {
+            self.current_step = None;
+            self.state = TurnState::Idle;
+        }
+        self.steps.push(step, self.owner);
+        self.index_step_events(index);
     }
 
-    fn mark_existing_copied(&mut self, parent_id: &str) {
-        for step in &mut self.steps {
-            if step.original_trajectory_id.is_none() {
-                step.original_trajectory_id = Some(parent_id.to_owned());
+    fn update_step(&mut self, index: usize, edit: impl FnOnce(&mut Step)) {
+        self.updates = Some(std::sync::Arc::new(StepUpdate {
+            index,
+            previous: self.updates.take(),
+        }));
+        self.steps.update_step(index, edit);
+    }
+
+    fn index_step_events(&mut self, index: usize) {
+        let step_id = index + 1;
+        let step = self.steps.get(index).expect("indexed step exists");
+        for event_id in &step.event_ids {
+            self.events_by_id.insert(event_id.clone(), step_id);
+            self.step_events_by_id.insert(event_id.clone(), index);
+        }
+        for action in &step.actions {
+            for event_id in &action.event_ids {
+                self.events_by_id.insert(event_id.clone(), step_id);
             }
         }
     }
 
-    fn finish(self) -> Vec<Step> {
-        self.steps
+    /// Records an event against the highest step that owns it, matching the
+    /// final ascending step-order scan used when trajectories are materialized.
+    fn record_event(&mut self, event_id: &str, index: usize) {
+        let step_id = index + 1;
+        if self
+            .events_by_id
+            .get(event_id)
+            .is_none_or(|&existing| existing < step_id)
+        {
+            self.events_by_id.insert(event_id.to_owned(), step_id);
+        }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "event folding keeps all state-machine transitions in one match"
+    )]
     fn fold(&mut self, ev: &TrajectoryEvent) {
+        let complete = |key: &str| {
+            ev.extensions
+                .namespace(MPX_EVENT_NAMESPACE)
+                .is_some_and(|fields| fields.get(key) == Some(&Value::Bool(true)))
+        };
+
+        // Session projection emits whole steps, not deltas. The event
+        // timestamp can be a fallback even when the step has no known time.
+        if let Some(step) = &ev.step
+            && complete("complete_step")
+        {
+            self.push_step(step.clone(), ev);
+            return;
+        }
+
         // R2: `{ action }` for existing `action_id`.
         if let Some(incoming_action) = &ev.action
             && let Some(&(step_idx, act_idx)) = self.actions_by_id.get(&incoming_action.action_id)
         {
-            let advances_time =
-                incoming_action.end_time.is_some() || !incoming_action.output.is_empty();
-            let step = &mut self.steps[step_idx];
-            let action = &mut step.actions[act_idx];
-            merge_action_in_place(action, incoming_action, &ev.event_id, &ev.timestamp);
-            if advances_time && let Some(act_end) = &action.end_time {
-                advance_end_time(&mut step.end_time, act_end);
-            }
+            let complete_result = complete("complete_result");
+            self.update_step(step_idx, |step| {
+                let action = &mut step.actions[act_idx];
+                if complete_result {
+                    // Restore the fields split out by emit_step_events. Tool
+                    // completion time is independent of model completion time.
+                    action.event_ids.push(ev.event_id.clone());
+                    action.output.clone_from(&incoming_action.output);
+                    action.errored = incoming_action.errored;
+                    action.error.clone_from(&incoming_action.error);
+                    action.end_time.clone_from(&incoming_action.end_time);
+                } else {
+                    merge_action_in_place(action, incoming_action, &ev.event_id, &ev.timestamp);
+                    let completed_at = (incoming_action.end_time.is_some()
+                        || !incoming_action.output.is_empty())
+                    .then(|| action.end_time.clone())
+                    .flatten();
+                    if let Some(act_end) = completed_at {
+                        advance_end_time(&mut step.end_time, &act_end);
+                    }
+                }
+            });
+            self.record_event(&ev.event_id, step_idx);
             if self.current_step == Some(step_idx) {
                 self.state = TurnState::Observed;
             }
@@ -664,82 +882,77 @@ impl TurnMachine {
             self.current_step = None;
             // Coalesce a `system` compaction boundary step with an immediately following
             // summary-only compaction event (RFC 0004 R3/R4).
-            if incoming_step.source == "system"
+            let last_step = self.steps.len().checked_sub(1);
+            let can_coalesce = incoming_step.source == "system"
                 && is_summary_only_compaction(incoming_step)
-                && let Some(prev) = self.steps.last_mut()
-                && prev.source == "system"
-                && prev
-                    .compaction
-                    .as_ref()
-                    .is_some_and(|c| c.summary.is_none())
-            {
-                if !prev.event_ids.contains(&ev.event_id) {
-                    prev.event_ids.push(ev.event_id.clone());
-                }
-                if let Some(et) = incoming_step
-                    .end_time
-                    .as_deref()
-                    .or_else(|| (!ev.timestamp.is_empty()).then_some(ev.timestamp.as_str()))
-                {
-                    advance_end_time(&mut prev.end_time, et);
-                }
-                if let (Some(dst_comp), Some(inc_comp)) =
-                    (prev.compaction.as_mut(), incoming_step.compaction.as_ref())
-                {
-                    merge_compaction_info(dst_comp, inc_comp);
-                }
-                for part in &incoming_step.content {
-                    append_content_part(&mut prev.content, part.clone());
-                }
-                if let Some(m) = &incoming_step.metrics {
-                    merge_step_metrics_snapshot(
-                        prev.metrics.get_or_insert_with(StepMetrics::default),
-                        m,
+                && last_step.is_some_and(|index| {
+                    self.steps.get(index).is_some_and(|prev| {
+                        prev.source == "system"
+                            && prev
+                                .compaction
+                                .as_ref()
+                                .is_some_and(|compaction| compaction.summary.is_none())
+                    })
+                });
+            if let Some(prev_idx) = last_step.filter(|_| can_coalesce) {
+                let already_recorded = self
+                    .step_events_by_id
+                    .get(&ev.event_id)
+                    .is_some_and(|&index| index == prev_idx);
+                self.update_step(prev_idx, |prev| {
+                    if !already_recorded {
+                        prev.event_ids.push(ev.event_id.clone());
+                    }
+                    if let Some(et) = incoming_step
+                        .end_time
+                        .as_deref()
+                        .or_else(|| (!ev.timestamp.is_empty()).then_some(ev.timestamp.as_str()))
+                    {
+                        advance_end_time(&mut prev.end_time, et);
+                    }
+                    if let (Some(dst_comp), Some(inc_comp)) =
+                        (prev.compaction.as_mut(), incoming_step.compaction.as_ref())
+                    {
+                        merge_compaction_info(dst_comp, inc_comp);
+                    }
+                    for part in &incoming_step.content {
+                        append_content_part(&mut prev.content, part.clone());
+                    }
+                    if let Some(m) = &incoming_step.metrics {
+                        merge_step_metrics_snapshot(
+                            prev.metrics.get_or_insert_with(StepMetrics::default),
+                            m,
+                        );
+                    }
+                    prev.truncated_fields.extend(
+                        incoming_step
+                            .truncated_fields
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone())),
                     );
+                    prev.extensions.merge_from(&incoming_step.extensions);
+                });
+                if !already_recorded {
+                    self.step_events_by_id.insert(ev.event_id.clone(), prev_idx);
                 }
-                prev.truncated_fields.extend(
-                    incoming_step
-                        .truncated_fields
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone())),
-                );
-                prev.extensions.merge_from(&incoming_step.extensions);
+                self.record_event(&ev.event_id, prev_idx);
                 self.state = TurnState::Idle;
                 return;
             }
 
             let mut step = incoming_step.clone();
-            if step.event_ids.is_empty() {
-                step.event_ids.push(ev.event_id.clone());
-            }
             if step.start_time.is_none() && !ev.timestamp.is_empty() {
                 step.start_time = Some(ev.timestamp.clone());
             }
             if step.end_time.is_none() && !ev.timestamp.is_empty() {
                 step.end_time = Some(ev.timestamp.clone());
             }
-            let step_idx = self.steps.len();
-            for (act_idx, act) in step.actions.iter_mut().enumerate() {
-                if act.event_ids.is_empty() {
-                    act.event_ids.push(ev.event_id.clone());
-                }
-                self.actions_by_id
-                    .insert(act.action_id.clone(), (step_idx, act_idx));
-            }
-            self.steps.push(step);
-            self.state = TurnState::Idle;
+            self.push_step(step, ev);
             return;
         }
 
-        // Projected agent events contain complete turns, including metrics-only responses.
-        let complete_step = ev
-            .extensions
-            .namespace(MPX_EVENT_NAMESPACE)
-            .is_some_and(|fields| fields.get("complete_step") == Some(&Value::Bool(true)));
-
         // R5: `response_id` matches existing step $S_k$.
-        if !complete_step
-            && let Some(resp_id) = &ev.response_id
+        if let Some(resp_id) = &ev.response_id
             && let Some(&step_idx) = self.steps_by_response_id.get(resp_id)
         {
             self.merge_into_step(step_idx, ev);
@@ -747,14 +960,13 @@ impl TurnMachine {
         }
 
         // R9: An unkeyed metrics or stop update belongs to the open or latest agent step.
-        if !complete_step
-            && ev.response_id.is_none()
+        if ev.response_id.is_none()
             && let Some(incoming_step) = &ev.step
             && is_metrics_or_stop_only(incoming_step)
         {
             let target = self
                 .current_step
-                .or_else(|| self.steps.iter().rposition(|s| s.source == "agent"));
+                .or_else(|| self.steps.rposition(|s| s.source == "agent"));
             if let Some(step_idx) = target {
                 self.merge_into_step(step_idx, ev);
             }
@@ -762,18 +974,17 @@ impl TurnMachine {
         }
 
         // R7: In GENERATING, coalesce if response_id matches or (response_id unset && S.stop_reason unset).
-        if !complete_step
-            && self.state == TurnState::Generating
+        if self.state == TurnState::Generating
             && let Some(step_idx) = self.current_step
         {
-            let current_resp_id = self.steps[step_idx]
+            let current = self.steps.get(step_idx).expect("current step exists");
+            let current_resp_id = current
                 .metrics
                 .as_ref()
-                .and_then(|m| m.response_id.as_deref());
+                .and_then(|metrics| metrics.response_id.as_deref());
             let resp_matches =
                 ev.response_id.is_some() && current_resp_id == ev.response_id.as_deref();
-            let unkeyed_open =
-                ev.response_id.is_none() && self.steps[step_idx].stop_reason.is_none();
+            let unkeyed_open = ev.response_id.is_none() && current.stop_reason.is_none();
             if resp_matches || unkeyed_open {
                 self.merge_into_step(step_idx, ev);
                 return;
@@ -783,7 +994,7 @@ impl TurnMachine {
         // R6/R8/R10: Open a new agent step $S'$.
         let step_idx = self.steps.len();
         let new_step = Step::builder().source("agent").build();
-        self.steps.push(new_step);
+        self.steps.push(new_step, self.owner);
         self.current_step = Some(step_idx);
         if let Some(resp_id) = &ev.response_id {
             self.steps_by_response_id.insert(resp_id.clone(), step_idx);
@@ -792,118 +1003,167 @@ impl TurnMachine {
         self.state = TurnState::Generating;
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "merging incremental events into a step keeps field precedence rules adjacent"
+    )]
     fn merge_into_step(&mut self, step_idx: usize, ev: &TrajectoryEvent) {
         if let Some(inc) = &ev.step {
             for action in &inc.actions {
                 if let Some(&(owner_step_idx, act_idx)) = self.actions_by_id.get(&action.action_id)
                 {
-                    let owner = &mut self.steps[owner_step_idx];
-                    merge_action_in_place(
-                        &mut owner.actions[act_idx],
-                        action,
-                        &ev.event_id,
-                        &ev.timestamp,
-                    );
+                    self.update_step(owner_step_idx, |step| {
+                        merge_action_in_place(
+                            &mut step.actions[act_idx],
+                            action,
+                            &ev.event_id,
+                            &ev.timestamp,
+                        );
+                    });
+                    self.record_event(&ev.event_id, owner_step_idx);
                 } else {
                     let mut cloned = action.clone();
                     if cloned.event_ids.is_empty() {
                         cloned.event_ids.push(ev.event_id.clone());
                     }
-                    let act_idx = self.steps[step_idx].actions.len();
-                    self.actions_by_id
-                        .insert(cloned.action_id.clone(), (step_idx, act_idx));
-                    self.steps[step_idx].actions.push(cloned);
+                    let act_idx = self
+                        .steps
+                        .get(step_idx)
+                        .expect("target step exists")
+                        .actions
+                        .len();
+                    let action_id = cloned.action_id.clone();
+                    let action_event_ids = cloned.event_ids.clone();
+                    self.update_step(step_idx, |step| step.actions.push(cloned));
+                    self.actions_by_id.insert(action_id, (step_idx, act_idx));
+                    for event_id in action_event_ids {
+                        self.record_event(&event_id, step_idx);
+                    }
                 }
             }
         }
 
-        let step = &mut self.steps[step_idx];
-        if (!step.event_ids.contains(&ev.event_id) && ev.step.is_some())
-            || (step.event_ids.is_empty() && ev.action.is_some())
-        {
-            step.event_ids.push(ev.event_id.clone());
-        }
-
-        if let Some(inc) = &ev.step {
-            if let Some(st) = &inc.start_time
-                && step.start_time.is_none()
-            {
-                step.start_time = Some(st.clone());
-            }
-            if let Some(et) = &inc.end_time {
-                advance_end_time(&mut step.end_time, et);
-            }
-        }
-        if !ev.timestamp.is_empty() {
-            if step.start_time.is_none() {
-                step.start_time = Some(ev.timestamp.clone());
-            }
-            advance_end_time(&mut step.end_time, &ev.timestamp);
-        }
-
-        if let Some(inc) = &ev.step {
-            if inc.agent_name.is_some() {
-                step.agent_name.clone_from(&inc.agent_name);
-            }
-            if let Some(m) = &inc.model {
-                merge_model_metadata(step.model.get_or_insert_with(ModelMetadata::default), m);
-            }
-            if let Some(comp) = &inc.compaction {
-                match step.compaction.as_mut() {
-                    Some(dst) => merge_compaction_info(dst, comp),
-                    None => step.compaction = Some(comp.clone()),
-                }
-            }
-            for part in &inc.content {
-                append_content_part(&mut step.content, part.clone());
-            }
-            step.citations.extend(inc.citations.iter().cloned());
-            if let Some(err) = &inc.error {
-                merge_error_info(step.error.get_or_insert_with(Default::default), err);
-            }
-            if inc.stop_reason.is_some() {
-                step.stop_reason.clone_from(&inc.stop_reason);
-            }
-            if let Some(metrics) = &inc.metrics {
-                let target = step.metrics.get_or_insert_with(StepMetrics::default);
-                merge_step_metrics_snapshot(target, metrics);
-            }
-            step.truncated_fields.extend(
-                inc.truncated_fields
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone())),
-            );
-            step.extensions.merge_from(&inc.extensions);
-        }
-
-        if let Some(action) = &ev.action {
+        let appended_action = ev.action.as_ref().map(|action| {
             let mut cloned = action.clone();
             if cloned.event_ids.is_empty() {
                 cloned.event_ids.push(ev.event_id.clone());
             }
-            let act_idx = step.actions.len();
-            let aid = cloned.action_id.clone();
-            self.actions_by_id.insert(aid.clone(), (step_idx, act_idx));
-            step.actions.push(cloned);
-            let has_marker = step
-                .content
-                .iter()
-                .any(|p| p.action_id.as_deref() == Some(aid.as_str()));
-            if !has_marker {
-                step.content.push(ContentPart::action(aid));
-            }
-        }
+            cloned
+        });
+        let appended_action_id = appended_action
+            .as_ref()
+            .map(|action| action.action_id.clone());
+        let mut appended_action_index = None;
+        let response_id = ev.response_id.clone();
+        let already_in_step = self
+            .step_events_by_id
+            .get(&ev.event_id)
+            .is_some_and(|&index| index == step_idx);
+        let step_events_empty = self
+            .steps
+            .get(step_idx)
+            .is_some_and(|step| step.event_ids.is_empty());
+        let add_step_event =
+            (!already_in_step && ev.step.is_some()) || (step_events_empty && ev.action.is_some());
 
-        // Propagate `ev.response_id` onto `Step.metrics.response_id` ONLY when `Step.metrics`
-        // is already present and `metrics.response_id` is unset (RFC 0004).
-        if let Some(resp_id) = &ev.response_id {
-            self.steps_by_response_id.insert(resp_id.clone(), step_idx);
-            if let Some(metrics) = step.metrics.as_mut()
+        self.update_step(step_idx, |step| {
+            if add_step_event {
+                step.event_ids.push(ev.event_id.clone());
+            }
+
+            if let Some(inc) = &ev.step {
+                if let Some(st) = &inc.start_time
+                    && step.start_time.is_none()
+                {
+                    step.start_time = Some(st.clone());
+                }
+                if let Some(et) = &inc.end_time {
+                    advance_end_time(&mut step.end_time, et);
+                }
+            }
+            if !ev.timestamp.is_empty() {
+                if step.start_time.is_none() {
+                    step.start_time = Some(ev.timestamp.clone());
+                }
+                advance_end_time(&mut step.end_time, &ev.timestamp);
+            }
+
+            if let Some(inc) = &ev.step {
+                if inc.agent_name.is_some() {
+                    step.agent_name.clone_from(&inc.agent_name);
+                }
+                if let Some(m) = &inc.model {
+                    merge_model_metadata(step.model.get_or_insert_with(ModelMetadata::default), m);
+                }
+                if let Some(comp) = &inc.compaction {
+                    match step.compaction.as_mut() {
+                        Some(dst) => merge_compaction_info(dst, comp),
+                        None => step.compaction = Some(comp.clone()),
+                    }
+                }
+                for part in &inc.content {
+                    append_content_part(&mut step.content, part.clone());
+                }
+                step.citations.extend(inc.citations.iter().cloned());
+                if let Some(err) = &inc.error {
+                    merge_error_info(step.error.get_or_insert_with(Default::default), err);
+                }
+                if inc.stop_reason.is_some() {
+                    step.stop_reason.clone_from(&inc.stop_reason);
+                }
+                if let Some(metrics) = &inc.metrics {
+                    let target = step.metrics.get_or_insert_with(StepMetrics::default);
+                    merge_step_metrics_snapshot(target, metrics);
+                }
+                step.truncated_fields.extend(
+                    inc.truncated_fields
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone())),
+                );
+                step.extensions.merge_from(&inc.extensions);
+            }
+
+            if let Some(action) = appended_action {
+                let act_idx = step.actions.len();
+                let aid = action.action_id.clone();
+                step.actions.push(action);
+                let has_marker = step
+                    .content
+                    .iter()
+                    .any(|part| part.action_id.as_deref() == Some(aid.as_str()));
+                if !has_marker {
+                    step.content.push(ContentPart::action(aid));
+                }
+                appended_action_index = Some(act_idx);
+            }
+
+            // Propagate `ev.response_id` onto `Step.metrics.response_id` ONLY when `Step.metrics`
+            // is already present and `metrics.response_id` is unset (RFC 0004).
+            if let Some(resp_id) = &response_id
+                && let Some(metrics) = step.metrics.as_mut()
                 && metrics.response_id.is_none()
             {
                 metrics.response_id = Some(resp_id.clone());
             }
+        });
+        if add_step_event {
+            self.step_events_by_id.insert(ev.event_id.clone(), step_idx);
+        }
+
+        if let Some(action_id) = appended_action_id {
+            let act_idx = appended_action_index.expect("appended action index");
+            let step = self.steps.get(step_idx).expect("target step exists");
+            let action_event_ids = step.actions[act_idx].event_ids.clone();
+            for event_id in action_event_ids {
+                self.record_event(&event_id, step_idx);
+            }
+            self.actions_by_id.insert(action_id, (step_idx, act_idx));
+        }
+        if ev.step.is_some() || ev.action.is_some() {
+            self.record_event(&ev.event_id, step_idx);
+        }
+        if let Some(resp_id) = response_id {
+            self.steps_by_response_id.insert(resp_id, step_idx);
         }
     }
 }
@@ -1711,12 +1971,6 @@ fn advance_end_time(slot: &mut Option<String>, incoming: &str) {
     *slot = best.map(|(_, s)| s);
 }
 
-fn assign_step_ids(steps: &mut [Step]) {
-    for (idx, step) in steps.iter_mut().enumerate() {
-        step.step_id = Some(idx + 1);
-    }
-}
-
 fn populate_discriminators(steps: &mut [Step]) {
     for step in steps {
         for part in &mut step.content {
@@ -1733,24 +1987,83 @@ fn populate_discriminators(steps: &mut [Step]) {
     }
 }
 
-fn index_steps(
-    tid: &str,
-    steps: &[Step],
-    event_to_step: &mut HashMap<(String, String), usize>,
-    action_to_step: &mut HashMap<(String, String), usize>,
-) {
-    for step in steps {
-        let Some(sid) = step.step_id else { continue };
-        for eid in &step.event_ids {
-            event_to_step.insert((tid.to_owned(), eid.clone()), sid);
-        }
-        for action in &step.actions {
-            action_to_step.insert((tid.to_owned(), action.action_id.clone()), sid);
-            for eid in &action.event_ids {
-                event_to_step.insert((tid.to_owned(), eid.clone()), sid);
-            }
+fn materialize_range(steps: &PersistentSteps, start: usize) -> Vec<Step> {
+    let start = start.min(steps.len());
+    let mut materialized = Vec::with_capacity(steps.len() - start);
+    for index in start..steps.len() {
+        let mut step = steps.get(index).expect("step index in range").clone();
+        step.step_id = Some(index + 1);
+        materialized.push(step);
+    }
+    materialized
+}
+
+fn materialized_step(steps: &PersistentSteps, index: usize) -> Step {
+    let mut step = steps.get(index).expect("step index in range").clone();
+    step.step_id = Some(index + 1);
+    populate_discriminators(std::slice::from_mut(&mut step));
+    step
+}
+
+fn unchanged_delta_prefix(
+    branch_steps: &PersistentSteps,
+    prefix_step_count: usize,
+    parent_steps: &[Step],
+    parent_offset: usize,
+    mut updated_indices: Vec<usize>,
+) -> usize {
+    let parent_available_end = parent_offset.saturating_add(parent_steps.len());
+    let prefix_limit = prefix_step_count
+        .min(branch_steps.len())
+        .min(parent_available_end);
+    updated_indices.retain(|&index| index >= parent_offset && index < prefix_limit);
+    updated_indices.sort_unstable();
+    updated_indices.dedup();
+    for unchanged in updated_indices {
+        let Some(parent_step) = parent_steps.get(unchanged - parent_offset) else {
+            break;
+        };
+        if !steps_equal_ignoring_provenance(
+            parent_step,
+            &materialized_step(branch_steps, unchanged),
+        ) {
+            return unchanged;
         }
     }
+    prefix_limit
+}
+
+fn collect_update_indices(
+    mut update: Option<&std::sync::Arc<StepUpdate>>,
+    stop_at: Option<&std::sync::Arc<StepUpdate>>,
+    indices: &mut Vec<usize>,
+) {
+    while let Some(current) = update {
+        if stop_at.is_some_and(|stop| std::sync::Arc::ptr_eq(current, stop)) {
+            break;
+        }
+        indices.push(current.index);
+        update = current.previous.as_ref();
+    }
+}
+
+fn event_step_id(
+    indices: &HashMap<&str, &PersistentMap<String, usize>>,
+    trajectory_id: &str,
+    event_id: &str,
+) -> Option<usize> {
+    indices.get(trajectory_id)?.get(event_id).copied()
+}
+
+fn action_step_id(
+    indices: &HashMap<&str, &PersistentMap<String, (usize, usize)>>,
+    trajectory_id: &str,
+    action_id: &str,
+) -> Option<usize> {
+    indices
+        .get(trajectory_id)?
+        .get(action_id)
+        .map(|&(step, _)| step + 1)
 }
 
 fn build_trajectory_from_patch(
@@ -1795,7 +2108,12 @@ fn build_trajectory_from_patch(
         .maybe_title(base.title.clone())
         .maybe_principal(base.principal.clone())
         .status(status)
-        .maybe_error(trunk.and_then(|t| t.error.clone()))
+        .maybe_error(trunk.and_then(|t| t.error.clone()).or_else(|| {
+            steps
+                .last()
+                .filter(|step| step.stop_reason.as_deref() == Some("errored"))
+                .and_then(|step| step.error.clone())
+        }))
         .maybe_start_time(start_time)
         .maybe_end_time(end_time)
         .maybe_agent(base.agent.clone())
@@ -1812,12 +2130,24 @@ fn build_trajectory_from_patch(
 
 fn resolve_lineage_and_compaction(
     trajectories: &mut [TrajectoryWithSteps],
-    event_to_step: &HashMap<(String, String), usize>,
-    action_to_step: &HashMap<(String, String), usize>,
+    trajectory_ids: &[String],
+    trajectory_event_indices: &[PersistentMap<String, usize>],
+    trajectory_action_indices: &[PersistentMap<String, (usize, usize)>],
     moved_event_owner: &HashMap<(String, String), String>,
     moved_action_owner: &HashMap<(String, String), String>,
     pre_step_events: &HashMap<String, HashSet<String>>,
-) {
+) -> Result<()> {
+    let event_indices: HashMap<&str, &PersistentMap<String, usize>> = trajectory_ids
+        .iter()
+        .map(String::as_str)
+        .zip(trajectory_event_indices)
+        .collect();
+    let action_indices: HashMap<&str, &PersistentMap<String, (usize, usize)>> = trajectory_ids
+        .iter()
+        .map(String::as_str)
+        .zip(trajectory_action_indices)
+        .collect();
+
     // Re-parent external trajectories whose `parent_event_id` or `parent_action_id`
     // moved onto a displaced branch (RFC 0004 Phase 1 §3).
     for tws in trajectories.iter_mut() {
@@ -1825,12 +2155,12 @@ fn resolve_lineage_and_compaction(
             continue;
         };
         if let Some(peid) = &tws.trajectory.parent_event_id
-            && !event_to_step.contains_key(&(pid.clone(), peid.clone()))
+            && event_step_id(&event_indices, &pid, peid).is_none()
             && let Some(new_pid) = moved_event_owner.get(&(pid.clone(), peid.clone()))
         {
             tws.trajectory.parent_trajectory_id = Some(new_pid.clone());
         } else if let Some(paid) = &tws.trajectory.parent_action_id
-            && !action_to_step.contains_key(&(pid.clone(), paid.clone()))
+            && action_step_id(&action_indices, &pid, paid).is_none()
             && let Some(new_pid) = moved_action_owner.get(&(pid, paid.clone()))
         {
             tws.trajectory.parent_trajectory_id = Some(new_pid.clone());
@@ -1863,24 +2193,23 @@ fn resolve_lineage_and_compaction(
             && let Some(pid) = &tws.trajectory.parent_trajectory_id
         {
             if let Some(peid) = &tws.trajectory.parent_event_id {
-                tws.trajectory.parent_step_id =
-                    event_to_step.get(&(pid.clone(), peid.clone())).copied();
+                tws.trajectory.parent_step_id = event_step_id(&event_indices, pid, peid);
             } else if let Some(paid) = &tws.trajectory.parent_action_id {
-                tws.trajectory.parent_step_id =
-                    action_to_step.get(&(pid.clone(), paid.clone())).copied();
+                tws.trajectory.parent_step_id = action_step_id(&action_indices, pid, paid);
             }
         }
 
         // Compute ancestor_trajectory_ids and trajectory_depth.
         let mut ancestors = Vec::new();
         let mut cur = tws.trajectory.parent_trajectory_id.as_deref();
-        let mut guard = 0;
+        let mut visited = HashSet::new();
         while let Some(pid) = cur {
-            ancestors.push(pid.to_owned());
-            guard += 1;
-            if guard > 64 {
-                break;
+            if !visited.insert(pid) {
+                return Err(crate::Error::Invalid(format!(
+                    "trajectory parent cycle at {pid}"
+                )));
             }
+            ancestors.push(pid.to_owned());
             cur = parent_map.get(pid).and_then(Option::as_deref);
         }
         ancestors.reverse();
@@ -1898,20 +2227,17 @@ fn resolve_lineage_and_compaction(
                 if comp.step_id_start.is_none()
                     && let Some(eid) = &comp.event_id_start
                 {
-                    comp.step_id_start = event_to_step
-                        .get(&(tws.trajectory_id.clone(), eid.clone()))
-                        .copied()
+                    comp.step_id_start = event_step_id(&event_indices, &tws.trajectory_id, eid)
                         .or_else(|| pre_events.is_some_and(|s| s.contains(eid)).then_some(1));
                 }
                 if comp.step_id_end.is_none()
                     && let Some(eid) = &comp.event_id_end
                 {
-                    comp.step_id_end = event_to_step
-                        .get(&(tws.trajectory_id.clone(), eid.clone()))
-                        .copied()
+                    comp.step_id_end = event_step_id(&event_indices, &tws.trajectory_id, eid)
                         .or_else(|| pre_events.is_some_and(|s| s.contains(eid)).then_some(1));
                 }
             }
         }
     }
+    Ok(())
 }

@@ -1,6 +1,7 @@
 use http::{HeaderMap, Method, Uri, header, request::Parts, uri::PathAndQuery};
 
-use mpx_protocol::{Endpoint, Error, Protocol, Result, headers::filtered_request_headers};
+use mpx_codec::{Endpoint, Error, Result, headers::filtered_request_headers};
+use mpx_model::Protocol;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
 const PROTOCOL: Protocol = Protocol::Interactions;
@@ -59,29 +60,19 @@ pub(super) fn encode_request<B>(
         .map_err(|error| Error::Http {
             message: error.to_string(),
         })?;
-    let outbound = request.headers_mut();
+    let mut outbound = filtered_request_headers(headers);
+    outbound.retain(|name, _| !is_client_identity_header(name.as_str()));
     if let Some(stream) = stream {
-        outbound.insert(
-            header::ACCEPT,
-            http::HeaderValue::from_static(if stream {
-                "text/event-stream"
-            } else {
-                "application/json"
-            }),
-        );
-        for name in [
-            header::ACCEPT,
-            header::CONTENT_TYPE,
-            header::CONTENT_ENCODING,
-        ] {
-            if let Some(value) = headers.get(&name) {
-                outbound.insert(name, value.clone());
-            }
-        }
-    } else {
-        *outbound = filtered_request_headers(headers);
-        outbound.retain(|name, _| !is_client_identity_header(name.as_str()));
+        let accept = if stream {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        outbound
+            .entry(header::ACCEPT)
+            .or_insert_with(|| http::HeaderValue::from_static(accept));
     }
+    *request.headers_mut() = outbound;
     Ok(request)
 }
 

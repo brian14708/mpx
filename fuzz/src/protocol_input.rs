@@ -7,7 +7,10 @@ use std::fmt::Write as _;
 
 use arbitrary::{Arbitrary, Unstructured};
 use bytes::Bytes;
-use mpx_protocol::Protocol;
+use mpx_model::{
+    Protocol, ReasoningEffort,
+    capability::{ModelCapabilities, ModelMatch},
+};
 use serde_json::{Value, json};
 
 use crate::{PROTOCOLS, cuts_from_pairs};
@@ -56,12 +59,12 @@ macro_rules! fixture {
             protocol: Protocol::$protocol,
             name: $name,
             request: include_bytes!(concat!(
-                "../../crates/mpx-protocol/src/",
+                "../../crates/mpx-codec/src/",
                 $module,
                 "/fixtures/request.json"
             )),
             response: include_bytes!(concat!(
-                "../../crates/mpx-protocol/src/",
+                "../../crates/mpx-codec/src/",
                 $module,
                 "/fixtures/response.json"
             )),
@@ -69,7 +72,7 @@ macro_rules! fixture {
             // the blank line that dispatches the final event, so do the same here.
             stream: concat!(
                 include_str!(concat!(
-                    "../../crates/mpx-protocol/src/",
+                    "../../crates/mpx-codec/src/",
                     $module,
                     "/fixtures/stream.sse"
                 )),
@@ -95,34 +98,39 @@ pub fn fixture(selector: u8) -> &'static Fixture {
     &FIXTURES[usize::from(selector) % FIXTURES.len()]
 }
 
-/// Byte-order mark that stream decoders must skip.
-macro_rules! bom {
-    () => {
-        "\u{feff}"
-    };
-}
-
-/// An SSE comment that carries no model semantics.
-macro_rules! ignored_comment {
-    () => {
-        ": ignored comment\n"
-    };
-}
-
 /// Prefixes that Generated stream inputs put before the fixture, picked by the first payload byte.
 pub const STREAM_PREFIXES: [&[u8]; 4] = [
-    bom!().as_bytes(),
-    ignored_comment!().as_bytes(),
-    concat!(bom!(), bom!()).as_bytes(),
-    concat!(ignored_comment!(), bom!()).as_bytes(),
+    "\u{feff}".as_bytes(),
+    ": ignored comment\n".as_bytes(),
+    "\u{feff}\u{feff}".as_bytes(),
+    ": ignored comment\n\u{feff}".as_bytes(),
 ];
 
 /// A Responses stream with two content parts and an interleaved function call.
 pub const RESPONSES_INTERLEAVED: &str =
-    include_str!("../../crates/mpx-protocol/tests/contracts/fixtures/responses_interleaved.sse");
+    include_str!("../../crates/mpx-codec/tests/contracts/fixtures/responses_interleaved.sse");
 
 /// Selects buffered Responses compaction in the request and response targets.
 pub const RESPONSES_COMPACTION: u8 = 0x20;
+
+/// The top two request flag bits select the relationship independently of
+/// the wire IDs. An identical ID can refer to different providers' models.
+pub const EQUIVALENT: u8 = 0x40;
+pub const DIFFERENT: u8 = 0x80;
+pub const UNRESOLVED: u8 = 0xc0;
+
+pub fn request_profile(target: Protocol, flags: u8) -> Option<ModelCapabilities> {
+    let mut profile = ModelCapabilities::for_protocol(target);
+    profile.model_match = match flags & 0xc0 {
+        EQUIVALENT => ModelMatch::Equivalent,
+        DIFFERENT => ModelMatch::Different,
+        UNRESOLVED => ModelMatch::Unknown,
+        _ => return None,
+    };
+    profile.sampling = false;
+    profile.reasoning_efforts = [ReasoningEffort::Low].into();
+    Some(profile)
+}
 
 /// A compacted context with a retained message, an opaque item, and billed usage.
 pub const COMPACTION_RESPONSE: &[u8] = br#"{

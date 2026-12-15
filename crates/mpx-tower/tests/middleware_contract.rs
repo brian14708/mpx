@@ -6,7 +6,8 @@ use std::fmt::Write as _;
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Full};
-use mpx_protocol::{Endpoint, Protocol, RequestExt as _, Transcoder, UpstreamScope};
+use mpx_codec::{Endpoint, RequestExt as _, Transcoder, UpstreamScope};
+use mpx_model::Protocol;
 use mpx_redact::{Matcher, Redactor, Replacement, ReplacementMap, Rules, Slot};
 use mpx_tower::{Ingress, IngressLayer, Upstream, UpstreamService};
 use mpx_tower::{Redaction, RedactionLayer};
@@ -321,7 +322,10 @@ async fn session_id_scopes_redaction_markers_and_aliases() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the contract verifies structured field redaction and streamed argument restoration together"
+)]
 async fn redacts_structured_tool_fields_and_restores_streamed_arguments() {
     for upstream_streams in [false, true] {
         let transport = service_fn(move |request: Request<Body>| async move {
@@ -685,7 +689,7 @@ async fn restores_complete_and_streamed_responses() {
 #[tokio::test]
 async fn restores_across_protocols_and_preserves_original_marker_text() {
     const MESSAGES_STREAM: &str =
-        include_str!("../../mpx-protocol/src/anthropic_messages/fixtures/stream.sse");
+        include_str!("../../mpx-codec/src/anthropic_messages/fixtures/stream.sse");
     let rules = Rules::new([(Matcher::literal(SECRET), replacement())]);
     let literal = Redactor::new(&rules).mask(SECRET).unwrap().into_owned();
     for (upstream_streams, client_streams) in [(false, false), (true, true), (true, false)] {
@@ -762,16 +766,110 @@ async fn restores_across_protocols_and_preserves_original_marker_text() {
 }
 
 #[tokio::test]
-async fn block_rule_returns_forbidden_before_dispatch() {
-    async fn unexpected_dispatch(
-        _: Request<Body>,
-    ) -> Result<Response<Full<Bytes>>, mpx_tower::BoxError> {
-        panic!("blocked requests must never dispatch");
-    }
+async fn embedded_messages_session_is_redacted_in_both_normalized_and_wire_fields() {
+    let transport = service_fn(|request: Request<Body>| async move {
+        let bytes = request.into_body().collect().await.unwrap().to_bytes();
+        let wire: Value = serde_json::from_slice(&bytes).unwrap();
+        let id: Value =
+            serde_json::from_str(wire["metadata"]["user_id"].as_str().unwrap()).unwrap();
+        assert_eq!(id["session_id"], "masked");
+        assert_eq!(id["device_id"], "kept");
+        assert!(wire["metadata"].get("session_id").is_none());
+        Ok::<_, mpx_tower::BoxError>(Response::new(Full::new(Bytes::from_static(
+            br#"{"id":"r","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#,
+        ))))
+    });
+    let rules = Rules::new([(Matcher::literal(SECRET), Replacement::mask("masked"))]);
+    let service = gateway(transport, RedactionLayer::new(rules), Protocol::Messages);
+    let input = json!({"model":"m","max_tokens":64,"messages":[{"role":"user","content":"hi"}],
+        "metadata":{"user_id":r#"{"session_id":"Nightjar\u0020Project","device_id":"kept"}"#}});
+    let request = Request::post("/v1/messages")
+        .body(Full::new(Bytes::from(input.to_string())))
+        .unwrap();
+    let response = service.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
 
+#[tokio::test]
+async fn redacts_session_and_every_value_of_repeated_json_keys() {
+    const INPUT: &str =
+        r#"[{"Nightjar Project" : "Nightjar\u0020Project","Nightjar Project":"public"}]"#;
+    const MASKED: &str = r#"[{"Nightjar Project" : "masked\"","Nightjar Project":"public"}]"#;
+    for (index, input) in [
+        json!({"model":"m","metadata":{"session_id":SECRET},"messages":[{"role":"user","content":"hi"}]}),
+        json!({"model":"m","messages":[{"role":"user","content":INPUT}]}),
+        json!({"model":"m","messages":[{"role":"user","content":"hi"},
+            {"role":"assistant","tool_calls":[{"type":"function","id":"c",
+                "function":{"name":"f","arguments":INPUT}}]},
+            {"role":"tool","tool_call_id":"c","content":"ok"}]}),
+    ].into_iter().enumerate() {
+        for block in [true, false] {
+            let transport = service_fn(move |request: Request<Body>| async move {
+                assert!(!block, "blocked input reached transport");
+                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                match index {
+                    0 => assert_eq!(body["metadata"]["session_id"], "masked\""),
+                    1 => assert_eq!(body["messages"][0]["content"], MASKED),
+                    _ => assert_eq!(body["messages"][1]["tool_calls"][0]["function"]["arguments"], MASKED),
+                }
+                Ok::<_, mpx_tower::BoxError>(echo("ok", false))
+            });
+            let replacement = if block { Replacement::block() } else { Replacement::mask("masked\"") };
+            let rules = Rules::new([(Matcher::literal(SECRET), replacement)]);
+            let gateway = gateway(transport, RedactionLayer::new(rules), Protocol::ChatCompletions);
+            let request = Request::post("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(input.to_string()))).unwrap();
+            let response = gateway.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), if block { StatusCode::FORBIDDEN } else { StatusCode::OK }, "case {index}");
+        }
+    }
+}
+
+async fn blocked_dispatch(_: Request<Body>) -> Result<Response<Full<Bytes>>, mpx_tower::BoxError> {
+    panic!("blocked requests must never dispatch")
+}
+
+#[tokio::test]
+async fn sensitive_values_that_cannot_be_safely_rewritten_reject_dispatch() {
+    const MATCH: &str = "private_value";
+    let public = json!([{"role":"user","content":"hi"}]);
+    for input in [
+        json!({"model":"m","stop":[MATCH],"messages":public}),
+        json!({"model":"m","messages":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"https://example.test/private_value"}}]}]}),
+        json!({"model":"m","messages":public,"tools":[{"type":"function",
+            "function":{"name":MATCH,"parameters":{"type":"object"}}}]}),
+        json!({"model":"m","messages":[{"role":"user","content":"hi"},
+            {"role":"assistant","tool_calls":[{"type":"function","id":"c",
+                "function":{"name":MATCH,"arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"c","content":"ok"}]}),
+    ] {
+        for rule in [Replacement::block(), Replacement::mask("masked")] {
+            let rules = Rules::new([(Matcher::literal(MATCH), rule)]);
+            let transport = service_fn(blocked_dispatch);
+            let gateway = gateway(
+                transport,
+                RedactionLayer::new(rules),
+                Protocol::ChatCompletions,
+            );
+            let request = Request::post("/v1/chat/completions")
+                .body(Full::new(Bytes::from(input.to_string())))
+                .unwrap();
+            let response = gateway.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(!String::from_utf8_lossy(&body).contains(MATCH));
+        }
+    }
+}
+
+#[tokio::test]
+async fn block_rule_returns_forbidden_before_dispatch() {
     let rules = Rules::new([(email_matcher(), Replacement::block())]);
     let gateway = gateway(
-        service_fn(unexpected_dispatch),
+        service_fn(blocked_dispatch),
         RedactionLayer::new(rules),
         Protocol::ChatCompletions,
     );
@@ -797,7 +895,7 @@ async fn rejected_redaction_releases_inner_capacity() {
     use std::convert::Infallible;
 
     use futures_util::FutureExt as _;
-    use mpx_protocol::{Message, ModelRequest, Role};
+    use mpx_model::{Message, ModelRequest, Role};
     use mpx_tower::ResponseBody;
     use tower::{Layer, Service, limit::ConcurrencyLimit};
 

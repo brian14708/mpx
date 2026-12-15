@@ -44,6 +44,7 @@ pub struct Rules {
 
 struct CompiledRules {
     literals: Option<(AhoCorasick, Vec<usize>)>,
+    fallback_literals: Vec<usize>,
     regexes: Option<(RegexSet, Vec<usize>)>,
     fallback_regexes: Vec<usize>,
     customs: Vec<usize>,
@@ -162,6 +163,12 @@ impl Rules {
             }
         }
 
+        for &rule_idx in &compiled.fallback_literals {
+            for span in self.entries[rule_idx].0.find(text)? {
+                matches.push((span, rule_idx));
+            }
+        }
+
         if let Some((set, rule_indices)) = &compiled.regexes {
             for pattern_idx in set.matches(text) {
                 let rule_idx = rule_indices[pattern_idx];
@@ -209,20 +216,6 @@ impl Rules {
             }
         }
 
-        // Check for blocking rules before merging so a block always wins.
-        if matches
-            .iter()
-            .any(|&(_, rule_idx)| self.entries[rule_idx].1.is_block())
-        {
-            return Ok(matches
-                .into_iter()
-                .map(|(span, rule_idx)| RuleMatch {
-                    span,
-                    replacement: &self.entries[rule_idx].1,
-                })
-                .collect());
-        }
-
         // Leftmost, longest wins; rule index breaks identical-span ties.
         matches.sort_unstable_by_key(|(span, rule_idx)| (span.start, Reverse(span.end), *rule_idx));
         matches.dedup_by(|next, current| {
@@ -230,6 +223,10 @@ impl Rules {
                 return false;
             }
             current.0.end = current.0.end.max(next.0.end);
+            // A nested or overlapping block must still stop the whole request.
+            if self.entries[next.1].1.is_block() {
+                current.1 = next.1;
+            }
             true
         });
 
@@ -265,13 +262,13 @@ impl CompiledRules {
             }
         }
 
-        let literals = (!literal_patterns.is_empty())
-            .then(|| {
-                AhoCorasick::new(&literal_patterns)
-                    .ok()
-                    .map(|automaton| (automaton, literal_indices))
-            })
-            .flatten();
+        let (literals, fallback_literals) = if literal_patterns.is_empty() {
+            (None, Vec::new())
+        } else if let Ok(automaton) = AhoCorasick::new(&literal_patterns) {
+            (Some((automaton, literal_indices)), Vec::new())
+        } else {
+            (None, literal_indices)
+        };
 
         let (regexes, fallback_regexes) = if regex_patterns.is_empty() {
             (None, Vec::new())
@@ -283,6 +280,7 @@ impl CompiledRules {
 
         Self {
             literals,
+            fallback_literals,
             regexes,
             fallback_regexes,
             customs,
@@ -313,4 +311,23 @@ pub(crate) fn replace_matches<'a>(
     }
     output.push_str(&text[cursor..]);
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_rules_fall_back_without_the_automaton() {
+        let mut rules = Rules::new([
+            (Matcher::literal("secret"), Replacement::mask("A")),
+            (Matcher::literal("éé"), Replacement::mask("B")),
+        ]);
+        let mut compiled = CompiledRules::build(&rules.entries);
+        compiled.fallback_literals = compiled.literals.take().expect("literal automaton").1;
+        rules.compiled = Arc::new(OnceLock::new());
+        assert!(rules.compiled.set(compiled).is_ok());
+
+        assert_eq!(rules.find("a secret ééé").unwrap(), [2..8, 9..15]);
+    }
 }

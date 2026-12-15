@@ -51,6 +51,11 @@ def main():
 
 def run_targets(targets, seconds, jobs, corpus):
     subprocess.run(
+        ["cargo", "test", "--quiet", "--locked", "--manifest-path", "fuzz/Cargo.toml",
+         "--lib"],
+        cwd=ROOT, check=True,
+    )
+    subprocess.run(
         ["cargo", "run", "--quiet", "--locked", "--manifest-path", "fuzz/Cargo.toml",
          "--example", "seed", "--", str(corpus)],
         cwd=ROOT, check=True,

@@ -12,9 +12,10 @@ use futures_util::stream;
 use http::{Request, Response, StatusCode, Uri, header};
 use http_body::Frame;
 use http_body_util::{Full, StreamBody};
-use mpx_protocol::{
-    CacheWriteHint, ClientContext, Message, ModelRequest, ModelResponseBody, PromptCachePolicy,
-    Protocol, RequestExt as _, RequestUsageHints, Role, StreamEvent, Transcoder, UpstreamScope,
+use mpx_codec::{ClientContext, ModelResponseBody, RequestExt as _, Transcoder, UpstreamScope};
+use mpx_model::{
+    CacheWriteHint, Message, ModelRequest, PromptCachePolicy, Protocol, RequestUsageHints, Role,
+    StreamEvent,
     prompt_cache::{Breakpoint, Lifetime, PromptBoundary, PromptGap},
 };
 use mpx_tower::{
@@ -157,6 +158,48 @@ async fn client_retries_transient_http_errors_and_preserves_terminal_errors() {
             ));
         }
     }
+}
+
+#[tokio::test]
+async fn aborting_a_client_during_retry_backoff_prevents_another_dispatch() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (dispatched, mut first_dispatch) = tokio::sync::mpsc::unbounded_channel();
+    let transport = service_fn({
+        let attempts = Arc::clone(&attempts);
+        move |_: Request<Body>| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            let _ = dispatched.send(());
+            async move {
+                Ok::<_, BoxError>(
+                    Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .header("retry-after-ms", "200")
+                        .body(Full::new(Bytes::from_static(
+                            br#"{"type":"error","error":{"type":"api_error","message":"try later"}}"#,
+                        )))
+                        .unwrap(),
+                )
+            }
+        }
+    });
+    let client = ClientLayer::new()
+        .default_upstream(Upstream::new(
+            Protocol::Messages,
+            Uri::from_static("https://upstream.example"),
+        ))
+        .with_config(ClientConfig {
+            retry_limit: 1,
+            continuation_limit: 0,
+            ..ClientConfig::default()
+        })
+        .layer(transport);
+    let request = Request::new(ModelRequest::builder().model("claude-sonnet-4-8").build());
+    let task = tokio::spawn(client.oneshot(request));
+    first_dispatch.recv().await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
 }
 
 async fn attempts_for(status: StatusCode, headers: &[(&str, &str)], error: &'static str) -> usize {
@@ -410,7 +453,7 @@ async fn cache_retry_distinguishes_root_and_inline_cache_control() {
             .unwrap();
         raw.context_mut()
             .set_source_prompt_cache_scope(scope.clone());
-        let mut request = transcoder.decode_http_request(raw).unwrap();
+        let request = transcoder.decode_http_request(raw).unwrap();
         let initial = transcoder
             .encode_http_request_for_upstream(&request, &scope)
             .unwrap();
@@ -430,17 +473,11 @@ async fn cache_retry_distinguishes_root_and_inline_cache_control() {
             )
             .await
             .unwrap();
-        let mpx_tower::ResponseBody::Model(ModelResponseBody::Error(error)) = response.body()
-        else {
-            panic!("expected error response");
-        };
-        assert!(transcoder.prepare_retry(
-            &mut request,
-            &scope,
-            response.status(),
-            response.extensions(),
-            error
+        assert!(matches!(
+            response.body(),
+            mpx_tower::ResponseBody::Model(ModelResponseBody::Error(_))
         ));
+        assert!(transcoder.prepare_cache_retry(&request, response.extensions()));
         let retry = transcoder
             .encode_http_request_for_upstream(&request, &scope)
             .unwrap();
@@ -470,7 +507,7 @@ async fn cache_retry_detects_opaque_only_options() {
         .unwrap();
     raw.context_mut()
         .set_source_prompt_cache_scope(scope.clone());
-    let mut request = transcoder.decode_http_request(raw).unwrap();
+    let request = transcoder.decode_http_request(raw).unwrap();
     let initial = transcoder
         .encode_http_request_for_upstream(&request, &scope)
         .unwrap();
@@ -488,16 +525,11 @@ async fn cache_retry_detects_opaque_only_options() {
         )
         .await
         .unwrap();
-    let mpx_tower::ResponseBody::Model(ModelResponseBody::Error(error)) = response.body() else {
-        panic!("expected error response");
-    };
-    assert!(transcoder.prepare_retry(
-        &mut request,
-        &scope,
-        response.status(),
-        response.extensions(),
-        error
+    assert!(matches!(
+        response.body(),
+        mpx_tower::ResponseBody::Model(ModelResponseBody::Error(_))
     ));
+    assert!(transcoder.prepare_cache_retry(&request, response.extensions()));
     let retry = transcoder
         .encode_http_request_for_upstream(&request, &scope)
         .unwrap();

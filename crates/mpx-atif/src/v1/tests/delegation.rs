@@ -1,5 +1,5 @@
 use mpx_graph::{CallOutcome, Delegation, MessageGraph, Result, Thread, ThreadMetadata};
-use mpx_protocol::{ContentBlock, Message, Role};
+use mpx_model::{Block, Message, Role};
 use serde_json::Value;
 
 use super::support::{
@@ -11,22 +11,17 @@ fn launch_messages(id: &str, name: &str, arguments: &Value, is_error: bool) -> [
     [
         Message::builder()
             .role(Role::Assistant)
-            .content(vec![ContentBlock::tool_call(
-                id,
-                name,
-                arguments.to_string(),
-            )])
+            .content(vec![Block::tool_call(id, name, arguments.to_string())])
             .build(),
         Message::builder()
             .role(Role::Tool)
-            .content(vec![ContentBlock::ToolResult {
+            .content(vec![Block::ToolResult(mpx_model::ToolResultBlock {
                 call_id: id.into(),
                 name: Some(name.into()),
-                content: vec![ContentBlock::text("result")],
-                discovered_tools: None,
-                is_error: Some(is_error),
-                extensions: mpx_protocol::Extensions::new(),
-            }])
+                output: mpx_model::ToolOutput::text("result"),
+                status: Some(is_error).into(),
+                extensions: mpx_model::Extensions::new(),
+            })])
             .build(),
     ]
 }
@@ -41,7 +36,7 @@ fn atif_embeds_nested_agents_on_the_branch_with_a_unique_launch() -> Result<()> 
             is_error,
         )
     };
-    let mut snapshot = MessageGraph::empty("conversation");
+    let mut snapshot = MessageGraph::new("conversation");
     let message = |text| Message::text(Role::User, text);
     let worker = launch("worker", "reused", "Agent", false);
     let [mut calls, mut results] = launch("unrelated", "check", "check", true);
@@ -118,7 +113,7 @@ fn atif_embeds_nested_agents_on_the_branch_with_a_unique_launch() -> Result<()> 
 
 #[test]
 fn unanchored_subagent_branch_remains_a_top_level_trajectory() -> Result<()> {
-    let mut snapshot = MessageGraph::empty("conversation");
+    let mut snapshot = MessageGraph::new("conversation");
     for (sequence, id) in [(1, "main-a"), (2, "main-b"), (3, "worker")] {
         let call = record(
             id,
@@ -145,7 +140,7 @@ fn unanchored_subagent_branch_remains_a_top_level_trajectory() -> Result<()> {
 
 #[test]
 fn thread_metadata_worker_embeds_when_the_parent_has_several_tips() -> Result<()> {
-    let mut graph = MessageGraph::empty("conversation");
+    let mut graph = MessageGraph::new("conversation");
     let mut parent = record(
         "parent",
         1,
@@ -179,7 +174,7 @@ fn thread_metadata_worker_embeds_when_the_parent_has_several_tips() -> Result<()
 
     let worker = graph.thread("worker").unwrap();
     let Delegation { parent, launches } = worker.delegation().unwrap();
-    assert_eq!(parent.tip(), "parent-right");
+    assert_eq!(parent.tip_id(), "parent-right");
     assert_eq!(launches, []);
 
     let documents = atif_branches(&graph)?;
@@ -198,7 +193,7 @@ fn thread_metadata_worker_embeds_when_the_parent_has_several_tips() -> Result<()
 
 #[test]
 fn combines_thread_metadata_with_launches_across_tool_formats() -> Result<()> {
-    let mut graph = MessageGraph::empty("conversation");
+    let mut graph = MessageGraph::new("conversation");
     let launches = [
         (
             "worker-a",
@@ -289,7 +284,7 @@ fn combines_thread_metadata_with_launches_across_tool_formats() -> Result<()> {
 
 #[test]
 fn claude_forked_skill_links_to_the_main_history_that_records_the_launch() -> Result<()> {
-    let mut graph = MessageGraph::empty("conversation");
+    let mut graph = MessageGraph::new("conversation");
     let launch = concat!(
         "<local-command-stdout>Running in the background as @review</local-command-stdout>\n",
         r#"<forked-skill-launch>{"agentId":"worker","skillName":"review"}</forked-skill-launch>"#,
@@ -357,9 +352,9 @@ fn claude_forked_skill_links_to_the_main_history_that_records_the_launch() -> Re
         .delegation()
         .unwrap()
         .parent;
-    assert_eq!(parent.tip(), "main");
+    assert_eq!(parent.tip_id(), "main");
     assert_eq!(
-        parent.tips().map(Thread::tip).collect::<Vec<_>>(),
+        parent.tips().map(Thread::tip_id).collect::<Vec<_>>(),
         ["other-main-branch", "main"]
     );
     let documents = atif_branches(&graph)?;
@@ -388,7 +383,7 @@ fn trajectory_reply_models(trajectory: &Value) -> Vec<&str> {
 
 #[test]
 fn atif_restricts_replays_and_response_continuations_to_their_threads() -> Result<()> {
-    let mut snapshot = MessageGraph::empty("conversation");
+    let mut snapshot = MessageGraph::new("conversation");
     let history: &[Message] = &[
         Message::text(Role::User, "Question"),
         Message::text(Role::Assistant, "Reply"),
@@ -436,7 +431,7 @@ fn atif_restricts_replays_and_response_continuations_to_their_threads() -> Resul
 
 #[test]
 fn atif_infers_worker_for_headerless_continuations() -> Result<()> {
-    let mut snapshot = MessageGraph::empty("conversation");
+    let mut snapshot = MessageGraph::new("conversation");
     for (sequence, (id, previous)) in (1..).zip([
         ("main", None),
         ("worker-start", None),
@@ -475,7 +470,7 @@ fn atif_infers_worker_for_headerless_continuations() -> Result<()> {
 
 #[test]
 fn streamed_atif_follows_the_main_branch_to_its_tip() -> Result<()> {
-    let mut snapshot = MessageGraph::empty("conversation");
+    let mut snapshot = MessageGraph::new("conversation");
     let main = codex_observation("conversation", None);
     let worker = codex_observation("worker", Some("conversation"));
     for (sequence, (id, previous, observation)) in (1..).zip([

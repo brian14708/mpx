@@ -4,15 +4,16 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use http::{Request, Response, StatusCode, Uri, header};
 use http_body_util::Full;
-use mpx_protocol::{
-    BlockDelta, CacheWrite, ContentBlock, ModelRequest, ModelResponseBody, Protocol, ServiceTier,
-    StopReason, StreamEvent, Transcoder,
+use mpx_codec::{ModelResponseBody, Transcoder};
+use mpx_model::{
+    Block, BlockDelta, CacheWrite, ModelRequest, Protocol, ServiceTier, StopReason, StreamEvent,
 };
 use mpx_tower::{
     BoxError, ClientConfig, ClientLayer, ContinuationOrigin, IngressLayer, Upstream,
@@ -98,7 +99,7 @@ async fn client_replays_hosted_tool_blocks_when_resuming_a_buffered_pause() {
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
     assert_eq!(body.id, "msg-paused");
     assert_eq!(body.content.len(), 4);
-    assert_eq!(body.content.last(), Some(&ContentBlock::text("done")));
+    assert_eq!(body.content.last(), Some(&Block::text("done")));
     assert_eq!(body.stop_reason.value(), Some(&StopReason::EndTurn));
     assert_eq!(
         (body.usage.input_tokens, body.usage.output_tokens),
@@ -261,6 +262,82 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"busy"}}
         events.into_events().await.unwrap().as_slice(),
         [StreamEvent::MessageStart { .. }, .., StreamEvent::Error { error }] if error.message == "busy"
     ));
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn dropping_a_paused_stream_before_its_end_skips_continuation() {
+    const PAUSED: &[u8] = br#"data: {"type":"message_start","message":{"id":"msg-paused","model":"claude-sonnet-4-8"}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"paused"}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"pause_turn"},"usage":{"output_tokens":1}}
+
+data: {"type":"message_stop"}
+
+"#;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let transport = service_fn({
+        let attempts = Arc::clone(&attempts);
+        move |_: Request<Body>| {
+            let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+            async move {
+                let body = if attempt == 0 {
+                    Bytes::from_static(PAUSED)
+                } else {
+                    Bytes::from_static(MESSAGES_SUCCESS)
+                };
+                Ok::<_, BoxError>(
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Full::new(body))
+                        .unwrap(),
+                )
+            }
+        }
+    });
+    let client = ClientLayer::new()
+        .default_upstream(Upstream::new(
+            Protocol::Messages,
+            Uri::from_static("https://upstream.example"),
+        ))
+        .with_config(ClientConfig {
+            retry_limit: 0,
+            continuation_limit: 1,
+            ..ClientConfig::default()
+        })
+        .layer(transport);
+    let request = Request::new(
+        ModelRequest::builder()
+            .model("claude-sonnet-4-8")
+            .stream(true)
+            .build(),
+    );
+    let response = client.oneshot(request).await.unwrap();
+    let mpx_tower::ResponseBody::Model(ModelResponseBody::Stream(mut events)) =
+        response.into_body()
+    else {
+        panic!("expected streaming response");
+    };
+    assert!(matches!(
+        events.try_next().await.unwrap(),
+        Some(StreamEvent::MessageStart { .. })
+    ));
+    assert!(matches!(
+        events.try_next().await.unwrap(),
+        Some(StreamEvent::BlockStart { .. })
+    ));
+    assert!(matches!(
+        events.try_next().await.unwrap(),
+        Some(StreamEvent::BlockDelta {
+            delta: BlockDelta::Text(text),
+            ..
+        }) if text == "paused"
+    ));
+    drop(events);
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
 }
 
@@ -440,10 +517,7 @@ async fn generate_content_continuation_reuses_the_prompt_and_latest_token() {
         panic!("expected complete response");
     };
     assert_eq!(attempts.load(Ordering::Relaxed), 3);
-    assert_eq!(
-        body.content,
-        ["one", " two", " three"].map(ContentBlock::text)
-    );
+    assert_eq!(body.content, ["one", " two", " three"].map(Block::text));
     assert_eq!(body.stop_reason.value(), Some(&StopReason::EndTurn));
     assert_eq!(body.usage.output_tokens, Some(3));
 }

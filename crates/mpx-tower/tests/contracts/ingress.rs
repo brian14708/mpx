@@ -14,10 +14,8 @@ use bytes::Bytes;
 use http::{Request, Response, StatusCode, Uri, header};
 use http_body::{Body as HttpBody, Frame};
 use http_body_util::Full;
-use mpx_protocol::{
-    ApiError, ApiErrorKind, ContentBlock, ModelRequest, ModelResponse, ModelResponseBody, Protocol,
-    Role, Transcoder,
-};
+use mpx_codec::{ModelResponseBody, Transcoder};
+use mpx_model::{ApiError, ApiErrorKind, Block, ModelRequest, ModelResponse, Protocol, Role};
 use mpx_tower::{BoxError, IngressLayer, ResponseBody, Upstream, UpstreamService, transport::Body};
 use serde_json::json;
 use tower::{Layer, Service, ServiceExt, buffer::Buffer, limit::ConcurrencyLimit, service_fn};
@@ -59,7 +57,7 @@ impl Service<Request<ModelRequest>> for CountingModelService {
                 ModelResponse::builder()
                     .id("count")
                     .model("gpt-5.6-sol")
-                    .content(vec![ContentBlock::text(format!("call-{}", self.calls))])
+                    .content(vec![Block::text(format!("call-{}", self.calls))])
                     .build(),
             ),
         ))))
@@ -88,7 +86,7 @@ impl Service<Request<ModelRequest>> for ReadinessProbe {
                 ModelResponse::builder()
                     .id("probe")
                     .model("gpt-5.6-sol")
-                    .content(vec![ContentBlock::text("ok")])
+                    .content(vec![Block::text("ok")])
                     .build(),
             ),
         ))))
@@ -185,7 +183,7 @@ impl Service<Request<ModelRequest>> for ReadinessBarrier {
                 ModelResponse::builder()
                     .id("barrier")
                     .model("gpt-5.6-sol")
-                    .content(vec![ContentBlock::text("ok")])
+                    .content(vec![Block::text("ok")])
                     .build(),
             ),
         ))))
@@ -244,7 +242,7 @@ async fn ingress_translates_raw_client_http_through_model_service() {
                 ModelResponse::builder()
                     .id("resp")
                     .model("gpt-5.6-sol")
-                    .content(vec![ContentBlock::text("hello from model")])
+                    .content(vec![Block::text("hello from model")])
                     .build(),
             ),
         )))
@@ -379,7 +377,7 @@ async fn echo(request: Request<Full<Bytes>>) -> Response<Body> {
                 .first()
                 .and_then(|message| message.content.first())
                 .map_or_else(String::new, |block| match block {
-                    ContentBlock::Text { text, .. } => text.clone(),
+                    Block::Text(part) => part.text().to_owned(),
                     _ => String::new(),
                 });
             Ok::<_, Infallible>(Response::new(ResponseBody::Model(
@@ -387,7 +385,7 @@ async fn echo(request: Request<Full<Bytes>>) -> Response<Body> {
                     ModelResponse::builder()
                         .id("r")
                         .model("m")
-                        .content(vec![ContentBlock::text(text)])
+                        .content(vec![Block::text(text)])
                         .build(),
                 ),
             )))

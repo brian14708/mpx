@@ -1,6 +1,8 @@
 // Integration tests expose no library API.
-#![allow(missing_docs)]
+#![expect(missing_docs, reason = "integration tests expose no library API")]
 
+#[cfg(feature = "store")]
+mod capture;
 mod client;
 mod client_providers;
 mod gateway_operations;
@@ -8,20 +10,19 @@ mod ingress;
 mod passthrough;
 mod upstream;
 
-#[allow(dead_code)]
-#[path = "../../../mpx-protocol/src/test_support.rs"]
-mod test_support;
+#[path = "../support/mod.rs"]
+mod support;
 
 use bytes::Bytes;
 use http::{Request, Response};
 use http_body_util::Full;
-use mpx_protocol::{Protocol, Transcoder};
-use mpx_tower::transport as test_transport;
+use mpx_codec::Transcoder;
+use mpx_model::Protocol;
 use mpx_tower::{BoxError, Client, ClientLayer, Ingress, IngressLayer, Upstream, transport::Body};
 use serde_json::Value;
 use tower::Layer;
 
-use test_support::{body, collect_body, collect_json, request};
+use support::{body, collect_body, collect_json, request};
 
 const MESSAGES_SUCCESS: &[u8] = br#"{"id":"msg-done","type":"message","role":"assistant","model":"claude-sonnet-4-8","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":7,"service_tier":"standard","cache_creation_input_tokens":2,"cache_creation":{"ephemeral_5m_input_tokens":2}}}"#;
 

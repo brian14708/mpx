@@ -1,5 +1,5 @@
 use mpx_graph::{CallKind, CallOutcome, MessageGraph, Result};
-use mpx_protocol::{Message, Role};
+use mpx_model::{Message, Role};
 
 use super::support::{
     atif_branches, atif_session, codex_observation, record, request, response,
@@ -8,7 +8,7 @@ use super::support::{
 
 #[test]
 fn branch_export_leaves_a_future_response_reference_external() -> Result<()> {
-    let mut graph = MessageGraph::empty("conversation");
+    let mut graph = MessageGraph::new("conversation");
     for (sequence, id, previous, reply_id) in [
         (1, "first", Some("duplicate"), "parent"),
         (2, "tail", Some("parent"), "duplicate"),
@@ -23,7 +23,10 @@ fn branch_export_leaves_a_future_response_reference_external() -> Result<()> {
         graph.push_call(record)?;
     }
     let selected = graph.thread("tail").unwrap();
-    assert_eq!(selected.external_parent(), Some("duplicate"));
+    assert_eq!(
+        selected.external_parent().map(|key| key.response_id),
+        Some("duplicate")
+    );
     let atif = crate::v1::at_tip(&graph, "tail")?;
     assert_eq!(trajectory_reply_texts(&atif), ["first", "tail"]);
     assert!(atif.get("extra").is_none());
@@ -32,7 +35,7 @@ fn branch_export_leaves_a_future_response_reference_external() -> Result<()> {
 
 #[test]
 fn side_request_class_excludes_housekeeping_from_trajectory_links() -> Result<()> {
-    let mut graph = MessageGraph::empty("conversation");
+    let mut graph = MessageGraph::new("conversation");
     graph.push_call(record(
         "main",
         1,
@@ -53,7 +56,10 @@ fn side_request_class_excludes_housekeeping_from_trajectory_links() -> Result<()
     assert_eq!(graph.call("title"), Some(title));
 
     assert_eq!(
-        graph.tips().map(mpx_graph::Thread::tip).collect::<Vec<_>>(),
+        graph
+            .tips()
+            .map(mpx_graph::Thread::tip_id)
+            .collect::<Vec<_>>(),
         ["main"]
     );
     let documents = atif_branches(&graph)?;
@@ -67,8 +73,59 @@ fn side_request_class_excludes_housekeeping_from_trajectory_links() -> Result<()
 }
 
 #[test]
+fn interrupted_main_remains_the_session_root_and_keeps_its_worker() -> Result<()> {
+    for prior in [false, true] {
+        let mut graph = MessageGraph::new("conversation");
+        let main = codex_observation("conversation", None);
+        if prior {
+            graph.push_call(with_thread(
+                record(
+                    "first",
+                    1,
+                    request(vec![], None),
+                    CallOutcome::complete(response("first", "root")),
+                ),
+                main.clone(),
+            ))?;
+        }
+        graph.push_call(with_thread(
+            record(
+                "last",
+                2,
+                request(vec![Message::user("continue")], prior.then_some("first")),
+                CallOutcome::Interrupted {
+                    partial: Some(response("partial", "stopped")),
+                    error: None,
+                },
+            ),
+            main,
+        ))?;
+        for (id, sequence, parent) in [("worker", 3, Some("conversation")), ("unrelated", 4, None)]
+        {
+            graph.push_call(with_thread(
+                record(
+                    id,
+                    sequence,
+                    request(vec![], None),
+                    CallOutcome::complete(response(id, id)),
+                ),
+                codex_observation(id, parent),
+            ))?;
+        }
+        let documents = atif_session(&graph)?;
+        assert_eq!(documents.len(), 1, "prior={prior}");
+        assert_eq!(documents[0]["trajectory_id"], "last");
+        assert_eq!(
+            documents[0]["subagent_trajectories"][0]["trajectory_id"], "worker",
+            "prior={prior}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn session_export_includes_both_main_branches_and_their_workers() -> Result<()> {
-    let mut graph = MessageGraph::empty("conversation");
+    let mut graph = MessageGraph::new("conversation");
     let main = codex_observation("conversation", None);
     graph.push_call(with_thread(
         record(

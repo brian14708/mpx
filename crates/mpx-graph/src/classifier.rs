@@ -1,4 +1,4 @@
-use mpx_protocol::Message;
+use mpx_model::Message;
 
 use crate::{
     CallKind, CallRecord, ThreadRole,
@@ -30,7 +30,12 @@ pub fn classify_call(
         .iter()
         .rev()
         .find(|message| !message.is_request_instruction());
-    let capture = Capture { session, headers };
+    let request = call.as_deref().map(|call| &call.request);
+    let capture = Capture {
+        session,
+        headers,
+        request,
+    };
     let (agent, facts) = classify(
         None,
         capture.header("user-agent"),
@@ -116,7 +121,8 @@ fn classify(
 mod tests {
     use std::collections::BTreeMap;
 
-    use mpx_protocol::{ModelRequest, Role};
+    use mpx_model::{Extensions, ModelRequest, Protocol, Role};
+    use serde_json::json;
 
     use crate::{CallOutcome, ThreadMetadata};
 
@@ -149,6 +155,16 @@ mod tests {
         let (call, kind) = classify_request("session", headers, None);
         assert_eq!(kind, Some(CallKind::Auxiliary));
         assert!(call.thread.is_none());
+    }
+
+    fn codex_request(client_metadata: serde_json::Value) -> ModelRequest {
+        ModelRequest::builder()
+            .model("fixture")
+            .extensions(Extensions::from_wire_fields(
+                Protocol::Responses,
+                [("client_metadata", client_metadata)],
+            ))
+            .build()
     }
 
     #[test]
@@ -228,6 +244,158 @@ mod tests {
         ] {
             assert_auxiliary([(metadata.0, side_call)]);
         }
+    }
+
+    #[test]
+    fn codex_body_metadata_classifies_threads_without_headers() {
+        let root_metadata = json!({
+            "installation_id": "install",
+            "session_id": "session",
+            "thread_id": "session",
+            "turn_id": "root-turn",
+            "thread_source": "user",
+            "agent_name": "/root"
+        })
+        .to_string();
+        let root = codex_request(json!({
+            "session_id": "session",
+            "thread_id": "session",
+            "turn_id": "root-turn",
+            "originator": "codex-tui",
+            "x-codex-installation-id": "install",
+            "x-codex-window-id": "session:0",
+            "x-codex-turn-metadata": root_metadata
+        }));
+        let (root, root_kind) = classify_request("session", [], Some(&root));
+        assert_eq!(root_kind, None);
+        assert_eq!(root.agent.as_deref(), Some("codex"));
+        assert_eq!(root.links.turn_id.as_deref(), Some("root-turn"));
+        assert_eq!(
+            root.thread,
+            Some(ThreadMetadata {
+                role: ThreadRole::User {
+                    matches_session: true,
+                },
+                labels: BTreeMap::from([
+                    ("agent_name".into(), "/root".into()),
+                    ("name".into(), "/root".into()),
+                    ("source".into(), "user".into()),
+                ]),
+                ..ThreadMetadata::new("codex:session")
+            })
+        );
+
+        let child_metadata = json!({
+            "session_id": "session",
+            "thread_id": "child-thread",
+            "turn_id": "child-turn",
+            "parent_thread_id": "session",
+            "thread_source": "subagent",
+            "subagent_kind": "thread_spawn",
+            "agent_name": "/root/review",
+            "agent_nickname": "Reviewer"
+        })
+        .to_string();
+        let child = codex_request(json!({
+            "session_id": "session",
+            "thread_id": "child-thread",
+            "turn_id": "child-turn",
+            "x-openai-subagent": "collab_spawn",
+            "x-codex-parent-thread-id": "session",
+            "x-codex-window-id": "child-thread:0",
+            "x-codex-turn-metadata": child_metadata
+        }));
+        let (child, child_kind) = classify_request("session", [], Some(&child));
+        assert_eq!(child_kind, None);
+        assert_eq!(child.agent.as_deref(), Some("codex"));
+        assert_eq!(child.links.turn_id.as_deref(), Some("child-turn"));
+        assert_eq!(
+            child.thread,
+            Some(ThreadMetadata {
+                role: ThreadRole::Delegated {
+                    parent: "codex:session".into(),
+                },
+                labels: BTreeMap::from([
+                    ("agent_name".into(), "/root/review".into()),
+                    ("kind".into(), "collab_spawn".into()),
+                    ("name".into(), "Reviewer".into()),
+                    ("nickname".into(), "Reviewer".into()),
+                    ("source".into(), "subagent".into()),
+                ]),
+                ..ThreadMetadata::new("codex:child-thread")
+            })
+        );
+    }
+
+    #[test]
+    fn codex_flat_body_metadata_is_a_fallback_and_requires_codex_markers() {
+        let flat = codex_request(json!({
+            "session_id": "session",
+            "thread_id": "flat-child",
+            "turn_id": "flat-turn",
+            "x-openai-subagent": "thread_spawn",
+            "x-codex-parent-thread-id": "session",
+            "x-codex-window-id": "flat-child:0"
+        }));
+        let (call, kind) = classify_request("session", [], Some(&flat));
+        assert_eq!(kind, None);
+        assert_eq!(call.links.turn_id.as_deref(), Some("flat-turn"));
+        assert_eq!(
+            call.thread,
+            Some(ThreadMetadata {
+                role: ThreadRole::Delegated {
+                    parent: "codex:session".into(),
+                },
+                labels: BTreeMap::from([
+                    ("kind".into(), "thread_spawn".into()),
+                    ("name".into(), "Subagent".into()),
+                ]),
+                ..ThreadMetadata::new("codex:flat-child")
+            })
+        );
+
+        let unrelated = codex_request(json!({"thread_id": "other-client-thread"}));
+        let (call, kind) = classify_request("session", [], Some(&unrelated));
+        assert_eq!(kind, None);
+        assert_eq!(call.agent, None);
+        assert_eq!(call.thread, None);
+    }
+
+    #[test]
+    fn codex_header_metadata_precedes_body_metadata() {
+        let request = codex_request(json!({
+            "thread_id": "body-thread",
+            "x-codex-turn-metadata": json!({
+                "thread_id": "body-thread",
+                "thread_source": "user"
+            }).to_string(),
+            "x-codex-window-id": "body-thread:0"
+        }));
+        let (call, _) = classify_request(
+            "session",
+            [(
+                "x-codex-turn-metadata",
+                r#"{"thread_id":"header-thread","thread_source":"user"}"#,
+            )],
+            Some(&request),
+        );
+        assert_eq!(call.thread.unwrap().id, "codex:header-thread");
+
+        let malformed = codex_request(json!({
+            "thread_id": "body-thread",
+            "x-codex-turn-metadata": json!({
+                "thread_id": "body-thread",
+                "thread_source": "user"
+            }).to_string()
+        }));
+        let (call, kind) = classify_request(
+            "session",
+            [("x-codex-turn-metadata", "malformed")],
+            Some(&malformed),
+        );
+        assert_eq!(kind, None);
+        assert_eq!(call.agent, None);
+        assert_eq!(call.thread, None);
     }
 
     #[test]

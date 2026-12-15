@@ -6,6 +6,28 @@ pub(super) struct Encoded {
     pub(super) data: Vec<u8>,
 }
 
+pub(super) fn encoder() -> Result<zstd::bulk::Compressor<'static>> {
+    let mut encoder = zstd::bulk::Compressor::new(3)?;
+    encoder.include_checksum(true)?;
+    Ok(encoder)
+}
+
+pub(super) fn decompress(
+    decoder: &mut zstd::bulk::Decompressor<'_>,
+    frame: &[u8],
+    expected: Option<usize>,
+) -> Result<Vec<u8>> {
+    let size = zstd::decompressed_size(frame)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n <= MAX_INGEST_BYTES && expected.is_none_or(|e| e == n));
+    match size {
+        Some(n) if zstd::zstd_safe::find_frame_compressed_size(frame) == Ok(frame.len()) => {
+            Ok(decoder.decompress(frame, n)?)
+        }
+        _ => Err(Error::Invalid("invalid blob encoding or size")),
+    }
+}
+
 pub(super) fn encode(encoder: &mut zstd::bulk::Compressor<'_>, bytes: Vec<u8>) -> Result<Encoded> {
     let original = sql_size(bytes.len());
     if bytes.len() >= 64 {
@@ -36,12 +58,7 @@ pub(super) fn decode(
     let frame: &[u8] = row.try_get("data")?;
     let bytes = match row.try_get::<&str, _>("compression")? {
         "none" if frame.len() == size => frame.to_vec(),
-        "zstd"
-            if zstd::decompressed_size(frame) == Some(size as u64)
-                && zstd::zstd_safe::find_frame_compressed_size(frame) == Ok(frame.len()) =>
-        {
-            decoder.decompress(frame, size)?
-        }
+        "zstd" => decompress(decoder, frame, Some(size))?,
         _ => return Err(Error::Invalid("invalid blob encoding or size")),
     };
     if bytes.len() != size

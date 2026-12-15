@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::HashMap};
 
 use crate::{CallKind, Event, Signal};
 
-use mpx_protocol::{ContentBlock, Message};
+use mpx_model::{Block, Message};
 
 use super::builtin::{Prompt, Summary, system_text, unwrapped, user_text};
 
@@ -68,13 +68,14 @@ pub(super) fn search_worker_query<'a>(system: &Message, user: &'a Message) -> Op
     user_text(user).filter(|query| !query.is_empty())
 }
 
-pub(super) fn command_failed(tool: &str, content: &[ContentBlock]) -> Option<bool> {
+pub(super) fn command_failed(tool: &str, content: &[Block]) -> Option<bool> {
     if tool != "run_command" {
         return None;
     }
-    let Some(ContentBlock::Text { text, .. }) = content.first() else {
+    let Some(Block::Text(part)) = content.first() else {
         return None;
     };
+    let text = part.text();
     // The client puts the command's exit status on the first line, before stdout and stderr.
     text.lines()
         .next()
@@ -109,8 +110,8 @@ impl super::Agent for Antigravity {
         .then_some(CallKind::Auxiliary)
     }
 
-    fn resumed_history<'a>(&self, text: &'a str, message_index: usize) -> Option<&'a str> {
-        (message_index == 0)
+    fn resumed_history<'a>(&self, text: &'a str, initial: bool) -> Option<&'a str> {
+        initial
             .then(|| unwrapped(text, "<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>"))
             .flatten()
     }

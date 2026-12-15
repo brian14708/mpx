@@ -13,10 +13,8 @@ mod sessions;
 
 use std::{
     collections::BTreeMap,
-    future::Future,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -48,7 +46,7 @@ use connection::{
 use graph::{exact_call, read_conversation};
 use maintenance::prune;
 use mpx_graph::{CallKind, CallRecord, MessageGraph};
-use mpx_protocol::json::digest_counted;
+use mpx_model::json::digest_counted;
 use requests::read_bundles;
 use sessions::{request_query, session_model};
 
@@ -92,6 +90,26 @@ pub struct CapturedAttemptRequest<'a> {
     pub ordinal: u32,
     db: &'a mut Connection,
     request_key: i64,
+}
+
+/// Read-only inputs for estimating missing costs while aggregating request usage.
+#[derive(Debug)]
+pub struct UnpricedRequest<'a> {
+    /// Gateway request ID.
+    pub request_id: &'a str,
+    /// Content digest of this request and all of its attempts.
+    pub bundle_sha256: [u8; 32],
+    attempts: &'a str,
+}
+
+impl UnpricedRequest<'_> {
+    /// Decode only attempts marked unavailable, without loading captured bodies.
+    ///
+    /// # Errors
+    /// Returns an error if stored attempt metadata cannot be decoded.
+    pub fn attempts(&self) -> Result<Vec<AttemptLog>> {
+        Ok(serde_json::from_str(self.attempts)?)
+    }
 }
 
 impl CapturedAttemptRequest<'_> {
@@ -268,6 +286,29 @@ impl Sqlite {
     }
 
     /// Open an in-memory database.
+    ///
+    /// ```
+    /// use mpx_graph::CallRecord;
+    /// use mpx_model::{Message, ModelRequest, ModelResponse};
+    /// use mpx_store::{Bundle, ConversationKey, Sqlite, StoreBackend};
+    ///
+    /// #[tokio::main(flavor = "current_thread")]
+    /// async fn main() -> mpx_store::Result<()> {
+    ///     let store = Sqlite::memory().await?;
+    ///     let key = ConversationKey::new("owner", "chat")?;
+    ///     let request = ModelRequest::new("model", [Message::user("Hello")]);
+    ///     let call = CallRecord::new("request-1", 1, request, ModelResponse::text("Hi"));
+    ///     let start_ns = 1_700_000_000_000_000_000;
+    ///     let bundle = Bundle::from_call(key.clone(), call, start_ns, start_ns + 50_000_000)?;
+    ///     store.ingest(vec![bundle]).await?;
+    ///
+    ///     let saved = store.conversation(&key).await?;
+    ///     let thread = saved.transcript.main_or_latest().unwrap();
+    ///     assert_eq!(thread.tip_id(), "request-1");
+    ///     assert_eq!(thread.messages().len(), 2);
+    ///     Ok(())
+    /// }
+    /// ```
     /// # Errors
     /// Returns an error if the database or connection cannot be created.
     pub async fn memory() -> Result<Self> {
@@ -466,7 +507,7 @@ impl StoreBackend for Sqlite {
         bytes: &[u8],
         media_type: &str,
         filename: Option<&str>,
-    ) -> Result<mpx_protocol::BlobReference> {
+    ) -> Result<mpx_model::BlobReference> {
         Self::put_blob(self, owner, bytes, media_type, filename).await
     }
 

@@ -125,6 +125,79 @@ async fn session_pages_require_a_non_title_generation_request() -> mpx_store::Re
 }
 
 #[tokio::test]
+async fn restored_sessions_are_searchable_and_ordered_without_creating_logs()
+-> mpx_store::Result<()> {
+    use mpx_graph::{CallMetrics, CallOutcome, MessageGraph};
+    use mpx_store::Conversation;
+
+    let db = Sqlite::memory().await?;
+    let scope = key("owner");
+    let mut record = bundle(&scope, "standalone", 1, vec![]).call.unwrap();
+    record.request.model = "restored-model".into();
+    record.user_agent = Some("restored-agent".into());
+    record.outcome = CallOutcome::interrupted(None);
+    let mut title = bundle(&scope, "title", 2, vec![]).call.unwrap();
+    title.kind = CallKind::Auxiliary;
+    let transcript = MessageGraph::from_calls(&scope.conversation, [record, title.clone()])?
+        .with_call_metrics(
+            [(
+                "standalone".into(),
+                CallMetrics::builder().started_at_ns(20).build(),
+            )]
+            .into(),
+        );
+    let snapshot = Conversation {
+        key: scope.clone(),
+        transcript,
+    };
+    db.restore(snapshot.clone()).await?;
+    db.restore(snapshot).await?;
+    db.restore(Conversation {
+        key: ConversationKey::new("owner", "titles")?,
+        transcript: MessageGraph::from_calls("titles", [title])?,
+    })
+    .await?;
+    let live = ConversationKey::new("owner", "log")?;
+    db.ingest(vec![bundle(&live, "live", 10, vec![])]).await?;
+
+    let summary = db
+        .session_summary("owner", &scope.conversation)
+        .await?
+        .unwrap();
+    assert_eq!(summary.started_at, 20);
+    assert_eq!(summary.requests, 0);
+    assert_eq!(summary.model.as_deref(), Some("restored-model"));
+    assert_eq!(summary.user_agent.as_deref(), Some("restored-agent"));
+    assert_eq!(
+        db.session_summaries("owner", None, 1).await?,
+        std::slice::from_ref(&summary)
+    );
+    assert_eq!(
+        db.search_sessions("owner", &scope.conversation, None, 5, false)
+            .await?,
+        std::slice::from_ref(&summary)
+    );
+    assert_eq!(db.session_summaries("other", None, 10).await?, []);
+    let page = db
+        .session_summaries("owner", Some((20, summary.id.clone())), 10)
+        .await?;
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, "log");
+    assert_eq!(db.conversations("owner", None, 10).await?[0].started_at, 20);
+    assert!(db.request("owner", "standalone").await?.is_none());
+
+    // Removing the last gateway log leaves the original restored session.
+    db.ingest(vec![bundle(&scope, "later", 30, vec![])]).await?;
+    assert_eq!(
+        db.session_summaries("owner", None, 1).await?[0].started_at,
+        30
+    );
+    assert_eq!(db.prune("owner", 31, 10).await?, 2);
+    assert_eq!(db.session_summaries("owner", None, 5).await?, [summary]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn session_model_tracks_latest_upstream_generation() -> mpx_store::Result<()> {
     let db = Sqlite::memory().await?;
     let scope = key("owner");

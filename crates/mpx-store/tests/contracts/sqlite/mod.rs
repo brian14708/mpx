@@ -1,19 +1,17 @@
 //! SQLite persistence and backend contracts.
 
-mod benchmark;
 mod concurrency;
 mod queries;
 mod raw;
 mod storage;
 
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
-use mpx_graph::{CallKind, CallOutcome, CallRecord, MessageGraph};
-use mpx_protocol::{ContentBlock, Message, ModelRequest, ModelResponse, Role, Tool};
+use mpx_graph::{CallOutcome, CallRecord, MessageGraph};
+use mpx_model::{Block, Message, ModelRequest, ModelResponse, Role, Tool};
 use mpx_store::{
-    AttemptLog, Bundle, ConversationKey, Cursor, Error, HttpMetadata, Outcome, RawBody,
-    RawExchange, Recorder, RecorderConfig, RequestCompletion, RequestLog, RequestQuery, Sqlite,
-    StoreBackend,
+    AttemptLog, Bundle, ConversationKey, Cursor, Error, Outcome, RawBody, RawExchange,
+    RequestCompletion, RequestLog, RequestQuery, Sqlite, StoreBackend,
 };
 use sqlx::{
     ConnectOptions as _,
@@ -25,75 +23,36 @@ async fn inspect(path: &Path) -> mpx_store::Result<SqliteConnection> {
 }
 
 fn key(owner: &str) -> ConversationKey {
-    ConversationKey {
-        owner: owner.to_owned(),
-        conversation: "chat".to_owned(),
-    }
+    ConversationKey::new(owner, "chat").unwrap()
 }
 
 fn bundle(scope: &ConversationKey, id: &str, sequence: u64, messages: Vec<Message>) -> Bundle {
-    let event = RequestCompletion {
-        started_at: sequence,
-        observed_at: sequence + 1,
-        duration_ns: 1,
-        time_to_first_token_ns: None,
-        time_per_output_token_ns: None,
-        protocol: Some("responses".into()),
-        operation: Some("generate".into()),
-        provider: None,
-        model: Some("example".into()),
-        response_model: None,
-        service_tier: None,
-        http: HttpMetadata {
-            status: Some(200),
-            ..Default::default()
-        },
-        outcome: Outcome::Complete,
-        error: None,
-        streaming: false,
-        stream_end: None,
-        usage: mpx_protocol::Usage::default(),
-        cost: None,
-        trace: None,
-        attributes: BTreeMap::new(),
-        extensions: mpx_protocol::Extensions::new(),
-        source: None,
-    };
-    let call = CallRecord::builder()
-        .id(id)
-        .sequence(sequence)
-        .request(
-            ModelRequest::builder()
-                .model("example")
-                .messages(messages)
-                .build(),
-        )
-        .outcome(CallOutcome::complete(
-            ModelResponse::builder()
-                .id(format!("resp-{id}"))
-                .model("example")
-                .content(vec![ContentBlock::text("ok")])
-                .build(),
-        ))
-        .build();
+    let mut event = RequestCompletion::new(sequence, sequence + 1, Outcome::Complete);
+    event.protocol = Some("responses".into());
+    event.operation = Some("generate".into());
+    event.model = Some("example".into());
+    event.http.status = Some(200);
+    let call = CallRecord::new(
+        id,
+        sequence,
+        ModelRequest::new("example", messages),
+        ModelResponse::builder()
+            .id(format!("resp-{id}"))
+            .model("example")
+            .content([Block::text("ok")])
+            .build(),
+    );
+    let mut request = RequestLog::new(&scope.owner, id, event.clone());
+    request.call_kind = Some(call.kind);
+    request.conversation = Some(scope.clone());
     Bundle {
-        request: RequestLog {
-            call_kind: Some(CallKind::Turn),
-            owner: scope.owner.clone(),
-            request_id: id.to_owned(),
-            conversation: Some(scope.clone()),
-            event: event.clone(),
-            diagnostics: Vec::new(),
-            transcript_omission: None,
-            raw: None,
-            raw_omission: None,
-        },
+        request,
         attempts: vec![AttemptLog {
             ordinal: 0,
             estimate: None,
             event,
             sent_tier: None,
-            cache_write_hint: mpx_protocol::CacheWriteHint::default(),
+            cache_write_hint: mpx_model::CacheWriteHint::default(),
             usage_incomplete: false,
             raw: None,
             raw_omission: None,
@@ -187,7 +146,7 @@ async fn shared_paths_support_exact_queries_and_pruning() -> mpx_store::Result<(
         selected
             .calls()
             .iter()
-            .map(|call| call.id)
+            .map(|call| call.id())
             .collect::<Vec<_>>(),
         ["a", "b"]
     );
@@ -241,8 +200,11 @@ async fn restores_and_ingests_are_atomic_on_conflicts() -> mpx_store::Result<()>
     Ok(())
 }
 
+#[cfg(feature = "recorder")]
 #[tokio::test]
 async fn recorder_shutdown_drains_partial_batch() -> mpx_store::Result<()> {
+    use mpx_store::{Recorder, RecorderConfig};
+
     let db = Sqlite::memory().await?;
     let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
     assert!(recorder.try_record(bundle(&key("owner"), "req", 1, Vec::new())));
@@ -277,12 +239,6 @@ async fn call_reads_reject_a_mismatched_tip() -> mpx_store::Result<()> {
         Err(Error::Invalid(_))
     ));
     Ok(())
-}
-
-#[cfg(feature = "conformance")]
-#[tokio::test]
-async fn conforms_to_backend_contract() -> mpx_store::Result<()> {
-    mpx_store::conformance::check(&Sqlite::memory().await?).await
 }
 
 #[tokio::test]

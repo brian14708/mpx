@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-use mpx_protocol::{ContentBlock, Protocol};
+use mpx_model::{Block, Protocol};
 
 use crate::{
     CallRecord, Locator, ObservedCall, ObservedMessageNode, THREAD_NAME_LABEL, ThreadLabels,
@@ -31,7 +31,7 @@ pub(crate) fn command_failed(
     record: &CallRecord,
     protocol: Option<Protocol>,
     tool: &str,
-    content: &[ContentBlock],
+    content: &[Block],
 ) -> Option<bool> {
     match protocol? {
         Protocol::GenerateContent => antigravity::command_failed(tool, content),
@@ -372,6 +372,7 @@ pub(crate) fn unique_max_by_key<T, K: Ord>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lineage::call;
 
     #[test]
     fn explicit_parent_evidence_takes_precedence_and_cycles_are_ignored() {
@@ -500,23 +501,6 @@ mod tests {
             if let Some(parent) = parent {
                 assert_eq!(parent.launches.len(), 2);
             }
-        }
-    }
-
-    const fn call(id: &str, sequence: u64) -> ObservedCall<'_> {
-        ObservedCall {
-            id,
-            sequence,
-            kind: crate::CallKind::Turn,
-            agent: None,
-            tip: None,
-            length: 0,
-            previous_response_id: None,
-            response_id: None,
-            reply: None,
-            interrupted: false,
-            user_agent: None,
-            thread: None,
         }
     }
 }

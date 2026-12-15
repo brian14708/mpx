@@ -15,6 +15,19 @@ pub(super) struct Branch {
     pub(super) label: String,
     preview: String,
     pub(super) main: bool,
+    pub(super) visible: bool,
+}
+
+fn has_own_user_turn(t: &TrajectoryWithSteps) -> bool {
+    let shared = if t.trajectory.parent_steps_excluded == Some(true) {
+        0
+    } else {
+        t.trajectory.parent_step_id.unwrap_or_default()
+    };
+    t.steps
+        .iter()
+        .skip(shared)
+        .any(|step| step.source == "user")
 }
 
 pub(super) fn branches(doc: &AtifTrajectoriesDocument, session: &AtifV2Session) -> Vec<Branch> {
@@ -22,12 +35,18 @@ pub(super) fn branches(doc: &AtifTrajectoriesDocument, session: &AtifV2Session) 
         .conversation
         .transcript
         .main()
-        .map(mpx_graph::Thread::tip);
+        .map(mpx_graph::Thread::tip_id);
     let mut numbers = HashMap::new();
     doc.trajectories
         .iter()
         .map(|t| {
             let meta = &t.trajectory;
+            let reason = meta.parent_reason.as_deref();
+            // Interrupted retries and replay branches often contain only a
+            // cancelled/duplicate agent step from the shared turn. Keep those
+            // out of navigation. A branch that introduces its own user turn,
+            // or a delegated worker, remains reachable.
+            let visible = !matches!(reason, Some("rewind" | "interrupted")) || has_own_user_turn(t);
             let main = tip.is_some()
                 && tip == evidence(&meta.extensions, "tip_call_id")
                 && meta.parent_trajectory_id.is_none();
@@ -39,16 +58,17 @@ pub(super) fn branches(doc: &AtifTrajectoriesDocument, session: &AtifV2Session) 
             let label = if main {
                 "Main conversation".into()
             } else {
-                let kind = match meta.parent_reason.as_deref() {
+                let kind = match reason {
                     Some("retry") => "Retry",
-                    Some("rewind") => "Rewind",
+                    Some("rewind") if visible => "Rewind",
+                    Some("interrupted") if visible => "Interrupted",
                     Some("subagent") => "Subagent",
                     Some(_) => "Branch",
                     None => "Conversation",
                 };
                 let n = numbers.entry(kind).or_insert(0usize);
                 *n += 1;
-                match (meta.parent_reason.as_deref(), title) {
+                match (reason, title) {
                     (Some("subagent"), Some(name)) => name.to_owned(),
                     _ => format!("{kind} {n}"),
                 }
@@ -77,6 +97,7 @@ pub(super) fn branches(doc: &AtifTrajectoriesDocument, session: &AtifV2Session) 
                 label,
                 preview,
                 main,
+                visible,
             }
         })
         .collect()
@@ -90,13 +111,14 @@ pub(super) fn count(t: &TrajectoryWithSteps) -> String {
 }
 
 pub(super) fn sidebar<'a>(cx: &'a Cx, model: &'a Model, selected: &'a str) -> impl View + 'a {
+    let branch_count = model.visible_branch_count();
     view! {
         <aside id="tree" class="wb-pane" aria-label="Session branches">
             <div class="wb-pane-head">
-                <span>"Branches" <small class="ml-1">(model.branches.len())</small></span>
+                <span>"Branches" <small class="ml-1">(branch_count)</small></span>
                 <button type="button" class="btn btn-sm btn-ghost x-mobile" data-mobile-close="tree">"Close"</button>
             </div>
-            if model.branches.len() > 4 {
+            if branch_count > 4 {
                 <div class="tree-search">
                     <input type="search" class="filter-input" placeholder="Filter branches…" aria-label="Filter branches">
                     <p class="mt-2 text-xs text-muted" role="status" hidden="hidden">"No matching branches"</p>

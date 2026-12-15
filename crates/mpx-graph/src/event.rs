@@ -2,24 +2,21 @@ use crate::{ApprovalInfo, CallMetrics, Error, Locator, Result, Timing};
 use bon::Builder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use serde_with::{As, PickFirst, Same, hex::Hex};
+use serde_with::{As, hex::Hex};
 use std::collections::BTreeMap;
-
-// Write fixed-width hex. Previously persisted call metadata can contain byte arrays.
-type HexId = PickFirst<(Hex, Same)>;
 
 /// Trace context attached by the host or extracted at ingress.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceContext {
     /// Trace identifier, serialized as 32 lowercase hex digits.
-    #[serde(with = "As::<HexId>")]
+    #[serde(with = "As::<Hex>")]
     pub trace_id: [u8; 16],
     /// Span identifier for this event, when available.
-    #[serde(default, with = "As::<Option<HexId>>")]
+    #[serde(default, with = "As::<Option<Hex>>")]
     pub span_id: Option<[u8; 8]>,
     /// Caller or parent span, distinct from this record.
-    #[serde(default, with = "As::<Option<HexId>>")]
+    #[serde(default, with = "As::<Option<Hex>>")]
     pub parent_span_id: Option<[u8; 8]>,
     /// W3C trace flags.
     pub flags: u8,
@@ -69,10 +66,8 @@ impl TraceContext {
 #[serde(rename_all = "snake_case")]
 pub enum Signal {
     /// Observation covering a time interval.
-    #[serde(alias = "span")]
     Interval,
     /// Observation at a single instant.
-    #[serde(alias = "log")]
     Instant,
 }
 
@@ -89,11 +84,11 @@ pub enum Fact {
     /// Decision for the addressed action.
     Approval(ApprovalInfo),
     /// Missing protocol usage fields.
-    Usage(Box<mpx_protocol::Usage>),
+    Usage(Box<mpx_model::Usage>),
     /// Gateway/transport call measurements (timing, latency, cost, retries).
     Metrics(Box<CallMetrics>),
     /// Additional application-defined evidence.
-    Extension(mpx_protocol::Extensions),
+    Extension(mpx_model::Extensions),
 }
 
 /// A fact whose target is known by the event producer.

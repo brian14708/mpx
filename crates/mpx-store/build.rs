@@ -21,15 +21,13 @@ fn build_sqlite_schema() -> Result<(), Box<dyn std::error::Error>> {
 
     // Recreate the database so dropped and renamed schema objects disappear on rebuild.
     File::create(&path)?;
-    tokio::runtime::Builder::new_current_thread()
-        .build()?
-        .block_on(async {
-            let mut db = SqliteConnection::connect(&database_url).await?;
-            sqlx::raw_sql(include_str!("src/sqlite/schema.sql"))
-                .execute(&mut db)
-                .await?;
-            db.close().await
-        })?;
+    futures_executor::block_on(async {
+        let mut db = SqliteConnection::connect(&database_url).await?;
+        sqlx::raw_sql(include_str!("src/sqlite/schema.sql"))
+            .execute(&mut db)
+            .await?;
+        db.close().await
+    })?;
 
     // Describe queries against this file even if the shell enables SQLx offline mode.
     println!("cargo::rustc-env=DATABASE_URL={database_url}?mode=ro");

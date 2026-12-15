@@ -11,7 +11,8 @@ use futures_util::stream;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, header};
 use http_body::Frame;
 use http_body_util::{BodyExt, Full, StreamBody};
-use mpx_protocol::{Endpoint, Protocol, RequestExt as _, RouteMatcher, Transcoder};
+use mpx_codec::{Endpoint, RequestExt as _, RouteMatcher, Transcoder};
+use mpx_model::Protocol;
 use mpx_tower::{
     BoxError, Client, ClientLayer, IngressLayer, NativeRoute, Passthrough, Upstream,
     UpstreamService,
@@ -39,6 +40,8 @@ async fn unmatched_routes_forward_raw_http_to_the_selected_upstream() {
                     request.headers()[header::CONTENT_TYPE],
                     "application/octet-stream"
                 );
+                assert_eq!(request.headers()[header::ACCEPT_ENCODING], "gzip");
+                assert_eq!(request.headers()[header::CONTENT_ENCODING], "gzip");
                 for name in ["authorization", "cookie", "connection", "x-local", "host"] {
                     assert!(!request.headers().contains_key(name));
                 }
@@ -74,6 +77,8 @@ async fn unmatched_routes_forward_raw_http_to_the_selected_upstream() {
         .method(Method::PATCH)
         .uri("/files/%2F?tag=a&tag=b")
         .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .header(header::CONTENT_ENCODING, "gzip")
         .header(header::AUTHORIZATION, "Bearer inbound")
         .header(header::COOKIE, "session=inbound")
         .header(header::HOST, "gateway.example")
@@ -227,7 +232,13 @@ async fn custom_route_forwards_native_http_through_ingress_and_client() {
             request.headers()[header::CONTENT_TYPE],
             "application/octet-stream"
         );
+        assert_eq!(request.headers()[header::ACCEPT_ENCODING], "gzip");
+        assert_eq!(request.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(request.headers()[header::ACCEPT], "application/json");
+        assert_eq!(request.headers().get_all("x-tag").iter().count(), 2);
         assert!(!request.headers().contains_key(header::AUTHORIZATION));
+        assert!(!request.headers().contains_key(header::CONNECTION));
+        assert!(!request.headers().contains_key("x-forwarded-for"));
         assert_eq!(collect_body(request.into_body()).await, &[0, 255][..]);
         Ok::<_, BoxError>(
             Response::builder()
@@ -252,7 +263,14 @@ async fn custom_route_forwards_native_http_through_ingress_and_client() {
             .unwrap(),
         )
         .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .header(header::CONTENT_ENCODING, "gzip")
         .header(header::AUTHORIZATION, "Bearer hidden")
+        .header("x-forwarded-for", "192.0.2.1")
+        .header(header::CONNECTION, "x-local")
+        .header("x-local", "remove")
+        .header("x-tag", "a")
+        .header("x-tag", "b")
         .body(Full::new(Bytes::from_static(&[0, 255])))
         .expect("native request is valid");
     let response = service.oneshot(request).await.expect("native response");
@@ -280,6 +298,9 @@ async fn interaction_retrieval_preserves_resumed_events_through_transport() {
                 UPSTREAM_PATH
             );
             assert_eq!(request.headers()[header::ACCEPT], "text/event-stream");
+            assert_eq!(request.headers()[header::ACCEPT_ENCODING], "gzip");
+            assert_eq!(request.headers()["x-custom"], "kept");
+            assert!(!request.headers().contains_key("x-forwarded-for"));
             assert!(!request.headers().contains_key("x-goog-api-key"));
             Ok::<_, BoxError>(
                 Response::builder()
@@ -298,6 +319,9 @@ async fn interaction_retrieval_preserves_resumed_events_through_transport() {
     let service = IngressLayer::new(transcoder.clone()).layer(client);
     let request = Request::get(PATH)
         .header(header::ACCEPT, "text/event-stream")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .header("x-custom", "kept")
+        .header("x-forwarded-for", "192.0.2.1")
         .header("x-goog-api-key", "hidden")
         .body(Bytes::new())
         .expect("resource request is valid");

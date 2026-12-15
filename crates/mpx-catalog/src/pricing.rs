@@ -1,8 +1,8 @@
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::collections::BTreeMap;
 
-use mpx_protocol::{CacheWriteHint, Protocol, Usage};
+use mpx_model::{CacheWriteHint, Protocol, Usage};
 
-use crate::name::snapshot_base;
+use crate::Catalog;
 
 mod models_dev;
 
@@ -38,7 +38,7 @@ impl RateBucket {
 pub struct Pricing {
     source: String,
     providers: BTreeMap<String, BTreeMap<String, ModelRates>>,
-    openrouter: BTreeMap<String, ModelRates>,
+    catalog: Catalog,
 }
 
 #[derive(Debug)]
@@ -58,12 +58,6 @@ struct Tariff {
     base: Rates,
     context: BTreeMap<u64, Rates>,
     max_prompt: Option<u64>,
-}
-
-struct ResolvedRate<'a> {
-    model: &'a str,
-    maker: &'a str,
-    tariffs: &'a ModelRates,
 }
 
 impl Tariff {
@@ -128,6 +122,8 @@ pub struct CostEstimate {
     pub units: u64,
     /// Whether some usage could not be priced.
     pub partial: bool,
+    /// Serving provider whose listing supplied the tariff.
+    pub provider: String,
     /// Model ID matched in the pricing catalog.
     pub model: String,
     /// Fingerprint of the catalog used for estimation.
@@ -156,10 +152,20 @@ impl Pricing {
         &self.source
     }
 
-    /// Estimates cost from reported usage and the applicable catalog tariff.
+    /// Whether this provider has at least one priced model.
+    #[must_use]
+    pub fn has_provider(&self, provider: &str) -> bool {
+        self.providers.contains_key(provider)
+    }
+
+    /// Estimates cost from reported usage and the serving provider's tariff.
+    ///
+    /// Uses the same listing as [`Catalog::lookup`]. An unpriced, unknown or
+    /// ambiguous listing yields `None`, even if another provider sells the model.
     #[must_use]
     pub fn estimate(&self, input: PriceRequest<'_>) -> Option<CostEstimate> {
-        let resolved = self.resolve(input.provider, input.model)?;
+        let (provider, model) = self.catalog.resolve(input.provider, input.model)?;
+        let tariffs = self.providers.get(provider)?.get(&model.listed_id)?;
         let usage = input.usage;
         let prompt = u128::from(usage.reported_prompt_tokens().unwrap_or(0));
         // Messages reports uncached input, reads and writes independently.
@@ -167,8 +173,8 @@ impl Pricing {
         let prompt_complete = usage.input_tokens.is_some()
             && (input.protocol != Protocol::Messages
                 || (usage.cached_input_tokens.is_some() && !usage.cache_writes.is_empty()));
-        let tier = effective_tier(input, resolved.maker)?;
-        let tariff = resolved.tariffs.tariff(tier, input.started_at)?;
+        let tier = effective_tier(input, provider)?;
+        let tariff = tariffs.tariff(tier, input.started_at)?;
         let rates = tariff.rates(prompt, prompt_complete)?;
         let token_buckets = [
             (RateBucket::Input, usage.input_tokens),
@@ -214,7 +220,8 @@ impl Pricing {
         Some(CostEstimate {
             units,
             partial,
-            model: resolved.model.to_owned(),
+            provider: provider.to_owned(),
+            model: model.listed_id.clone(),
             source: self.source.clone(),
             rates: rates
                 .iter()
@@ -223,106 +230,6 @@ impl Pricing {
             applied,
         })
     }
-
-    fn resolve(&self, provider: &str, model: &str) -> Option<ResolvedRate<'_>> {
-        if provider == "openrouter" || model.starts_with("openrouter/") {
-            return self.resolve_openrouter(model);
-        }
-        self.resolve_provider(provider, model)
-            .or_else(|| self.resolve_openrouter(model))
-    }
-
-    fn resolve_provider(&self, provider: &str, model: &str) -> Option<ResolvedRate<'_>> {
-        let provider = if provider == "gemini" {
-            "google"
-        } else {
-            provider
-        };
-        let name = model.rsplit('/').next().unwrap_or(model);
-        let prefix = model.split_once('/').map_or("", |(prefix, _)| prefix);
-        let maker = match prefix {
-            "gemini" | "models" => "google",
-            prefix => prefix,
-        };
-        let scoped = self.providers.contains_key(maker).then_some(maker);
-        // Prefer catalog IDs and dated snapshots before considering substrings.
-        for id in
-            std::iter::once(name).chain(std::iter::once_with(|| snapshot_base(name)).flatten())
-        {
-            let lookup = |(maker, models)| lookup_rate(maker, models, id);
-            if let Some(rate) = self
-                .providers
-                .get_key_value(scoped.unwrap_or(provider))
-                .and_then(lookup)
-            {
-                return Some(rate);
-            }
-            if scoped.is_none() {
-                let mut hits = self.providers.iter().filter_map(lookup);
-                if let Some(first) = hits.next() {
-                    return hits.next().is_none().then_some(first);
-                }
-            }
-        }
-        unique_max(
-            self.providers
-                .iter()
-                .filter(|(maker, _)| scoped.is_none_or(|scope| scope == *maker))
-                .flat_map(|(maker, models)| {
-                    models.iter().filter_map(move |(id, tariffs)| {
-                        name.contains(id).then_some((
-                            (maker == provider, id.len()),
-                            ResolvedRate {
-                                model: id,
-                                maker,
-                                tariffs,
-                            },
-                        ))
-                    })
-                }),
-        )
-    }
-
-    fn resolve_openrouter(&self, model: &str) -> Option<ResolvedRate<'_>> {
-        let exact = self.openrouter.get_key_value(model);
-        let model = model.strip_prefix("openrouter/").unwrap_or(model);
-        let (qualifier, name) = model
-            .rsplit_once('/')
-            .map_or((None, model), |(qualifier, name)| (Some(qualifier), name));
-        let exact = exact
-            .or_else(|| self.openrouter.get_key_value(model))
-            .or_else(|| self.openrouter.get_key_value(snapshot_base(model)?));
-        let (id, tariffs) = exact.or_else(|| {
-            unique_max(self.openrouter.iter().filter_map(|entry| {
-                let (maker, catalog_name) = entry.0.rsplit_once('/')?;
-                (qualifier.is_none_or(|qualifier| qualifier == maker)
-                    && name.contains(catalog_name))
-                .then_some((catalog_name.len(), entry))
-            }))
-        })?;
-        Some(ResolvedRate {
-            model: id,
-            maker: "openrouter",
-            tariffs,
-        })
-    }
-}
-
-/// Returns the highest-ranked candidate only if no other candidate shares its rank.
-fn unique_max<K: Ord, T>(mut candidates: impl Iterator<Item = (K, T)>) -> Option<T> {
-    let (mut best_rank, first) = candidates.next()?;
-    let mut winner = Some(first);
-    for (rank, candidate) in candidates {
-        match rank.cmp(&best_rank) {
-            Ordering::Greater => {
-                best_rank = rank;
-                winner = Some(candidate);
-            }
-            Ordering::Equal => winner = None,
-            Ordering::Less => {}
-        }
-    }
-    winner
 }
 
 fn cache_write_rate(rates: &Rates, lifetime: Option<u64>) -> Option<(&RateBucket, &u64)> {
@@ -348,19 +255,6 @@ fn cache_write_rate(rates: &Rates, lifetime: Option<u64>) -> Option<(&RateBucket
         .min_by_key(|&(distance, _)| distance)
         .map(|(_, entry)| entry);
     closest.or_else(|| rates.get_key_value(&RateBucket::CacheWrite))
-}
-
-fn lookup_rate<'a>(
-    maker: &'a String,
-    models: &'a BTreeMap<String, ModelRates>,
-    id: &str,
-) -> Option<ResolvedRate<'a>> {
-    let (model, tariffs) = models.get_key_value(id)?;
-    Some(ResolvedRate {
-        model,
-        maker,
-        tariffs,
-    })
 }
 
 impl ModelRates {

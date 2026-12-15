@@ -3,7 +3,7 @@
 use std::{cmp::Reverse, collections::HashSet, ops::Range, sync::LazyLock};
 
 use arbitrary::Arbitrary;
-use mpx_redact::{Error, Matcher, Redactor, Replacement, ReplacementMap, Restorer, Rules, Slot};
+use mpx_redact::{Error, Matcher, Redactor, Replacement, ReplacementMap, Rules, Slot};
 
 /// Upper bounds that keep generated cases small and fast.
 pub const MAX_RULES: usize = 6;
@@ -11,10 +11,10 @@ pub const MAX_FIELDS: usize = 4;
 pub const MAX_TOKENS: usize = 16;
 const MAX_CHARS: usize = 24;
 /// Most spans, words, or values a single generated detector or slot uses.
-pub const MAX_ITEMS: usize = 8;
+const MAX_ITEMS: usize = 8;
 
 /// Regexes paired with a sample that each one matches, so fields can contain hits.
-pub const REGEXES: [(&str, &str); 5] = [
+const REGEXES: [(&str, &str); 5] = [
     (r"\d+", "2026"),
     (r"[a-z]+@[a-z]+", "ada@host"),
     (r"key-([0-9a-f]{4,})", "key-beef01"),
@@ -59,17 +59,17 @@ pub fn pick<T>(items: &[T], index: u8) -> Option<&T> {
 
 /// A byte range resolved against the text a detector or caller receives.
 #[derive(Debug, Clone, Arbitrary)]
-pub struct SpanSpec {
-    pub start: u16,
-    pub len: u8,
+struct SpanSpec {
+    start: u16,
+    len: u8,
     /// Use the raw offsets, which are often empty, out of range, or inside a code point.
-    pub raw: bool,
+    raw: bool,
 }
 
 impl SpanSpec {
     /// Resolves the span. Unless `raw`, the result is nonempty and on char boundaries.
     #[must_use]
-    pub fn resolve(&self, text: &str) -> Option<Range<usize>> {
+    fn resolve(&self, text: &str) -> Option<Range<usize>> {
         let start = usize::from(self.start);
         let end = start + usize::from(self.len);
         if self.raw {
@@ -85,7 +85,7 @@ impl SpanSpec {
 }
 
 #[derive(Debug, Arbitrary)]
-pub enum SlotSpec {
+enum SlotSpec {
     Literal(String),
     Digits(u8),
     Base16(u8),
@@ -97,7 +97,7 @@ pub enum SlotSpec {
 
 impl SlotSpec {
     #[must_use]
-    pub fn build(&self) -> Option<Slot> {
+    fn build(&self) -> Option<Slot> {
         let width = |width: &u8| usize::from(*width % 24);
         Some(match self {
             Self::Literal(value) => Slot::literal(short(value)),
@@ -126,10 +126,10 @@ impl SlotSpec {
     }
 }
 
-/// A replacement whose permanence is chosen by the caller.
+/// A replacement.
 #[derive(Debug, Arbitrary)]
-pub enum ReplacementSpec {
-    /// A `{{KIND_abcdefgh}}` marker; always reversible unless `permanent`.
+enum ReplacementSpec {
+    /// A `{{KIND_abcdefgh}}` marker.
     Kind(bool),
     /// `<{}>`: a framed replacement.
     Framed(SlotSpec),
@@ -144,21 +144,14 @@ pub enum ReplacementSpec {
 impl ReplacementSpec {
     /// Builds the replacement, or `None` when the generated template is invalid.
     #[must_use]
-    pub fn build(&self, permanent: bool) -> Option<Replacement> {
-        let apply = |r: Replacement| if permanent { r.permanent() } else { r };
+    fn build(&self) -> Option<Replacement> {
         match self {
-            Self::Kind(api) => {
-                Replacement::marker(if *api { "API_KEY" } else { "SECRET" })
-                    .ok()
-                    .map(apply)
-            }
-            Self::Framed(slot) => Replacement::template("<{}>", [slot.build()?]).ok().map(apply),
-            Self::Alias(slot) => Replacement::template("{}", [slot.build()?]).ok().map(apply),
+            Self::Kind(api) => Replacement::marker(if *api { "API_KEY" } else { "SECRET" }).ok(),
+            Self::Framed(slot) => Replacement::template("<{}>", [slot.build()?]).ok(),
+            Self::Alias(slot) => Replacement::template("{}", [slot.build()?]).ok(),
             Self::Symmetric(delimiter, slot) => {
                 let delimiter = SYMMETRIC[usize::from(*delimiter) % SYMMETRIC.len()];
-                Replacement::template(&format!("{delimiter}{{}}{delimiter}"), [slot.build()?])
-                    .ok()
-                    .map(apply)
+                Replacement::template(&format!("{delimiter}{{}}{delimiter}"), [slot.build()?]).ok()
             }
             Self::Template(pattern, slots) => {
                 let slots = slots
@@ -166,23 +159,18 @@ impl ReplacementSpec {
                     .take(MAX_ITEMS)
                     .map(SlotSpec::build)
                     .collect::<Option<Vec<_>>>()?;
-                Replacement::template(short(pattern), slots).ok().map(apply)
+                Replacement::template(short(pattern), slots).ok()
             }
             Self::Block => Some(Replacement::block()),
         }
-    }
-
-    #[must_use]
-    pub const fn is_block(&self) -> bool {
-        matches!(self, Self::Block)
     }
 }
 
 /// A custom detector that returns generated spans or fails.
 #[derive(Debug, Clone, Arbitrary)]
 pub struct DetectorSpec {
-    pub spans: Vec<SpanSpec>,
-    pub fail: bool,
+    spans: Vec<SpanSpec>,
+    fail: bool,
 }
 
 impl DetectorSpec {
@@ -210,7 +198,7 @@ impl DetectorSpec {
 
     /// Whether the detector can fail or report a span that is not valid UTF-8.
     #[must_use]
-    pub fn can_fail(&self) -> bool {
+    fn can_fail(&self) -> bool {
         self.fail || self.spans.iter().take(MAX_ITEMS).any(|span| span.raw)
     }
 }
@@ -225,7 +213,7 @@ enum MatcherSpec {
 impl MatcherSpec {
     /// Builds the matcher and a sample it matches, or `None` for an empty literal.
     #[must_use]
-    pub fn build(&self) -> Option<(Matcher, String)> {
+    fn build(&self) -> Option<(Matcher, String)> {
         Some(match self {
             Self::Literal(value) if value.is_empty() => return None,
             Self::Literal(value) => {
@@ -241,7 +229,7 @@ impl MatcherSpec {
     }
 
     #[must_use]
-    pub fn can_fail(&self) -> bool {
+    fn can_fail(&self) -> bool {
         matches!(self, Self::Custom(detector) if detector.can_fail())
     }
 }
@@ -249,7 +237,7 @@ impl MatcherSpec {
 #[derive(Debug, Arbitrary)]
 pub struct RuleSpec {
     matcher: MatcherSpec,
-    pub replacement: ReplacementSpec,
+    replacement: ReplacementSpec,
 }
 
 /// Rules built from specs, with a sample of text each rule matches.
@@ -262,13 +250,13 @@ pub struct BuiltRules {
 impl BuiltRules {
     /// Builds at most [`MAX_RULES`] rules, skipping invalid ones.
     #[must_use]
-    pub fn new(specs: &[RuleSpec], permanent: bool) -> Self {
+    pub fn new(specs: &[RuleSpec]) -> Self {
         let mut rules = Vec::new();
         let mut samples = Vec::new();
         let mut can_fail = false;
         for spec in specs.iter().take(MAX_RULES) {
             let (Some((matcher, sample)), Some(replacement)) =
-                (spec.matcher.build(), spec.replacement.build(permanent))
+                (spec.matcher.build(), spec.replacement.build())
             else {
                 continue;
             };
@@ -357,24 +345,20 @@ pub fn render_noise(tokens: &[NoiseToken], map: &ReplacementMap) -> String {
 /// Optional redactor settings.
 #[derive(Debug, Arbitrary)]
 pub struct SessionSpec {
-    pub key: Option<Vec<u8>>,
-    pub scope: Vec<u8>,
-    pub fallback: Option<ReplacementSpec>,
+    key: Option<Vec<u8>>,
+    scope: Vec<u8>,
+    fallback: Option<ReplacementSpec>,
 }
 
 impl SessionSpec {
     /// Builds a fresh redactor bound to `rules`. An invalid fallback is omitted.
     #[must_use]
-    pub fn build<'a>(&self, rules: &'a Rules, permanent: bool) -> Redactor<'a> {
+    pub fn build<'a>(&self, rules: &'a Rules) -> Redactor<'a> {
         let mut redactor = Redactor::new(rules).with_scope(&self.scope);
         if let Some(key) = &self.key {
             redactor = redactor.with_hmac_key(key);
         }
-        if let Some(fallback) = self
-            .fallback
-            .as_ref()
-            .and_then(|spec| spec.build(permanent))
-        {
+        if let Some(fallback) = self.fallback.as_ref().and_then(ReplacementSpec::build) {
             redactor = redactor.with_fallback(fallback);
         }
         redactor
@@ -383,18 +367,10 @@ impl SessionSpec {
 
 /// Restores `text` in chunks split at `cuts`.
 #[must_use]
-pub fn restore_chunked(map: &ReplacementMap, text: &str, cuts: &[u16]) -> String {
-    restore_chunks(map.restorer(), crate::split_str(text, cuts))
-}
-
-/// Feeds `chunks` through `restorer` and finishes it.
-#[must_use]
-pub fn restore_chunks<'a>(
-    mut restorer: Restorer,
-    chunks: impl IntoIterator<Item = &'a str>,
-) -> String {
+fn restore_chunked(map: &ReplacementMap, text: &str, cuts: &[u16]) -> String {
+    let mut restorer = map.restorer();
     let mut output = String::new();
-    for chunk in chunks {
+    for chunk in crate::split_str(text, cuts) {
         restorer.push_into(chunk, &mut output);
     }
     restorer.finish_into(&mut output);
@@ -403,9 +379,8 @@ pub fn restore_chunks<'a>(
 
 /// Restores a JSON-encoded string value through `JsonRestorer` in chunks and checks
 /// that it parses back to `expected` while leaving object keys untouched.
-pub fn assert_json_restores(map: &ReplacementMap, masked: &str, expected: &str, cuts: &[u16]) {
-    let payload =
-        serde_json::json!([{ masked: "key" }, { "v": masked, "a": [masked] }]).to_string();
+fn assert_json_restores(map: &ReplacementMap, masked: &str, expected: &str, cuts: &[u16]) {
+    let payload = serde_json::json!([{ masked: 42 }, { "v": masked, "a": [masked] }]).to_string();
     let mut restorer = map.json_restorer();
     let mut output = String::new();
     for chunk in crate::split_str(&payload, cuts) {
@@ -420,7 +395,8 @@ pub fn assert_json_restores(map: &ReplacementMap, masked: &str, expected: &str, 
         "JsonRestorer array value mismatch"
     );
     assert_eq!(
-        parsed[0][masked], "key",
+        parsed[0],
+        serde_json::json!({ masked: 42 }),
         "JsonRestorer must leave object keys unchanged"
     );
 }
@@ -491,22 +467,13 @@ pub fn assert_mask_error(error: &Error, detectors_can_fail: bool) {
 
 /// Unions overlapping sorted spans using leftmost-longest precedence; adjacent spans stay separate.
 #[must_use]
-pub fn merge_spans(spans: Vec<Range<usize>>) -> Vec<Range<usize>> {
-    merge_tagged(spans.into_iter().map(|span| (span, ())).collect())
-        .into_iter()
-        .map(|(span, ())| span)
-        .collect()
-}
-
-/// [`merge_spans`] carrying a tag; each union keeps the leftmost, longest span's tag.
-#[must_use]
-pub fn merge_tagged<T>(mut spans: Vec<(Range<usize>, T)>) -> Vec<(Range<usize>, T)> {
-    spans.sort_by_key(|(span, _)| (span.start, Reverse(span.end)));
-    let mut merged: Vec<(Range<usize>, T)> = Vec::with_capacity(spans.len());
-    for (span, tag) in spans {
+pub fn merge_spans(mut spans: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    spans.sort_by_key(|span| (span.start, Reverse(span.end)));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(spans.len());
+    for span in spans {
         match merged.last_mut() {
-            Some((last, _)) if span.start < last.end => last.end = last.end.max(span.end),
-            _ => merged.push((span, tag)),
+            Some(last) if span.start < last.end => last.end = last.end.max(span.end),
+            _ => merged.push(span),
         }
     }
     merged
@@ -524,5 +491,23 @@ pub fn assert_all_masked(map: &ReplacementMap, original: &str, rules: &Rules) {
             originals.contains(value),
             "match {value:?} in {original:?} has no replacement"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_restore_keeps_key_that_is_also_a_replacement() {
+        let rules = Rules::new([(
+            Matcher::literal("original"),
+            Replacement::template("{}", [Slot::literal("key")]).unwrap(),
+        )]);
+        let mut redactor = Redactor::new(&rules);
+        let masked = redactor.mask("original").unwrap().into_owned();
+        let map = redactor.finish();
+        assert_eq!(masked, "key");
+        assert_json_restores(&map, &masked, "original", &[0, 1, 2, 3]);
     }
 }

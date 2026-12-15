@@ -3,12 +3,14 @@
 
 use http_body_util::Full;
 use libfuzzer_sys::fuzz_target;
+use mpx_codec::{ClientContext, Endpoint, ModelResponseBody};
 use mpx_fuzz::{
-    block_on, clear_response_extra, client_context, collect, data_ok, find, protocol,
+    assert_model_roundtrip, assert_no_internal_keys, block_on, clear_response_extra,
+    client_context, collect, data_ok, protocol,
     protocol_input::{CaseKind, RESPONSES_COMPACTION, ResponseInput},
     status, transcoder_from_flags,
 };
-use mpx_protocol::{ApiError, ClientContext, Endpoint, ModelResponse, ModelResponseBody, Protocol};
+use mpx_model::{ApiError, ModelResponse, Protocol};
 use mpx_tower::transport::HttpTranscoder as _;
 use serde_json::Value;
 
@@ -18,7 +20,7 @@ fuzz_target!(|input: ResponseInput| {
     let compact =
         upstream_protocol == Protocol::Responses && input.flags & RESPONSES_COMPACTION != 0;
     let upstream = if compact {
-        Endpoint::responses_compaction()
+        Endpoint::ResponsesCompaction
     } else {
         Endpoint::from(upstream_protocol)
     };
@@ -60,6 +62,7 @@ fuzz_target!(|input: ResponseInput| {
     let Some(body) = data_ok(collect(native_body)) else {
         return;
     };
+    assert_no_internal_keys(&input.body, &body);
     if compact
         && status.is_success()
         && let Ok(original) = serde_json::from_slice::<Value>(&input.body)
@@ -71,10 +74,10 @@ fuzz_target!(|input: ResponseInput| {
         assert_eq!(encoded["output"], original["output"]);
     }
     if !matches!(&expected, Expected::Other) {
-        let roundtripped = data_ok(block_on(transcoder.decode_response(
+        let roundtripped = block_on(transcoder.decode_response(
             http::Response::from_parts(parts, Full::new(body.clone())),
             upstream,
-        )))
+        ))
         .expect("native response re-decodes");
         let roundtripped = roundtripped.into_body();
         if input.kind != CaseKind::Raw {
@@ -100,10 +103,7 @@ fuzz_target!(|input: ResponseInput| {
     }
     let decoded = block_on(transcoder.decode_response(raw(), upstream_protocol)).unwrap();
     if let ModelResponseBody::Complete(response) = decoded.body() {
-        let json = serde_json::to_vec(response).expect("decoded response serializes");
-        let restored: ModelResponse =
-            serde_json::from_slice(&json).expect("serialized model response decodes");
-        assert_eq!(restored, *response);
+        assert_model_roundtrip(response);
     }
     let client = client_context(input.client);
     let Some(encoded) = data_ok(block_on(transcoder.encode_response(decoded, &client))) else {
@@ -113,10 +113,7 @@ fuzz_target!(|input: ResponseInput| {
     let Some(body) = data_ok(collect(body)) else {
         return;
     };
-    // Internal bookkeeping keys in extras must never reach the wire.
-    if find(&input.body, b"__mpx").is_none() {
-        assert!(find(&body, b"__mpx").is_none(), "internal extra key leaked");
-    }
+    assert_no_internal_keys(&input.body, &body);
     let Some(decoded) = data_ok(block_on(transcoder.decode_response(
         http::Response::from_parts(parts, Full::new(body)),
         client_protocol,

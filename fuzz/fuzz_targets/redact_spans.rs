@@ -7,8 +7,8 @@ use std::{cmp::Reverse, ops::Range};
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use mpx_fuzz::redact::{
-    DetectorSpec, MAX_RULES, MAX_TOKENS, assert_map_consistent, assert_mask_error,
-    assert_restores, map_mappings, merge_spans, pick,
+    DetectorSpec, MAX_RULES, MAX_TOKENS, assert_map_consistent, assert_mask_error, assert_restores,
+    map_mappings, merge_spans, pick,
 };
 use mpx_redact::{Error, Matcher, Redactor, Replacement, Rules};
 
@@ -157,10 +157,6 @@ fuzz_target!(|input: Input| {
             assert_map_consistent(&map);
         }
         Err(error) => {
-            assert!(
-                fails || !matches!(error, Error::DetectorFailed { .. }),
-                "{error:?}"
-            );
             assert_mask_error(&error, fails);
         }
     }

@@ -1,63 +1,77 @@
 # MPX CLI
 
-Use MPX to run a coding agent, inspect its model traffic, and export traces.
+Run a coding agent through a local gateway, browse recorded prompts and
+tool calls, and export a session for analysis.
 
-## Run an agent
+## Record a session
 
-Install the agent and set its API key before launching it.
+Install your agent and set its API key. From the repository root, you can
+replace `mpx` with `cargo run --locked -p mpx --` or `nix run . --`.
 
-| Agent | Launch | API key |
+| Agent | Command | API key |
 | --- | --- | --- |
 | Codex | `mpx run codex` | `OPENAI_API_KEY` |
 | Claude Code | `mpx run claude` | `ANTHROPIC_API_KEY` |
 | Google Antigravity CLI | `mpx run agy` | `GEMINI_API_KEY` |
 
-Pass agent arguments after `--`. To run against a different model, put
-`--model SELECTOR/MODEL` before `--` and set the selected provider's API key.
-See `mpx run --help` for selectors and provider options. From the repository
-root, use `nix run . --` or `cargo run --locked -p mpx --` in place of `mpx`.
+To route requests to another model, use `--model SELECTOR/MODEL`.
+Pass agent arguments after `--`. See `mpx run --help` for options.
 
-By default, `mpx run` captures the child agent's OTLP logs and traces alongside
-model traffic. Pass `--no-otel` to leave the agent's telemetry exporters
-untouched.
+In model mode, Responses and Gemini Interactions can continue a previous
+response on the same protocol, gateway, account and client session. The
+gateway remembers the last 4,096 completed IDs in memory. IDs or session
+labels over 4,096 bytes are ineligible. A new gateway cannot authorize a
+previous run's IDs. Unknown, expired or mismatched IDs fail before dispatch.
 
-## Inspect traces
+For custom endpoints, MPX looks up the model in the OpenRouter listings
+in its local models.dev catalog. With `--model`, a unique match supplies
+reasoning efforts, sampling support, and the output token limit. Missing
+or ambiguous matches use protocol defaults. Requests still go to the
+configured endpoint with the model ID you supplied.
 
-Run `mpx trace serve` and open the printed URL. The default database is
-`~/.local/state/mpx/trace.sqlite3`, or `$XDG_STATE_HOME/mpx/trace.sqlite3` if
-`XDG_STATE_HOME` is absolute. To use a custom database, pass `--trace-db FILE`
-to `mpx run` and `--path FILE` to `mpx trace serve`.
+Price estimates use the serving provider's catalog listing. For custom
+endpoints, MPX uses a unique OpenRouter listing when available. Actual
+charges can differ.
 
-This version requires a fresh database. If the default file uses the previous
-schema, keep it for use with the previous MPX version and pass a new path with
-`--trace-db`. Traces and exports can contain prompts, replies, and tool content.
+MPX prefers exact model IDs. It also recognizes prefixes and suffixes
+separated from the model ID by punctuation. The longest matching ID must
+identify a single listing and respect any explicit vendor namespace.
 
-Search **Sessions** by ID, switch **Branches**, follow delegated subagents,
-inspect **Calls**, and download exports from the **Export** menu.
+## Inspect a session
 
-## Export traces
+Run `mpx trace serve` and open the printed URL. Search with `/`, move between
+steps with `j` and `k`, or click a chart bar to inspect a call. Press `Esc`
+to close the inspector.
+
+Trajectory navigation skips interrupted attempts. Find them in **Calls** or
+the request log. The viewer uses the locally cached catalog at startup to
+estimate previously unavailable costs without changing saved prices or
+exports. A **Partial** total includes only the usage MPX could price.
+
+If you have an older trace database, choose a fresh file for recording and
+viewing. MPX leaves the old file in place.
 
 ```sh
-mpx trace export session-a > session-a.atif.jsonl
-mpx trace export session-a -o session-a.atif.tar.zst
-mpx trace export session-a --format v2-events > session-a.atif-e.jsonl
-mpx trace export session-a --format v1 > session-a.v1.jsonl
+mpx run --trace-db fresh.sqlite3 codex
+mpx trace serve --path fresh.sqlite3
 ```
 
-Find a session ID with `mpx trace list`. Export as ATIF v2 trajectories JSONL
-(default), a `.tar.zst` archive (`-o`), ATIF v2 events (`--format v2-events`),
-or ATIF v1.8 JSONL (`--format v1`). Pass a database path after the session ID
-to export from a custom file.
+## Export a session
 
-Matched events appear in `extra["mpx.events"]` on ATIF v1.8 steps and
-tool calls, and in `extensions["mpx.events"]` on ATIF v2 steps and actions.
-Each entry includes an RFC 3339 UTC `timestamp` and any source-defined attributes.
-When known, `duration_ms` gives elapsed milliseconds, including fractional milliseconds.
-The optional `kind` is `instant` for a point in time or `interval` for a span of time.
-Each entry retains its `id` and `sequence`. The export includes `source` and `trace`
-when present and omits `trace.flags` when it is zero.
+Use `mpx trace list` to find the session ID. For a custom database, pass
+its path after the session ID when exporting.
 
-## Pricing
+```sh
+mpx trace export SESSION_ID > session.atif.jsonl
+```
 
-The viewer estimates token costs in USD using provider list rates. Run
-`mpx pricing refresh` to refresh the rate catalog on demand.
+To include media and event rows in a compressed archive, use a new output path.
+
+```sh
+mpx trace export SESSION_ID --output session.atif.tar.zst
+```
+
+Exports include interrupted final attempts and any partial reply. The archive
+writer resolves local uploads for the trace owner, verifies the digest and
+size, and fails if a payload is missing. External URLs and provider file IDs
+remain external. See `mpx trace export --help` for available formats.

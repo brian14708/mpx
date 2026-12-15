@@ -36,34 +36,54 @@ fn hash_exchange(hash: &mut Sha256, raw: Option<&RawExchange>) -> usize {
     raw.json_field_bytes()
 }
 
+struct RequestBody {
+    digest: Hash,
+    complete: bool,
+    chunks: Vec<Hash>,
+}
+impl RequestBody {
+    fn prepare(owner: &str, body: RawBody, pending: &mut Pending) -> Result<Self> {
+        let RawBody { bytes, complete } = body;
+        // Keep small bodies (including a captured empty body) in one blob.
+        // Content-defined boundaries re-align after a prefix edit or model rewrite.
+        let chunks = if bytes.len() <= 16 * 1024 {
+            vec![pending.add(owner, bytes)?]
+        } else {
+            fastcdc::v2020::FastCDC::new(&bytes, 2048, 8192, 65536)
+                .map(|c| pending.add(owner, &bytes[c.offset..c.offset + c.length]))
+                .collect::<Result<_>>()?
+        };
+        // Each blob is verified separately. Bind their order and multiplicity
+        // without hashing the entire request a second time.
+        let digest = Sha256::digest(chunks.as_flattened()).into();
+        Ok(Self {
+            digest,
+            complete,
+            chunks,
+        })
+    }
+}
+
 struct Capture {
     captured: bool,
-    request: Option<(Hash, bool)>,
+    request: Option<RequestBody>,
     response: Option<(Hash, bool)>,
 }
 impl Capture {
     fn prepare(owner: &str, raw: Option<RawExchange>, pending: &mut Pending) -> Result<Self> {
         let captured = raw.is_some();
         let raw = raw.unwrap_or_default();
-        let mut add = |body: RawBody| pending.add(owner, body.bytes).map(|h| (h, body.complete));
         Ok(Self {
             captured,
-            request: raw.request.map(&mut add).transpose()?,
-            response: raw.response.map(add).transpose()?,
+            request: raw
+                .request
+                .map(|body| RequestBody::prepare(owner, body, pending))
+                .transpose()?,
+            response: raw
+                .response
+                .map(|body| pending.add(owner, body.bytes).map(|h| (h, body.complete)))
+                .transpose()?,
         })
-    }
-    fn ids(
-        &self,
-        owner: &str,
-        batch: &Batch,
-    ) -> (Option<i64>, Option<i64>, Option<bool>, Option<bool>) {
-        let id = |(h, _)| batch.id(owner, h);
-        (
-            self.request.map(id),
-            self.response.map(id),
-            self.request.map(|v| v.1),
-            self.response.map(|v| v.1),
-        )
     }
 }
 struct Prepared {
@@ -110,7 +130,7 @@ fn prepare(bundles: Vec<Bundle>) -> Result<(Pending, Vec<Prepared>, Vec<Transcri
         if let (Some(k), Some(call)) = (&r.conversation, bundle.call) {
             snapshots
                 .entry(k.clone())
-                .or_insert_with(|| MessageGraph::empty(k.conversation.clone()))
+                .or_insert_with(|| MessageGraph::new(k.conversation.clone()))
                 .push_call(call)?;
         }
         logs.push(Prepared {
@@ -121,7 +141,7 @@ fn prepare(bundles: Vec<Bundle>) -> Result<(Pending, Vec<Prepared>, Vec<Transcri
             warnings: r
                 .diagnostics
                 .iter()
-                .any(|d| d.severity != mpx_protocol::DiagnosticSeverity::Info),
+                .any(|d| d.severity != mpx_model::DiagnosticSeverity::Info),
             trace: r.event.trace.map(|t| t.trace_id),
             hash,
             metadata: serde_json::to_string(r)?,
@@ -131,25 +151,62 @@ fn prepare(bundles: Vec<Bundle>) -> Result<(Pending, Vec<Prepared>, Vec<Transcri
     }
     let graphs = snapshots
         .into_iter()
-        .map(|(key, s)| Transcript::prepare(key, &s, &mut pending))
+        .map(|(key, s)| Transcript::prepare(key, s, &mut pending))
         .collect::<Result<_>>()?;
     Ok((pending, logs, graphs))
 }
 type Links = BTreeMap<(String, String), i64>;
 
 fn bind_capture(q: &mut QueryBuilder<Database>, owner: &str, c: &Capture, batch: &Batch) {
-    let (request, response, request_complete, response_complete) = c.ids(owner, batch);
     q.push(",")
         .push_bind(c.captured)
         .push(",")
-        .push_bind(request)
+        .push_bind(c.request.as_ref().map(|r| r.digest.as_slice()))
         .push(",")
-        .push_bind(response)
+        .push_bind(c.response.map(|(h, _)| batch.id(owner, h)))
         .push(",")
-        .push_bind(request_complete)
+        .push_bind(c.request.as_ref().map(|r| r.complete))
         .push(",")
-        .push_bind(response_complete)
+        .push_bind(c.response.map(|(_, complete)| complete))
         .push(")");
+}
+
+async fn write_chunks(
+    db: &mut Connection,
+    batch: &Batch,
+    inserted: &[(i64, &Prepared)],
+) -> Result<()> {
+    let mut rows = Vec::new();
+    for &(id, log) in inserted {
+        let captures = std::iter::once(&log.capture).chain(log.attempts.iter().map(|(_, c)| c));
+        for (index, capture) in captures.enumerate() {
+            if let Some(r) = &capture.request {
+                for (position, hash) in r.chunks.iter().enumerate() {
+                    rows.push((
+                        id,
+                        sql_size(index) - 1,
+                        sql_size(position),
+                        &log.owner,
+                        batch.id(&log.owner, *hash),
+                    ));
+                }
+            }
+        }
+    }
+    for chunk in rows.chunks(128) {
+        let mut q = QueryBuilder::new(
+            "INSERT INTO request_chunks(request_id,attempt,position,owner,blob_id) ",
+        );
+        q.push_values(chunk, |mut row, &(id, attempt, position, owner, blob)| {
+            row.push_bind(id)
+                .push_bind(attempt)
+                .push_bind(position)
+                .push_bind(owner)
+                .push_bind(blob);
+        });
+        q.build().execute(&mut *db).await?;
+    }
+    Ok(())
 }
 
 async fn write_logs(db: &mut Connection, batch: &Batch, logs: &[Prepared]) -> Result<Links> {
@@ -169,7 +226,7 @@ async fn write_logs(db: &mut Connection, batch: &Batch, logs: &[Prepared]) -> Re
     for chunk in logs.chunks(64) {
         let mut q = QueryBuilder::new(
             "INSERT INTO requests(owner,conversation_id,bundle_sha256,metadata,trace_id,
-                has_warnings,captured,request_blob_id,response_blob_id,request_complete,response_complete)
+                has_warnings,captured,chunks_sha256,response_blob_id,request_complete,response_complete)
              VALUES ");
         for (i, log) in chunk.iter().enumerate() {
             if i != 0 {
@@ -197,9 +254,11 @@ async fn write_logs(db: &mut Connection, batch: &Batch, logs: &[Prepared]) -> Re
             );
         }
     }
+    let mut inserted = Vec::new();
     let mut attempts = Vec::new();
     for log in logs {
         if let Some(&request) = links.get(&(log.owner.clone(), log.id.clone())) {
+            inserted.push((request, log));
             attempts.extend(
                 log.attempts
                     .iter()
@@ -222,7 +281,7 @@ async fn write_logs(db: &mut Connection, batch: &Batch, logs: &[Prepared]) -> Re
     for chunk in attempts.chunks(64) {
         let mut q = QueryBuilder::new(
             "INSERT INTO attempts(owner,conversation_id,request_id,request_external_id,metadata,
-                captured,request_blob_id,response_blob_id,request_complete,response_complete)
+                captured,chunks_sha256,response_blob_id,request_complete,response_complete)
              VALUES ",
         );
         for (i, (log, request, meta, capture)) in chunk.iter().enumerate() {
@@ -244,6 +303,7 @@ async fn write_logs(db: &mut Connection, batch: &Batch, logs: &[Prepared]) -> Re
         }
         q.build().execute(&mut *db).await?;
     }
+    write_chunks(db, batch, &inserted).await?;
     Ok(links)
 }
 
@@ -253,34 +313,27 @@ pub(super) async fn ingest(store: &Sqlite, bundles: Vec<Bundle>) -> Result<()> {
     }
     let _permit = store.preparation.lock().await;
     let (pending, logs, graphs) = blocking(move || prepare(bundles)).await?;
-    let mut batch = pending.prepare(store).await?;
-    let mut db = store.writer().await?;
-    let mut tx = batch.start(&mut db).await?;
-    let links = write_logs(&mut tx, &batch, &logs).await?;
-    for graph in graphs {
-        graph.write(&mut tx, &batch, Some(&links)).await?;
-    }
-    tx.commit().await?;
-    drop(db);
-    Ok(())
+    pending
+        .commit(store, async |db, batch| {
+            let links = write_logs(db, batch, &logs).await?;
+            for graph in graphs {
+                graph.write(db, batch, Some(&links)).await?;
+            }
+            Ok(())
+        })
+        .await
 }
 
 pub(super) async fn restore(store: &Sqlite, conversation: Conversation) -> Result<()> {
     let _permit = store.preparation.lock().await;
-    let (pending, graph, events) = blocking(move || {
+    let (pending, graph) = blocking(move || {
         conversation.validate()?;
         let mut pending = Pending::default();
-        let s = &conversation.transcript;
-        let graph = Transcript::prepare(conversation.key, s, &mut pending)?;
-        Ok((pending, graph, s.events().to_vec()))
+        let graph = Transcript::prepare(conversation.key, conversation.transcript, &mut pending)?;
+        Ok((pending, graph))
     })
     .await?;
-    let mut batch = pending.prepare(store).await?;
-    let mut db = store.writer().await?;
-    let mut tx = batch.start(&mut db).await?;
-    let id = graph.write(&mut tx, &batch, None).await?;
-    events::write_events(&mut tx, id, &graph.key.owner, &events).await?;
-    tx.commit().await?;
-    drop(db);
-    Ok(())
+    pending
+        .commit(store, async |db, batch| graph.write(db, batch, None).await)
+        .await
 }

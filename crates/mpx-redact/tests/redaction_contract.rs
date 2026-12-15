@@ -188,6 +188,10 @@ fn custom_detectors_return_ranges_and_leave_no_mappings_on_failure() {
         ));
         let mut redactor = Redactor::new(&rules);
         assert!(matches!(
+            redactor.reserve_unmasked(text),
+            Err(Error::DetectorFailed { .. })
+        ));
+        assert!(matches!(
             redactor.mask(text),
             Err(Error::DetectorFailed { .. })
         ));
@@ -204,6 +208,20 @@ fn custom_detectors_return_ranges_and_leave_no_mappings_on_failure() {
     let masked = redactor.mask(text).unwrap().into_owned();
     assert!(!masked.contains('é'));
     assert_eq!(redactor.finish().restore(&masked), text);
+}
+
+#[test]
+fn block_matches_are_merged_and_ordered_like_other_ranges() {
+    let rules = Rules::new([
+        (Matcher::literal("bc"), Replacement::block()),
+        (Matcher::literal("abcd"), Replacement::mask("MASK")),
+        (Matcher::literal("de"), Replacement::mask("MASK")),
+    ]);
+    assert_eq!(rules.find("abcde bc").unwrap(), [0..5, 6..8]);
+    assert!(matches!(
+        Redactor::new(&rules).mask("abcde"),
+        Err(Error::Blocked)
+    ));
 }
 
 #[test]
@@ -737,6 +755,11 @@ fn allowlist_suppresses_matching_spans() {
         .allow(Matcher::regex(r"[A-Za-z0-9._%+-]+@example\.com").unwrap());
     let text = "Loopback 127.0.0.1 vs 192.0.2.8, demo@example.com vs alice@corp.org";
     let mut redactor = Redactor::new(&rules);
+    redactor.reserve_unmasked("demo@example.com").unwrap();
+    assert!(matches!(
+        redactor.reserve_unmasked("alice@corp.org"),
+        Err(Error::Blocked)
+    ));
     let masked = redactor.mask(text).unwrap().into_owned();
     assert!(masked.contains("127.0.0.1"), "{masked}");
     assert!(masked.contains("demo@example.com"), "{masked}");

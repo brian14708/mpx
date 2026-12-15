@@ -1,7 +1,8 @@
 use std::error::Error as StdError;
 
 use crate::BoxError;
-use mpx_protocol::{ApiError, ApiErrorKind, Error};
+use mpx_codec::Error;
+use mpx_model::{ApiError, ApiErrorKind};
 
 /// An error raised by a Tower model service.
 #[non_exhaustive]
@@ -39,9 +40,8 @@ impl ServiceError {
     #[must_use]
     pub fn to_api_error(&self) -> ApiError {
         match self {
-            Self::Protocol(error) | Self::UpstreamResponse(error @ Error::Interrupted { .. }) => {
-                error.to_api_error()
-            }
+            Self::Protocol(error) => error.to_api_error(),
+            Self::UpstreamResponse(error) if error.is_interrupted() => error.to_api_error(),
             Self::UpstreamResponse(error) => ApiError::builder()
                 .kind(ApiErrorKind::BadResponse)
                 .message(error.to_string())

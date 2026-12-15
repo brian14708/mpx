@@ -1,20 +1,17 @@
-# Fuzzing
+# MPX fuzzing
 
-Run `nix develop` to use the pinned Rust nightly and `cargo-fuzz`.
-The fuzzing script requires Python 3.
+The fuzz tests exercise protocol translation, streaming, graph resolution,
+ATIF v1/v2 export, ATIF v2 import, consolidation, and truncation, catalog
+parsing, and text redaction with varied inputs. Replay the generated seeds and
+saved corpus to check for regressions or run a target with new inputs.
 
-Run these commands from the repository root.
+From the repository root, enter `nix develop` for the Rust nightly toolchain
+and `cargo-fuzz`. The runner also requires Python 3.
 
 | Task | Command |
 | --- | --- |
 | List targets | `cargo fuzz list` |
-| Replay all corpora | `python3 scripts/fuzz.py --jobs 4` |
-| Replay repository seeds only | `python3 scripts/fuzz.py --seeds-only --jobs 4` |
-| Fuzz every target for 60 seconds each | `python3 scripts/fuzz.py --seconds 60 --jobs 4` |
-| Fuzz a single target | `python3 scripts/fuzz.py protocol_stream --seconds 60` |
-
-To reproduce a crash, substitute the target name and saved artifact path.
-
-```sh
-cargo fuzz run -s none TARGET fuzz/artifacts/TARGET/crash-HASH
-```
+| Replay the generated seeds | `python3 scripts/fuzz.py --seeds-only` |
+| Replay the saved corpus | `python3 scripts/fuzz.py` |
+| Run the stream target for one minute | `python3 scripts/fuzz.py protocol_stream --seconds 60` |
+| Reproduce a saved failure | `cargo fuzz run --sanitizer none TARGET fuzz/artifacts/TARGET/crash-HASH` |

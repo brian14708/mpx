@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use mpx_atif::v2;
 use mpx_store::{Conversation, ConversationKey, Sqlite, StoreBackend};
 use mpx_tower::BoxError;
 use serde_json::Value;
@@ -89,11 +90,11 @@ async fn open(path: Option<PathBuf>) -> Result<Sqlite, BoxError> {
 #[derive(Debug)]
 pub(crate) struct AtifV2Session {
     conversation: Conversation,
-    extensions: Vec<mpx_atif::v2::ExtensionRecord>,
+    extensions: Vec<v2::ExtensionRecord>,
 }
 
-fn annotation_payload(annotation: mpx_store::AnnotationRecord) -> mpx_atif::v2::ExtensionPayload {
-    use mpx_atif::v2::ExtensionPayload;
+fn annotation_payload(annotation: mpx_store::AnnotationRecord) -> v2::ExtensionPayload {
+    use v2::ExtensionPayload;
 
     if annotation.target == mpx_store::AnnotationTarget::Session {
         return ExtensionPayload {
@@ -117,21 +118,17 @@ fn annotation_payload(annotation: mpx_store::AnnotationRecord) -> mpx_atif::v2::
 
 impl AtifV2Session {
     pub(crate) async fn load(store: &Sqlite, session_id: &str) -> mpx_store::Result<Option<Self>> {
-        let key = ConversationKey {
-            owner: OWNER.to_owned(),
-            conversation: session_id.to_owned(),
-        };
-        let conversation = store.conversation(&key).await?;
-        if conversation.transcript.tips().len() == 0 {
+        let Some((key, conversation)) = load_exportable_conversation(store, session_id).await?
+        else {
             return Ok(None);
-        }
+        };
 
         let extensions = store
             .annotations(&key, None, None)
             .await?
             .into_iter()
             .map(|annotation| {
-                mpx_atif::v2::ExtensionRecord::builder()
+                v2::ExtensionRecord::builder()
                     .session_id(session_id)
                     .extension(annotation_payload(annotation))
                     .build()
@@ -144,8 +141,8 @@ impl AtifV2Session {
         }))
     }
 
-    pub(crate) fn as_input(&self) -> mpx_atif::v2::SessionInput<'_> {
-        mpx_atif::v2::SessionInput {
+    pub(crate) fn as_input(&self) -> v2::SessionInput<'_> {
+        v2::SessionInput {
             graph: &self.conversation.transcript,
             extensions: &self.extensions,
         }
@@ -186,20 +183,17 @@ async fn export_atif_v2_events(
     let session = AtifV2Session::load(store, id)
         .await?
         .ok_or_else(|| invalid(format!("no exportable trajectory for session {id}")))?;
-    let doc = mpx_atif::v2::project_session_events(
-        &[session.as_input()],
-        &mpx_atif::v2::EventsOptions::default(),
-    )?;
+    let doc = v2::project_session_events(&[session.as_input()], &v2::EventsOptions::default())?;
     if let Some(path) = output {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-        mpx_atif::v2::write_events_jsonl(&doc, &mut staged)?;
+        v2::write_events_jsonl(&doc, &mut staged)?;
         staged.persist_noclobber(path)?;
     } else {
-        mpx_atif::v2::write_events_jsonl(&doc, writer)?;
+        v2::write_events_jsonl(&doc, writer)?;
     }
     Ok(())
 }
@@ -218,29 +212,49 @@ async fn export_atif(
     let session = AtifV2Session::load(store, id)
         .await?
         .ok_or_else(|| invalid(format!("no exportable trajectory for session {id}")))?;
-    let options = mpx_atif::v2::ProjectOptions::builder()
-        .truncation(mpx_atif::v2::TruncationConfig {
+    let options = v2::ProjectOptions::builder()
+        .truncation(v2::TruncationConfig {
             offload_blobs: output.is_some(),
-            ..mpx_atif::v2::TruncationConfig::default()
+            ..v2::TruncationConfig::default()
         })
         .build();
-    let (doc, blobs) = mpx_atif::v2::project_sessions(&[session.as_input()], &options)?;
+    let (doc, blobs) = v2::project_sessions(&[session.as_input()], &options)?;
     if let Some(path) = output {
-        let events = mpx_atif::v2::project_session_events(
-            &[session.as_input()],
-            &mpx_atif::v2::EventsOptions::default(),
-        )?;
+        let events =
+            v2::project_session_events(&[session.as_input()], &v2::EventsOptions::default())?;
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-        mpx_atif::v2::write_archive_tar_zst(&doc, &blobs, Some(&events), &mut staged)?;
+        let store = store.clone();
+        let staged = tokio::task::spawn_blocking(move || {
+            write_archive(&store, &doc, &blobs, &events, &mut staged)?;
+            Ok::<_, mpx_atif::Error>(staged)
+        })
+        .await??;
         staged.persist_noclobber(path)?;
     } else {
-        mpx_atif::v2::write_trajectories_jsonl(&doc, writer)?;
+        v2::write_trajectories_jsonl(&doc, writer)?;
     }
     Ok(())
+}
+
+// Called on a blocking worker for both CLI and web exports. Resolve uploads
+// lazily while writing the tar so large sessions need no second media cache.
+fn write_archive(
+    store: &Sqlite,
+    doc: &v2::AtifTrajectoriesDocument,
+    blobs: &[v2::OffloadedBlob],
+    events: &v2::AtifEventsDocument,
+    writer: impl Write,
+) -> mpx_atif::Result<()> {
+    let runtime = tokio::runtime::Handle::current();
+    v2::write_archive_tar_zst_with_resolver(doc, blobs, Some(events), writer, |digest| {
+        Ok(runtime
+            .block_on(store.get_blob(OWNER, digest))
+            .map_err(io::Error::other)?)
+    })
 }
 
 fn atif_output() -> io::Result<io::BufWriter<fs::File>> {
@@ -265,14 +279,9 @@ struct AtifSession {
 
 impl AtifSession {
     async fn load(store: &Sqlite, session_id: &str) -> mpx_store::Result<Option<Self>> {
-        let key = ConversationKey {
-            owner: OWNER.to_owned(),
-            conversation: session_id.to_owned(),
-        };
-        let conversation = store.conversation(&key).await?;
-        if conversation.transcript.tips().len() == 0 {
+        let Some((_, conversation)) = load_exportable_conversation(store, session_id).await? else {
             return Ok(None);
-        }
+        };
         let timestamps = atif_timestamps(&conversation)?;
         Ok(Some(Self {
             conversation,
@@ -300,6 +309,26 @@ impl AtifSession {
             |trajectory| visit(&trajectory),
         )
     }
+}
+
+async fn load_exportable_conversation(
+    store: &Sqlite,
+    session_id: &str,
+) -> mpx_store::Result<Option<(ConversationKey, Conversation)>> {
+    let key = ConversationKey {
+        owner: OWNER.to_owned(),
+        conversation: session_id.to_owned(),
+    };
+    let conversation = store.conversation(&key).await?;
+    if conversation
+        .transcript
+        .tips_with_policy(mpx_graph::TipPolicy::IncludeInterrupted)
+        .len()
+        == 0
+    {
+        return Ok(None);
+    }
+    Ok(Some((key, conversation)))
 }
 
 fn write_atif(writer: &mut impl Write, trajectory: &Value) -> mpx_store::Result<()> {
@@ -350,7 +379,7 @@ async fn list_sessions(
 
 #[cfg(test)]
 mod tests {
-    use mpx_protocol::Usage;
+    use mpx_model::Usage;
     use mpx_store::{
         AttemptLog, Bundle, HttpMetadata, Outcome, RequestCompletion, RequestLog, Sqlite,
     };
@@ -387,7 +416,7 @@ mod tests {
             cost: None,
             trace: None,
             attributes: BTreeMap::new(),
-            extensions: mpx_protocol::Extensions::new(),
+            extensions: mpx_model::Extensions::new(),
             source: None,
         };
         Bundle {
@@ -407,7 +436,7 @@ mod tests {
                 estimate: None,
                 event,
                 sent_tier: None,
-                cache_write_hint: mpx_protocol::CacheWriteHint::default(),
+                cache_write_hint: mpx_model::CacheWriteHint::default(),
                 usage_incomplete: false,
                 raw: None,
                 raw_omission: None,

@@ -12,7 +12,6 @@ members = ["."]
 
 [workspace.dependencies]
 arbitrary = "1"
-bitflags = "2"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }
 http = "1"
@@ -20,7 +19,10 @@ http-body = "1"
 http-body-util = "0.1"
 libfuzzer-sys = "0.4"
 mpx-atif = { path = "../crates/mpx-atif" }
-mpx-protocol = { path = "../crates/mpx-protocol" }
+mpx-catalog = { path = "../crates/mpx-catalog" }
+mpx-codec = { path = "../crates/mpx-codec" }
+mpx-graph = { path = "../crates/mpx-graph" }
+mpx-model = { path = "../crates/mpx-model" }
 mpx-redact = { path = "../crates/mpx-redact" }
 mpx-tower = { path = "../crates/mpx-tower" }
 pollster = "1"
@@ -108,26 +110,53 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "graph_resolve"
+path = "fuzz_targets/graph_resolve.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "atif_v2"
+path = "fuzz_targets/atif_v2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "atif_v1"
+path = "fuzz_targets/atif_v1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "catalog_parse"
+path = "fuzz_targets/catalog_parse.rs"
+test = false
+doc = false
+bench = false
+
 [dependencies]
 arbitrary = { workspace = true, features = ["derive"] }
-bitflags = { workspace = true }
-bytes = { workspace = true }
-futures-util = { workspace = true }
-http = { workspace = true }
-http-body = { workspace = true }
-http-body-util = { workspace = true }
-libfuzzer-sys = { workspace = true }
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+libfuzzer-sys.workspace = true
 mpx-atif.workspace = true
-mpx-protocol.workspace = true
-mpx-redact = { workspace = true }
-mpx-tower = { workspace = true }
-pollster = { workspace = true }
+mpx-catalog.workspace = true
+mpx-codec.workspace = true
+mpx-graph.workspace = true
+mpx-model.workspace = true
+mpx-redact.workspace = true
+mpx-tower.workspace = true
+pollster.workspace = true
 serde.workspace = true
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 tower = { workspace = true, features = ["util"] }
-
-[lints.cargo]
-unused_dependencies = "allow"
 
 [profile.release]
 debug = 1

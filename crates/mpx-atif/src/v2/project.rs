@@ -5,24 +5,22 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use base64::{Engine as _, engine::general_purpose};
 use bon::Builder;
-use mpx_graph::{
-    CallMetrics, CallOutcome, Delegation, Locator, MessageGraph, StepPart, StepSource, Thread,
-};
-use mpx_protocol::{
-    BlobReference, ContentBlock, EnumToken, Extensions, MediaSource as ProtoMediaSource,
-    ReasoningSeal, StopReason, Tool, ToolExecutor, Usage,
+use mpx_graph::{CallMetrics, Locator, MessageGraph, StepPart, StepSource, Thread};
+use mpx_model::{
+    BlobReference, Block, EnumToken, Extensions, MediaSource as ProtoMediaSource, ReasoningSeal,
+    StopReason, Tool, ToolExecutor, ToolOutput, Usage,
 };
 use serde_json::{Map, Value};
 
-use crate::Result;
+use crate::{Result, events};
 
 use super::{
     io::{format_timestamp_ns, parse_timestamp_ns},
-    truncate::{OffloadedBlob, TruncationConfig, apply_truncation, offload_bytes},
+    truncate::{OffloadedBlob, TruncationConfig, offload_bytes, truncate_with_blobs},
     wire::{
         Action, AgentMetadata, AtifTrajectoriesDocument, CanonicalAction, CanonicalMultiAction,
-        CanonicalSubagent, Citation, CompactionInfo, ContentPart, DocumentManifest, DocumentMeta,
-        DocumentType, ExtensionRecord, FinalMetrics, GranularTokenUsage, MediaSource,
+        CanonicalSubagent, CompactionInfo, ContentPart, DocumentManifest, DocumentMeta,
+        DocumentType, ErrorInfo, ExtensionRecord, FinalMetrics, GranularTokenUsage, MediaSource,
         ModelMetadata, OutputContentPart, ReasoningContent, SCHEMA_VERSION, Session, SessionRecord,
         Step, StepMetrics, ToolDefinition, Trajectory, TrajectoryRecord, TrajectoryWithSteps,
     },
@@ -32,13 +30,68 @@ use super::{
 pub const MPX_EVIDENCE_NAMESPACE: &str = "mpx.evidence";
 /// Reverse-DNS namespace for native turn identifiers and turn timing directory.
 pub const MPX_TURN_NAMESPACE: &str = "mpx.turn";
-use crate::events;
 const MPX_CONTEXT_NAMESPACE: &str = "mpx.context";
+const REPLAYED_STEP_IDS: &str = "replayed_step_ids";
+
+impl From<&mpx_model::ApiError> for ErrorInfo {
+    fn from(error: &mpx_model::ApiError) -> Self {
+        Self::builder()
+            .maybe_code(error.code.clone())
+            .message(error.message.clone())
+            .build()
+    }
+}
+
+impl CompactionInfo {
+    fn project(compaction: &mpx_graph::StepCompaction, start: usize, marker: usize) -> Self {
+        let end = (start < marker).then_some(marker - 1);
+        let mut extensions = Extensions::new();
+        if !compaction.replayed_step_ids.is_empty() {
+            extensions.insert_namespace(
+                MPX_CONTEXT_NAMESPACE,
+                Map::from_iter([(
+                    REPLAYED_STEP_IDS.into(),
+                    compaction.replayed_step_ids.clone().into(),
+                )]),
+            );
+        }
+        Self::builder()
+            .boundary("replace")
+            .maybe_step_id_start(end.map(|_| start))
+            .maybe_step_id_end(end)
+            .maybe_summary(compaction.summary.clone())
+            .extensions(extensions)
+            .build()
+    }
+
+    /// Original step IDs of prompts carried forward by MPX, in replacement input order.
+    pub fn replayed_step_ids(&self) -> impl Iterator<Item = usize> {
+        self.extensions
+            .namespace(MPX_CONTEXT_NAMESPACE)
+            .and_then(|context| context.get(REPLAYED_STEP_IDS))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| usize::try_from(id.as_u64()?).ok())
+    }
+}
 
 /// Configuration for projecting MPX graphs into ATIF v2.0.
 #[derive(Debug, Clone, PartialEq, Eq, Builder)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent export controls are explicit public options"
+)]
 pub struct ProjectOptions {
-    /// Emit in-file rewind/retry branches in Delta Mode (`parent_steps_excluded: true`).
+    /// Include terminal interruptions by default, preserving partial replies.
+    #[builder(default = mpx_graph::TipPolicy::IncludeInterrupted)]
+    pub tip_policy: mpx_graph::TipPolicy,
+    /// Keep the newest usable conversation as the trunk while retaining
+    /// interrupted attempts as off-trunk branches. This lets a viewer inspect
+    /// a meaningful interruption without replacing the main history.
+    #[builder(default = false)]
+    pub include_interrupted_branches: bool,
+    /// Emit in-file rewind/retry/interrupted branches in Delta Mode (`parent_steps_excluded: true`).
     #[builder(default = true)]
     pub delta_mode: bool,
     /// Populate line-1 `meta.manifest` directory previews.
@@ -67,14 +120,23 @@ pub struct SessionInput<'a> {
     /// Reconstructed message graph for the session.
     pub graph: &'a MessageGraph,
 
-    /// Out-of-band extension records to pass through at EOF.
+    /// Out-of-band records to emit at EOF. Trajectory targets use IDs from
+    /// this session's standalone projection. Combining sessions remaps these
+    /// targets along with the trajectories, leaving payloads unchanged.
     pub extensions: &'a [ExtensionRecord],
 }
 
 /// Projects one or more MPX sessions into a single ATIF v2.0 `trajectories` document.
 ///
+/// Session exports include terminal interruptions by default. Set
+/// [`ProjectOptions::tip_policy`] to [`mpx_graph::TipPolicy::Conversation`]
+/// to use the graph's usual navigation tips. Offloading returns payloads
+/// extracted from inline content. Existing digest references are retained.
+/// To package those bytes use [`super::write_archive_tar_zst_with_resolver`].
+///
 /// # Errors
-/// Returns an error if graph inspection or timestamp formatting fails.
+/// Returns an error for conflicting trajectory ownership, or if graph
+/// inspection or timestamp formatting fails.
 pub fn project_sessions(
     inputs: &[SessionInput<'_>],
     options: &ProjectOptions,
@@ -86,16 +148,20 @@ pub fn project_sessions(
     let mut used_ids = HashSet::<String>::new();
 
     for input in inputs {
-        let projected = project_single_session(input, options, &mut media_blobs, &mut used_ids)?;
+        let mut ids = SessionIds::new(&mut used_ids, input.extensions);
+        let projected = project_single_session(input, options, &mut media_blobs, &mut ids)?;
         if let Some(session_rec) = projected.session {
             sessions.push(session_rec);
         }
         trajectories.extend(projected.trajectories);
-        extensions.extend(input.extensions.iter().cloned());
-        projected
-            .extensions
-            .into_iter()
-            .for_each(|e| extensions.push(e));
+        for mut row in input.extensions.iter().cloned() {
+            if let Some(target) = &mut row.trajectory_id
+                && let Some(id) = ids.remapped.get(target)
+            {
+                target.clone_from(id);
+            }
+            extensions.push(row);
+        }
     }
 
     let mut doc = AtifTrajectoriesDocument::builder()
@@ -111,12 +177,8 @@ pub fn project_sessions(
         .extensions(extensions)
         .build();
 
-    let mut offloaded = apply_truncation(&mut doc, &options.truncation);
-    for blob in media_blobs.into_values() {
-        if !offloaded.iter().any(|b| b.digest_hex == blob.digest_hex) {
-            offloaded.push(blob);
-        }
-    }
+    doc.validate_extension_targets()?;
+    let offloaded = truncate_with_blobs(&mut doc, &options.truncation, media_blobs);
 
     if options.include_manifest {
         doc.meta.manifest = Some(build_manifest(&doc.sessions, &doc.trajectories));
@@ -128,243 +190,224 @@ pub fn project_sessions(
 struct ProjectedSession {
     session: Option<SessionRecord>,
     trajectories: Vec<TrajectoryWithSteps>,
-    extensions: Vec<ExtensionRecord>,
 }
 
-struct ProjectedThread {
+struct ProjectedThread<'a> {
+    source: Thread<'a>,
     tws: TrajectoryWithSteps,
     /// Per-step originating `call_id` (aligned with `tws.steps`).
     step_call_ids: Vec<Option<String>>,
-    /// Per-step, per-action originating reply block index (aligned with `tws.steps[i].actions[j]`).
-    action_call_blocks: Vec<Vec<Option<usize>>>,
+    /// Invocation locations, including launches first seen in submitted history.
+    action_locations: Vec<Vec<Option<Locator>>>,
 }
 
-struct PlannedTrajectory<'a> {
-    trajectory_id: String,
-    thread: Thread<'a>,
-    parent_trajectory_id: Option<String>,
-    parent_reason: Option<String>,
-    parent_action_id: Option<String>,
-    parent_step_id: Option<usize>,
-    ancestor_trajectory_ids: Vec<String>,
-    trajectory_depth: usize,
-    is_sibling_branch: bool,
+impl ProjectedThread<'_> {
+    fn attach_branch(&mut self, branch: &mut Self, shared: usize, reason: &str) {
+        attach_child(
+            &mut self.tws,
+            &mut branch.tws,
+            reason,
+            (shared > 0).then_some(shared),
+            None,
+        );
+        // Only native steps can own launches. Defer copying the prefix
+        // until all workers have been attached to their launch actions.
+        branch.tws.steps.drain(..shared);
+        branch.step_call_ids.drain(..shared);
+        branch.action_locations.drain(..shared);
+    }
+
+    fn finish_group(group: &mut [Self], delta: bool) -> Result<()> {
+        let Some((trunk, branches)) = group.split_first_mut() else {
+            return Ok(());
+        };
+        trunk.finish()?;
+        for branch in branches {
+            if let Some(shared) = branch.tws.trajectory.parent_step_id {
+                if delta {
+                    branch.tws.trajectory.parent_steps_excluded = Some(true);
+                } else {
+                    let reason = &branch.tws.trajectory.parent_reason;
+                    let prefix = trunk.tws.steps[..shared].iter().cloned().map(|mut step| {
+                        step.original_trajectory_id = Some(trunk.tws.trajectory_id.clone());
+                        step.original_trajectory_reason.clone_from(reason);
+                        step
+                    });
+                    branch.tws.steps.splice(..0, prefix);
+                    branch
+                        .step_call_ids
+                        .splice(..0, trunk.step_call_ids[..shared].iter().cloned());
+                }
+            }
+            branch.finish()?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let mut directory = Map::new();
+        for step in &self.tws.steps {
+            if let Some(id) = step
+                .extensions
+                .namespace(MPX_TURN_NAMESPACE)
+                .and_then(|m| m.get("id"))
+                .and_then(Value::as_str)
+                && !directory.contains_key(id)
+            {
+                let timing = self.source.turn_timing(id).unwrap_or_default();
+                let mut data = Map::new();
+                if let Some(ns) = timing.start_ns.filter(|&ns| ns != 0) {
+                    data.insert("start_time".into(), format_timestamp_ns(ns)?.into());
+                }
+                if let Some(ns) = timing.end_ns.filter(|&ns| ns != 0) {
+                    data.insert("end_time".into(), format_timestamp_ns(ns)?.into());
+                }
+                directory.insert(id.into(), Value::Object(data));
+            }
+        }
+        if !directory.is_empty() {
+            self.tws.trajectory.extensions.insert_namespace(
+                MPX_TURN_NAMESPACE,
+                Map::from_iter([("turns".into(), Value::Object(directory))]),
+            );
+        }
+        finalize_trajectory_rollups(&mut self.tws);
+        Ok(())
+    }
 }
 
-#[allow(clippy::too_many_lines)]
+fn ordered_group_heads(graph: &MessageGraph, policy: mpx_graph::TipPolicy) -> Vec<Thread<'_>> {
+    // Use the graph's own tip groups so unrelated anonymous roots and
+    // identified threads cannot collide even if their IDs are identical.
+    let mut groups: Vec<_> = graph
+        .tips_with_policy(policy)
+        .filter(|tip| {
+            tip.tips_with_policy(policy)
+                .next()
+                .is_some_and(|head| head.tip_id() == tip.tip_id())
+        })
+        .collect();
+    // A worker can be launched on any parent branch. Project all parent
+    // histories before choosing the worker's actual launch trajectory.
+    groups.sort_by_cached_key(|head| (delegation_depth(*head), !head.is_main()));
+    groups
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "session projection keeps group and branch ordering adjacent"
+)]
 fn project_single_session(
     input: &SessionInput<'_>,
     options: &ProjectOptions,
     media_blobs: &mut BTreeMap<String, OffloadedBlob>,
-    used_ids: &mut HashSet<String>,
+    ids: &mut SessionIds<'_>,
 ) -> Result<ProjectedSession> {
     let session_id_str = input.graph.session();
     let session_id = (!session_id_str.is_empty()).then(|| session_id_str.to_owned());
-
-    let tips: Vec<Thread<'_>> = input.graph.tips().collect();
-    if tips.is_empty() {
+    let groups = ordered_group_heads(input.graph, options.tip_policy);
+    if groups.is_empty() {
         return Ok(ProjectedSession {
             session: None,
             trajectories: Vec::new(),
-            extensions: Vec::new(),
         });
     }
 
-    // Group tips by logical thread key (thread ID if known, else root call ID).
-    // Tips from `graph.tips()` / `thread.tips()` are ordered newest-first; tip 0 is trunk.
-    let mut thread_groups: Vec<(String, Vec<Thread<'_>>)> = Vec::new();
-    let mut group_index: HashMap<String, usize> = HashMap::new();
-    for tip in &tips {
-        let key = tip
-            .id()
-            .map_or_else(|| tip.root().id.to_owned(), str::to_owned);
-        if let Some(&idx) = group_index.get(&key) {
-            thread_groups[idx].1.push(*tip);
-        } else {
-            let idx = thread_groups.len();
-            group_index.insert(key.clone(), idx);
-            thread_groups.push((key, vec![*tip]));
-        }
-    }
-
-    // Sort thread groups topologically by delegation depth (roots first, then children).
-    thread_groups.sort_by_key(|(_, group)| {
-        let head = group[0];
-        let depth = delegation_depth(head);
-        let is_main_rank = usize::from(!head.is_main());
-        (depth, is_main_rank)
-    });
-
-    // Map thread key -> trunk trajectory_id.
-    let mut trunk_id_by_thread: HashMap<String, String> = HashMap::new();
-    let mut plans: Vec<PlannedTrajectory<'_>> = Vec::new();
-
-    for (thread_key, group) in &thread_groups {
-        let trunk = group[0];
-        let trunk_id = allocate_unique_id(trunk.id().unwrap_or_else(|| trunk.tip()), used_ids);
-        trunk_id_by_thread.insert(thread_key.clone(), trunk_id.clone());
-
-        let (parent_traj_id, parent_reason, ancestor_ids, depth) =
-            if let Some(Delegation { parent, .. }) = trunk.delegation() {
-                let parent_key = parent
-                    .id()
-                    .map_or_else(|| parent.root().id.to_owned(), str::to_owned);
-                let parent_id = trunk_id_by_thread
-                    .get(&parent_key)
-                    .cloned()
-                    .unwrap_or_else(|| parent.id().unwrap_or_else(|| parent.tip()).to_owned());
-                let mut ancestors = collect_ancestors(parent, &trunk_id_by_thread);
-                ancestors.push(parent_id.clone());
-                let d = ancestors.len();
-                (Some(parent_id), Some("subagent".to_owned()), ancestors, d)
-            } else {
-                (None, None, Vec::new(), 0)
-            };
-
-        plans.push(PlannedTrajectory {
-            trajectory_id: trunk_id.clone(),
-            thread: trunk,
-            parent_trajectory_id: parent_traj_id,
-            parent_reason,
-            parent_action_id: None,
-            parent_step_id: None,
-            ancestor_trajectory_ids: ancestor_ids.clone(),
-            trajectory_depth: depth,
-            is_sibling_branch: false,
-        });
-
-        // Secondary tips of the same thread are rewind/retry branches of the trunk;
-        // their final `trajectory_id` is assigned once `retry` vs `rewind` is classified.
-        for &alt_tip in group.iter().skip(1) {
-            let mut branch_ancestors = ancestor_ids.clone();
-            branch_ancestors.push(trunk_id.clone());
-            plans.push(PlannedTrajectory {
-                trajectory_id: String::new(),
-                thread: alt_tip,
-                parent_trajectory_id: Some(trunk_id.clone()),
-                parent_reason: Some("rewind".to_owned()),
-                parent_action_id: None,
-                parent_step_id: None,
-                ancestor_trajectory_ids: branch_ancestors,
-                trajectory_depth: depth + 1,
-                is_sibling_branch: true,
-            });
-        }
-    }
-
-    // Project each planned trajectory.
-    let mut projected: Vec<ProjectedThread> = Vec::with_capacity(plans.len());
-    let mut index_by_id: HashMap<String, usize> = HashMap::new();
-    let mut branch_counters: HashMap<(String, String), usize> = HashMap::new();
-
-    for mut plan in plans {
-        let mut entry = project_thread_to_v2(
-            plan.thread,
-            &plan.trajectory_id,
+    let trunk_ids: Vec<_> = groups
+        .iter()
+        .map(|head| ids.allocate(head.id().unwrap_or_else(|| head.tip_id()), None))
+        .collect();
+    let mut ranges = HashMap::<&str, std::ops::Range<usize>>::new();
+    let mut projected = Vec::<ProjectedThread<'_>>::new();
+    for (head, (trunk_id, local_id)) in groups.into_iter().zip(trunk_ids) {
+        let start = projected.len();
+        let head_steps = head.steps();
+        let mut trunk = project_thread_to_v2(
+            head,
+            &head_steps,
+            &trunk_id,
             session_id.as_deref(),
             input.graph,
             options,
             media_blobs,
         )?;
-
-        // For secondary tips (rewind/retry), compute divergence point against parent trunk.
-        if plan.is_sibling_branch
-            && let Some(parent_id) = &plan.parent_trajectory_id
-            && let Some(&parent_idx) = index_by_id.get(parent_id)
+        if let Some(delegation) = head.delegation()
+            && let Some(parent) = delegation
+                .parent
+                .tips_with_policy(options.tip_policy)
+                .next()
+            && let Some(range) = ranges.get(parent.tip_id())
         {
-            let shared_prefix = common_step_prefix(&projected[parent_idx], &entry);
-            let diverged_tail = entry.tws.steps.len().saturating_sub(shared_prefix);
-            let reason = if diverged_tail == 1
-                && entry
-                    .tws
-                    .steps
-                    .get(shared_prefix)
-                    .is_some_and(|s| s.source == "agent")
-            {
+            let parents = &mut projected[range.clone()];
+            let (idx, step, action) =
+                resolve_delegation_anchor(parents, delegation.launches, &trunk_id, input.graph);
+            attach_child(
+                &mut parents[idx].tws,
+                &mut trunk.tws,
+                "subagent",
+                step,
+                action,
+            );
+        }
+        projected.push(trunk);
+
+        // The first tip in a group is the newest. Compare every alternate
+        // against that same full history, even for Delta Mode exports.
+        // Conversation navigation normally omits interrupted attempts. A
+        // viewer can retain them as branches without letting a newer
+        // interrupted attempt replace the usable conversation head.
+        let branch_policy = if options.include_interrupted_branches
+            && options.tip_policy == mpx_graph::TipPolicy::Conversation
+        {
+            mpx_graph::TipPolicy::IncludeInterrupted
+        } else {
+            options.tip_policy
+        };
+        let mut counters = HashMap::new();
+        for tip in head
+            .tips_with_policy(branch_policy)
+            .filter(|tip| tip.tip_id() != head.tip_id())
+        {
+            let branch_steps = tip.steps();
+            let same_origin = head.external_parent() == tip.external_parent();
+            let shared = if same_origin {
+                common_step_prefix(&head_steps, &branch_steps)
+            } else {
+                0
+            };
+            let mut branch = project_thread_to_v2(
+                tip,
+                &branch_steps,
+                "",
+                session_id.as_deref(),
+                input.graph,
+                options,
+                media_blobs,
+            )?;
+            let trunk = &mut projected[start];
+            let reason = if same_origin && is_retry(trunk, &branch, shared, input.graph) {
                 "retry"
+            } else if same_origin && is_interrupted_attempt(&branch, shared) {
+                "interrupted"
             } else {
                 "rewind"
             };
-            plan.parent_reason = Some(reason.to_owned());
-            let counter = branch_counters
-                .entry((parent_id.clone(), reason.to_owned()))
-                .or_insert(0);
+            let counter = counters.entry(reason).or_insert(0_usize);
             *counter += 1;
-            plan.trajectory_id =
-                allocate_unique_id(&format!("{parent_id}#{reason}-{counter}"), used_ids);
-            entry.tws.trajectory_id.clone_from(&plan.trajectory_id);
-
-            if shared_prefix > 0 {
-                plan.parent_step_id = Some(shared_prefix);
-            }
-
-            if options.delta_mode && shared_prefix > 0 {
-                entry.tws.steps.drain(..shared_prefix);
-                entry.step_call_ids.drain(..shared_prefix);
-                entry.action_call_blocks.drain(..shared_prefix);
-                entry.tws.trajectory.parent_steps_excluded = Some(true);
-                prune_turn_directory(&mut entry.tws);
-            } else {
-                for step in entry.tws.steps.iter_mut().take(shared_prefix) {
-                    step.original_trajectory_id = Some(parent_id.clone());
-                    step.original_trajectory_reason = Some(reason.to_owned());
-                }
-            }
+            branch.tws.trajectory_id = ids.branch(
+                &trunk_id,
+                local_id.as_deref(),
+                &format!("#{reason}-{counter}"),
+            );
+            trunk.attach_branch(&mut branch, shared, reason);
+            projected.push(branch);
         }
-
-        // For delegated subagents, resolve launch action & step in parent trajectory.
-        if !plan.is_sibling_branch
-            && plan.parent_reason.as_deref() == Some("subagent")
-            && let Some(parent_id) = &plan.parent_trajectory_id
-            && let Some(&parent_idx) = index_by_id.get(parent_id)
-            && let Some(delegation) = plan.thread.delegation()
-            && let Some((parent_step_id, action_id)) = resolve_delegation_anchor(
-                &mut projected[parent_idx],
-                delegation.launches,
-                &plan.trajectory_id,
-            )
-        {
-            plan.parent_step_id = Some(parent_step_id);
-            plan.parent_action_id = action_id;
-        }
-
-        entry
-            .tws
-            .trajectory
-            .parent_trajectory_id
-            .clone_from(&plan.parent_trajectory_id);
-        entry
-            .tws
-            .trajectory
-            .parent_reason
-            .clone_from(&plan.parent_reason);
-        entry
-            .tws
-            .trajectory
-            .parent_action_id
-            .clone_from(&plan.parent_action_id);
-        entry.tws.trajectory.parent_step_id = plan.parent_step_id;
-        entry.tws.trajectory.ancestor_trajectory_ids = Some(plan.ancestor_trajectory_ids);
-        entry.tws.trajectory.trajectory_depth = Some(plan.trajectory_depth);
-
-        // Recompute derived trajectory bounds/counts/metrics after Delta trimming.
-        finalize_trajectory_rollups(&mut entry.tws);
-
-        if let Some(parent_id) = &plan.parent_trajectory_id
-            && let Some(&parent_idx) = index_by_id.get(parent_id)
-        {
-            projected[parent_idx]
-                .tws
-                .trajectory
-                .child_trajectory_ids
-                .push(plan.trajectory_id.clone());
-        }
-
-        let idx = projected.len();
-        index_by_id.insert(plan.trajectory_id, idx);
-        projected.push(entry);
+        ranges.insert(head.tip_id(), start..projected.len());
     }
 
+    for range in ranges.into_values() {
+        ProjectedThread::finish_group(&mut projected[range], options.delta_mode)?;
+    }
     let session_record = session_id.map(|sid| {
         build_session_record(
             &sid,
@@ -373,28 +416,53 @@ fn project_single_session(
                 .map(|p| (&p.tws, p.step_call_ids.as_slice())),
         )
     });
-    let trajectories: Vec<TrajectoryWithSteps> = projected.into_iter().map(|p| p.tws).collect();
-
     Ok(ProjectedSession {
         session: session_record,
-        trajectories,
-        extensions: Vec::new(),
+        trajectories: projected.into_iter().map(|p| p.tws).collect(),
     })
 }
 
-#[allow(clippy::too_many_lines)]
-fn project_thread_to_v2(
-    thread: Thread<'_>,
+// A standalone record can be auxiliary or interrupted. Select it directly
+// instead of filtering it through the session's visible tips.
+pub(super) fn project_call(
+    session_id: Option<&str>,
+    trajectory_id: &str,
+    record: &mpx_graph::CallRecord,
+    enrichment: Option<&CallMetrics>,
+    options: &ProjectOptions,
+) -> Result<TrajectoryWithSteps> {
+    let mut graph = MessageGraph::from_calls(session_id.unwrap_or_default(), [record.clone()])?;
+    if let Some(metrics) = enrichment {
+        graph = graph.with_call_metrics(BTreeMap::from([(record.id.clone(), metrics.clone())]));
+    }
+    let thread = graph.thread(&record.id).expect("inserted call");
+    let mut projected = project_thread_to_v2(
+        thread,
+        &thread.steps(),
+        trajectory_id,
+        session_id,
+        &graph,
+        options,
+        &mut BTreeMap::new(),
+    )?;
+    projected.finish()?;
+    Ok(projected.tws)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "thread projection keeps step, action, and metric conversion rules together"
+)]
+fn project_thread_to_v2<'a>(
+    thread: Thread<'a>,
+    ir_steps: &[mpx_graph::Step],
     trajectory_id: &str,
     session_id: Option<&str>,
     graph: &MessageGraph,
     options: &ProjectOptions,
     media_blobs: &mut BTreeMap<String, OffloadedBlob>,
-) -> Result<ProjectedThread> {
+) -> Result<ProjectedThread<'a>> {
     let enrichment = graph.call_metrics();
-    let calls = thread.calls();
-    let call_by_id: HashMap<&str, mpx_graph::ThreadCall<'_>> =
-        calls.iter().map(|c| (c.id, *c)).collect();
 
     // Collect harness/agent metadata and MCP-aligned tool definitions across the thread.
     let mut agent_name: Option<String> = None;
@@ -402,57 +470,50 @@ fn project_thread_to_v2(
     let mut default_model_name: Option<String> = None;
     let mut default_provider: Option<String> = None;
     let mut tools_by_name: BTreeMap<String, ToolDefinition> = BTreeMap::new();
+    let mut last_tools = None;
 
-    for call in &calls {
-        let record = call.record();
+    for call in thread.calls() {
+        let record = call.envelope();
         if let Some(ua) = record.user_agent.as_deref()
-            && let Some((name, version)) = parse_user_agent(ua)
+            && let Some((name, version)) = crate::agent_from_user_agent(ua)
         {
             agent_name = Some(name.to_owned());
             agent_version = Some(version.to_owned());
         }
         if default_provider.is_none()
-            && let Some(enrich) = enrichment.get(call.id)
+            && let Some(enrich) = enrichment.get(call.id())
         {
             default_provider.clone_from(&enrich.provider);
         }
-        for tool in &record.request.tools {
+        // Repeated declarations share the same catalog in stored conversations.
+        // Revisit a catalog after a change so the last definition still wins.
+        let tools = &record.request.tools;
+        if last_tools == Some(tools) {
+            continue;
+        }
+        last_tools = Some(tools);
+        for tool in tools {
             if let Some(def) = project_tool_definition(tool) {
                 tools_by_name.insert(def.name.clone(), def);
             }
         }
     }
 
-    let ir_steps = thread.steps();
     let mut steps = Vec::with_capacity(ir_steps.len());
     let mut step_call_ids = Vec::with_capacity(ir_steps.len());
-    let mut action_call_blocks = Vec::with_capacity(ir_steps.len());
+    let mut action_locations = Vec::with_capacity(ir_steps.len());
     let mut context_start = 1;
 
     for ir_step in ir_steps {
         let call = ir_step
             .call_id
             .as_deref()
-            .and_then(|id| call_by_id.get(id).copied());
+            .and_then(|id| graph.call_path(id))
+            .map(|path| &path.envelope);
         let enrich = ir_step.call_id.as_deref().and_then(|id| enrichment.get(id));
 
         if default_model_name.is_none() && ir_step.model.is_some() {
             default_model_name.clone_from(&ir_step.model);
-        }
-
-        // Also capture tools dynamically discovered in tool results.
-        for part in &ir_step.content {
-            if let StepPart::Block(ContentBlock::ToolResult {
-                discovered_tools: Some(discovered),
-                ..
-            }) = part
-            {
-                for tool in discovered {
-                    if let Some(def) = project_tool_definition(tool) {
-                        tools_by_name.insert(def.name.clone(), def);
-                    }
-                }
-            }
         }
 
         let start_time = ir_step
@@ -487,31 +548,14 @@ fn project_thread_to_v2(
         }
 
         let mut actions = Vec::with_capacity(ir_step.actions.len());
-        let mut step_action_blocks = Vec::with_capacity(ir_step.actions.len());
         for ir_act in &ir_step.actions {
-            step_action_blocks.push(match ir_act.call_locator {
-                Some(Locator::Reply { block, .. }) => block,
-                _ => None,
-            });
-            let args = match ir_act.arguments.value() {
-                Ok(Value::Object(map)) => Some(map),
-                _ if !ir_act.arguments.as_str().is_empty() => {
-                    let mut map = Map::new();
-                    map.insert(
-                        "input".to_owned(),
-                        Value::String(ir_act.arguments.as_str().to_owned()),
-                    );
-                    Some(map)
-                }
-                _ => None,
-            };
-            let output: Vec<OutputContentPart> = ir_act
-                .output
-                .iter()
-                .filter_map(|b| {
-                    project_output_block(b, options.truncation.offload_blobs, media_blobs)
-                })
-                .collect();
+            let args = project_arguments(&ir_act.arguments);
+            let output = project_results(
+                &ir_act.results,
+                &mut tools_by_name,
+                options.truncation.offload_blobs,
+                media_blobs,
+            )?;
 
             let mut act_ext = ir_act.extensions.clone();
             if let Some(Locator::Reply {
@@ -563,7 +607,10 @@ fn project_thread_to_v2(
                     .maybe_approval(ir_act.approval.as_ref().map(project_approval).transpose()?)
                     .maybe_metrics(action_metrics(ir_act))
                     .maybe_errored(ir_act.errored)
-                    .name(ir_act.name.clone())
+                    .name(tool_name(
+                        ir_act.name.namespace.as_deref(),
+                        &ir_act.name.local,
+                    ))
                     .maybe_arguments(args)
                     .output(output)
                     .extensions(act_ext)
@@ -571,39 +618,15 @@ fn project_thread_to_v2(
             );
         }
 
-        let citations: Vec<Citation> = ir_step
-            .citations
-            .iter()
-            .map(|c| {
-                Citation::builder()
-                    .maybe_uri(c.uri.clone())
-                    .maybe_title(c.title.clone())
-                    .maybe_cited_text(c.cited_text.clone())
-                    .extensions(c.extensions.clone())
-                    .build()
-            })
-            .collect();
+        let citations = ir_step.citations.clone();
 
-        let compaction = ir_step.compaction.as_ref().map(|c| {
-            let range_end = (context_start < ir_step.step_id).then_some(ir_step.step_id - 1);
-            let range_start = range_end.map(|_| context_start);
+        let compaction = ir_step.compaction.as_deref().map(|compaction| {
+            let info = CompactionInfo::project(compaction, context_start, ir_step.step_id);
             context_start = ir_step.step_id + 1;
-            CompactionInfo::builder()
-                .boundary("replace")
-                .maybe_step_id_start(range_start)
-                .maybe_step_id_end(range_end)
-                .maybe_summary(extract_compaction_summary(call, &c.summary))
-                .build()
+            info
         });
 
-        let response = call.and_then(|c| match &c.record().outcome {
-            CallOutcome::Complete { response, .. } => Some(response),
-            CallOutcome::Interrupted {
-                partial: Some(partial),
-                ..
-            } => Some(partial),
-            _ => None,
-        });
+        let response = call.and_then(|c| c.outcome.observed_response());
 
         // The resumed call supplies the marker's evidence and its reply owns the usage.
         let metrics = if compaction.is_some() {
@@ -653,24 +676,34 @@ fn project_thread_to_v2(
             step_ext.insert_namespace(MPX_EVIDENCE_NAMESPACE, ev);
         }
 
-        let stop_reason = ir_step
-            .stop_reason
-            .as_ref()
-            .map(map_stop_reason)
-            .or_else(|| {
-                (ir_step.source == StepSource::Agent && !actions.is_empty())
-                    .then(|| "tools".to_owned())
-            });
+        let stop_reason = if ir_step.error.is_some() && ir_step.stop_reason.is_none() {
+            Some("errored".to_owned())
+        } else {
+            ir_step
+                .stop_reason
+                .as_ref()
+                .map(map_stop_reason)
+                .or_else(|| {
+                    (ir_step.source == StepSource::Agent && !actions.is_empty())
+                        .then(|| "tools".to_owned())
+                })
+        };
 
         step_call_ids.push(ir_step.call_id.clone());
-        action_call_blocks.push(step_action_blocks);
+        action_locations.push(
+            ir_step
+                .actions
+                .iter()
+                .map(|a| a.call_locator.clone())
+                .collect(),
+        );
         steps.push(
             Step::builder()
                 .step_id(ir_step.step_id)
                 .source(match ir_step.source {
                     StepSource::User => "user",
                     StepSource::Agent => "agent",
-                    StepSource::System | _ => "system",
+                    _ => "system",
                 })
                 .maybe_start_time(start_time)
                 .maybe_end_time(end_time)
@@ -679,6 +712,7 @@ fn project_thread_to_v2(
                 .content(content)
                 .actions(actions)
                 .citations(citations)
+                .maybe_error(ir_step.error.as_deref().map(ErrorInfo::from))
                 .maybe_stop_reason(stop_reason)
                 .maybe_metrics(metrics)
                 .extensions(step_ext)
@@ -702,37 +736,11 @@ fn project_thread_to_v2(
 
     let status = derive_trajectory_status(&steps);
     let mut traj_ext = Extensions::new();
-    let mut directory = Map::new();
-    for step in &steps {
-        if let Some(id) = step
-            .extensions
-            .namespace(MPX_TURN_NAMESPACE)
-            .and_then(|m| m.get("id"))
-            .and_then(Value::as_str)
-            && !directory.contains_key(id)
-        {
-            let timing = thread.turn_timing(id).unwrap_or_default();
-            let mut data = Map::new();
-            if let Some(ns) = timing.start_ns.filter(|&ns| ns != 0) {
-                data.insert("start_time".into(), format_timestamp_ns(ns)?.into());
-            }
-            if let Some(ns) = timing.end_ns.filter(|&ns| ns != 0) {
-                data.insert("end_time".into(), format_timestamp_ns(ns)?.into());
-            }
-            directory.insert(id.into(), Value::Object(data));
-        }
-    }
-    if !directory.is_empty() {
-        traj_ext.insert_namespace(
-            MPX_TURN_NAMESPACE,
-            Map::from_iter([("turns".into(), Value::Object(directory))]),
-        );
-    }
     if options.include_evidence_extensions {
         let mut ev = Map::new();
         ev.insert(
             "tip_call_id".to_owned(),
-            Value::String(thread.tip().to_owned()),
+            Value::String(thread.tip_id().to_owned()),
         );
         if let Some(tid) = thread.id() {
             ev.insert("thread_id".to_owned(), Value::String(tid.to_owned()));
@@ -741,24 +749,27 @@ fn project_thread_to_v2(
     }
 
     let trajectory = Trajectory::builder()
+        .ancestor_trajectory_ids(Vec::new())
+        .trajectory_depth(0)
         .maybe_title(thread.label())
         .status(status)
+        .maybe_error(steps.last().and_then(|step| step.error.clone()))
         .agent(agent)
         .extensions(traj_ext)
         .build();
 
-    let mut tws = TrajectoryWithSteps::builder()
+    let tws = TrajectoryWithSteps::builder()
         .maybe_session_id(session_id.map(str::to_owned))
         .trajectory_id(trajectory_id.to_owned())
         .trajectory(trajectory)
         .steps(steps)
         .build();
 
-    finalize_trajectory_rollups(&mut tws);
     Ok(ProjectedThread {
+        source: thread,
         tws,
         step_call_ids,
-        action_call_blocks,
+        action_locations,
     })
 }
 
@@ -787,7 +798,7 @@ pub(crate) fn build_session_record<'a>(
 ) -> SessionRecord {
     let mut earliest: Option<(i128, String)> = None;
     let mut latest: Option<(i128, String)> = None;
-    let mut native_steps = Vec::new();
+    let mut metrics = MetricsRollup::default();
     let mut seen_calls = HashSet::new();
 
     for (tws, call_ids) in trajectories {
@@ -813,13 +824,13 @@ pub(crate) fn build_session_record<'a>(
             // Alternate tool results can require two projections of the same model call.
             let count_call =
                 step.source != "agent" || call_id.is_none_or(|id| seen_calls.insert(id));
-            native_steps.push((step, count_call));
+            metrics.add_step(step, count_call);
         }
     }
 
     let start_time = earliest.map(|(_, s)| s);
     let end_time = latest.map(|(_, s)| s);
-    let final_metrics = roll_up_steps(native_steps, start_time.as_deref(), end_time.as_deref());
+    let final_metrics = metrics.finish(start_time.as_deref(), end_time.as_deref());
 
     SessionRecord::builder()
         .session_id(session_id.to_owned())
@@ -841,109 +852,109 @@ pub(crate) fn compute_final_metrics(
     start_time: Option<&str>,
     end_time: Option<&str>,
 ) -> FinalMetrics {
-    roll_up_steps(steps.iter().map(|step| (step, true)), start_time, end_time)
+    let mut metrics = MetricsRollup::default();
+    for step in steps {
+        metrics.add_step(step, true);
+    }
+    metrics.finish(start_time, end_time)
 }
 
-fn roll_up_steps<'a>(
-    steps: impl IntoIterator<Item = (&'a Step, bool)>,
-    start_time: Option<&str>,
-    end_time: Option<&str>,
-) -> FinalMetrics {
-    let mut total_input: Option<u64> = None;
-    let mut total_output: Option<u64> = None;
-    let mut total_cache_read: Option<u64> = None;
-    let mut total_cache_write: Option<u64> = None;
-    let mut total_reasoning: Option<u64> = None;
+#[derive(Default)]
+struct MetricsRollup {
+    totals: FinalMetrics,
+    steps: u64,
+    calls: u64,
+    missing_cost: bool,
+    cost_source: UniformCostSource,
+}
 
-    let mut total_llm_calls: u64 = 0;
-    let mut cost_sum: f64 = 0.0;
-    let mut cost_complete = true;
-    let mut has_any_cost = false;
-    let mut uniform_cost_source = UniformCostSource::Unset;
-
-    let mut total_steps = 0_u64;
-    for (step, count_call) in steps {
-        total_steps = total_steps.saturating_add(1);
+impl MetricsRollup {
+    fn add_step(&mut self, step: &Step, count_call: bool) {
+        self.steps = self.steps.saturating_add(1);
         if count_call {
-            let step_calls = count_step_llm_calls(step);
-            total_llm_calls = total_llm_calls.saturating_add(step_calls);
-            if let Some(m) = &step.metrics {
-                accumulate_step_metrics(
-                    m,
-                    true,
-                    &mut total_input,
-                    &mut total_output,
-                    &mut total_cache_read,
-                    &mut total_cache_write,
-                    &mut total_reasoning,
-                    &mut cost_sum,
-                    &mut cost_complete,
-                    &mut has_any_cost,
-                    &mut uniform_cost_source,
-                );
-            } else if step_calls > 0 {
-                cost_complete = false;
+            let calls = count_step_llm_calls(step);
+            self.calls = self.calls.saturating_add(calls);
+            if let Some(metrics) = &step.metrics {
+                self.add_metrics(metrics);
+            } else if calls > 0 {
+                self.missing_cost = true;
             }
         }
         for action in &step.actions {
-            if let Some(m) = &action.metrics
-                && action_is_llm_call(action, m)
+            if let Some(metrics) = &action.metrics
+                && action_is_llm_call(action, metrics)
             {
-                total_llm_calls = total_llm_calls.saturating_add(1);
-                accumulate_step_metrics(
-                    m,
-                    true,
-                    &mut total_input,
-                    &mut total_output,
-                    &mut total_cache_read,
-                    &mut total_cache_write,
-                    &mut total_reasoning,
-                    &mut cost_sum,
-                    &mut cost_complete,
-                    &mut has_any_cost,
-                    &mut uniform_cost_source,
-                );
+                self.calls = self.calls.saturating_add(1);
+                self.add_metrics(metrics);
             }
         }
     }
 
-    // RFC 0004 inclusive token invariant: cache_read/cache_write require total_input_tokens;
-    // reasoning requires total_output_tokens.
-    if total_input.is_none() {
-        total_cache_read = None;
-        total_cache_write = None;
+    fn add_metrics(&mut self, metrics: &StepMetrics) {
+        fn add(total: &mut Option<u64>, value: Option<u64>) {
+            if let Some(value) = value {
+                *total = Some(total.unwrap_or_default().saturating_add(value));
+            }
+        }
+
+        let totals = &mut self.totals;
+        add(&mut totals.total_input_tokens, metrics.input_tokens);
+        add(&mut totals.total_output_tokens, metrics.output_tokens);
+        add(
+            &mut totals.total_cache_read_tokens,
+            metrics.cache_read_tokens,
+        );
+        add(
+            &mut totals.total_cache_write_tokens,
+            metrics.cache_write_tokens,
+        );
+        add(&mut totals.total_reasoning_tokens, metrics.reasoning_tokens);
+
+        if let Some(cost) = metrics.cost_usd.filter(|c| c.is_finite()) {
+            *totals.total_cost_usd.get_or_insert(0.0) += cost;
+            if let Some(source) = &metrics.cost_source {
+                self.cost_source.observe(source);
+            }
+        } else {
+            self.missing_cost = true;
+        }
     }
-    if total_output.is_none() {
-        total_reasoning = None;
+
+    fn finish(self, start_time: Option<&str>, end_time: Option<&str>) -> FinalMetrics {
+        let mut totals = self.totals;
+        totals.total_steps = Some(self.steps);
+        totals.total_llm_calls = Some(self.calls);
+
+        // RFC 0004 only permits a token subset alongside its inclusive total.
+        if totals.total_input_tokens.is_none() {
+            totals.total_cache_read_tokens = None;
+            totals.total_cache_write_tokens = None;
+        }
+        if totals.total_output_tokens.is_none() {
+            totals.total_reasoning_tokens = None;
+        }
+        if self.missing_cost {
+            totals.total_cost_usd = None;
+        } else {
+            totals.cost_source = self.cost_source.into_option();
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "duration rollups are intentionally represented as floating-point milliseconds"
+        )]
+        if let Some(start) = start_time.and_then(parse_timestamp_ns)
+            && let Some(end) = end_time.and_then(parse_timestamp_ns)
+            && end >= start
+        {
+            totals.total_duration_ms = Some((end - start) as f64 / 1_000_000.0);
+        }
+        totals
     }
-
-    let total_cost_usd = (cost_complete && has_any_cost).then_some(cost_sum);
-    let cost_source = total_cost_usd.and_then(|_| uniform_cost_source.into_option());
-
-    #[allow(clippy::cast_precision_loss)]
-    let total_duration_ms = match (start_time, end_time) {
-        (Some(s), Some(e)) => match (parse_timestamp_ns(s), parse_timestamp_ns(e)) {
-            (Some(sn), Some(en)) if en >= sn => Some(((en - sn) as f64) / 1_000_000.0),
-            _ => None,
-        },
-        _ => None,
-    };
-
-    FinalMetrics::builder()
-        .maybe_total_input_tokens(total_input)
-        .maybe_total_output_tokens(total_output)
-        .maybe_total_cache_read_tokens(total_cache_read)
-        .maybe_total_cache_write_tokens(total_cache_write)
-        .maybe_total_reasoning_tokens(total_reasoning)
-        .maybe_total_cost_usd(total_cost_usd)
-        .maybe_cost_source(cost_source)
-        .total_steps(total_steps)
-        .total_llm_calls(total_llm_calls)
-        .maybe_total_duration_ms(total_duration_ms)
-        .build()
 }
 
+#[derive(Default)]
 enum UniformCostSource {
+    #[default]
     Unset,
     Uniform(String),
     Mixed,
@@ -963,46 +974,6 @@ impl UniformCostSource {
             Self::Uniform(s) => Some(s),
             Self::Unset | Self::Mixed => None,
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn accumulate_step_metrics(
-    m: &StepMetrics,
-    is_counted: bool,
-    total_input: &mut Option<u64>,
-    total_output: &mut Option<u64>,
-    total_cache_read: &mut Option<u64>,
-    total_cache_write: &mut Option<u64>,
-    total_reasoning: &mut Option<u64>,
-    cost_sum: &mut f64,
-    cost_complete: &mut bool,
-    has_any_cost: &mut bool,
-    uniform_cost_source: &mut UniformCostSource,
-) {
-    if let Some(v) = m.input_tokens {
-        *total_input = Some(total_input.unwrap_or(0).saturating_add(v));
-    }
-    if let Some(v) = m.output_tokens {
-        *total_output = Some(total_output.unwrap_or(0).saturating_add(v));
-    }
-    if let Some(v) = m.cache_read_tokens {
-        *total_cache_read = Some(total_cache_read.unwrap_or(0).saturating_add(v));
-    }
-    if let Some(v) = m.cache_write_tokens {
-        *total_cache_write = Some(total_cache_write.unwrap_or(0).saturating_add(v));
-    }
-    if let Some(v) = m.reasoning_tokens {
-        *total_reasoning = Some(total_reasoning.unwrap_or(0).saturating_add(v));
-    }
-    if let Some(cost) = m.cost_usd.filter(|c| c.is_finite()) {
-        *cost_sum += cost;
-        *has_any_cost = true;
-        if let Some(src) = &m.cost_source {
-            uniform_cost_source.observe(src);
-        }
-    } else if is_counted {
-        *cost_complete = false;
     }
 }
 
@@ -1166,7 +1137,7 @@ pub(crate) fn update_latest(slot: &mut Option<(i128, String)>, ts: &str) {
 
 pub(crate) fn build_step_metrics(
     usage: Option<&Usage>,
-    response: Option<&mpx_protocol::ModelResponse>,
+    response: Option<&mpx_model::ModelResponse>,
     enrich: Option<&CallMetrics>,
 ) -> Option<StepMetrics> {
     let mut m = StepMetrics::default();
@@ -1201,7 +1172,7 @@ pub(crate) fn build_step_metrics(
     if let Some(resp) = response
         && !resp.id.is_empty()
     {
-        m.response_id = Some(resp.id.clone());
+        m.response_id = Some(resp.id.as_str().to_owned());
     }
     if let Some(e) = enrich {
         m.cost_usd = e.cost_usd.filter(|c| c.is_finite());
@@ -1209,7 +1180,10 @@ pub(crate) fn build_step_metrics(
             m.cost_source.clone_from(&e.cost_source);
         }
         m.retry_count = e.retry_count.filter(|&r| r > 0);
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "duration rollups are intentionally represented as floating-point milliseconds"
+        )]
         {
             m.time_to_first_token_ms = e.time_to_first_token_ns.map(|ns| (ns as f64) / 1_000_000.0);
             m.duration_ms = e.duration_ns.map(|ns| (ns as f64) / 1_000_000.0);
@@ -1221,14 +1195,11 @@ pub(crate) fn build_step_metrics(
 fn build_step_model(
     step_model: Option<&str>,
     default_model: Option<&str>,
-    call: Option<mpx_graph::ThreadCall<'_>>,
+    call: Option<&mpx_graph::CallRecord>,
     enrich: Option<&CallMetrics>,
 ) -> Option<ModelMetadata> {
     let different_model = step_model.filter(|m| Some(*m) != default_model);
-    let reasoning = call.and_then(|c| c.record().request.reasoning.as_ref());
-    let effort = reasoning
-        .and_then(|r| r.effort.as_ref())
-        .map(|e| e.text().to_owned());
+    let effort = call.and_then(|c| c.request.reasoning_effort_label());
 
     if different_model.is_none() && effort.is_none() {
         return None;
@@ -1237,9 +1208,63 @@ fn build_step_model(
         ModelMetadata::builder()
             .maybe_name(different_model.map(str::to_owned))
             .maybe_provider(enrich.and_then(|e| e.provider.clone()))
-            .maybe_reasoning_effort(effort)
+            .maybe_reasoning_effort(effort.map(str::to_owned))
             .build(),
     )
+}
+
+// ATIF identifies tools by a single name. Keep declarations and uses aligned
+// even when multiple namespaces declare the same local tool.
+fn tool_name(namespace: Option<&str>, local: &str) -> String {
+    namespace.map_or_else(|| local.to_owned(), |ns| format!("{ns}.{local}"))
+}
+
+fn project_arguments(args: &mpx_model::ToolArguments) -> Option<Map<String, Value>> {
+    // A free-form input can itself look like an object. Keep the exact text
+    // in the input field used by Tool::custom_as_function, including "".
+    if !args.is_text() {
+        if let Ok(Value::Object(map)) = args.value() {
+            return Some(map);
+        }
+        if args.as_str().is_empty() {
+            return None;
+        }
+    }
+    Some(Map::from_iter([("input".into(), args.as_str().into())]))
+}
+
+fn project_results(
+    results: &[ToolOutput],
+    tools_by_name: &mut BTreeMap<String, ToolDefinition>,
+    offload: bool,
+    media_blobs: &mut BTreeMap<String, OffloadedBlob>,
+) -> Result<Vec<OutputContentPart>> {
+    let mut output = Vec::new();
+    for result in results {
+        match result {
+            ToolOutput::Content(blocks) => {
+                output.extend(
+                    blocks
+                        .iter()
+                        .filter_map(|block| project_output_block(block, offload, media_blobs)),
+                );
+            }
+            ToolOutput::Discovery(tools) => {
+                for tool in tools {
+                    if let Some(def) = project_tool_definition(tool) {
+                        tools_by_name.insert(def.name.clone(), def);
+                    }
+                }
+                // Preserve the actual search result, including an empty list.
+                // The final catalog alone cannot say which search found a tool.
+                output.push(OutputContentPart::data(Map::from_iter([(
+                    "tools".into(),
+                    serde_json::to_value(tools)?,
+                )])));
+            }
+        }
+    }
+    Ok(output)
 }
 
 pub(crate) fn project_tool_definition(tool: &Tool) -> Option<ToolDefinition> {
@@ -1259,7 +1284,7 @@ pub(crate) fn project_tool_definition(tool: &Tool) -> Option<ToolDefinition> {
     let meta = metadata.as_deref();
     Some(
         ToolDefinition::builder()
-            .name(name.clone())
+            .name(tool_name(tool.namespace(), name))
             .maybe_title(meta.and_then(|m| m.title.clone()))
             .maybe_description(description.clone())
             .maybe_input_schema(input_schema)
@@ -1274,27 +1299,26 @@ pub(crate) fn project_tool_definition(tool: &Tool) -> Option<ToolDefinition> {
 }
 
 pub(crate) fn project_content_block(
-    block: &ContentBlock,
+    block: &Block,
     offload: bool,
     media_blobs: &mut BTreeMap<String, OffloadedBlob>,
 ) -> Option<ContentPart> {
     match block {
-        ContentBlock::Text { text, .. } | ContentBlock::Refusal { text, .. } => {
+        Block::Text(part) => {
+            (!part.text().is_empty()).then(|| ContentPart::text(part.text().to_owned()))
+        }
+        Block::Refusal(mpx_model::RefusalBlock { text, .. }) => {
             (!text.is_empty()).then(|| ContentPart::text(text.clone()))
         }
-        ContentBlock::Reasoning {
-            text,
-            summary,
-            seal,
-            redacted,
-            ..
-        } => {
-            let signature = seal.as_deref().map(seal_signature);
+        Block::Reasoning(block) => {
+            let reasoning = block.content();
+            let (text, summary) = reasoning.parts();
+            let signature = block.seal().map(seal_signature);
             let (body, summarized) = if !text.is_empty() {
-                (Some(text.clone()), None)
+                (Some(text.to_owned()), None)
             } else if !summary.is_empty() {
                 (Some(summary.join("\n")), Some(true))
-            } else if *redacted || signature.is_some() {
+            } else if reasoning.is_redacted() || signature.is_some() {
                 (None, None)
             } else {
                 return None;
@@ -1307,16 +1331,23 @@ pub(crate) fn project_content_block(
                     .build(),
             ))
         }
-        ContentBlock::Json { value, .. } => match value {
+        Block::Json(mpx_model::JsonBlock { value, .. }) => match value {
             Value::Object(map) => Some(ContentPart::data(map.clone())),
             other => Some(ContentPart::text(other.to_string())),
         },
-        ContentBlock::Image { source, .. }
-        | ContentBlock::Audio { source, .. }
-        | ContentBlock::File { source, .. } => {
+        Block::WebSearchResult(_) => match serde_json::to_value(block).ok()? {
+            Value::Object(data) => Some(ContentPart::data(data)),
+            _ => None,
+        },
+        Block::Image(mpx_model::ImageBlock { source, .. })
+        | Block::Audio(mpx_model::AudioBlock { source, .. })
+        | Block::File(mpx_model::FileBlock { source, .. }) => {
             project_media_source(source, offload, media_blobs).map(ContentPart::media)
         }
-        ContentBlock::Native { json, .. } if block.native_compaction().is_none() => {
+        Block::Native(_) if block.is_empty_responses_reasoning_text() => None,
+        Block::Native(mpx_model::NativeBlock { json, .. })
+            if block.native_compaction().is_none() =>
+        {
             Some(ContentPart::text(json.to_string()))
         }
         _ => None,
@@ -1324,7 +1355,7 @@ pub(crate) fn project_content_block(
 }
 
 pub(crate) fn project_output_block(
-    block: &ContentBlock,
+    block: &Block,
     offload: bool,
     media_blobs: &mut BTreeMap<String, OffloadedBlob>,
 ) -> Option<OutputContentPart> {
@@ -1383,7 +1414,6 @@ fn project_media_source(
                     .unwrap_or_else(|| "application/octet-stream".to_owned()),
             )
             .build(),
-        _ => return None,
     };
     Some(MediaSource::builder().blob(blob).build())
 }
@@ -1405,59 +1435,104 @@ fn seal_signature(seal: &ReasoningSeal) -> String {
     seal.value.clone()
 }
 
-fn extract_compaction_summary(
-    call: Option<mpx_graph::ThreadCall<'_>>,
-    summary: &Locator,
-) -> Option<String> {
-    let &Locator::Input {
-        message,
-        block: Some(block),
-        ..
-    } = summary
-    else {
-        return None;
-    };
-    let node = call?.submitted(message).ok()?.into_iter().next()?;
-    match node.message.content.get(block)? {
-        ContentBlock::Text { text, .. } if !text.is_empty() => Some(text.clone()),
-        block => block.native_compaction()?.summary.map(str::to_owned),
-    }
+fn attach_child(
+    parent: &mut TrajectoryWithSteps,
+    child: &mut TrajectoryWithSteps,
+    reason: &str,
+    step: Option<usize>,
+    action: Option<String>,
+) {
+    let mut ancestors = parent
+        .trajectory
+        .ancestor_trajectory_ids
+        .clone()
+        .unwrap_or_default();
+    ancestors.push(parent.trajectory_id.clone());
+    child.trajectory.trajectory_depth = Some(ancestors.len());
+    child.trajectory.ancestor_trajectory_ids = Some(ancestors);
+    child.trajectory.parent_trajectory_id = Some(parent.trajectory_id.clone());
+    child.trajectory.parent_reason = Some(reason.into());
+    child.trajectory.parent_step_id = step;
+    child.trajectory.parent_action_id = action;
+    parent
+        .trajectory
+        .child_trajectory_ids
+        .push(child.trajectory_id.clone());
 }
 
 fn resolve_delegation_anchor(
-    parent: &mut ProjectedThread,
+    parents: &mut [ProjectedThread<'_>],
     launches: &[Locator],
     child_trajectory_id: &str,
-) -> Option<(usize, Option<String>)> {
+    graph: &MessageGraph,
+) -> (usize, Option<usize>, Option<String>) {
+    let mut fallback = None;
+    let mut best = None;
     for locator in launches {
-        let launch_call_id = locator.call_id();
-        for (step_idx, step) in parent.tws.steps.iter_mut().enumerate() {
-            let step_call_id = parent
-                .step_call_ids
-                .get(step_idx)
-                .and_then(Option::as_deref);
-            if step_call_id != Some(launch_call_id) {
-                continue;
-            }
-            let step_id = step.step_id?;
-            if let Locator::Reply {
-                block: Some(block_idx),
-                ..
-            } = locator
-            {
-                let blocks = parent.action_call_blocks.get(step_idx);
-                for (act_idx, action) in step.actions.iter_mut().enumerate() {
-                    let loc_block = blocks.and_then(|b| b.get(act_idx)).copied().flatten();
-                    if loc_block == Some(*block_idx) {
-                        attach_subagent_canonical(action, child_trajectory_id);
-                        return Some((step_id, Some(action.action_id.clone())));
+        for (idx, parent) in parents.iter().enumerate() {
+            for (step_idx, step) in parent.tws.steps.iter().enumerate() {
+                if step.source != "agent" {
+                    continue;
+                }
+                if parent.step_call_ids[step_idx].as_deref() == Some(locator.call_id()) {
+                    fallback.get_or_insert((idx, step.step_id, None));
+                }
+                for (pos, location) in parent.action_locations[step_idx].iter().enumerate() {
+                    let Some(location) = location else { continue };
+                    if !same_launch(graph, location, locator) {
+                        continue;
+                    }
+                    // The same invocation may have different outcomes on two
+                    // branches. Prefer a successful result, then exact provenance.
+                    let action = &step.actions[pos];
+                    let rank = (
+                        action.errored != Some(true),
+                        action.errored == Some(false) || !action.output.is_empty(),
+                        location == locator,
+                    );
+                    if best.is_none_or(|(previous, _, _, _)| rank > previous) {
+                        best = Some((rank, idx, step_idx, pos));
                     }
                 }
             }
-            return Some((step_id, None));
         }
     }
-    None
+    if let Some((_, idx, step_idx, pos)) = best {
+        let step = &mut parents[idx].tws.steps[step_idx];
+        let action = &mut step.actions[pos];
+        attach_subagent_canonical(action, child_trajectory_id);
+        return (idx, step.step_id, Some(action.action_id.clone()));
+    }
+    fallback.unwrap_or((0, None, None))
+}
+
+fn same_launch(graph: &MessageGraph, a: &Locator, b: &Locator) -> bool {
+    if a == b {
+        return true;
+    }
+    // Sibling calls may submit the same prefix. In Delta Mode only the
+    // parent's copy of the action is present, with its own call ID.
+    if let (
+        Locator::Input {
+            call: left,
+            message,
+            block,
+        },
+        Locator::Input {
+            call: right,
+            message: other,
+            block: other_block,
+        },
+    ) = (a, b)
+    {
+        return message == other
+            && block == other_block
+            && graph
+                .submitted_node(left, *message)
+                .zip(graph.submitted_node(right, *other))
+                .is_some_and(|(a, b)| a.id == b.id);
+    }
+    false
 }
 
 fn attach_subagent_canonical(action: &mut Action, child_trajectory_id: &str) {
@@ -1507,55 +1582,19 @@ fn attach_subagent_canonical(action: &mut Action, child_trajectory_id: &str) {
     }
 }
 
-// Sibling retries can submit the same output from different request records.
-fn shared_action_fields(ext: &Extensions) -> impl Iterator<Item = (&str, &str, &Value)> {
-    ext.iter().flat_map(|(namespace, fields)| {
-        fields.iter().filter_map(move |(key, value)| {
-            if namespace == MPX_EVIDENCE_NAMESPACE && key == "result_locator" {
-                return None;
-            }
-            Some((namespace, key.as_str(), value))
-        })
-    })
-}
-
-// Compare by reference: tool arguments and outputs can be large.
-fn same_action(a: &Action, b: &Action) -> bool {
-    a.action_id == b.action_id
-        && a.event_ids == b.event_ids
-        && a.action_type == b.action_type
-        && a.parent_action_id == b.parent_action_id
-        && a.executor == b.executor
-        && a.environment_name == b.environment_name
-        && a.task_id == b.task_id
-        && a.task_detached == b.task_detached
-        && a.errored == b.errored
-        && a.error == b.error
-        && a.name == b.name
-        && a.uri == b.uri
-        && a.arguments == b.arguments
-        && a.approval == b.approval
-        && a.output == b.output
-        && a.canonical == b.canonical
-        && a.model == b.model
-        && a.metrics == b.metrics
-        && a.start_time == b.start_time
-        && a.end_time == b.end_time
-        && a.truncated_fields == b.truncated_fields
-        && shared_action_fields(&a.extensions).eq(shared_action_fields(&b.extensions))
-}
-
-fn common_step_prefix(parent: &ProjectedThread, child: &ProjectedThread) -> usize {
+// Compare the normalized graph before ATIF formatting drops distinctions
+// such as image detail, JSON scalars versus text, and free-form arguments.
+// Capture locations can differ when siblings resubmit the same exchange.
+fn common_step_prefix(parent: &[mpx_graph::Step], child: &[mpx_graph::Step]) -> usize {
     parent
-        .tws
-        .steps
         .iter()
-        .zip(&child.tws.steps)
-        .zip(parent.step_call_ids.iter().zip(&child.step_call_ids))
-        .take_while(|((a, b), (a_call, b_call))| {
-            a_call == b_call
+        .zip(child)
+        .take_while(|(a, b)| {
+            a.call_id == b.call_id
                 && a.source == b.source
                 && a.content == b.content
+                && a.extensions.namespace(MPX_CONTEXT_NAMESPACE)
+                    == b.extensions.namespace(MPX_CONTEXT_NAMESPACE)
                 && a.compaction == b.compaction
                 && a.actions.len() == b.actions.len()
                 && a.actions
@@ -1566,40 +1605,109 @@ fn common_step_prefix(parent: &ProjectedThread, child: &ProjectedThread) -> usiz
         .count()
 }
 
+fn same_action(a: &mpx_graph::Action, b: &mpx_graph::Action) -> bool {
+    a.action_id == b.action_id
+        && a.executor == b.executor
+        && a.name == b.name
+        && (a.arguments == b.arguments
+            || (!a.arguments.is_text()
+                && !b.arguments.is_text()
+                && matches!((a.arguments.value(),b.arguments.value()),(Ok(x),Ok(y)) if x == y)))
+        && a.results == b.results
+        && a.errored == b.errored
+        && a.approval == b.approval
+        && a.start_time_ns == b.start_time_ns
+        && a.end_time_ns == b.end_time_ns
+        && a.extensions == b.extensions
+}
+
+fn is_retry(
+    trunk: &ProjectedThread<'_>,
+    branch: &ProjectedThread<'_>,
+    shared: usize,
+    graph: &MessageGraph,
+) -> bool {
+    let Some((last, tail)) = branch.tws.steps[shared..].split_last() else {
+        return false;
+    };
+    if last.source != "agent" {
+        return false;
+    }
+    let Some(other) = trunk.tws.steps.get(shared) else {
+        return false;
+    };
+    if tail.is_empty() {
+        // Additional input before the new answer changes the request.
+        return other.source == "agent" && trunk.step_call_ids[shared].is_some();
+    }
+    // A retried first call after a reset has its own compaction marker
+    // (and possibly retained prompts). Keep the marker's call evidence,
+    // but classify identical submissions as a single retried reply.
+    let Some(marker) = tail.first().filter(|s| s.compaction.is_some()) else {
+        return false;
+    };
+    let path =
+        |thread: &ProjectedThread<'_>| graph.call_path(thread.step_call_ids[shared].as_deref()?);
+    marker.compaction == other.compaction
+        && branch.step_call_ids.last() == Some(&branch.step_call_ids[shared])
+        && path(trunk).zip(path(branch)).is_some_and(|(a, b)| {
+            a.tip == b.tip && a.envelope.continuation_key() == b.envelope.continuation_key()
+        })
+}
+
+fn is_interrupted_attempt(branch: &ProjectedThread<'_>, shared: usize) -> bool {
+    branch.tws.steps.len() > shared
+        && branch.tws.steps.last().is_some_and(|step| {
+            step.source == "agent" && step.stop_reason.as_deref() == Some("cancelled")
+        })
+}
+
 fn delegation_depth(mut thread: Thread<'_>) -> usize {
     let mut depth = 0;
     while let Some(delegation) = thread.delegation() {
         depth += 1;
         thread = delegation.parent;
-        if depth > 64 {
-            break;
-        }
     }
     depth
 }
 
-fn collect_ancestors(
-    mut thread: Thread<'_>,
-    trunk_id_by_thread: &HashMap<String, String>,
-) -> Vec<String> {
-    let mut ancestors = Vec::new();
-    let mut guard = 0;
-    while let Some(delegation) = thread.delegation() {
-        if guard > 64 {
-            break;
+// A branch name derives from its allocated trunk name. When a previous
+// session claims a name, replay the same allocation order in the session's
+// own namespace to translate extension targets, including branch suffixes.
+struct SessionIds<'a> {
+    document: &'a mut HashSet<String>,
+    local: Option<HashSet<String>>,
+    remapped: HashMap<String, String>,
+}
+
+impl<'a> SessionIds<'a> {
+    fn new(document: &'a mut HashSet<String>, extensions: &[ExtensionRecord]) -> Self {
+        let translate =
+            !document.is_empty() && extensions.iter().any(|e| e.trajectory_id.is_some());
+        Self {
+            document,
+            local: translate.then(HashSet::new),
+            remapped: HashMap::new(),
         }
-        guard += 1;
-        let p = delegation.parent;
-        let key = p.id().map_or_else(|| p.root().id.to_owned(), str::to_owned);
-        let id = trunk_id_by_thread
-            .get(&key)
-            .cloned()
-            .unwrap_or_else(|| p.id().unwrap_or_else(|| p.tip()).to_owned());
-        ancestors.push(id);
-        thread = p;
     }
-    ancestors.reverse();
-    ancestors
+
+    fn allocate(&mut self, preferred: &str, standalone: Option<&str>) -> (String, Option<String>) {
+        let id = allocate_unique_id(preferred, self.document);
+        let local = self.local.as_mut().map(|used| {
+            let original = allocate_unique_id(standalone.unwrap_or(preferred), used);
+            if original != id {
+                self.remapped.insert(original.clone(), id.clone());
+            }
+            original
+        });
+        (id, local)
+    }
+
+    fn branch(&mut self, trunk: &str, local_trunk: Option<&str>, suffix: &str) -> String {
+        let standalone = local_trunk.map(|id| format!("{id}{suffix}"));
+        self.allocate(&format!("{trunk}{suffix}"), standalone.as_deref())
+            .0
+    }
 }
 
 fn allocate_unique_id(preferred: &str, used: &mut HashSet<String>) -> String {
@@ -1618,14 +1726,6 @@ fn allocate_unique_id(preferred: &str, used: &mut HashSet<String>) -> String {
         }
         n += 1;
     }
-}
-
-pub(crate) fn parse_user_agent(user_agent: &str) -> Option<(&str, &str)> {
-    let (name, version) = user_agent
-        .split_ascii_whitespace()
-        .next()?
-        .split_once('/')?;
-    (!name.is_empty() && !version.is_empty()).then_some((name, version))
 }
 
 pub(crate) const fn executor_str(executor: ToolExecutor) -> &'static str {
@@ -1689,7 +1789,7 @@ const fn action_is_llm_call(action: &Action, m: &StepMetrics) -> bool {
         || m.response_id.is_some()
 }
 
-fn prune_turn_directory(tws: &mut TrajectoryWithSteps) {
+pub(super) fn prune_turn_directory(tws: &mut TrajectoryWithSteps) {
     let remaining: HashSet<String> = tws
         .steps
         .iter()
@@ -1727,7 +1827,10 @@ fn action_metrics(action: &mpx_graph::Action) -> Option<StepMetrics> {
     let start = action.start_time_ns.filter(|&ns| ns != 0)?;
     let end = action.end_time_ns.filter(|&ns| ns != 0)?;
     let ns = end.checked_sub(start)?;
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "step durations are intentionally represented as floating-point milliseconds"
+    )]
     let ms = ns as f64 / 1e6;
     Some(StepMetrics::builder().duration_ms(ms).build())
 }

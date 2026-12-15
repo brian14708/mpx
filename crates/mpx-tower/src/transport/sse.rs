@@ -9,7 +9,7 @@ use http_body_util::{BodyDataStream, BodyExt, StreamBody};
 use sync_wrapper::SyncStream;
 
 use super::{Body, BoxError, box_body_error};
-use mpx_protocol::{Error, Result, SseEvent, SseEvents};
+use mpx_codec::{Error, Result, SseEvent, SseEvents};
 
 const COMMENT_EVENT: &str = ":";
 /// Detects an SSE content type on an HTTP response.
@@ -187,9 +187,8 @@ pub enum SseError {
 impl From<SseError> for Error {
     fn from(error: SseError) -> Self {
         match error {
-            SseError::Transport(error @ Self::Interrupted { .. }) | SseError::Decode(error) => {
-                error
-            }
+            SseError::Transport(error) if error.is_interrupted() => error,
+            SseError::Decode(error) => error,
             other => Self::Body {
                 message: other.to_string(),
             },
@@ -312,10 +311,10 @@ impl SseFramer {
 /// Incremental `text/event-stream` parser (WHATWG HTML, "Event stream
 /// interpretation") over the pre-processed body.
 ///
-/// Departures kept for compatibility: decoding stops for good at the first
-/// invalid UTF-8 sequence, reported once the body ends; `retry` takes any
-/// value `u64` parses (so a leading `+`) and is reported only on the event it
-/// precedes; an event still open when the body ends is dropped.
+/// The parser stops after the first invalid UTF-8 sequence and reports it once
+/// the body ends. `retry` accepts any value that parses as `u64`, including a
+/// leading `+`, and applies only to the event it precedes. An event that is
+/// still open at the end of the body is dropped.
 #[derive(Debug, Default)]
 struct SseParser {
     /// An incomplete UTF-8 sequence, or the first bytes of an invalid one.
@@ -708,7 +707,7 @@ fn bare_error(line: &[u8]) -> Option<String> {
 mod tests {
     use futures_util::TryStreamExt as _;
     use http_body_util::BodyExt as _;
-    use mpx_protocol::SseEvent;
+    use mpx_codec::SseEvent;
 
     use super::{decode_sse, encode_sse, looks_like_event_stream};
 
@@ -805,7 +804,10 @@ mod tests {
         .await
     }
 
-    #[allow(clippy::unnecessary_wraps)] // Compares events in sequences that can also carry errors.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the helper feeds a sequence whose parser can also return errors"
+    )]
     fn data(data: &str) -> Result<SseEvent, String> {
         Ok(SseEvent {
             event: "message".to_owned(),

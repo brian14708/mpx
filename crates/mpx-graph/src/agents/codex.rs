@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
-use mpx_protocol::{ContentBlock, Message};
+use mpx_model::{Block, Message, Protocol};
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::{CallKind, THREAD_NAME_LABEL, ThreadMetadata, ThreadRole};
 
@@ -10,6 +11,9 @@ use super::builtin::{Capture, Prompt, RequestMetadata, Summary, summary_body};
 const TURN_METADATA: &str = "x-codex-turn-metadata";
 const PARENT_THREAD: &str = "x-codex-parent-thread-id";
 const SUBAGENT: &str = "x-openai-subagent";
+const CLIENT_METADATA: &str = "client_metadata";
+const THREAD_ID: &str = "thread_id";
+const TURN_ID: &str = "turn_id";
 const INHERITED_HISTORY: &str = "You are now a newly spawned child agent. The preceding conversation is inherited parent context.";
 const SUMMARY_PREFIX: &str = concat!(
     "Another language model started to solve this problem and produced a summary of its thinking process. ",
@@ -18,7 +22,7 @@ const SUMMARY_PREFIX: &str = concat!(
     "Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:"
 );
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct TurnMetadata {
     turn_id: Option<String>,
     thread_id: Option<String>,
@@ -38,6 +42,58 @@ fn clean(value: Option<String>) -> Option<String> {
     let value = value?;
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn client_metadata(request: Capture<'_>) -> Option<&Map<String, Value>> {
+    request
+        .request?
+        .extensions
+        .wire(Protocol::Responses)?
+        .get(CLIENT_METADATA)?
+        .as_object()
+}
+
+fn client_text<'a>(metadata: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a str> {
+    metadata?
+        .get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn body_turn_metadata(metadata: &Map<String, Value>) -> Option<TurnMetadata> {
+    match metadata.get(TURN_METADATA)? {
+        Value::String(raw) => serde_json::from_str(raw).ok(),
+        value @ Value::Object(_) => serde_json::from_value(value.clone()).ok(),
+        _ => None,
+    }
+}
+
+fn request_turn_metadata(
+    request: Capture<'_>,
+) -> Option<(TurnMetadata, Option<&Map<String, Value>>)> {
+    // Direct headers are compatibility projections. Preserve their existing
+    // precedence when present, and fall back to the canonical body metadata
+    // when a proxy has stripped them.
+    if request.values(TURN_METADATA).next().is_some() {
+        let metadata = serde_json::from_str(request.header(TURN_METADATA)?).ok()?;
+        return Some((metadata, None));
+    }
+    let client = client_metadata(request)?;
+    let has_codex_fields = client.contains_key(TURN_METADATA)
+        || client.contains_key("x-codex-installation-id")
+        || client.contains_key("x-codex-window-id")
+        || client.contains_key(SUBAGENT)
+        || client.contains_key(PARENT_THREAD);
+    if !has_codex_fields {
+        return None;
+    }
+    let metadata = if client.contains_key(TURN_METADATA) {
+        body_turn_metadata(client)?
+    } else {
+        TurnMetadata::default()
+    };
+    Some((metadata, Some(client)))
 }
 
 fn with_name(
@@ -67,9 +123,10 @@ pub(crate) fn inherits_history(thread: &ThreadMetadata) -> bool {
 
 pub(crate) fn inherited_history_start(message: &Message) -> bool {
     message.content.iter().any(|block| {
-        let ContentBlock::Text { text, .. } = block else {
+        let Block::Text(part) = block else {
             return false;
         };
+        let text = part.text();
         text.trim_start().starts_with(INHERITED_HISTORY)
     })
 }
@@ -85,13 +142,14 @@ struct ExecResult<'a> {
     exit_code: i32,
 }
 
-pub(super) fn command_failed(tool: &str, content: &[ContentBlock]) -> Option<bool> {
+pub(super) fn command_failed(tool: &str, content: &[Block]) -> Option<bool> {
     content
         .iter()
         .filter_map(|block| {
-            let ContentBlock::Text { text, .. } = block else {
+            let Block::Text(part) = block else {
                 return None;
             };
+            let text = part.text();
             let code = match tool {
                 "exec" | "wait" => serde_json::from_str::<ExecResult<'_>>(text).ok()?.exit_code,
                 "exec_command" | "write_stdin" => exec_output_exit_code(text)?,
@@ -133,20 +191,22 @@ impl super::Agent for Codex {
     }
 
     fn request_metadata(&self, request: Capture<'_>) -> RequestMetadata {
-        let Some(raw) = request.header(TURN_METADATA) else {
+        let Some((metadata, client)) = request_turn_metadata(request) else {
             return RequestMetadata::default();
         };
-        let Ok(metadata) = serde_json::from_str::<TurnMetadata>(raw) else {
-            return RequestMetadata::default();
-        };
-        let thread_id = metadata
-            .thread_id
+        let thread_id =
+            clean(metadata.thread_id).or_else(|| client_text(client, THREAD_ID).map(str::to_owned));
+        let source = metadata
+            .thread_source
             .as_deref()
             .map(str::trim)
-            .filter(|id| !id.is_empty());
-        let source = metadata.thread_source.as_deref().unwrap_or_default().trim();
+            .filter(|source| !source.is_empty())
+            .or_else(|| client_text(client, "thread_source"))
+            .unwrap_or_default()
+            .to_owned();
         let kind = request
             .header(SUBAGENT)
+            .or_else(|| client_text(client, SUBAGENT))
             .or(metadata.subagent_kind.as_deref())
             .map(str::trim)
             .filter(|kind| !kind.is_empty());
@@ -166,7 +226,7 @@ impl super::Agent for Codex {
             .or_else(|| agent_path.clone());
         let mut labels = BTreeMap::new();
         if !source.is_empty() {
-            labels.insert("source".to_owned(), source.to_owned());
+            labels.insert("source".to_owned(), source);
         }
         if let Some(kind) = kind {
             labels.insert("kind".to_owned(), kind.to_owned());
@@ -180,14 +240,15 @@ impl super::Agent for Codex {
                 labels.insert(key.to_owned(), value);
             }
         }
-        let Some(id) = thread_id.map(str::to_owned) else {
+        let Some(id) = thread_id else {
             return RequestMetadata::default();
         };
         let matches_session = id == request.session;
         let thread = if spawned {
             let parent = metadata
                 .parent_thread_id
-                .or_else(|| request.header(PARENT_THREAD).map(str::to_owned));
+                .or_else(|| request.header(PARENT_THREAD).map(str::to_owned))
+                .or_else(|| client_text(client, PARENT_THREAD).map(str::to_owned));
             ThreadMetadata {
                 role: parent.map_or(ThreadRole::Unspecified, |parent| ThreadRole::Delegated {
                     parent,
@@ -203,7 +264,8 @@ impl super::Agent for Codex {
             }
         };
         RequestMetadata {
-            turn_id: clean(metadata.turn_id),
+            turn_id: clean(metadata.turn_id)
+                .or_else(|| client_text(client, TURN_ID).map(str::to_owned)),
             thread: Some(thread),
             ..RequestMetadata::default()
         }
@@ -215,12 +277,25 @@ impl super::Agent for Codex {
             .then_some(CallKind::Compaction)
     }
 
-    fn resumed_history<'a>(&self, text: &'a str, _index: usize) -> Option<&'a str> {
+    fn resumed_history<'a>(&self, text: &'a str, _initial: bool) -> Option<&'a str> {
         summary_body(text, SUMMARY_PREFIX)
     }
 
     fn summary<'a>(&self, reply: &'a str) -> Option<Summary<'a>> {
         Some(Summary::Exact(reply))
+    }
+
+    fn reuses_assistant_text(&self, reply: &Message) -> bool {
+        // A tool-only compaction can leave the previous assistant message
+        // as the last visible text available to Codex for its handoff.
+        reply
+            .content
+            .iter()
+            .any(|block| matches!(block, Block::ToolCall(_)))
+            && reply
+                .content
+                .iter()
+                .all(|block| matches!(block, Block::ToolCall(_) | Block::Reasoning(_)))
     }
 
     fn interpret_event<'a>(&self, event: &'a crate::Event) -> super::Telemetry<'a> {

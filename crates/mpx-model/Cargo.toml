@@ -1,0 +1,31 @@
+[package]
+name = "mpx-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+base64.workspace = true
+bon.workspace = true
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_with.workspace = true
+sha2.workspace = true
+strum.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest = { workspace = true, features = ["std"] }
+rstest.workspace = true
+
+[[bench]]
+name = "content"
+harness = false
+
+[lints]
+workspace = true

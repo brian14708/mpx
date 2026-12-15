@@ -8,15 +8,15 @@ use futures_util::stream;
 use http_body::Frame;
 use http_body_util::StreamBody;
 use libfuzzer_sys::fuzz_target;
+use mpx_codec::{
+    ClientContext, Endpoint, EventStream, ModelResponseBody, Transcoder, WireResponseBody,
+};
 use mpx_fuzz::{
     block_on, client_context, collect, data_ok, find, protocol,
     protocol_input::{CaseKind, ResponsesItems, StreamInput},
     split_offsets, transcoder_from_flags,
 };
-use mpx_protocol::{
-    ClientContext, ContentBlock, Endpoint, EventStream, ModelResponseBody, Protocol,
-    ResponseAccumulator, StopReason, StreamEvent, ToolCallId, Transcoder, WireResponseBody,
-};
+use mpx_model::{Block, Protocol, ResponseAccumulator, StopReason, StreamEvent, ToolCallId};
 use mpx_tower::transport::{HttpTranscoder as _, SseFramer};
 use serde_json::Value;
 
@@ -40,7 +40,7 @@ fn decode_parsed(
     upstream: Protocol,
     chunks: impl IntoIterator<Item = Bytes>,
 ) -> Vec<StreamEvent> {
-    let mut framer = SseFramer::new(transcoder.codec_options().max_sse_event_bytes);
+    let mut framer = SseFramer::new(transcoder.response_limits().max_sse_event_bytes);
     let mut frames = Vec::new();
     let mut observe = |event| {
         frames.push(Ok(event));
@@ -91,7 +91,7 @@ fn normalize_synthesized_ids(events: &mut [StreamEvent], wire: &[u8]) {
     let mut names: HashMap<ToolCallId, ToolCallId> = HashMap::new();
     for event in events {
         if let StreamEvent::BlockStart {
-            block: ContentBlock::ToolCall { id, .. },
+            block: Block::ToolCall(mpx_model::ToolCallBlock { id, .. }),
             ..
         } = event
             && let Some(suffix) = id.as_str().strip_prefix("call_")
@@ -120,16 +120,16 @@ fn assert_responses_items(
     let mut accumulator = ResponseAccumulator::new();
     accumulator.extend(events.iter().cloned());
     assert!(accumulator.error().is_none());
-    let response = accumulator.finish();
+    let response = accumulator.finish().unwrap();
     let [
-        ContentBlock::Text { text: first, .. },
-        ContentBlock::Text { text: second, .. },
-        ContentBlock::ToolCall {
+        Block::Text(first),
+        Block::Text(second),
+        Block::ToolCall(mpx_model::ToolCallBlock {
             id,
-            name,
+            name: mpx_model::ToolName { local: name, .. },
             arguments,
             ..
-        },
+        }),
     ] = response.content.as_slice()
     else {
         panic!(
@@ -137,7 +137,10 @@ fn assert_responses_items(
             response.content
         );
     };
-    assert_eq!([first, second], [&expected.text[0], &expected.text[1]]);
+    assert_eq!(
+        [first.text(), second.text()],
+        [expected.text[0].as_str(), expected.text[1].as_str()]
+    );
     assert_eq!(id.as_str(), "call_1");
     assert_eq!(name, "test");
     assert_eq!(arguments.as_str(), expected.arguments);

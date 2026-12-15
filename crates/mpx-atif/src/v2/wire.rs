@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use bon::Builder;
-use mpx_protocol::{BlobReference, Extensions};
+pub use mpx_model::Citation;
+use mpx_model::{BlobReference, Extensions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_with::{As, DisplayFromStr, PickFirst, Same};
@@ -342,7 +343,8 @@ pub struct Trajectory {
     /// Parent trajectory identifier when this trajectory is a child branch.
     #[builder(into)]
     pub parent_trajectory_id: Option<String>,
-    /// Why this trajectory branched from its parent (`subagent`, `fork`, `rewind`, `retry`, `candidate`, `compaction`, `continuation`, `other`, ...).
+    /// Why this trajectory branched from its parent (`subagent`, `fork`, `rewind`, `retry`,
+    /// `interrupted`, `candidate`, `compaction`, `continuation`, `other`, ...).
     #[builder(into)]
     pub parent_reason: Option<String>,
     /// Parent `"events"` `event_id` where this branch forked.
@@ -724,25 +726,6 @@ pub struct MediaSource {
     pub blob: BlobReference,
     /// Optional audio/video duration in seconds.
     pub duration_sec: Option<f64>,
-}
-
-/// Model citation / grounding reference.
-#[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
-pub struct Citation {
-    /// RFC 3986 URI (web URL, file URI, or document URI).
-    #[builder(into)]
-    pub uri: Option<String>,
-    /// Page title, document title, or filename.
-    #[builder(into)]
-    pub title: Option<String>,
-    /// Optional quoted excerpt from the cited source.
-    #[builder(into)]
-    pub cited_text: Option<String>,
-    /// Provider-specific span offsets, page numbers, or confidence scores.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
-    pub extensions: Extensions,
 }
 
 /// In-trajectory context compaction metadata (`Step.compaction`).
@@ -1521,7 +1504,7 @@ pub struct EventBranch {
     /// Last preserved `event_id` on the trunk; omit to branch from root.
     #[builder(into)]
     pub after_event_id: Option<String>,
-    /// Optional branch reason (`rewind`, `retry`, ...).
+    /// Optional branch reason (`rewind`, `retry`, `interrupted`, ...).
     #[builder(into)]
     pub reason: Option<String>,
 }

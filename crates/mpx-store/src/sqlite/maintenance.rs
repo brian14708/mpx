@@ -164,7 +164,8 @@ async fn remove_empty(db: &mut Connection, scopes: &[i64]) -> Result<()> {
         AND NOT EXISTS(SELECT 1 FROM requests WHERE conversation_id=conversations.id)
         AND NOT EXISTS(SELECT 1 FROM calls WHERE conversation_id=conversations.id)
         AND NOT EXISTS(SELECT 1 FROM messages WHERE conversation_id=conversations.id)
-        AND NOT EXISTS(SELECT 1 FROM events WHERE conversation_id=conversations.id)
+        AND NOT EXISTS(SELECT 1 FROM event_batches WHERE conversation_id=conversations.id)
+        AND NOT EXISTS(SELECT 1 FROM otlp_archives WHERE conversation_id=conversations.id)
         AND NOT EXISTS(SELECT 1 FROM annotations WHERE conversation_id=conversations.id)",
     )
     .bind(serde_json::to_string(scopes)?)
@@ -172,6 +173,27 @@ async fn remove_empty(db: &mut Connection, scopes: &[i64]) -> Result<()> {
     .await?;
     Ok(())
 }
+
+// Log attachment can replace a snapshot time with an earlier measurement.
+// Use one indexed maximum from each source, including after request pruning.
+pub(super) async fn refresh_activity(db: &mut Connection, scopes: &[i64]) -> Result<()> {
+    sqlx::query(
+        "UPDATE conversations SET last_activity_ns=(
+             SELECT max(activity) FROM (
+                 SELECT max(started_at_ns) AS activity FROM requests
+                 WHERE conversation_id=conversations.id
+                 UNION ALL
+                 SELECT max(snapshot_started_at_ns) FROM calls
+                 WHERE conversation_id=conversations.id AND request_id IS NULL
+             )
+         ) WHERE id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(serde_json::to_string(scopes)?)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 pub(super) async fn prune(
     db: &mut Connection,
     owner: &str,
@@ -191,15 +213,7 @@ pub(super) async fn prune(
         .await?;
     let count = scopes.len();
     let scopes = scopes.into_iter().flatten().collect::<Vec<_>>();
-    sqlx::query(
-        "UPDATE conversations SET last_activity_ns=coalesce(
-        (SELECT max(started_at_ns) FROM requests WHERE conversation_id=conversations.id),
-        CASE WHEN EXISTS(SELECT 1 FROM calls WHERE conversation_id=conversations.id) THEN 0 END)
-        WHERE id IN (SELECT value FROM json_each(?))",
-    )
-    .bind(serde_json::to_string(&scopes)?)
-    .execute(&mut *tx)
-    .await?;
+    refresh_activity(&mut tx, &scopes).await?;
     remove_empty(&mut tx, &scopes).await?;
     collect_messages(&mut tx).await?;
     tx.commit().await?;

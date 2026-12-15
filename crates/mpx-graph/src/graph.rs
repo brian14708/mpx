@@ -3,7 +3,7 @@ use std::{
     sync::OnceLock,
 };
 
-use mpx_protocol::Message;
+use mpx_model::Message;
 
 use crate::{
     CallKind, CallMetrics, Event, annotation::Annotations, classifier::classify_record,
@@ -14,7 +14,7 @@ mod capture;
 mod thread;
 mod tips;
 
-pub use capture::{CallPath, MessageNode};
+pub use capture::{CallPath, GraphParts, MessageNode};
 pub use thread::{Delegation, Thread, ThreadCall};
 
 /// A session's captured calls, shared message paths, and lazily resolved histories.
@@ -25,8 +25,13 @@ pub struct MessageGraph {
     event_ids: HashMap<String, usize>,
     nodes: Vec<MessageNode>,
     node_index: BTreeMap<String, usize>,
-    calls: BTreeMap<String, CallPath>,
+    // Only the preceding submission needs a forward index during capture.
+    recent_path: Vec<usize>,
+    calls: Vec<CallPath>,
+    call_index: HashMap<String, usize>,
+    capture_order: OnceLock<Vec<usize>>,
     metrics: BTreeMap<String, CallMetrics>,
+    annotations: OnceLock<Annotations>,
     resolved: OnceLock<ResolvedGraph>,
 }
 
@@ -35,16 +40,20 @@ impl MessageGraph {
     #[must_use]
     pub fn with_call_metrics(mut self, metrics: BTreeMap<String, CallMetrics>) -> Self {
         self.metrics = metrics;
-        self.resolved.take();
+        self.annotations.take();
         self
     }
+
     /// Captured gateway measurements, keyed by call identity.
     ///
     /// Includes both store-supplied metrics attached via [`Self::with_call_metrics`]
     /// and direct [`crate::Fact::Metrics`] annotations in the graph.
     #[must_use]
     pub fn call_metrics(&self) -> &BTreeMap<String, CallMetrics> {
-        &self.resolved().annotations.metrics
+        if self.events.is_empty() {
+            return &self.metrics;
+        }
+        &self.annotations().metrics
     }
 
     /// Events matched to the call itself, ordered by timestamp and ID.
@@ -67,8 +76,7 @@ impl MessageGraph {
         call: &str,
         reply_block: Option<usize>,
     ) -> impl ExactSizeIterator<Item = &Event> {
-        self.resolved()
-            .annotations
+        self.annotations()
             .events_for(call, reply_block)
             .iter()
             .map(|&i| &self.events[i])
@@ -89,8 +97,15 @@ impl MessageGraph {
     /// Terminal conversation histories in descending capture order. Auxiliary calls, interrupted
     /// calls, and failures whose history another tip already covers are omitted.
     pub fn tips(&self) -> impl ExactSizeIterator<Item = Thread<'_>> + '_ {
-        let graph = self.resolved();
-        Thread::from_indices(self, graph.lineage.tip_indices())
+        self.tips_with_policy(crate::TipPolicy::Conversation)
+    }
+
+    /// Terminal histories under the selected interruption policy, newest first.
+    pub fn tips_with_policy(
+        &self,
+        policy: crate::TipPolicy,
+    ) -> impl ExactSizeIterator<Item = Thread<'_>> + '_ {
+        Thread::from_indices(self, self.resolved().lineage.tip_indices(policy))
     }
 
     /// Open the identified main thread at its latest tip.
@@ -107,74 +122,99 @@ impl MessageGraph {
             .map(|&index| Thread::new(self, index))
     }
 
+    /// Open the main thread, falling back to the newest visible tip when
+    /// the capture does not identify a main thread.
+    #[must_use]
+    pub fn main_or_latest(&self) -> Option<Thread<'_>> {
+        self.main().or_else(|| self.tips().next())
+    }
+
     /// Observations that could not be safely attached.
     pub fn unresolved_events(&self) -> impl ExactSizeIterator<Item = &Event> {
-        self.resolved()
-            .annotations
+        self.annotations()
             .unresolved
             .iter()
             .map(|&i| &self.events()[i])
     }
+
     /// Counts of linked and unmatched runtime records.
     #[must_use]
     pub fn annotation_stats(&self) -> crate::AnnotationStats {
-        let unresolved = self.resolved().annotations.unresolved.len();
+        let unresolved = self.annotations().unresolved.len();
         crate::AnnotationStats {
             matched: self.events().len() - unresolved,
             unresolved,
         }
     }
+
     fn resolved(&self) -> &ResolvedGraph {
         self.resolved.get_or_init(|| self.build_graph())
     }
 
-    fn build_graph(&self) -> ResolvedGraph {
-        let session = self.session();
-        let observations: Vec<_> = self
-            .calls()
-            .map(|path| {
-                let mut call = path.observe();
-                if call.agent.is_none() {
-                    let mut last = path.tip.as_deref().and_then(|id| self.node(id));
-                    let mut instruction = None;
-                    while let Some(node) = last.filter(|node| node.message.is_request_instruction())
-                    {
-                        instruction = Some(&node.message);
-                        last = node.parent.as_deref().and_then(|id| self.node(id));
+    fn annotations(&self) -> &Annotations {
+        self.annotations
+            .get_or_init(|| Annotations::resolve(self, &self.metrics))
+    }
+
+    // Paths can arrive in any order. Memoize the first message of each
+    // prefix so classifying a growing history only walks each edge once.
+    pub(crate) fn classified_calls(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&CallPath, Option<&str>, CallKind)> {
+        let mut roots = HashMap::new();
+        let mut pending = Vec::new();
+        self.calls.iter().map(move |path| {
+            let record = &path.envelope;
+            if record.agent.is_some() {
+                return (path, record.agent.as_deref(), record.kind);
+            }
+            let mut last = path.tip.as_deref().and_then(|id| self.node(id));
+            let mut instruction = None;
+            while let Some(node) = last.filter(|node| node.message.is_request_instruction()) {
+                instruction = Some(&node.message);
+                last = node.parent.as_deref().and_then(|id| self.node(id));
+            }
+            let first = instruction.or_else(|| {
+                let mut node = last?;
+                let root = loop {
+                    if let Some(&first) = roots.get(node.id.as_str()) {
+                        break first;
                     }
-                    let first_message = instruction.or_else(|| {
-                        let mut node = last?;
-                        while let Some(parent) = node.parent.as_deref() {
-                            node = self.node(parent)?;
-                        }
-                        Some(&node.message)
-                    });
-                    let last_message = last.map(|node| &node.message);
-                    let (agent, kind) =
-                        classify_record(&path.envelope, first_message, last_message);
-                    if call.kind == CallKind::Turn
-                        && call.thread.is_none()
-                        && let Some(kind) = kind
-                    {
-                        call.kind = kind;
-                    }
-                    call.agent = agent;
+                    pending.push(node.id.as_str());
+                    let Some(parent) = node.parent.as_deref() else {
+                        break &node.message;
+                    };
+                    node = self.node(parent).expect("validated parent");
+                };
+                while let Some(id) = pending.pop() {
+                    roots.insert(id, root);
                 }
-                call
-            })
+                Some(root)
+            });
+            let (agent, inferred) = classify_record(record, first, last.map(|node| &node.message));
+            let kind = if record.kind == CallKind::Turn && record.thread.is_none() {
+                inferred.unwrap_or(record.kind)
+            } else {
+                record.kind
+            };
+            (path, agent, kind)
+        })
+    }
+
+    fn build_graph(&self) -> ResolvedGraph {
+        let mut observations: Vec<_> = self
+            .classified_calls()
+            .enumerate()
+            .map(|(index, (path, agent, kind))| path.observe(index, agent, kind))
             .collect();
         let nodes = self
             .node_index
             .iter()
             .map(|(id, &idx)| (id.as_str(), self.nodes[idx].observe()))
             .collect();
-        let lineage = crate::resolver::resolve(session, &observations, &nodes)
+        let lineage = crate::resolver::resolve(self.session(), &observations, &nodes)
             .expect("validated graph resolves without error");
-        ResolvedGraph::build(
-            lineage,
-            self,
-            Annotations::resolve(self, &observations, &self.metrics),
-        )
+        ResolvedGraph::build(lineage, self, &mut observations)
     }
 }
 
@@ -186,8 +226,12 @@ impl Clone for MessageGraph {
             event_ids: self.event_ids.clone(),
             nodes: self.nodes.clone(),
             node_index: self.node_index.clone(),
+            recent_path: self.recent_path.clone(),
             calls: self.calls.clone(),
+            call_index: self.call_index.clone(),
+            capture_order: OnceLock::new(),
             metrics: self.metrics.clone(),
+            annotations: OnceLock::new(),
             resolved: OnceLock::new(),
         }
     }
@@ -195,7 +239,6 @@ impl Clone for MessageGraph {
 
 #[derive(Debug)]
 struct ResolvedGraph {
-    annotations: Annotations,
     lineage: Resolved,
     outputs: Vec<Option<usize>>,
     messages: Vec<Node>,
@@ -214,7 +257,11 @@ enum GraphMessage {
 }
 
 impl ResolvedGraph {
-    fn build(mut lineage: Resolved, graph: &MessageGraph, annotations: Annotations) -> Self {
+    fn build(
+        mut lineage: Resolved,
+        graph: &MessageGraph,
+        observations: &mut [crate::ObservedCall<'_>],
+    ) -> Self {
         let mut outputs = Vec::with_capacity(graph.calls.len());
         let mut messages = Vec::new();
         let mut inputs = HashMap::new();
@@ -222,9 +269,8 @@ impl ResolvedGraph {
         let mut digests = HashMap::new();
         let mut pending = Vec::new();
         for entry in lineage.entries() {
-            let call = &graph.calls[&entry.id];
-            let reset = entry.compaction.is_some() && entry.previous_response_id.is_none();
-            let continuation = entry.parent.filter(|_| !reset);
+            let call = &graph.calls[entry.call_index];
+            let continuation = entry.parent.filter(|_| !entry.resets_context());
             let from = entry.submitted_from;
             let mut parent = continuation.and_then(|index| outputs[index]);
             let mut append = |parent, node_idx: usize| {
@@ -268,11 +314,22 @@ impl ResolvedGraph {
                 parent = Some(append(parent, graph.node_index[id]));
             }
             let input = parent;
-            let reply = call.envelope.outcome.observed_reply().map(|message| {
+            // Reuse the message materialized for replay matching. Interrupted
+            // calls can contribute partial output but cannot prove a replay.
+            let observed = &mut observations[entry.call_index];
+            let reply = if observed.interrupted {
+                call.envelope
+                    .outcome
+                    .observed_response()
+                    .map(mpx_model::ModelResponse::to_message)
+            } else {
+                observed.reply.take().map(std::borrow::Cow::into_owned)
+            };
+            let reply = reply.map(|message| {
                 let index = messages.len();
                 messages.push(Node {
                     parent: input,
-                    message: GraphMessage::Reply(message.into_owned()),
+                    message: GraphMessage::Reply(message),
                 });
                 index
             });
@@ -280,7 +337,6 @@ impl ResolvedGraph {
         }
         tips::prune_failures(&mut lineage, graph, &outputs, &messages, &digests);
         Self {
-            annotations,
             lineage,
             outputs,
             messages,
@@ -289,10 +345,14 @@ impl ResolvedGraph {
 }
 
 fn message_digest(message: &Message) -> [u8; 32] {
+    let mut normalized = message.clone();
+    normalized
+        .content
+        .retain(|block| !block.is_empty_responses_reasoning_text());
     let mut value =
-        serde_json::to_value(message).expect("validated graph message is JSON-serializable");
+        serde_json::to_value(normalized).expect("validated graph message is JSON-serializable");
     value.sort_all_objects();
-    mpx_protocol::json::digest_counted(&value)
+    mpx_model::json::digest_counted(&value)
         .expect("validated graph message is JSON-serializable")
         .0
 }
@@ -301,9 +361,7 @@ fn message_digest(message: &Message) -> [u8; 32] {
 mod tests {
     use std::collections::BTreeMap;
 
-    use mpx_protocol::{
-        ApiError, ApiErrorKind, ContentBlock, Continuation, ModelRequest, ModelResponse, Role,
-    };
+    use mpx_model::{ApiError, ApiErrorKind, Block, ModelRequest, ModelResponse, Protocol, Role};
 
     use super::*;
     use crate::{
@@ -329,8 +387,46 @@ mod tests {
         ModelResponse::builder()
             .id(id)
             .model("model")
-            .content(vec![ContentBlock::text(text)])
+            .content(vec![Block::text(text)])
             .build()
+    }
+
+    #[test]
+    fn annotations_and_lineage_refresh_independently() -> Result<()> {
+        let mut graph = MessageGraph::new("session");
+        graph.push_call(CallRecord::new(
+            "first",
+            1,
+            ModelRequest::default(),
+            ModelResponse::text("reply"),
+        ))?;
+        let event = Event::annotation(
+            "turn",
+            1,
+            Locator::Call {
+                call: "first".into(),
+            },
+            crate::Fact::TurnMembership("one".into()),
+        )?;
+        graph.push_event(event)?;
+        assert_eq!(graph.annotation_stats().matched, 1);
+        assert!(graph.resolved.get().is_none());
+        assert_eq!(graph.tips().len(), 1);
+        let mut graph = graph.with_call_metrics(BTreeMap::new());
+        assert!(graph.annotations.get().is_none());
+        assert!(graph.resolved.get().is_some());
+        graph.push_event(Event::builder().id("other").timestamp_ns(2).build())?;
+        assert!(graph.resolved.get().is_some());
+        assert_eq!(graph.annotation_stats().unresolved, 1);
+        graph.push_call(CallRecord::new(
+            "next",
+            2,
+            ModelRequest::default(),
+            ModelResponse::text("new"),
+        ))?;
+        assert!(graph.resolved.get().is_none());
+        assert!(graph.annotations.get().is_none());
+        Ok(())
     }
 
     #[test]
@@ -367,18 +463,10 @@ mod tests {
                 error: ApiError::new(ApiErrorKind::BadResponse, "failed"),
             },
         );
-        continued.request.continuation = Some(
-            Continuation::builder()
-                .previous_response_id("answer".into())
-                .build(),
-        );
+        continued.request.previous_response_id = Some("answer".into());
         let mut other_continuation = continued.clone();
         other_continuation.id = "continued-b".into();
-        other_continuation.request.continuation = Some(
-            Continuation::builder()
-                .previous_response_id("different".into())
-                .build(),
-        );
+        other_continuation.request.previous_response_id = Some("different".into());
         let mut auxiliary = continued.clone();
         auxiliary.id = "aux".into();
         auxiliary.kind = CallKind::Auxiliary;
@@ -409,7 +497,7 @@ mod tests {
             Some(&&Message::text(Role::Assistant, "partial"))
         );
         assert!(graph.thread("missing").is_none());
-        assert!(!graph.tips().any(|thread| thread.tip() == "aux"));
+        assert!(!graph.tips().any(|thread| thread.tip_id() == "aux"));
         assert!(graph.main().is_none());
         for record in records {
             assert_eq!(graph.call(&record.id), Some(record));
@@ -417,7 +505,7 @@ mod tests {
 
         // These failures have equal messages but belong to distinct unidentified roots.
         assert_eq!(
-            graph.tips().map(Thread::tip).collect::<Vec<_>>(),
+            graph.tips().map(Thread::tip_id).collect::<Vec<_>>(),
             ["continued-b", "continued"]
         );
 
@@ -481,17 +569,17 @@ mod tests {
         records[5].thread = Some(ThreadMetadata::new("codex:worker"));
         let graph = MessageGraph::from_calls("session", records)?;
         assert_eq!(
-            graph.tips().map(Thread::tip).collect::<Vec<_>>(),
+            graph.tips().map(Thread::tip_id).collect::<Vec<_>>(),
             ["anonymous", "worker", "distinct", "alternate", "retry"]
         );
-        assert_eq!(graph.main().unwrap().tip(), "distinct");
+        assert_eq!(graph.main().unwrap().tip_id(), "distinct");
         for id in ["failed", "late-error"] {
             assert_eq!(
                 graph
                     .thread(id)
                     .unwrap()
                     .tips()
-                    .map(Thread::tip)
+                    .map(Thread::tip_id)
                     .collect::<Vec<_>>(),
                 ["distinct", "alternate", "retry"]
             );
@@ -527,22 +615,64 @@ mod tests {
             CallOutcome::complete(reply("done", "ok")),
         );
         for (record, parent) in [(&mut failed, "a"), (&mut success, "b")] {
-            record.request.continuation = Some(
-                Continuation::builder()
-                    .previous_response_id(parent.into())
-                    .build(),
-            );
+            record.request.previous_response_id = Some(parent.into());
         }
         for record in [&mut first, &mut second, &mut failed, &mut success] {
             record.thread = Some(ThreadMetadata::new("thread"));
         }
         let graph = MessageGraph::from_calls("session", [first, second, failed, success])?;
         assert_eq!(
-            graph.tips().map(Thread::tip).collect::<Vec<_>>(),
+            graph.tips().map(Thread::tip_id).collect::<Vec<_>>(),
             ["success"]
         );
-        assert_eq!(graph.thread("failed").unwrap().root().id, "first");
-        assert_eq!(graph.thread("success").unwrap().root().id, "second");
+        assert_eq!(graph.thread("failed").unwrap().root().id(), "first");
+        assert_eq!(graph.thread("success").unwrap().root().id(), "second");
+        Ok(())
+    }
+
+    #[test]
+    fn empty_responses_reasoning_text_does_not_keep_a_failed_tip() -> Result<()> {
+        let prompt = Message::text(Role::User, "question");
+        let follow = Message::text(Role::User, "follow-up");
+        let mut captured = reply("a", "same");
+        captured.content.insert(
+            0,
+            Block::native(
+                Protocol::Responses,
+                json!({"type":"reasoning_text","text":""}),
+                vec![],
+            ),
+        );
+        let mut first = call(
+            "first",
+            1,
+            vec![prompt.clone()],
+            CallOutcome::complete(captured),
+        );
+        let mut second = call(
+            "second",
+            2,
+            vec![prompt],
+            CallOutcome::complete(reply("b", "same")),
+        );
+        let mut failed = failed_call("failed", 3, vec![follow.clone()]);
+        let mut success = call(
+            "success",
+            4,
+            vec![follow],
+            CallOutcome::complete(reply("done", "ok")),
+        );
+        for (record, parent) in [(&mut failed, "a"), (&mut success, "b")] {
+            record.request.previous_response_id = Some(parent.into());
+        }
+        for record in [&mut first, &mut second, &mut failed, &mut success] {
+            record.thread = Some(ThreadMetadata::new("thread"));
+        }
+        let graph = MessageGraph::from_calls("session", [first, second, failed, success])?;
+        assert_eq!(
+            graph.tips().map(Thread::tip_id).collect::<Vec<_>>(),
+            ["success"]
+        );
         Ok(())
     }
 
@@ -561,7 +691,10 @@ mod tests {
             record.thread = Some(ThreadMetadata::new("thread"));
         }
         let graph = MessageGraph::from_calls("session", records)?;
-        assert_eq!(graph.tips().map(Thread::tip).collect::<Vec<_>>(), ["newer"]);
+        assert_eq!(
+            graph.tips().map(Thread::tip_id).collect::<Vec<_>>(),
+            ["newer"]
+        );
         Ok(())
     }
 
@@ -603,9 +736,9 @@ mod tests {
         assert_eq!(linked.messages(), [&replacement]);
         let calls = linked.calls();
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].id, "source");
+        assert_eq!(calls[0].id(), "source");
         assert_eq!(
-            calls[1].compaction.unwrap().source,
+            calls[1].compaction().unwrap().source,
             Some(Locator::Reply {
                 call: "source".to_owned(),
                 block: Some(0),
@@ -615,8 +748,8 @@ mod tests {
         assert_eq!(detached.messages(), [&unmatched]);
         assert!(detached.delegation().is_none());
         let root = detached.root();
-        assert_eq!(root.id, "detached");
-        assert!(root.compaction.unwrap().source.is_none());
+        assert_eq!(root.id(), "detached");
+        assert!(root.compaction().unwrap().source.is_none());
         Ok(())
     }
 
@@ -652,11 +785,7 @@ mod tests {
         });
         let follow_up = |id, sequence, response_id: &str| {
             let mut tail = call(id, sequence, vec![], CallOutcome::complete(reply(id, id)));
-            tail.request.continuation = Some(
-                Continuation::builder()
-                    .previous_response_id(response_id.into())
-                    .build(),
-            );
+            tail.request.previous_response_id = Some(response_id.into());
             tail
         };
         let graph = MessageGraph::from_calls(
@@ -678,32 +807,39 @@ mod tests {
         } = worker.delegation().unwrap();
         let parent = graph.thread("parent").unwrap();
         assert_eq!(delegate.id(), parent.id());
-        assert_eq!(delegate.tip(), "parent-right");
+        assert_eq!(delegate.tip_id(), "parent-right");
         assert_eq!(launches, []);
-        assert_eq!(graph.tips().next().map(Thread::tip), Some("worker-later"));
+        assert_eq!(
+            graph.tips().next().map(Thread::tip_id),
+            Some("worker-later")
+        );
         let worker_later = graph.thread("worker-later").unwrap();
         assert_eq!(
             worker_later
                 .calls()
                 .iter()
-                .map(|call| call.id)
+                .map(|call| call.id())
                 .collect::<Vec<_>>(),
             ["child", "worker-later"]
         );
         let main = graph.main().unwrap();
-        assert_eq!(main.tip(), "parent-right");
+        assert_eq!(main.tip_id(), "parent-right");
+        assert_eq!(graph.main_or_latest().unwrap().tip_id(), main.tip_id());
         assert!(main.is_main());
         assert!(!worker.is_main());
         assert_eq!(
-            main.calls().iter().map(|call| call.id).collect::<Vec<_>>(),
+            main.calls()
+                .iter()
+                .map(|call| call.id())
+                .collect::<Vec<_>>(),
             ["parent", "parent-right"]
         );
         assert_eq!(
-            delegate.tips().map(Thread::tip).collect::<Vec<_>>(),
+            delegate.tips().map(Thread::tip_id).collect::<Vec<_>>(),
             ["parent-right", "parent-left"]
         );
         assert_eq!(
-            parent.tips().map(Thread::tip).collect::<Vec<_>>(),
+            parent.tips().map(Thread::tip_id).collect::<Vec<_>>(),
             ["parent-right", "parent-left"]
         );
         Ok(())
@@ -772,7 +908,7 @@ mod tests {
         let graph = MessageGraph::from_calls("session", [spawn, main_tail, worker])?;
         let worker = graph.thread("worker").unwrap();
 
-        assert_eq!(worker.root().submitted_from, 4);
+        assert_eq!(worker.root().submitted_from(), 4);
         assert_eq!(
             worker.messages(),
             [
@@ -788,29 +924,24 @@ mod tests {
         [
             Message::builder()
                 .role(Role::Assistant)
-                .content(vec![ContentBlock::tool_call(
-                    id,
-                    name,
-                    arguments.to_string(),
-                )])
+                .content(vec![Block::tool_call(id, name, arguments.to_string())])
                 .build(),
             Message::builder()
                 .role(Role::Tool)
-                .content(vec![ContentBlock::ToolResult {
+                .content(vec![Block::ToolResult(mpx_model::ToolResultBlock {
                     call_id: id.into(),
                     name: Some(name.into()),
-                    content: vec![ContentBlock::text("result")],
-                    discovered_tools: None,
-                    is_error: Some(is_error),
-                    extensions: mpx_protocol::Extensions::new(),
-                }])
+                    output: mpx_model::ToolOutput::text("result"),
+                    status: Some(is_error).into(),
+                    extensions: mpx_model::Extensions::new(),
+                })])
                 .build(),
         ]
     }
 
     #[test]
     fn unidentified_client_pairs_delegation_results_with_calls_on_the_same_path() -> Result<()> {
-        let mut graph = MessageGraph::empty("conversation");
+        let mut graph = MessageGraph::new("conversation");
         let root = Message::text(Role::User, "main prompt");
         let capture = |id, sequence, messages| {
             let user_agent = "unrecognized-client/1.0";
@@ -856,7 +987,7 @@ mod tests {
             .expect("successful launch identifies the parent");
         let link = worker.delegation().expect("worker has a resolved parent");
         assert_eq!(link.parent.id(), parent.id());
-        assert_eq!(link.parent.tip(), "successful");
+        assert_eq!(link.parent.tip_id(), "successful");
         Ok(())
     }
 
@@ -931,7 +1062,7 @@ mod tests {
             )
         };
         let worker = |id, sequence| answer(id, sequence, vec![system.clone(), query.clone()]);
-        let mut graph = MessageGraph::empty("session");
+        let mut graph = MessageGraph::new("session");
         for (id, worker_id, sequence) in [("search-1", "worker-1", 1), ("search-2", "worker-2", 4)]
         {
             let [tool, result] = launch_messages(id, "search_web", &search, false);
@@ -953,12 +1084,16 @@ mod tests {
         let assert_links = |graph: &MessageGraph, expected: &[(&str, Option<&str>)]| {
             for &(id, parent) in expected {
                 let link = graph.thread(id).expect("recorded call").delegation();
-                assert_eq!(link.as_ref().map(|link| link.parent.tip()), parent, "{id}");
+                assert_eq!(
+                    link.as_ref().map(|link| link.parent.tip_id()),
+                    parent,
+                    "{id}"
+                );
                 if let Some(link) = link {
                     assert_eq!(
                         link.launches,
                         [Locator::Reply {
-                            call: link.parent.tip().into(),
+                            call: link.parent.tip_id().into(),
                             block: Some(0),
                         }]
                     );

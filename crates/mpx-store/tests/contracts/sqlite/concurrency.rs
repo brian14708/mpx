@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mpx_protocol::{Message, Role};
+use mpx_model::{Message, Role};
 use mpx_store::{Error, RequestQuery, Sqlite, StoreBackend};
 
 use super::{bundle, key};

@@ -1,54 +1,100 @@
 use super::*;
 use blobs::Cache;
 
-#[derive(Clone, Copy)]
+struct Body {
+    ids: Vec<i64>,
+    complete: bool,
+    digest: Option<blobs::Hash>,
+}
+impl Body {
+    fn read(row: &SqliteRow, part: BodyPart) -> Result<Option<Self>> {
+        match part {
+            BodyPart::Request => {
+                let Some(complete) = row.try_get("request_complete")? else {
+                    return Ok(None);
+                };
+                Ok(Some(Self {
+                    ids: serde_json::from_str(row.try_get("chunks")?)?,
+                    complete,
+                    digest: Some(blobs::array(row.try_get("chunks_sha256")?)?),
+                }))
+            }
+            BodyPart::Response => {
+                let Some(complete) = row.try_get("response_complete")? else {
+                    return Ok(None);
+                };
+                Ok(Some(Self {
+                    ids: vec![row.try_get("response_blob_id")?],
+                    complete,
+                    digest: None,
+                }))
+            }
+        }
+    }
+
+    fn decode(&self, cache: &Cache, budget: &mut usize) -> Result<RawBody> {
+        // Bound the expanded body even when many positions reuse one blob.
+        let start = *budget;
+        let mut digest = Sha256::new();
+        for &id in &self.ids {
+            let (hash, bytes) = cache.chunk(id)?;
+            digest.update(hash);
+            *budget = budget
+                .checked_sub(bytes.len())
+                .ok_or(Error::Limit("stored raw body bytes"))?;
+        }
+        if self.ids.is_empty()
+            || self
+                .digest
+                .is_some_and(|d| digest.finalize().as_slice() != d)
+        {
+            return Err(Error::Invalid("request body integrity mismatch"));
+        }
+        let mut bytes = Vec::with_capacity(start - *budget);
+        for &id in &self.ids {
+            bytes.extend_from_slice(cache.get(id)?);
+        }
+        Ok(RawBody {
+            bytes,
+            complete: self.complete,
+        })
+    }
+
+    async fn load(&self, db: &mut Connection) -> Result<RawBody> {
+        let mut cache = Cache::default();
+        cache.load(db, self.ids.iter().copied()).await?;
+        let mut budget = MAX_INGEST_BYTES;
+        self.decode(&cache, &mut budget)
+    }
+}
+
 struct Capture {
     captured: bool,
-    request: Option<i64>,
-    response: Option<i64>,
-    rc: Option<bool>,
-    sc: Option<bool>,
+    request: Option<Body>,
+    response: Option<Body>,
 }
 impl Capture {
     fn read(row: &SqliteRow) -> Result<Self> {
         Ok(Self {
             captured: row.try_get("captured")?,
-            request: row.try_get("request_blob_id")?,
-            response: row.try_get("response_blob_id")?,
-            rc: row.try_get("request_complete")?,
-            sc: row.try_get("response_complete")?,
+            request: Body::read(row, BodyPart::Request)?,
+            response: Body::read(row, BodyPart::Response)?,
         })
     }
-    fn ids(self) -> impl Iterator<Item = i64> {
-        self.request.into_iter().chain(self.response)
+    fn ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.request
+            .iter()
+            .chain(&self.response)
+            .flat_map(|b| b.ids.iter().copied())
     }
-    fn part(self, part: BodyPart) -> Option<(i64, bool)> {
-        match part {
-            BodyPart::Request => self.request.zip(self.rc),
-            BodyPart::Response => self.response.zip(self.sc),
-        }
-    }
-    fn raw(self, cache: &Cache, budget: &mut usize) -> Result<Option<RawExchange>> {
+    fn raw(&self, cache: &Cache, budget: &mut usize) -> Result<Option<RawExchange>> {
         if !self.captured {
             return Ok(None);
         }
-        let mut body = |part| {
-            self.part(part)
-                .map(|(id, complete)| {
-                    let bytes = cache.get(id)?;
-                    *budget = budget
-                        .checked_sub(bytes.len())
-                        .ok_or(Error::Limit("stored raw body bytes"))?;
-                    Ok::<_, Error>(RawBody {
-                        bytes: bytes.to_vec(),
-                        complete,
-                    })
-                })
-                .transpose()
-        };
+        let mut body = |b: &Body| b.decode(cache, budget);
         Ok(Some(RawExchange {
-            request: body(BodyPart::Request)?,
-            response: body(BodyPart::Response)?,
+            request: self.request.as_ref().map(&mut body).transpose()?,
+            response: self.response.as_ref().map(body).transpose()?,
         }))
     }
 }
@@ -57,38 +103,33 @@ async fn exchange_row(
     owner: &str,
     id: &str,
     attempt: Option<u32>,
-    details: bool,
+    part: Option<BodyPart>,
 ) -> Result<Option<SqliteRow>> {
     key_part(owner)?;
     key_part(id)?;
     let mut q = QueryBuilder::new(
-        "SELECT captured,request_blob_id,response_blob_id,request_complete,response_complete",
+        "SELECT captured,chunks_sha256,response_blob_id,request_complete,response_complete",
     );
-    if details {
+    if !matches!(part, Some(BodyPart::Response)) {
+        q.push(",chunks");
+    }
+    if part.is_none() {
         q.push(",json(metadata) AS document");
     }
     if let Some(n) = attempt {
-        q.push(" FROM attempts WHERE request_id=(SELECT id FROM requests WHERE owner=")
+        q.push(" FROM attempt_captures WHERE request_id=(SELECT id FROM requests WHERE owner=")
             .push_bind(owner)
             .push(" AND external_id=")
             .push_bind(id)
             .push(") AND ordinal=")
             .push_bind(n);
     } else {
-        q.push(" FROM requests WHERE owner=")
+        q.push(" FROM gateway_captures WHERE owner=")
             .push_bind(owner)
             .push(" AND external_id=")
             .push_bind(id);
     }
     Ok(q.build().fetch_optional(db).await?)
-}
-
-async fn read_body(db: &mut Connection, id: i64) -> Result<Vec<u8>> {
-    let row = sqlx::query("SELECT sha256,compression,original_size,data FROM blobs WHERE id=?")
-        .bind(id)
-        .fetch_one(db)
-        .await?;
-    compression::decode(&row, &mut zstd::bulk::Decompressor::default())
 }
 
 pub(super) async fn read_attempt_request(
@@ -97,21 +138,18 @@ pub(super) async fn read_attempt_request(
     ordinal: i64,
 ) -> Result<(RequestCompletion, RawBody)> {
     let row = sqlx::query(
-        "SELECT metadata -> '$.event' AS event,request_blob_id
-         FROM attempts WHERE request_id=? AND ordinal=? AND request_complete=1",
+        "SELECT metadata -> '$.event' AS event,chunks_sha256,request_complete,chunks
+         FROM attempt_captures WHERE request_id=? AND ordinal=? AND request_complete=1",
     )
     .bind(key)
     .bind(ordinal)
     .fetch_one(&mut *db)
     .await?;
-    let id = row.try_get("request_blob_id")?;
-
+    let body =
+        Body::read(&row, BodyPart::Request)?.ok_or(Error::Invalid("missing attempt body"))?;
     Ok((
         serde_json::from_str(row.try_get("event")?)?,
-        RawBody {
-            bytes: read_body(db, id).await?,
-            complete: true,
-        },
+        body.load(db).await?,
     ))
 }
 
@@ -158,8 +196,8 @@ impl Sqlite {
         let mut db = self.reader().await?;
         let rows = sqlx::query(
             "WITH r AS (SELECT * FROM requests WHERE owner=? AND external_id=?)
-             SELECT NULL AS ordinal,request_blob_id IS NOT NULL,response_blob_id IS NOT NULL FROM r WHERE captured=1
-             UNION ALL SELECT ordinal,request_blob_id IS NOT NULL,response_blob_id IS NOT NULL
+             SELECT NULL AS ordinal,request_complete IS NOT NULL,response_blob_id IS NOT NULL FROM r WHERE captured=1
+             UNION ALL SELECT ordinal,request_complete IS NOT NULL,response_blob_id IS NOT NULL
              FROM attempts WHERE request_id=(SELECT id FROM r) AND captured=1",
         )
         .bind(owner)
@@ -190,7 +228,7 @@ impl Sqlite {
     ) -> Result<Option<HttpExchange>> {
         let mut db = self.reader().await?;
         let mut tx = db.begin().await?;
-        let Some(row) = exchange_row(&mut tx, owner, id, attempt, true).await? else {
+        let Some(row) = exchange_row(&mut tx, owner, id, attempt, None).await? else {
             return Ok(None);
         };
         let c = Capture::read(&row)?;
@@ -225,16 +263,16 @@ impl Sqlite {
     ) -> Result<Option<RawBody>> {
         let mut db = self.reader().await?;
         let mut tx = db.begin().await?;
-        let Some(row) = exchange_row(&mut tx, owner, id, attempt, false).await? else {
+        let Some(row) = exchange_row(&mut tx, owner, id, attempt, Some(part)).await? else {
             return Ok(None);
         };
-        let Some((blob, complete)) = Capture::read(&row)?.part(part) else {
+        let Some(body) = Body::read(&row, part)? else {
             return Ok(None);
         };
-        let bytes = read_body(&mut tx, blob).await?;
+        let body = body.load(&mut tx).await?;
         tx.commit().await?;
         drop(db);
-        Ok(Some(RawBody { bytes, complete }))
+        Ok(Some(body))
     }
     pub(super) async fn request_logs(
         &self,
@@ -310,22 +348,18 @@ impl Sqlite {
             conversation: session_id.into(),
         }))
     }
-    /// Fold a session's upstream attempts with complete captured request bodies in dispatch time order.
-    /// Use [`CapturedAttemptRequest::read`] in the callback to load a body from the same
-    /// read snapshot. The fold holds a reader until all callbacks complete.
+    /// Visit upstream attempts with complete request bodies in dispatch order.
+    ///
+    /// The async callback can borrow local state and call [`CapturedAttemptRequest::read`]
+    /// to load selected bodies. All visits share one read snapshot.
     /// # Errors
     /// Returns an error if an identifier is invalid or the captures cannot be read.
-    pub async fn fold_session_attempt_requests<T: Send>(
+    pub async fn visit_session_attempt_requests(
         &self,
         owner: &str,
         session_id: &str,
-        mut state: T,
-        mut fold: impl for<'a> FnMut(
-            &'a mut T,
-            CapturedAttemptRequest<'a>,
-        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>
-        + Send,
-    ) -> Result<T> {
+        mut visit: impl AsyncFnMut(CapturedAttemptRequest<'_>) -> Result<()> + Send,
+    ) -> Result<()> {
         key_part(owner)?;
         key_part(session_id)?;
         let mut db = self.reader().await?;
@@ -348,15 +382,12 @@ impl Sqlite {
             .await?;
             for r in &rows {
                 cursor = (r.try_get(0)?, r.try_get(1)?, r.try_get(2)?);
-                fold(
-                    &mut state,
-                    CapturedAttemptRequest {
-                        request_id: &cursor.1,
-                        ordinal: r.try_get(2)?,
-                        request_key: r.try_get(3)?,
-                        db: &mut tx,
-                    },
-                )
+                visit(CapturedAttemptRequest {
+                    request_id: &cursor.1,
+                    ordinal: r.try_get(2)?,
+                    request_key: r.try_get(3)?,
+                    db: &mut tx,
+                })
                 .await?;
             }
             if rows.len() < usize::from(READ_BATCH_SIZE) {
@@ -365,26 +396,28 @@ impl Sqlite {
         }
         tx.commit().await?;
         drop(db);
-        Ok(state)
+        Ok(())
     }
 }
 
 async fn load_logs(db: &mut Connection, keys: &[i64], raw: bool) -> Result<Vec<Bundle>> {
     let keys_json = serde_json::to_string(keys)?;
     let rows = sqlx::query(
-        "SELECT r.id,json(r.metadata) AS document,r.captured,r.request_blob_id,r.response_blob_id,
-         r.request_complete,r.response_complete
-         FROM json_each(?) j JOIN requests r ON r.id=j.value ORDER BY j.key",
+        "SELECT r.id,json(r.metadata) AS document,r.captured,r.chunks_sha256,r.response_blob_id,
+         r.request_complete,r.response_complete,CASE WHEN ? THEN r.chunks END AS chunks
+         FROM json_each(?) j JOIN gateway_captures r ON r.id=j.value ORDER BY j.key",
     )
+    .bind(raw)
     .bind(&keys_json)
     .fetch_all(&mut *db)
     .await?;
     let mut attempts = BTreeMap::<i64, Vec<SqliteRow>>::new();
     for row in sqlx::query(
-        "SELECT request_id,json(metadata) AS document,captured,request_blob_id,response_blob_id,
-         request_complete,response_complete
-         FROM attempts WHERE request_id IN (SELECT value FROM json_each(?)) ORDER BY request_id,ordinal",
+        "SELECT request_id,json(metadata) AS document,captured,chunks_sha256,response_blob_id,
+         request_complete,response_complete,CASE WHEN ? THEN chunks END AS chunks
+         FROM attempt_captures WHERE request_id IN (SELECT value FROM json_each(?)) ORDER BY request_id,ordinal",
     )
+    .bind(raw)
     .bind(keys_json)
     .fetch_all(&mut *db)
     .await?
@@ -398,21 +431,22 @@ async fn load_logs(db: &mut Connection, keys: &[i64], raw: bool) -> Result<Vec<B
         let children = attempts.remove(&id).unwrap_or_default();
         let mut budget = MAX_INGEST_BYTES;
         let mut request: RequestLog = serde_json::from_str(row.try_get("document")?)?;
+        let mut logs = children
+            .iter()
+            .map(|r| Ok(serde_json::from_str::<AttemptLog>(r.try_get("document")?)?))
+            .collect::<Result<Vec<_>>>()?;
         if raw {
-            let mut ids = Vec::new();
-            for r in std::iter::once(&row).chain(&children) {
-                ids.extend(Capture::read(r)?.ids());
+            let captures = std::iter::once(&row)
+                .chain(&children)
+                .map(Capture::read)
+                .collect::<Result<Vec<_>>>()?;
+            cache
+                .load(db, captures.iter().flat_map(Capture::ids))
+                .await?;
+            request.raw = captures[0].raw(&cache, &mut budget)?;
+            for (log, capture) in logs.iter_mut().zip(&captures[1..]) {
+                log.raw = capture.raw(&cache, &mut budget)?;
             }
-            cache.load(db, ids).await?;
-            request.raw = Capture::read(&row)?.raw(&cache, &mut budget)?;
-        }
-        let mut logs = Vec::new();
-        for r in children {
-            let mut a: AttemptLog = serde_json::from_str(r.try_get("document")?)?;
-            if raw {
-                a.raw = Capture::read(&r)?.raw(&cache, &mut budget)?;
-            }
-            logs.push(a);
         }
         results.push(Bundle {
             request,

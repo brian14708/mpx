@@ -2,20 +2,19 @@ use crate::transport::{Body, UpstreamBody, is_passthrough_request};
 use std::{
     collections::HashMap,
     future::poll_fn,
-    sync::Arc,
     task::{Context, Poll},
     time::{Duration, SystemTime},
 };
 
 use async_stream::stream as async_stream;
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::StreamExt;
 use http::{Request as HttpRequest, Response as HttpResponse, StatusCode, header};
 use tower_layer::Layer;
 use tower_service::Service;
 
-use mpx_protocol::{
-    ApiError, ApiErrorKind, EventStream, ModelRequest, ModelResponse, ModelResponseBody,
-    ResponseAccumulator, StreamEvent, Transcoder, Usage, codec::Codec,
+use mpx_codec::{EventStream, ModelResponseBody, PauseContinuation, Transcoder};
+use mpx_model::{
+    ApiError, ApiErrorKind, ModelRequest, ModelResponse, ResponseAccumulator, StreamEvent, Usage,
 };
 
 use crate::{
@@ -63,8 +62,8 @@ impl Default for ClientConfig {
 /// selected upstream. It retries HTTP 408, 429, and 5xx responses, as well as transient
 /// SSE errors and interrupted streams before any content event (see
 /// [`StreamEvent::is_content`]) is sent; events before the content are held back and
-/// replayed. It can also retry once after the upstream protocol repairs an HTTP
-/// 400 rejection, using the same retry budget. A stream whose first content
+/// replayed. It can also retry once after an upstream rejects a prompt-cache
+/// field with HTTP 400, using the same retry budget. A stream whose first content
 /// event takes longer than the first-event timeout
 /// (three seconds by default) is committed to without retrying, so response headers are
 /// not held back. A valid `Retry-After` or `retry-after-ms` sets the
@@ -170,32 +169,27 @@ where
         self.upstream.poll_ready(cx)
     }
 
-    fn call(&mut self, mut request: HttpRequest<ModelRequest>) -> Self::Future {
-        if is_passthrough_request(&request)
-            || self
-                .upstream
-                .upstream_for(&request)
-                .is_some_and(|upstream| upstream.protocol.is_none())
-        {
+    fn call(&mut self, request: HttpRequest<ModelRequest>) -> Self::Future {
+        let protocol = self
+            .upstream
+            .upstream_for(&request)
+            .and_then(|upstream| upstream.protocol);
+        if is_passthrough_request(&request) || protocol.is_none() {
             return self.upstream.call(request);
         }
         let config = self.config;
-        let continuation_codec = (config.continuation_limit > 0)
-            .then(|| self.upstream.continuation_codec(&request))
-            .flatten();
-        if config.retry_limit == 0 && continuation_codec.is_none() {
+        let continuation = protocol
+            .filter(|_| config.continuation_limit > 0)
+            .and_then(PauseContinuation::for_protocol);
+        if config.retry_limit == 0 && continuation.is_none() {
             return self.upstream.call(request);
-        }
-        if config.retry_limit > 0 {
-            self.upstream.apply_cached_repair(&mut request);
         }
         let first = self.upstream.dispatch(&request);
         let mut exchange = Exchange {
             upstream: self.upstream.clone(),
             request,
             retries: config.retry_limit,
-            repaired_request: false,
-            continuation_codec,
+            retried_cache_rejection: false,
             continuations: config.continuation_limit,
             retry_delay: INITIAL_RETRY_DELAY,
             first_event_timeout: config.first_event_timeout,
@@ -203,28 +197,21 @@ where
         };
         Box::pin(async move {
             let response = exchange.receive(first).await?;
-            if exchange.continuation_codec.is_none() {
+            let Some(continuation) = continuation else {
                 return Ok(response);
+            };
+            if matches!(
+                response.body(),
+                ResponseBody::Model(ModelResponseBody::Complete(_))
+            ) {
+                return exchange.continue_buffered(continuation, response).await;
             }
-            let (parts, body) = response.into_parts();
-            match body {
-                ResponseBody::Model(ModelResponseBody::Complete(complete)) => {
-                    exchange
-                        .continue_buffered(HttpResponse::from_parts(
-                            parts,
-                            ResponseBody::Model(ModelResponseBody::Complete(complete)),
-                        ))
-                        .await
-                }
-                ResponseBody::Model(ModelResponseBody::Stream(events)) => {
-                    let events = exchange.continue_stream(events);
-                    Ok(HttpResponse::from_parts(
-                        parts,
-                        ResponseBody::Model(ModelResponseBody::Stream(events)),
-                    ))
-                }
-                body => Ok(HttpResponse::from_parts(parts, body)),
-            }
+            Ok(response.map(|body| match body {
+                ResponseBody::Model(ModelResponseBody::Stream(events)) => ResponseBody::Model(
+                    ModelResponseBody::Stream(exchange.continue_stream(continuation, events)),
+                ),
+                body => body,
+            }))
         })
     }
 }
@@ -233,8 +220,7 @@ struct Exchange<C> {
     upstream: UpstreamService<C>,
     request: HttpRequest<ModelRequest>,
     retries: usize,
-    repaired_request: bool,
-    continuation_codec: Option<Arc<dyn Codec>>,
+    retried_cache_rejection: bool,
     continuations: usize,
     retry_delay: Duration,
     first_event_timeout: Duration,
@@ -260,9 +246,9 @@ where
         loop {
             let mut response = match attempt.await {
                 // A body cut while it was collected reached no one.
-                Err(ServiceError::UpstreamResponse(mpx_protocol::Error::Interrupted {
-                    ..
-                })) if self.retries > 0 => {
+                Err(ServiceError::UpstreamResponse(error))
+                    if self.retries > 0 && error.is_interrupted() =>
+                {
                     self.retries -= 1;
                     attempt = self.dispatch().await?;
                     continue;
@@ -274,10 +260,10 @@ where
             }
             let status = response.status();
             if status == StatusCode::BAD_REQUEST
-                && !self.repaired_request
-                && self.upstream.prepare_retry(&mut self.request, &response)
+                && !self.retried_cache_rejection
+                && self.upstream.prepare_cache_retry(&self.request, &response)
             {
-                self.repaired_request = true;
+                self.retried_cache_rejection = true;
                 self.retries -= 1;
                 drop(response);
                 attempt = self.dispatch().await?;
@@ -326,11 +312,12 @@ where
         }
     }
 
-    fn prepare_continuation(&mut self, paused: &ModelResponse) -> bool {
-        if self.continuations > 0
-            && let Some(codec) = &self.continuation_codec
-            && codec.prepare_continuation(self.request.body_mut(), paused)
-        {
+    fn prepare_continuation(
+        &mut self,
+        continuation: PauseContinuation,
+        paused: &ModelResponse,
+    ) -> bool {
+        if self.continuations > 0 && continuation.prepare(self.request.body_mut(), paused) {
             self.continuations -= 1;
             return true;
         }
@@ -344,40 +331,35 @@ where
 
     async fn continue_buffered(
         mut self,
+        continuation: PauseContinuation,
         mut response: HttpResponse<ResponseBody>,
     ) -> Result<HttpResponse<ResponseBody>, ServiceError> {
         let mut merged: Option<ModelResponse> = None;
-        let use_final_id = self
-            .continuation_codec
-            .as_deref()
-            .is_some_and(Codec::continuation_uses_final_id);
+        let use_final_id = continuation.uses_final_id();
         loop {
             let (parts, body) = response.into_parts();
             let current = match body {
                 ResponseBody::Model(ModelResponseBody::Complete(response)) => response,
-                ResponseBody::Model(ModelResponseBody::Stream(mut events)) => {
-                    let mut segment = ResponseAccumulator::new();
-                    while let Some(event) = events
-                        .try_next()
-                        .await
-                        .map_err(ServiceError::UpstreamResponse)?
-                    {
-                        segment.push(event);
+                ResponseBody::Model(ModelResponseBody::Stream(events)) => {
+                    match events.into_response().await {
+                        Ok(reply) => reply,
+                        Err(mpx_codec::Error::Stream(mpx_model::StreamError::Provider {
+                            error,
+                        })) => {
+                            let status = mpx_codec::http_status(&error);
+                            let mut response = HttpResponse::from_parts(
+                                parts,
+                                ResponseBody::Model(ModelResponseBody::Error(*error)),
+                            );
+                            *response.status_mut() = status;
+                            return Ok(response);
+                        }
+                        Err(error) => return Err(ServiceError::UpstreamResponse(error)),
                     }
-                    if let Some(error) = segment.error().cloned() {
-                        let status = error.http_status();
-                        let mut response = HttpResponse::from_parts(
-                            parts,
-                            ResponseBody::Model(ModelResponseBody::Error(error)),
-                        );
-                        *response.status_mut() = status;
-                        return Ok(response);
-                    }
-                    segment.finish()
                 }
                 body => return Ok(HttpResponse::from_parts(parts, body)),
             };
-            let next = if self.prepare_continuation(&current) {
+            let next = if self.prepare_continuation(continuation, &current) {
                 Some(self.resume().await?)
             } else {
                 None
@@ -424,18 +406,24 @@ where
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn continue_stream(mut self, mut events: EventStream) -> EventStream {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "stream continuation keeps the continuation state machine and terminal handling together"
+    )]
+    fn continue_stream(
+        mut self,
+        continuation: PauseContinuation,
+        mut events: EventStream,
+    ) -> EventStream {
         EventStream::from_stream(async_stream! {
             let mut next_index = 0;
             let mut started = false;
             let mut has_service_tier = false;
             let mut usage = Usage::default();
-            let codec = self.continuation_codec.as_deref();
-            let token_field = codec.and_then(Codec::continuation_token_field);
-            let use_final_id = codec.is_some_and(Codec::continuation_uses_final_id);
+            let token_field = continuation.token_field();
+            let use_final_id = continuation.uses_final_id();
             let rewrite_metadata = token_field.is_some() || use_final_id;
-            let mut response_id = String::new();
+            let mut response_id = mpx_model::ResponseId::default();
             loop {
                 let mut indices = HashMap::new();
                 let mut segment = (self.continuations > 0 || rewrite_metadata)
@@ -488,6 +476,7 @@ where
                         StreamEvent::ResponseMetadata { .. } if rewrite_metadata => continue,
                         StreamEvent::ResponseId { .. } if use_final_id => continue,
                         StreamEvent::BlockStart { index, .. }
+                        | StreamEvent::BlockMetadata { index, .. }
                         | StreamEvent::BlockDelta { index, .. }
                         | StreamEvent::BlockStop { index } => {
                             *index = *indices.entry(*index).or_insert_with(|| {
@@ -497,10 +486,10 @@ where
                             });
                         }
                         StreamEvent::MessageStop { .. } => {
-                            let current = segment.take().map(ResponseAccumulator::finish);
+                            let current = segment.take().map(ResponseAccumulator::into_partial);
                             usage.add_segment(&segment_usage);
                             if let Some(current) = &current
-                                && self.prepare_continuation(current)
+                                && self.prepare_continuation(continuation, current)
                             {
                                 break;
                             }
@@ -559,9 +548,9 @@ fn accumulate_segment_event(
 fn final_segment_metadata(
     response: ModelResponse,
     use_final_id: bool,
-    initial_id: &str,
+    initial_id: &mpx_model::ResponseId,
 ) -> impl Iterator<Item = StreamEvent> {
-    let id = (use_final_id && !response.id.is_empty() && response.id != initial_id)
+    let id = (use_final_id && !response.id.is_empty() && &response.id != initial_id)
         .then_some(StreamEvent::ResponseId { id: response.id });
     let metadata = (!response.extensions.is_empty()).then_some(StreamEvent::ResponseMetadata {
         extensions: response.extensions,

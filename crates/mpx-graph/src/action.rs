@@ -1,7 +1,7 @@
 //! Tool calls, results, and approvals observed in a thread.
 
 use bon::Builder;
-use mpx_protocol::{ContentBlock, Extensions, ToolArguments, ToolExecutor};
+use mpx_model::{Extensions, ToolArguments, ToolExecutor, ToolName, ToolOutput};
 use serde::{Deserialize, Serialize};
 
 use crate::Locator;
@@ -66,16 +66,16 @@ pub struct Action {
     /// Execution plane for this action.
     #[builder(default)]
     pub executor: ToolExecutor,
-    /// Raw tool or action name.
+    /// The local tool name and its declaration namespace, when known.
     #[builder(into)]
-    pub name: String,
+    pub name: ToolName,
     /// Exact invocation arguments.
     #[builder(default)]
     pub arguments: ToolArguments,
-    /// Observed or supplied multimodal output blocks.
+    /// Results in capture order, including empty results and discovered tools.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub output: Vec<ContentBlock>,
+    pub results: Vec<ToolOutput>,
     /// True for failure, false for success, absent when status is unknown.
     pub errored: Option<bool>,
     /// Optional approval metadata.

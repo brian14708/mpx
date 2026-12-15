@@ -8,7 +8,8 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use futures_util::{StreamExt, pin_mut};
 use http::{Request, Response, Uri, header};
 use http_body_util::{BodyExt, Full};
-use mpx_protocol::{Protocol, Transcoder};
+use mpx_codec::Transcoder;
+use mpx_model::Protocol;
 use mpx_redact::{Matcher, Replacement, Rules};
 use mpx_tower::{BoxError, IngressLayer, RedactionLayer, Upstream, UpstreamService};
 use serde_json::{Value, json};

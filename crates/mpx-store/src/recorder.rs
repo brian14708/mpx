@@ -7,6 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tokio::sync::watch;
+
 use crate::{Bundle, Error, MAX_INGEST_BUNDLES, MAX_INGEST_BYTES, Result, StoreBackend};
 
 /// Limits for the best-effort live capture queue.
@@ -33,6 +35,27 @@ impl Default for RecorderConfig {
             batch_bytes: MAX_INGEST_BYTES,
             batch_age: Duration::from_millis(100),
         }
+    }
+}
+
+impl RecorderConfig {
+    /// Check queue bounds, batch limits, and maximum age without starting a worker.
+    ///
+    /// # Errors
+    /// Returns an error for zero or inconsistent limits or a batch larger than
+    /// the store can ingest.
+    pub const fn validate(&self) -> Result<()> {
+        if self.queue_bundles == 0
+            || self.batch_bundles == 0
+            || self.batch_bundles > MAX_INGEST_BUNDLES
+            || self.batch_bytes == 0
+            || self.batch_bytes > MAX_INGEST_BYTES
+            || self.queue_bytes < self.batch_bytes
+            || self.batch_age.is_zero()
+        {
+            return Err(Error::Invalid("recorder limits"));
+        }
+        Ok(())
     }
 }
 
@@ -66,7 +89,7 @@ struct Item {
 #[derive(Debug, Clone)]
 pub struct Recorder {
     sender: Arc<Mutex<Option<SyncSender<Item>>>>,
-    finished: async_channel::Receiver<()>,
+    finished: watch::Sender<()>,
     counters: Arc<Counters>,
     config: RecorderConfig,
 }
@@ -77,30 +100,52 @@ impl Recorder {
     /// # Errors
     /// Returns an error for invalid limits or failed worker startup.
     pub fn new(store: impl StoreBackend + 'static, config: RecorderConfig) -> Result<Self> {
-        if config.queue_bundles == 0
-            || config.batch_bundles == 0
-            || config.batch_bundles > MAX_INGEST_BUNDLES
-            || config.batch_bytes == 0
-            || config.batch_bytes > MAX_INGEST_BYTES
-            || config.queue_bytes < config.batch_bytes
-            || config.batch_age.is_zero()
-        {
-            return Err(Error::Invalid("recorder limits"));
-        }
+        config.validate()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        Self::start(move |batch| runtime.block_on(store.ingest(batch)), config)
+    }
+
+    /// Start a recorder with a synchronous batch writer on its dedicated thread.
+    ///
+    /// The writer receives owned batches in admission order. Return an error to
+    /// count the whole batch as failed. Batches are never retried. As with
+    /// [`StoreBackend::ingest`], the writer is responsible for validation.
+    ///
+    /// ```
+    /// use mpx_store::{Bundle, Recorder, RecorderConfig};
+    ///
+    /// fn queue(write: impl FnMut(Vec<Bundle>) -> mpx_store::Result<()> + Send + 'static)
+    ///     -> mpx_store::Result<Recorder>
+    /// {
+    ///     Recorder::with_sink(write, RecorderConfig::default())
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns an error for invalid limits or failed worker startup.
+    pub fn with_sink(
+        ingest: impl FnMut(Vec<Bundle>) -> Result<()> + Send + 'static,
+        config: RecorderConfig,
+    ) -> Result<Self> {
+        config.validate()?;
+        Self::start(ingest, config)
+    }
+
+    fn start(
+        ingest: impl FnMut(Vec<Bundle>) -> Result<()> + Send + 'static,
+        config: RecorderConfig,
+    ) -> Result<Self> {
         let (send, receive) = mpsc::sync_channel(config.queue_bundles);
-        let (done, finished) = async_channel::bounded::<()>(1);
+        let (finished, worker_alive) = watch::channel(());
         let counters = Arc::new(Counters::default());
         let worker_counters = Arc::clone(&counters);
         std::thread::Builder::new()
             .name("mpx-store-recorder".to_owned())
             .spawn(move || {
-                worker(&receive, config, &worker_counters, |batch| {
-                    runtime.block_on(store.ingest(batch))
-                });
-                done.close();
+                worker(&receive, config, &worker_counters, ingest);
+                drop(worker_alive);
             })?;
         Ok(Self {
             sender: Arc::new(Mutex::new(Some(send))),
@@ -198,7 +243,8 @@ impl Recorder {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let _ = self.finished.recv().await;
+        // The worker holds the only receiver until it finishes draining.
+        self.finished.closed().await;
         self.stats()
     }
 }
@@ -248,12 +294,250 @@ fn worker(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
 
-    use super::{Counters, Instant, Item, RecorderConfig, Relaxed, mpsc, worker};
-    use mpx_protocol::json::encoded_size;
+    use super::{
+        Counters, Duration, Error, Instant, Item, MAX_INGEST_BUNDLES, MAX_INGEST_BYTES, Recorder,
+        RecorderConfig, Relaxed, mpsc, worker,
+    };
+    use mpx_model::json::encoded_size;
 
-    use crate::{Bundle, HttpMetadata, Outcome, RequestCompletion, RequestLog, Result};
+    use crate::{
+        AttemptLog, Bundle, ConversationKey, Outcome, RawBody, RawExchange, RequestCompletion,
+        RequestLog, Result,
+    };
+
+    fn config() -> RecorderConfig {
+        RecorderConfig {
+            queue_bundles: 8,
+            batch_bundles: 1,
+            batch_age: Duration::from_millis(1),
+            ..RecorderConfig::default()
+        }
+    }
+
+    fn bundle(id: &str) -> Bundle {
+        let event = RequestCompletion::new(1, 2, Outcome::Complete);
+        let raw = RawExchange {
+            request: Some(RawBody {
+                bytes: vec![1; 2048],
+                complete: true,
+            }),
+            response: Some(RawBody {
+                bytes: vec![2; 2048],
+                complete: true,
+            }),
+        };
+        let scope = ConversationKey {
+            owner: "owner".into(),
+            conversation: "chat".into(),
+        };
+        let mut request = RequestLog::new("owner", id, event.clone());
+        request.conversation = Some(scope);
+        request.raw = Some(raw.clone());
+        let call = mpx_graph::CallRecord::new(
+            id,
+            1,
+            mpx_model::ModelRequest::new("model", [mpx_model::Message::user("x".repeat(8192))]),
+            mpx_model::ModelResponse::text("ok"),
+        );
+        request.call_kind = Some(call.kind);
+        Bundle {
+            request,
+            attempts: vec![AttemptLog {
+                ordinal: 0,
+                estimate: None,
+                event,
+                sent_tier: None,
+                cache_write_hint: mpx_model::CacheWriteHint::default(),
+                usage_incomplete: false,
+                raw: Some(raw),
+                raw_omission: None,
+            }],
+            call: Some(call),
+        }
+    }
+
+    async fn record(config: RecorderConfig, bundle: Bundle) -> Result<Bundle> {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&output);
+        let recorder = Recorder::with_sink(
+            move |batch| {
+                sink.lock().unwrap().extend(batch);
+                Ok(())
+            },
+            config,
+        )?;
+        assert!(recorder.try_record(bundle));
+        let stats = recorder.shutdown().await;
+        assert_eq!(stats.committed, 1);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(stats.dropped, 0);
+        Ok(output.lock().unwrap().pop().unwrap())
+    }
+
+    #[test]
+    fn config_rejects_missing_or_overlarge_bounds() {
+        let valid = RecorderConfig::default();
+        assert!(valid.validate().is_ok());
+        for invalid in [
+            RecorderConfig {
+                queue_bundles: 0,
+                ..valid
+            },
+            RecorderConfig {
+                batch_bundles: 0,
+                ..valid
+            },
+            RecorderConfig {
+                batch_bundles: MAX_INGEST_BUNDLES + 1,
+                ..valid
+            },
+            RecorderConfig {
+                batch_bytes: 0,
+                ..valid
+            },
+            RecorderConfig {
+                batch_bytes: MAX_INGEST_BYTES + 1,
+                ..valid
+            },
+            RecorderConfig {
+                queue_bytes: valid.batch_bytes - 1,
+                ..valid
+            },
+            RecorderConfig {
+                batch_age: Duration::ZERO,
+                ..valid
+            },
+        ] {
+            assert!(matches!(
+                invalid.validate(),
+                Err(Error::Invalid("recorder limits"))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn shedding_keeps_the_most_valuable_payload_that_fits() -> Result<()> {
+        let mut original = bundle("shed");
+        let mut without_attempts = original.clone();
+        for attempt in &mut without_attempts.attempts {
+            attempt.raw = None;
+            attempt.raw_omission = Some("batch_size_limit".into());
+        }
+        let mut without_raw = without_attempts.clone();
+        without_raw.request.raw = None;
+        without_raw.request.raw_omission = Some("batch_size_limit".into());
+        let mut without_call = without_raw.clone();
+        without_call.call = None;
+        without_call.request.transcript_omission = Some("batch_size_limit".into());
+
+        let attempt_bytes = without_attempts.json_size()?;
+        let request_bytes = without_raw.json_size()?;
+        let transcript_bytes = without_call.json_size()?;
+        assert!(original.json_size()? > attempt_bytes);
+        assert!(attempt_bytes > request_bytes);
+        assert!(request_bytes > transcript_bytes);
+
+        let mut limited = config();
+        limited.queue_bytes = attempt_bytes;
+        limited.batch_bytes = attempt_bytes;
+        let retained = record(limited, original.clone()).await?;
+        retained.validate()?;
+        assert_eq!(
+            retained.attempts[0].raw_omission.as_deref(),
+            Some("batch_size_limit")
+        );
+        assert!(retained.attempts[0].raw.is_none());
+        assert!(retained.request.raw.is_some());
+        assert!(retained.call.is_some());
+
+        limited.queue_bytes = request_bytes;
+        limited.batch_bytes = request_bytes;
+        let retained = record(limited, original.clone()).await?;
+        retained.validate()?;
+        assert!(retained.attempts[0].raw.is_none());
+        assert!(retained.request.raw.is_none());
+        assert_eq!(
+            retained.request.raw_omission.as_deref(),
+            Some("batch_size_limit")
+        );
+        assert!(retained.call.is_some());
+
+        limited.queue_bytes = transcript_bytes;
+        limited.batch_bytes = transcript_bytes;
+        let retained = record(limited, original).await?;
+        retained.validate()?;
+        assert!(retained.request.raw.is_none());
+        assert!(retained.call.is_none());
+        assert_eq!(
+            retained.request.transcript_omission.as_deref(),
+            Some("batch_size_limit")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queue_byte_budget_rejects_and_counts_dropped_bundles() -> Result<()> {
+        let mut first = bundle("first");
+        let bytes = first.json_size()?;
+        let mut limited = config();
+        limited.queue_bytes = bytes;
+        limited.batch_bytes = bytes;
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let recorder = Recorder::with_sink(
+            move |_| {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                Ok(())
+            },
+            limited,
+        )?;
+
+        assert!(recorder.try_record(first));
+        entered_rx.recv().unwrap();
+        assert!(!recorder.try_record(bundle("other")));
+        assert_eq!(recorder.stats().dropped, 1);
+        release_tx.send(()).unwrap();
+        let stats = recorder.shutdown().await;
+        assert_eq!(stats.committed, 1);
+        assert_eq!(stats.dropped, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queue_capacity_rejection_restores_the_byte_budget() -> Result<()> {
+        let mut first = bundle("first");
+        let bytes = first.json_size()?;
+        let mut limited = config();
+        limited.queue_bundles = 1;
+        limited.queue_bytes = 3 * bytes;
+        limited.batch_bytes = bytes;
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let recorder = Recorder::with_sink(
+            move |_| {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                Ok(())
+            },
+            limited,
+        )?;
+
+        assert!(recorder.try_record(first));
+        entered_rx.recv().unwrap();
+        assert!(recorder.try_record(bundle("later")));
+        assert!(!recorder.try_record(bundle("other")));
+        assert_eq!(recorder.stats().dropped, 1);
+        assert_eq!(recorder.counters.bytes.load(Relaxed), 2 * bytes);
+        release_tx.send(()).unwrap();
+        drop(release_tx);
+        let stats = recorder.shutdown().await;
+        assert_eq!(stats.committed, 2);
+        assert_eq!(stats.dropped, 1);
+        Ok(())
+    }
 
     #[test]
     fn expired_backlog_still_fills_batches() -> Result<()> {
@@ -265,47 +549,9 @@ mod tests {
         let queued = Instant::now().checked_sub(config.batch_age).unwrap();
         let stats = Counters::default();
         for id in ["first", "second", "third"] {
-            let bundle = Bundle {
-                request: RequestLog {
-                    call_kind: None,
-                    owner: "owner".into(),
-                    request_id: id.into(),
-                    conversation: None,
-                    event: RequestCompletion {
-                        started_at: 1,
-                        observed_at: 2,
-                        duration_ns: 1,
-                        time_to_first_token_ns: None,
-                        time_per_output_token_ns: None,
-                        protocol: None,
-                        operation: None,
-                        provider: None,
-                        model: None,
-                        response_model: None,
-                        service_tier: None,
-                        http: HttpMetadata {
-                            status: Some(200),
-                            ..Default::default()
-                        },
-                        outcome: Outcome::Complete,
-                        error: None,
-                        streaming: false,
-                        stream_end: None,
-                        usage: mpx_protocol::Usage::default(),
-                        cost: None,
-                        trace: None,
-                        attributes: BTreeMap::new(),
-                        extensions: mpx_protocol::Extensions::new(),
-                        source: None,
-                    },
-                    diagnostics: Vec::new(),
-                    transcript_omission: None,
-                    raw: None,
-                    raw_omission: None,
-                },
-                attempts: Vec::new(),
-                call: None,
-            };
+            let mut event = RequestCompletion::new(1, 2, Outcome::Complete);
+            event.http.status = Some(200);
+            let bundle = Bundle::new(RequestLog::new("owner", id, event));
             let bytes = encoded_size(&bundle)?;
             stats.bytes.fetch_add(bytes, Relaxed);
             send.try_send(Item {

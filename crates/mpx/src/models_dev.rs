@@ -1,6 +1,5 @@
 use std::{
     fs::File,
-    future::Future,
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -18,7 +17,7 @@ use tokio::sync::watch;
 
 use crate::{create_private_dir, invalid};
 
-const MODELS_URL: &str = "https://models.dev/api.json";
+const MODELS_URL: &str = "https://models.opencode.ai/api.json";
 const REFRESH_INTERVAL: Duration = Duration::from_hours(7 * 24);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -115,16 +114,22 @@ fn cache_path() -> Result<PathBuf, BoxError> {
     Ok(crate::state_dir()?.join("models.json"))
 }
 
+/// The read-only trace viewer can estimate missing costs without downloading a new feed.
+pub(crate) fn cached_pricing() -> Option<Pricing> {
+    let (snapshot, _) = read(&cache_path().ok()?).ok()?;
+    snapshot.pricing.ok()
+}
+
 fn read(path: &Path) -> Result<(ModelsDev, bool), BoxError> {
     let file = File::open(path)?;
     let age = file.metadata()?.modified()?.elapsed().unwrap_or_default();
     let data = read_limited(file)?;
-    Ok((ModelsDev::parse(&data)?, age < REFRESH_INTERVAL))
+    Ok((parse_feed(&data)?, age < REFRESH_INTERVAL))
 }
 
 async fn download(path: &Path, timeout: Duration) -> Result<ModelsDev, BoxError> {
     let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+        .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())?
         .https_only()
         .enable_http1()
         .enable_http2()
@@ -175,8 +180,25 @@ fn read_limited(reader: impl std::io::Read) -> Result<Vec<u8>, BoxError> {
     Ok(data)
 }
 
+// A partial download must not displace the last usable gateway price list.
+// Library consumers can supply a catalog for just the providers they use.
+fn parse_feed(data: &[u8]) -> Result<ModelsDev, BoxError> {
+    let mut snapshot = ModelsDev::parse(data)?;
+    snapshot.pricing = snapshot.pricing.and_then(|rates| {
+        for provider in ["anthropic", "openai", "google"] {
+            if !rates.has_provider(provider) {
+                return Err(mpx_catalog::PricingError::Invalid(format!(
+                    "models.dev catalog has no {provider} token prices"
+                )));
+            }
+        }
+        Ok(rates)
+    });
+    Ok(snapshot)
+}
+
 fn write(path: &Path, data: &[u8]) -> Result<ModelsDev, BoxError> {
-    let snapshot = ModelsDev::parse(data)?;
+    let snapshot = parse_feed(data)?;
     if snapshot.pricing.is_err() {
         return Ok(snapshot);
     }
@@ -203,6 +225,17 @@ mod tests {
         "openai": {"models": {"gpt": {"cost": {"input": 2, "output": 10}}}},
         "google": {"models": {"gemini": {"cost": {"input": 1, "output": 2}}}}
     }"#;
+
+    #[test]
+    fn incomplete_provider_feed_does_not_replace_cached_prices() -> Result<(), BoxError> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("models.json");
+        write(&path, CATALOG)?.pricing?;
+        let partial = br#"{"openai":{"models":{"gpt":{"cost":{"input":1,"output":2}}}}}"#;
+        assert!(write(&path, partial)?.pricing.is_err());
+        assert_eq!(fs::read(&path)?, CATALOG);
+        Ok(())
+    }
 
     #[test]
     fn capability_only_update_preserves_cached_prices() -> Result<(), BoxError> {

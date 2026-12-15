@@ -1,15 +1,9 @@
-//! Durable model request logs and conversation transcripts.
-//!
-//! Supply scopes from the application's authorization layer. Use a local
-//! SQLite file shared across processes on one host or an application-provided
-//! [`StoreBackend`].
+#![doc = include_str!("../README.md")]
 
-#[cfg(feature = "conformance")]
+#[cfg(any(feature = "conformance", all(test, feature = "sqlite")))]
 pub mod conformance;
-#[cfg(all(test, feature = "sqlite", not(feature = "conformance")))]
-#[allow(unreachable_pub)]
-mod conformance;
 mod cooperative;
+#[cfg(feature = "recorder")]
 mod recorder;
 
 #[cfg(feature = "sqlite")]
@@ -17,26 +11,32 @@ mod sqlite;
 
 pub use cooperative::{AnnotationRecord, AnnotationTarget, OtlpArchive};
 pub use mpx_graph::{Event, TraceContext};
+#[cfg(feature = "recorder")]
 pub use recorder::{Recorder, RecorderConfig, RecorderStats};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
     BodyAvailability, BodyPart, CapturedAttemptRequest, HttpExchange, Sqlite, SqliteChangeReader,
+    UnpricedRequest,
 };
 
 use std::collections::BTreeMap;
 
-use mpx_graph::{CallKind, CallRecord, MessageGraph};
-use mpx_protocol::json::{digest_counted, encoded_size};
+use mpx_graph::{CallKind, CallOutcome, CallRecord, MessageGraph};
+use mpx_model::json::digest_counted;
+#[cfg(feature = "recorder")]
+use mpx_model::json::encoded_size;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// SQLite schema revision in UTC (`YYYYMMDDHH`). Update only when the schema changes.
 #[expect(clippy::inconsistent_digit_grouping, reason = "group by date and hour")]
-pub const SCHEMA_VERSION: i32 = 2026_12_15_18;
+pub const SCHEMA_VERSION: i32 = 2026_12_19_09;
 
+#[cfg(any(feature = "sqlite", feature = "recorder"))]
 const MAX_INGEST_BUNDLES: usize = 1024;
 // A full-size gateway request can appear at both HTTP boundaries and in the
 // normalized call. The two raw copies expand further when exported as base64.
+#[cfg(any(feature = "sqlite", feature = "recorder"))]
 const MAX_INGEST_BYTES: usize = 64 * 1024 * 1024;
 
 /// A store or interchange failure.
@@ -148,7 +148,7 @@ pub struct RequestSummary {
     /// Terminal outcome.
     pub outcome: Outcome,
     /// Reported token accounting.
-    pub usage: mpx_protocol::Usage,
+    pub usage: mpx_model::Usage,
     /// Estimated token cost and generation attempt coverage.
     pub cost: Option<CostSummary>,
     /// Number of recorded translation diagnostics.
@@ -210,6 +210,20 @@ pub struct ConversationKey {
 }
 
 impl ConversationKey {
+    /// Scope an existing conversation ID to its authenticated owner.
+    /// For a raw client session ID see [`Self::from_session`].
+    ///
+    /// # Errors
+    /// Returns an error for an empty or oversized key part.
+    pub fn new(owner: impl Into<String>, conversation: impl Into<String>) -> Result<Self> {
+        let key = Self {
+            owner: owner.into(),
+            conversation: conversation.into(),
+        };
+        key.validate()?;
+        Ok(key)
+    }
+
     /// Build a conversation key from an authenticated owner and a client session ID.
     ///
     /// Blank IDs return `None`. Oversized IDs and IDs starting with `sha256:` are hashed.
@@ -263,7 +277,7 @@ impl Conversation {
     /// Returns an error for invalid identifiers or transcript data.
     pub fn validate(&self) -> Result<()> {
         self.key.validate()?;
-        for row in self.transcript.calls() {
+        for row in self.transcript.call_paths() {
             key_part(&row.envelope.id)?;
         }
         if self.transcript.session() != self.key.conversation {
@@ -413,7 +427,7 @@ pub struct RequestCompletion {
     pub started_at: u64,
     /// Unix time in nanoseconds when completion was observed.
     pub observed_at: u64,
-    /// Elapsed monotonic time in nanoseconds.
+    /// Elapsed nanoseconds, preferably measured with a monotonic clock.
     pub duration_ns: u64,
     /// Elapsed time to the first generated token, in nanoseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -448,7 +462,7 @@ pub struct RequestCompletion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_end: Option<StreamEnd>,
     /// Reported token accounting.
-    pub usage: mpx_protocol::Usage,
+    pub usage: mpx_model::Usage,
     /// Estimated token cost and generation attempt coverage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<CostSummary>,
@@ -458,11 +472,44 @@ pub struct RequestCompletion {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, Value>,
     /// Reverse-DNS/URI-namespaced extensions attached to this event.
-    #[serde(default, skip_serializing_if = "mpx_protocol::Extensions::is_empty")]
-    pub extensions: mpx_protocol::Extensions,
+    #[serde(default, skip_serializing_if = "mpx_model::Extensions::is_empty")]
+    pub extensions: mpx_model::Extensions,
     /// Optional resource and instrumentation scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<LogSource>,
+}
+
+impl RequestCompletion {
+    /// Describe an operation between two Unix timestamps in nanoseconds.
+    /// The initial duration is their difference, or zero if the clock moved
+    /// backwards. Set [`Self::duration_ns`] when a monotonic duration is available.
+    #[must_use]
+    pub fn new(started_at: u64, observed_at: u64, outcome: Outcome) -> Self {
+        Self {
+            started_at,
+            observed_at,
+            duration_ns: observed_at.saturating_sub(started_at),
+            time_to_first_token_ns: None,
+            time_per_output_token_ns: None,
+            protocol: None,
+            operation: None,
+            provider: None,
+            model: None,
+            response_model: None,
+            service_tier: None,
+            http: HttpMetadata::default(),
+            outcome,
+            error: None,
+            streaming: false,
+            stream_end: None,
+            usage: mpx_model::Usage::default(),
+            cost: None,
+            trace: None,
+            attributes: BTreeMap::new(),
+            extensions: mpx_model::Extensions::new(),
+            source: None,
+        }
+    }
 }
 
 /// A request completion log.
@@ -481,7 +528,7 @@ pub struct RequestLog {
     pub event: RequestCompletion,
     /// Diagnostics recorded during translation. Messages may include request-derived details.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diagnostics: Vec<mpx_protocol::Diagnostic>,
+    pub diagnostics: Vec<mpx_model::Diagnostic>,
     /// Reason the normalized conversation call could not be captured.
     pub transcript_omission: Option<String>,
     /// HTTP bodies observed at the client boundary.
@@ -490,6 +537,27 @@ pub struct RequestLog {
     /// Reason the raw exchange could not be captured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_omission: Option<String>,
+}
+
+impl RequestLog {
+    /// Log a request without a transcript or raw bodies.
+    pub fn new(
+        owner: impl Into<String>,
+        request_id: impl Into<String>,
+        event: RequestCompletion,
+    ) -> Self {
+        Self {
+            owner: owner.into(),
+            request_id: request_id.into(),
+            conversation: None,
+            call_kind: None,
+            event,
+            diagnostics: Vec::new(),
+            transcript_omission: None,
+            raw: None,
+            raw_omission: None,
+        }
+    }
 }
 
 /// HTTP data bodies observed for one client or upstream exchange.
@@ -501,6 +569,7 @@ pub struct RawExchange {
     pub response: Option<RawBody>,
 }
 
+#[cfg(any(feature = "sqlite", feature = "recorder"))]
 impl RawExchange {
     // The extra bytes contributed by the optional "raw" field in compact JSON.
     pub(crate) fn json_field_bytes(&self) -> usize {
@@ -562,6 +631,8 @@ pub enum CostSource {
     Reported,
     /// Cost estimated locally from token counts and a pricing catalog.
     Estimated,
+    /// Estimate based on another provider's list prices for the same model.
+    Reference,
 }
 
 /// Estimated token cost and coverage across generation attempts.
@@ -581,6 +652,19 @@ pub struct CostSummary {
 }
 
 impl CostSummary {
+    /// Total in USD for a fully priced request recorded in nanodollars.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "call metrics intentionally convert integer nanodollars to floating-point USD"
+    )]
+    pub fn complete_usd(&self) -> Option<f64> {
+        if self.partial != 0 || self.unavailable != 0 {
+            return None;
+        }
+        Some(self.units? as f64 / 1e9)
+    }
+
     /// Add another set of non-overlapping generation attempts.
     pub fn add(&mut self, other: &Self) {
         let had_units = self.units.is_some();
@@ -609,6 +693,8 @@ pub struct AttemptCost {
     /// Whether some reported usage could not be priced.
     #[serde(default)]
     pub partial: bool,
+    /// Provider that supplied this tariff.
+    pub provider: String,
     /// Catalog model ID matched by pricing lookup.
     pub model: String,
     /// Catalog revision or local override fingerprint.
@@ -646,11 +732,8 @@ pub struct AttemptLog {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_tier: Option<String>,
     /// Cache-write options on the outbound request.
-    #[serde(
-        default,
-        skip_serializing_if = "mpx_protocol::CacheWriteHint::is_unknown"
-    )]
-    pub cache_write_hint: mpx_protocol::CacheWriteHint,
+    #[serde(default, skip_serializing_if = "mpx_model::CacheWriteHint::is_unknown")]
+    pub cache_write_hint: mpx_model::CacheWriteHint,
     /// Whether capture detected that the upstream usage report was incomplete.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usage_incomplete: bool,
@@ -674,6 +757,63 @@ pub struct Bundle {
 }
 
 impl Bundle {
+    /// A log-only bundle without upstream attempts.
+    #[must_use]
+    pub const fn new(request: RequestLog) -> Self {
+        Self {
+            request,
+            attempts: Vec::new(),
+            call: None,
+        }
+    }
+
+    /// Record a normalized generation call under an authorized scope.
+    ///
+    /// Use a call ID unique within the owner. Times are Unix nanoseconds, as
+    /// in [`RequestCompletion::new`]. The log uses the supplied scope even if
+    /// the client sent a different session ID. Add transport metadata and
+    /// upstream attempts separately when you observed them.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid scope, call, trace, or unsupported outcome.
+    pub fn from_call(
+        key: ConversationKey,
+        call: CallRecord,
+        started_at: u64,
+        observed_at: u64,
+    ) -> Result<Self> {
+        let (outcome, error) = match &call.outcome {
+            CallOutcome::Complete { .. } => (Outcome::Complete, None),
+            CallOutcome::Error { error } => (Outcome::Error, Some(error)),
+            CallOutcome::Interrupted { error, .. } => (Outcome::Interrupted, error.as_ref()),
+            _ => return Err(Error::Invalid("unsupported call outcome")),
+        };
+        let mut event = RequestCompletion::new(started_at, observed_at, outcome);
+        event.protocol = call.request.protocol.map(|protocol| protocol.to_string());
+        event.operation = Some("generate".into());
+        event.model = (!call.request.model.is_empty()).then(|| call.request.model.clone());
+        event.streaming = call.request.stream;
+        event.error = error.map(|error| error.kind.as_str().to_owned());
+        event.trace = call.links.trace;
+        event.http.user_agent.clone_from(&call.user_agent);
+        if let Some(response) = call.outcome.observed_response() {
+            event.response_model = (!response.model.is_empty()).then(|| response.model.clone());
+            event.service_tier = response.service_tier.as_ref().map(ToString::to_string);
+            event.usage.clone_from(&response.usage);
+        }
+        let mut request = RequestLog::new(&key.owner, &call.id, event);
+        request.conversation = Some(key);
+        request.call_kind = Some(call.kind);
+        let bundle = Self {
+            request,
+            attempts: Vec::new(),
+            call: Some(call),
+        };
+        bundle.validate()?;
+        Ok(bundle)
+    }
+
+    #[cfg(feature = "recorder")]
     /// Measures compact JSON without base64-encoding the captured bodies.
     pub(crate) fn json_size(&mut self) -> Result<usize> {
         // Measure the log fields with raw bodies detached so Serde still handles
@@ -808,10 +948,10 @@ pub struct RequestQuery {
 pub struct ConversationEntry {
     /// Conversation identity.
     pub key: ConversationKey,
-    /// Most recent captured request start.
+    /// Latest request or restored call start, or zero when unmeasured.
     pub started_at: u64,
-    /// Latest upstream generation model or, if unavailable, latest requested generation model.
-    /// Uses non-auxiliary requests only.
+    /// Latest upstream generation model, falling back to the latest requested
+    /// model and then the latest restored model. Excludes auxiliary calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
@@ -821,14 +961,14 @@ pub struct ConversationEntry {
 pub struct SessionSummary {
     /// Session identifier.
     pub id: String,
-    /// Latest captured request start in Unix nanoseconds.
+    /// Latest request or restored call start in Unix nanoseconds, or zero when unmeasured.
     pub started_at: u64,
-    /// Number of saved requests in the session.
+    /// Number of saved gateway requests, excluding standalone restored calls.
     pub requests: u64,
-    /// Latest upstream generation model or, if unavailable, latest requested generation model.
-    /// Uses non-auxiliary requests only.
+    /// Latest upstream generation model, falling back to the latest requested
+    /// model and then the latest restored model. Excludes auxiliary calls.
     pub model: Option<String>,
-    /// User-Agent from the latest request with a User-Agent header.
+    /// Latest recorded User-Agent, falling back to a restored call.
     pub user_agent: Option<String>,
 }
 
@@ -859,7 +999,9 @@ pub trait StoreBackend: Send + Sync {
         owner: &str,
         id: &str,
     ) -> impl Future<Output = Result<Option<(RequestLog, Vec<AttemptLog>)>>> + Send;
-    /// Restore validated compact calls and nodes without fabricating request logs.
+    /// Restore calls, nodes, measurements and events without fabricating request logs.
+    /// Replaying the same snapshot is idempotent. Conflicting snapshot
+    /// measurements for a call with no request log are rejected.
     fn restore(&self, conversation: Conversation) -> impl Future<Output = Result<()>> + Send;
     /// Read a compact conversation from one committed snapshot.
     fn conversation(
@@ -897,7 +1039,7 @@ pub trait StoreBackend: Send + Sync {
         bytes: &[u8],
         media_type: &str,
         filename: Option<&str>,
-    ) -> impl Future<Output = Result<mpx_protocol::BlobReference>> + Send;
+    ) -> impl Future<Output = Result<mpx_model::BlobReference>> + Send;
     /// Read a content-addressed blob by its `"urn:sha256:<hex>"` digest or raw hex.
     fn get_blob(
         &self,
@@ -906,7 +1048,9 @@ pub trait StoreBackend: Send + Sync {
     ) -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
     /// Check whether a content-addressed blob exists without loading its payload.
     fn has_blob(&self, owner: &str, digest: &str) -> impl Future<Output = Result<bool>> + Send;
-    /// Release an explicit upload pin, retaining live domain references.
+    /// Release an explicit upload pin. Typed media blocks in stored messages
+    /// and call outcomes keep that owner's upload readable until the last
+    /// reference is removed. Matching internal payloads confer no read access.
     fn release_blob(&self, owner: &str, digest: &str) -> impl Future<Output = Result<bool>> + Send;
     /// Append cooperative runtime events to a conversation scope.
     fn append_events(

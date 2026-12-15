@@ -1,4 +1,4 @@
-use mpx_protocol::{ContentBlock, Message, Role};
+use mpx_model::{Block, Message, ModelRequest, Role};
 
 use super::{Telemetry, antigravity::Antigravity, claude::Claude, codex::Codex};
 use crate::{CallKind, Event, ThreadMetadata};
@@ -22,13 +22,19 @@ pub(crate) trait Agent: Sync {
     }
 
     /// Text carried forward when the client replaces history after compaction.
-    fn resumed_history<'a>(&self, _text: &'a str, _index: usize) -> Option<&'a str> {
+    /// An initial summary can follow leading system instructions.
+    fn resumed_history<'a>(&self, _text: &'a str, _initial: bool) -> Option<&'a str> {
         None
     }
 
     /// Summary produced by a compaction call and how it appears on resume.
     fn summary<'a>(&self, _reply: &'a str) -> Option<Summary<'a>> {
         None
+    }
+
+    /// Whether this compaction reply can make the client reuse its last assistant text.
+    fn reuses_assistant_text(&self, _reply: &Message) -> bool {
+        false
     }
 
     fn interpret_event<'a>(&self, _event: &'a Event) -> Telemetry<'a> {
@@ -40,6 +46,7 @@ pub(crate) trait Agent: Sync {
 pub(crate) struct Capture<'a> {
     pub(crate) session: &'a str,
     pub(crate) headers: &'a [(&'a str, &'a str)],
+    pub(crate) request: Option<&'a ModelRequest>,
 }
 
 impl<'a> Capture<'a> {
@@ -116,16 +123,18 @@ pub(crate) fn unique<T>(mut candidates: impl Iterator<Item = T>) -> Option<T> {
 }
 
 pub(crate) fn user_text(message: &Message) -> Option<&str> {
-    let [ContentBlock::Text { text, .. }] = message.content.as_slice() else {
+    let [Block::Text(part)] = message.content.as_slice() else {
         return None;
     };
+    let text = part.text();
     (message.role.is(Role::User)).then(|| text.trim())
 }
 
 pub(crate) fn system_text(message: &Message) -> Option<&str> {
-    let [ContentBlock::Text { text, .. }] = message.content.as_slice() else {
+    let [Block::Text(part)] = message.content.as_slice() else {
         return None;
     };
+    let text = part.text();
     (message.role.is(Role::System)).then(|| text.trim())
 }
 
@@ -179,12 +188,13 @@ mod tests {
         let capture = Capture {
             session: "session",
             headers: &[("user-agent", "minimal/1")],
+            request: None,
         };
         let facts = agent.request_metadata(capture);
         assert!(facts.kind.is_none() && facts.thread.is_none());
         assert_eq!(agent.products(), &[] as &[&str]);
         assert_eq!(agent.infer_kind(Prompt::default()), None);
-        assert_eq!(agent.resumed_history("text", 0), None);
+        assert_eq!(agent.resumed_history("text", true), None);
         assert!(agent.summary("text").is_none());
     }
 

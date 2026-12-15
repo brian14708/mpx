@@ -15,7 +15,7 @@ impl LaunchPrompt {
     pub(crate) fn from_tool_call(id: &str, name: &str, arguments: &Value) -> Self {
         let mut arguments = arguments.clone();
         arguments.sort_all_objects();
-        let arguments_digest = mpx_protocol::json::digest_counted(&arguments)
+        let arguments_digest = mpx_model::json::digest_counted(&arguments)
             .expect("JSON Value is always serializable")
             .0;
         Self {

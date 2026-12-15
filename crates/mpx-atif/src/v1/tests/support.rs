@@ -1,5 +1,5 @@
 use mpx_graph::{CallOutcome, CallRecord, Error, MessageGraph, Result, ThreadMetadata, ThreadRole};
-use mpx_protocol::{ContentBlock, Continuation, Message, ModelRequest, ModelResponse};
+use mpx_model::{Block, Message, ModelRequest, ModelResponse};
 use serde_json::Value;
 
 pub(super) fn atif_branches(snapshot: &MessageGraph) -> Result<Vec<Value>> {
@@ -25,11 +25,7 @@ pub(super) fn request(messages: Vec<Message>, previous: Option<&str>) -> ModelRe
         .model("model")
         .messages(messages)
         .build();
-    request.continuation = previous.map(|id| {
-        Continuation::builder()
-            .previous_response_id(id.into())
-            .build()
-    });
+    request.previous_response_id = previous.map(Into::into);
     request
 }
 
@@ -37,7 +33,7 @@ pub(super) fn response(id: &str, text: &str) -> ModelResponse {
     ModelResponse::builder()
         .id(id)
         .model("model")
-        .content(vec![ContentBlock::text(text)])
+        .content(vec![Block::text(text)])
         .build()
 }
 

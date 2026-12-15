@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use http::{Request, StatusCode};
 use mpx_graph::{CallOutcome, CallRecord};
-use mpx_protocol::{Message, ModelRequest, ModelResponse, Protocol, Usage};
+use mpx_model::{Message, ModelRequest, ModelResponse, Protocol, Usage};
 use mpx_store::{
     AttemptLog, Bundle, ConversationKey, HttpMetadata, Outcome, RawBody, RawExchange,
     RequestCompletion, RequestLog, Sqlite,
@@ -47,7 +47,7 @@ pub(super) fn captured_prompt(
         cost: None,
         trace: None,
         attributes: BTreeMap::new(),
-        extensions: mpx_protocol::Extensions::new(),
+        extensions: mpx_model::Extensions::new(),
         source: None,
     };
     let messages: Vec<_> = messages
@@ -78,7 +78,7 @@ pub(super) fn captured_prompt(
             estimate: None,
             event,
             sent_tier: None,
-            cache_write_hint: mpx_protocol::CacheWriteHint::default(),
+            cache_write_hint: mpx_model::CacheWriteHint::default(),
             usage_incomplete: false,
             raw: Some(raw),
             raw_omission: None,
@@ -108,7 +108,7 @@ pub(super) fn call_bundle(id: &str, sequence: u64, messages: Vec<Message>) -> Bu
 }
 
 pub(super) async fn viewer_router(store: &Sqlite) -> Router {
-    super::viewer_router(store.clone()).await
+    super::viewer_router(store.clone(), None).await
 }
 
 pub(super) fn get(path: &str) -> Request<Body> {

@@ -43,32 +43,32 @@ impl Sqlite {
         {
             let mut decoder = zstd::bulk::Decompressor::default();
             let mut rows = sqlx::query(
-                "SELECT b.sha256,b.compression,b.original_size,b.data,e.kind
-                 FROM (SELECT DISTINCT payload_blob_id,kind FROM events
-                       WHERE payload_blob_id IS NOT NULL) e
+                "SELECT b.sha256,b.compression,b.original_size,b.data,e.signal
+                 FROM (SELECT DISTINCT payload_blob_id,signal FROM otlp_archives) e
                  JOIN blobs b ON b.id=e.payload_blob_id",
             )
             .fetch(&mut *tx);
             while let Some(r) = rows.try_next().await? {
                 validate(
-                    events::signal(r.try_get("kind")?)?,
+                    r.try_get("signal")?,
                     &compression::decode(&r, &mut decoder)?,
                 )?;
             }
         }
-        let scopes = sqlx::query!("SELECT owner,external_id FROM conversations")
+        let scopes = sqlx::query!("SELECT id,owner,external_id FROM conversations")
             .fetch_all(&mut *tx)
             .await?;
         for scope in scopes {
-            read_conversation(
+            let snapshot = read_conversation(
                 &mut tx,
                 ConversationKey {
                     owner: scope.owner,
                     conversation: scope.external_id,
                 },
             )
-            .await?
-            .validate()?;
+            .await?;
+            snapshot.validate()?;
+            graph::verify_media(&mut tx, scope.id, &snapshot.transcript).await?;
         }
         verify_bundles(&mut tx).await?;
         tx.commit().await?;
@@ -150,6 +150,10 @@ async fn verify_relations(db: &mut Connection) -> Result<()> {
          WHERE a.owner!=r.owner OR a.request_external_id!=r.external_id
             OR a.conversation_id IS NOT r.conversation_id
          UNION ALL
+         SELECT 1 FROM request_chunks c JOIN requests r ON r.id=c.request_id
+         LEFT JOIN attempts a ON a.request_id=c.request_id AND a.ordinal=c.attempt
+         WHERE CASE WHEN c.attempt=-1 THEN r.request_complete ELSE a.request_complete END IS NULL
+         UNION ALL
          SELECT 1 FROM requests r LEFT JOIN conversations c ON r.conversation_id=c.id
          WHERE (r.metadata ->> '$.conversation.conversation') IS NOT c.external_id
             OR (r.metadata ->> '$.conversation.owner') IS NOT c.owner
@@ -204,7 +208,7 @@ async fn verify_bundles(db: &mut Connection) -> Result<()> {
                     .request
                     .diagnostics
                     .iter()
-                    .any(|d| d.severity != mpx_protocol::DiagnosticSeverity::Info);
+                    .any(|d| d.severity != mpx_model::DiagnosticSeverity::Info);
                 if trace.as_ref().map(<[_; 16]>::as_slice)
                     != r.try_get::<Option<&[u8]>, _>("trace_id")?
                     || warnings != r.try_get::<bool, _>("has_warnings")?

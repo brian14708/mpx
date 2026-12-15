@@ -14,10 +14,202 @@ use mpx_atif::v2::{
     write_archive_tar_zst, write_events_jsonl, write_trajectories_jsonl,
 };
 use mpx_graph::{CallMetrics, CallOutcome, CallRecord, MessageGraph, ThreadMetadata, ThreadRole};
-use mpx_protocol::{
-    ContentBlock, Extensions, Message, ModelRequest, ModelResponse, Role, Tool, ToolMetadata, Usage,
+use mpx_model::{
+    Block, Extensions, Message, ModelRequest, ModelResponse, Role, Tool, ToolMetadata,
+    ToolResultBlock, Usage,
 };
 use serde_json::json;
+
+#[test]
+fn compaction_links_survive_trajectory_and_event_exports() {
+    let checkpoint = Block::native(
+        mpx_model::Protocol::Messages,
+        json!({"type": "compaction", "content": "Progress"}),
+        vec![],
+    );
+    let call = |id: &str, sequence, messages: Vec<Message>, output| {
+        let response = ModelResponse::builder()
+            .id(id)
+            .content([output])
+            .usage(Usage::builder().output_tokens(5).build())
+            .build();
+        CallRecord::new(id, sequence, ModelRequest::new("test", messages), response)
+    };
+    let prompt = Message::user("continue");
+    let marker = Message::new(Role::Assistant, [checkpoint.clone()]);
+    let before = call("before", 1, vec![prompt.clone()], checkpoint);
+    let after = call("after", 2, vec![prompt, marker], Block::text("done"));
+    let graph = MessageGraph::from_calls("session", [before, after]).unwrap();
+    let inputs = [SessionInput {
+        graph: &graph,
+        extensions: &[],
+    }];
+
+    let (doc, _) = project_sessions(&inputs, &ProjectOptions::default()).unwrap();
+    let mut bytes = Vec::new();
+    write_trajectories_jsonl(&doc, &mut bytes).unwrap();
+    let decoded = read_trajectories_jsonl(Cursor::new(bytes)).unwrap();
+    let events = project_session_events(&inputs, &EventsOptions::default()).unwrap();
+    let (consolidated, _) = consolidate_events(&events, &ConsolidateOptions::default()).unwrap();
+
+    for doc in [decoded, consolidated] {
+        let steps = &doc.trajectories[0].steps;
+        let compact = steps[2].compaction.as_ref().unwrap();
+        assert_eq!(compact.replayed_step_ids().collect::<Vec<_>>(), [1]);
+        assert_eq!(compact.summary.as_deref(), Some("Progress"));
+        assert_eq!(
+            (compact.step_id_start, compact.step_id_end),
+            (Some(1), Some(2))
+        );
+        assert!(steps[2].metrics.is_none());
+        assert_eq!(steps[3].metrics.as_ref().unwrap().output_tokens, Some(5));
+    }
+}
+
+#[test]
+fn local_media_requires_verified_bytes_once_across_both_documents() {
+    use mpx_atif::v2::write_archive_tar_zst_with_resolver;
+    use mpx_model::{BlobReference, ImageBlock, MediaSource};
+    use sha2::{Digest as _, Sha256};
+
+    let bytes = b"stored image";
+    let urn = BlobReference::sha256_urn(&Sha256::digest(bytes).into());
+    let reference = BlobReference::builder()
+        .digest(&urn)
+        .size_bytes(bytes.len() as u64)
+        .media_type("image/png")
+        .filename("original.png")
+        .build();
+    let image = Block::Image(ImageBlock::new(MediaSource::blob(reference)));
+    let external = BlobReference::builder()
+        .uri("https://example.org/picture")
+        .media_type("image/png")
+        .build();
+    let remote = Block::Image(ImageBlock::new(MediaSource::blob(external)));
+    let call = CallRecord::new(
+        "call",
+        1,
+        ModelRequest::new(
+            "model",
+            [Message::new(Role::User, [image.clone(), image, remote])],
+        ),
+        ModelResponse::text("done"),
+    );
+    let graph = MessageGraph::from_calls("session", [call]).unwrap();
+    let input = [SessionInput {
+        graph: &graph,
+        extensions: &[],
+    }];
+    let options = ProjectOptions::builder()
+        .truncation(TruncationConfig {
+            offload_blobs: true,
+            ..Default::default()
+        })
+        .build();
+    let (mut doc, blobs) = project_sessions(&input, &options).unwrap();
+    let events = project_session_events(&input, &EventsOptions::default()).unwrap();
+    assert_eq!(blobs, []);
+    assert!(write_archive_tar_zst(&doc, &blobs, None, Vec::new()).is_err());
+    for wrong in [vec![0; bytes.len()], vec![0]] {
+        assert!(
+            write_archive_tar_zst_with_resolver(&doc, &[], None, Vec::new(), |_| Ok(Some(
+                wrong.clone()
+            )))
+            .is_err()
+        );
+    }
+    let mut calls = Vec::new();
+    let mut encoded = Vec::new();
+    write_archive_tar_zst_with_resolver(&doc, &[], Some(&events), &mut encoded, |digest| {
+        calls.push(digest.to_owned());
+        Ok(Some(bytes.to_vec()))
+    })
+    .unwrap();
+    assert_eq!(calls, std::slice::from_ref(&urn));
+    let decoded = read_archive_tar_zst(encoded.as_slice()).unwrap();
+    assert_eq!(decoded.blobs.len(), 1);
+    let hex = urn.strip_prefix("urn:sha256:").unwrap();
+    let path = format!("blobs/sha256/{}/{hex}", &hex[..2]);
+    assert_eq!(&decoded.blobs[&path], bytes);
+    assert_eq!(decoded.trajectories, doc);
+    assert_eq!(decoded.events.as_ref(), Some(&events));
+    let mut json = Vec::new();
+    write_trajectories_jsonl(&doc, &mut json).unwrap();
+    // Construct archives without the writer's validation to exercise the reader.
+    for payload in [None, Some(b"wrong".as_slice())] {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (name, data) in std::iter::once(("atif.jsonl", json.as_slice()))
+            .chain(payload.map(|data| (path.as_str(), data)))
+        {
+            let mut header = tar::Header::new_ustar();
+            header.set_size(data.len() as u64);
+            tar.append_data(&mut header, name, data).unwrap();
+        }
+        let invalid = zstd::encode_all(tar.into_inner().unwrap().as_slice(), 1).unwrap();
+        assert!(read_archive_tar_zst(invalid.as_slice()).is_err());
+    }
+    doc.trajectories[0].steps[0].content[0]
+        .source
+        .as_mut()
+        .unwrap()
+        .blob
+        .size_bytes = Some(0);
+    assert!(
+        write_archive_tar_zst_with_resolver(&doc, &[], None, Vec::new(), |_| Ok(Some(
+            bytes.to_vec()
+        )))
+        .is_err()
+    );
+    doc.trajectories.clear();
+    assert!(write_archive_tar_zst(&doc, &[], Some(&events), Vec::new()).is_err());
+}
+
+#[test]
+fn media_and_truncated_fields_share_bytes_but_keep_their_own_media_types() {
+    let image = Block::Image(mpx_model::ImageBlock::new(mpx_model::MediaSource::Base64 {
+        media_type: "image/png".into(),
+        data: "aGVsbG8=".into(),
+    }));
+    let call = CallRecord::new(
+        "call",
+        1,
+        ModelRequest::new("test", [Message::new(Role::User, [image])]),
+        ModelResponse::text("hello"),
+    );
+    let graph = MessageGraph::from_calls("s", [call]).unwrap();
+    let inputs = [SessionInput {
+        graph: &graph,
+        extensions: &[],
+    }];
+    for limit in [None, Some(2)] {
+        let opts = ProjectOptions::builder()
+            .truncation(TruncationConfig {
+                max_inline_bytes: limit,
+                offload_blobs: true,
+                ..Default::default()
+            })
+            .build();
+        let (doc, blobs) = project_sessions(&inputs, &opts).unwrap();
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs[0].bytes, b"hello");
+        let steps = &doc.trajectories[0].steps;
+        let media = &steps[0].content[0].source.as_ref().unwrap().blob;
+        assert_eq!(media.media_type, "image/png");
+        if limit.is_some() {
+            let text = steps[1].content[0].truncated_fields["text"]
+                .blob
+                .as_ref()
+                .unwrap();
+            assert_eq!(text.media_type, "text/plain");
+            assert_eq!(text.digest, media.digest);
+        }
+        let mut encoded = Vec::new();
+        write_archive_tar_zst(&doc, &blobs, None, &mut encoded).unwrap();
+        let decoded = read_archive_tar_zst(encoded.as_slice()).unwrap();
+        assert_eq!(decoded.blobs.len(), 1);
+        assert_eq!(decoded.trajectories, doc);
+    }
+}
 
 #[test]
 fn archive_reader_checks_effective_pax_paths_and_entry_types() {
@@ -49,7 +241,7 @@ fn archive_reader_checks_effective_pax_paths_and_entry_types() {
 #[test]
 fn protojson_integer_strings_serialize_as_numbers() {
     use mpx_atif::v2::{CanonicalShellCommand, Step};
-    use mpx_protocol::BlobReference;
+    use mpx_model::BlobReference;
 
     let step: Step = serde_json::from_value(json!({
         "source": "agent",
@@ -107,6 +299,95 @@ fn protojson_integer_strings_serialize_as_numbers() {
 }
 
 #[test]
+fn trajectory_ownership_is_checked_before_deduplicating_events() {
+    let event = |id: &str, session: Option<&str>| {
+        json!({
+            "type": "event", "session_id":session, "trajectory_id":"t",
+            "event":{"event_id":id,"timestamp":"2026-10-30T18:00:01Z",
+                     "step":{"source":"user","content":[{"text":"hello"}]}}
+        })
+    };
+    let project = |first, second| {
+        let rows = format!("{first}\n{second}\n");
+        let events = read_events_jsonl(rows.as_bytes()).unwrap();
+        consolidate_events(&events, &ConsolidateOptions::default())
+    };
+    for id in ["a", "b"] {
+        let err = project(event("a", Some("s1")), event(id, Some("s2"))).unwrap_err();
+        assert!(err.to_string().contains("session_id"));
+    }
+    for session in [None, Some(""), Some("s1")] {
+        let (doc, _) = project(event("a", session), event("a", Some("s1"))).unwrap();
+        assert_eq!(doc.trajectories.len(), 1);
+        assert_eq!(doc.trajectories[0].session_id.as_deref(), Some("s1"));
+        assert_eq!(doc.trajectories[0].steps.len(), 1);
+    }
+}
+
+#[test]
+fn extension_ownership_must_agree_with_the_target_trajectory() {
+    let mut events = read_events_jsonl(RFC0004B_SESSION_EVENTS.as_bytes()).unwrap();
+    let (mut doc, _) = consolidate_events(&events, &ConsolidateOptions::default()).unwrap();
+    events.extensions[0].session_id = Some("other".into());
+    assert!(consolidate_events(&events, &ConsolidateOptions::default()).is_err());
+    assert!(write_archive_tar_zst(&doc, &[], Some(&events), Vec::new()).is_err());
+    doc.extensions.clone_from(&events.extensions);
+    assert!(write_archive_tar_zst(&doc, &[], None, Vec::new()).is_err());
+    events.extensions[0].trajectory_id = None;
+    assert!(consolidate_events(&events, &ConsolidateOptions::default()).is_ok());
+}
+
+#[test]
+fn archive_rejects_inconsistent_trajectory_ownership_across_documents() {
+    let row = br#"{"type":"event","session_id":"s1","trajectory_id":"t","event":{"event_id":"a","timestamp":"2026-10-30T18:00:01Z","step":{"source":"user"}}}"#;
+    let mut events = read_events_jsonl(row.as_slice()).unwrap();
+    let (doc, _) = consolidate_events(&events, &ConsolidateOptions::default()).unwrap();
+    events.events[0].session_id = Some("s2".into());
+    let error = write_archive_tar_zst(&doc, &[], Some(&events), Vec::new()).unwrap_err();
+    assert!(error.to_string().contains("session_id"));
+}
+
+#[test]
+fn consolidation_preserves_deep_ancestry_and_rejects_cycles() {
+    let mut rows = String::new();
+    for index in 1..=80 {
+        let row = json!({"type":"event","session_id":"s","trajectory_id":index.to_string(),
+        "event":{"event_id":"a","timestamp":"2026-10-30T18:00:01Z","trajectory":{
+            "parent_trajectory_id": (index > 1).then(|| (index - 1).to_string())
+        }}});
+        rows.push_str(&row.to_string());
+        rows.push('\n');
+    }
+    let mut events = read_events_jsonl(rows.as_bytes()).unwrap();
+    let opts = ConsolidateOptions::default();
+    let (doc, _) = consolidate_events(&events, &opts).unwrap();
+    let last = &doc.trajectories.last().unwrap().trajectory;
+    assert_eq!(last.trajectory_depth, Some(79));
+    let expected: Vec<_> = (1..80).map(|id| id.to_string()).collect();
+    assert_eq!(last.ancestor_trajectory_ids.as_ref().unwrap(), &expected);
+    events.events[0]
+        .event
+        .trajectory
+        .as_mut()
+        .unwrap()
+        .parent_trajectory_id = Some("80".into());
+    let err = consolidate_events(&events, &opts).unwrap_err();
+    assert!(err.to_string().contains("cycle"));
+}
+
+#[test]
+fn finalized_events_require_complete_values_but_no_trailing_newline() {
+    let valid = br#"{"type":"event","trajectory_id":"t","event":{"timestamp":"2026-10-30T18:00:01Z","event_id":"one"}}"#;
+    let complete = mpx_atif::v2::read_events_jsonl_strict(valid.as_slice()).unwrap();
+    assert_eq!(complete.events.len(), 1);
+    let truncated = &valid[..valid.len() - 1];
+    assert!(mpx_atif::v2::read_events_jsonl_strict(truncated).is_err());
+    assert_eq!(read_events_jsonl(truncated).unwrap().events.len(), 0);
+    let broken_middle = [truncated, b"\n", valid].concat();
+    assert!(read_events_jsonl(broken_middle.as_slice()).is_err());
+}
+
+#[test]
 fn readers_skip_unknown_rows_but_reject_malformed_known_rows() {
     for document_type in ["events", "trajectories"] {
         let read = |input: &str| match document_type {
@@ -121,6 +402,8 @@ fn readers_skip_unknown_rows_but_reject_malformed_known_rows() {
         let malformed = json!({"type": if document_type == "events" { "event" } else { "step" }});
         for invalid in [malformed, json!({}), json!({"type": 42})] {
             assert!(read(&format!("{header}\n{invalid}\n{unknown}\n")).is_err());
+            assert!(read(&format!("{header}\n{invalid}\n")).is_err());
+            assert!(read(&format!("{header}\n{invalid}")).is_err());
         }
     }
 
@@ -308,6 +591,7 @@ fn consolidates_unkeyed_codex_stream_with_synthesized_action_marker() {
 "#;
 
     // Also verifies lenient protojson string integers, unknown record skipping, and crash-tolerant final line.
+    assert!(mpx_atif::v2::read_events_jsonl_strict(Cursor::new(codex_events)).is_err());
     let events = read_events_jsonl(Cursor::new(codex_events)).unwrap();
     let (doc, _) = consolidate_events(&events, &ConsolidateOptions::default()).unwrap();
     assert_eq!(doc.trajectories.len(), 1);
@@ -333,11 +617,43 @@ fn consolidates_unkeyed_codex_stream_with_synthesized_action_marker() {
     assert_eq!(m.reasoning_tokens, Some(35));
 }
 
+const CLAUDE_MODEL: &str = "claude-sonnet-4-5";
+
+fn main_call(
+    id: &str,
+    sequence: u64,
+    messages: impl Into<Vec<Message>>,
+    reply: ModelResponse,
+) -> CallRecord {
+    CallRecord::builder()
+        .id(id)
+        .sequence(sequence)
+        .user_agent("claude-code/2.0.15")
+        .thread(ThreadMetadata {
+            role: ThreadRole::User {
+                matches_session: true,
+            },
+            ..ThreadMetadata::new("main")
+        })
+        .request(ModelRequest::new(CLAUDE_MODEL, messages))
+        .outcome(CallOutcome::complete(reply))
+        .build()
+}
+
+fn bash_result(output: &str) -> Message {
+    let mut result = ToolResultBlock::success("call_1", output);
+    result.name = Some("Bash".into());
+    Message::new(Role::Tool, [Block::ToolResult(result)])
+}
+
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the test verifies projection, enrichment, truncation, and archive output as one workflow"
+)]
 fn projects_graph_with_delegation_enrichment_truncation_and_tar_zst_archive() {
     let long_output = "x".repeat(4096);
-    let user_msg = Message::text(Role::User, "Run build and delegate");
+    let user_msg = Message::user("Run build and delegate");
     let tool = Tool::Function {
         name: "Bash".to_owned(),
         description: Some("Run a shell command".to_owned()),
@@ -354,7 +670,7 @@ fn projects_graph_with_delegation_enrichment_truncation_and_tar_zst_archive() {
     };
     let reply_1 = ModelResponse::builder()
         .id("resp_1")
-        .model("claude-sonnet-4-5")
+        .model(CLAUDE_MODEL)
         .usage(
             Usage::builder()
                 .input_tokens(100)
@@ -364,91 +680,40 @@ fn projects_graph_with_delegation_enrichment_truncation_and_tar_zst_archive() {
                 .build(),
         )
         .content(vec![
-            ContentBlock::text("Running build."),
-            ContentBlock::tool_call("call_1", "Bash", r#"{"command":"cargo build"}"#),
+            Block::text("Running build."),
+            Block::tool_call("call_1", "Bash", r#"{"command":"cargo build"}"#),
         ])
-        .build();
-    let tool_res = Message::builder()
-        .role(Role::Tool)
-        .content(vec![ContentBlock::ToolResult {
-            call_id: "call_1".into(),
-            name: Some("Bash".to_owned()),
-            content: vec![ContentBlock::text(long_output.clone())],
-            discovered_tools: None,
-            is_error: Some(false),
-            extensions: Extensions::new(),
-        }])
         .build();
     let reply_2 = ModelResponse::builder()
         .id("resp_2")
-        .model("claude-sonnet-4-5")
+        .model(CLAUDE_MODEL)
         .usage(Usage::builder().input_tokens(500).output_tokens(25).build())
-        .content(vec![ContentBlock::text("Done.")])
+        .content(vec![Block::text("Done.")])
         .build();
 
-    let c1 = CallRecord::builder()
-        .id("c1")
-        .sequence(1)
-        .user_agent("claude-code/2.0.15")
-        .thread(ThreadMetadata {
-            id: "main".to_owned(),
-            role: ThreadRole::User {
-                matches_session: true,
-            },
-            labels: BTreeMap::new(),
-            extensions: Extensions::new(),
-        })
-        .request(
-            ModelRequest::builder()
-                .model("claude-sonnet-4-5")
-                .messages(vec![user_msg.clone()])
-                .tools(vec![tool])
-                .build(),
-        )
-        .outcome(CallOutcome::complete(reply_1.clone()))
-        .build();
-    let c2 = CallRecord::builder()
-        .id("c2")
-        .sequence(2)
-        .user_agent("claude-code/2.0.15")
-        .thread(ThreadMetadata {
-            id: "main".to_owned(),
-            role: ThreadRole::User {
-                matches_session: true,
-            },
-            labels: BTreeMap::new(),
-            extensions: Extensions::new(),
-        })
-        .request(
-            ModelRequest::builder()
-                .model("claude-sonnet-4-5")
-                .messages(vec![user_msg, reply_1.to_message(), tool_res])
-                .build(),
-        )
-        .outcome(CallOutcome::complete(reply_2))
-        .build();
+    let history = [
+        user_msg.clone(),
+        reply_1.to_message(),
+        bash_result(&long_output),
+    ];
+    let mut c1 = main_call("c1", 1, [user_msg], reply_1);
+    c1.request.tools.push(tool);
+    let c2 = main_call("c2", 2, history, reply_2);
     let worker = CallRecord::builder()
         .id("w1")
         .sequence(3)
         .thread(ThreadMetadata {
-            id: "worker-1".to_owned(),
             role: ThreadRole::Delegated {
                 parent: "main".to_owned(),
             },
-            labels: BTreeMap::new(),
-            extensions: Extensions::new(),
+            ..ThreadMetadata::new("worker-1")
         })
-        .request(
-            ModelRequest::builder()
-                .model("claude-sonnet-4-5")
-                .messages(vec![Message::text(Role::User, "subtask")])
-                .build(),
-        )
+        .request(ModelRequest::new(CLAUDE_MODEL, [Message::user("subtask")]))
         .outcome(CallOutcome::complete(
             ModelResponse::builder()
                 .id("resp_w1")
-                .model("claude-sonnet-4-5")
-                .content(vec![ContentBlock::text("subtask done")])
+                .model(CLAUDE_MODEL)
+                .content(vec![Block::text("subtask done")])
                 .build(),
         ))
         .build();
@@ -601,7 +866,6 @@ fn step_session_must_match_parent_when_specified() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn consolidate_merges_catalogs_compaction_mcp_and_nested_branches() {
     // 1. Orthogonal MCP enrichment, explicit Step.start_time, catalog field-merge, compaction coalescing.
     let stream = r#"{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events"}}
@@ -696,51 +960,32 @@ fn consolidate_merges_catalogs_compaction_mcp_and_nested_branches() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the projection scenario verifies rollups, uniqueness, and truncation together"
+)]
 fn project_delta_rollups_multi_session_uniqueness_and_json_truncation() {
     use mpx_atif::v2::{
         Action, AgentMetadata, AtifTrajectoriesDocument, ContentPart, DocumentMeta, Step,
         SubagentDefinition, Trajectory, TrajectoryWithSteps, apply_truncation,
     };
 
-    let user_msg = Message::text(Role::User, "Hello");
+    let user_msg = Message::user("Hello");
     let reply_a = ModelResponse::builder()
         .id("resp_a")
-        .model("claude-sonnet-4-5")
+        .model(CLAUDE_MODEL)
         .usage(Usage::builder().input_tokens(100).output_tokens(10).build())
-        .content(vec![ContentBlock::text("Attempt A")])
+        .content(vec![Block::text("Attempt A")])
         .build();
     let reply_b = ModelResponse::builder()
         .id("resp_b")
-        .model("claude-sonnet-4-5")
+        .model(CLAUDE_MODEL)
         .usage(Usage::builder().input_tokens(200).output_tokens(20).build())
-        .content(vec![ContentBlock::text("Attempt B")])
+        .content(vec![Block::text("Attempt B")])
         .build();
 
-    let mk_call = |id: &str, seq: u64, reply: ModelResponse| {
-        CallRecord::builder()
-            .id(id)
-            .sequence(seq)
-            .thread(ThreadMetadata {
-                id: "main".to_owned(),
-                role: ThreadRole::User {
-                    matches_session: true,
-                },
-                labels: BTreeMap::new(),
-                extensions: Extensions::new(),
-            })
-            .request(
-                ModelRequest::builder()
-                    .model("claude-sonnet-4-5")
-                    .messages(vec![user_msg.clone()])
-                    .build(),
-            )
-            .outcome(CallOutcome::complete(reply))
-            .build()
-    };
-
-    let c1 = mk_call("c1", 1, reply_a);
-    let c2 = mk_call("c2", 2, reply_b);
+    let c1 = main_call("c1", 1, [user_msg.clone()], reply_a);
+    let c2 = main_call("c2", 2, [user_msg], reply_b);
     let graph1 = MessageGraph::from_calls("sess-a", [c1, c2.clone()]).unwrap();
     let graph2 = MessageGraph::from_calls("sess-b", [c2]).unwrap();
 
@@ -873,103 +1118,127 @@ fn project_delta_rollups_multi_session_uniqueness_and_json_truncation() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+fn standalone_events_keep_empty_and_interrupted_replies_and_count_only_the_new_call() {
+    use mpx_atif::v2::MPX_EVIDENCE_NAMESPACE;
+    use mpx_model::{ApiError, ApiErrorKind};
+
+    let response = ModelResponse::builder().model("test").build();
+    let interrupted = |partial| CallOutcome::Interrupted {
+        partial,
+        error: Some(ApiError::new(ApiErrorKind::BadResponse, "connection lost")),
+    };
+    let partial = ModelResponse::builder()
+        .model("test")
+        .content([Block::text("partial")])
+        .build();
+    let metrics = CallMetrics::builder()
+        .started_at_ns(1_000_000_000)
+        .observed_at_ns(2_000_000_000)
+        .request_id("req")
+        .build();
+    for (outcome, cancelled, has_text) in [
+        (CallOutcome::complete(response), false, false),
+        (interrupted(None), true, false),
+        (interrupted(Some(partial)), true, true),
+    ] {
+        let record = CallRecord::builder()
+            .id("new")
+            .sequence(1)
+            .request(ModelRequest::new(
+                "test",
+                [
+                    Message::user("start"),
+                    Message::assistant("previous answer"),
+                    Message::user("continue"),
+                ],
+            ))
+            .outcome(outcome)
+            .build();
+        for evidence in [true, false] {
+            let events = project_call_record_events(
+                Some("s"),
+                "t",
+                &record,
+                Some(&metrics),
+                &EventsOptions::builder()
+                    .include_evidence_extensions(evidence)
+                    .build(),
+            )
+            .unwrap();
+            assert!(events.iter().all(|record| record.event.seq.is_none()));
+            assert_eq!(events[0].event.event_id, "new#1");
+            let last = &events.last().unwrap().event;
+            assert_eq!(last.event_id, "new");
+            assert_eq!(last.timestamp, "1970-01-01T00:00:02Z");
+            let events = AtifEventsDocument::builder()
+                .meta(
+                    DocumentMeta::builder()
+                        .document_type(DocumentType::Events)
+                        .build(),
+                )
+                .events(events)
+                .build();
+            let (doc, _) = consolidate_events(&events, &ConsolidateOptions::default()).unwrap();
+            let t = &doc.trajectories[0];
+            assert_eq!(t.steps.len(), 4);
+            let step = &t.steps[3];
+            assert_eq!(step.content.len(), usize::from(has_text));
+            assert_eq!(step.error.is_some(), cancelled);
+            if cancelled {
+                assert_eq!(t.trajectory.status.as_deref(), Some("cancelled"));
+                assert_eq!(
+                    step.error.as_ref().unwrap().message.as_deref(),
+                    Some("connection lost")
+                );
+            }
+            let fields = step.extensions.namespace(MPX_EVIDENCE_NAMESPACE);
+            assert_eq!(fields.is_some(), evidence);
+            if let Some(fields) = fields {
+                assert_eq!(fields["call_id"], "new");
+                assert_eq!(fields["request_id"], "req");
+            }
+            assert_eq!(
+                t.trajectory.final_metrics.as_ref().unwrap().total_llm_calls,
+                Some(1)
+            );
+        }
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the round-trip scenario keeps projection and consolidation assertions in one workflow"
+)]
 fn projects_call_record_and_session_events_round_trip_through_consolidation() {
-    let user_msg = Message::text(Role::User, "Run tests");
+    let user_msg = Message::user("Run tests");
     let reply_a = ModelResponse::builder()
         .id("resp_a")
-        .model("claude-sonnet-4-5")
+        .model(CLAUDE_MODEL)
         .usage(Usage::builder().input_tokens(100).output_tokens(10).build())
-        .content(vec![ContentBlock::text("Old attempt")])
+        .content(vec![Block::text("Old attempt")])
         .build();
     let reply_b = ModelResponse::builder()
         .id("resp_b")
-        .model("claude-sonnet-4-5")
+        .model(CLAUDE_MODEL)
         .usage(Usage::builder().input_tokens(150).output_tokens(20).build())
-        .content(vec![ContentBlock::tool_call(
+        .content(vec![Block::tool_call(
             "call_1",
             "Bash",
             r#"{"command":"cargo test"}"#,
         )])
         .build();
-    let tool_res = Message::builder()
-        .role(Role::Tool)
-        .content(vec![ContentBlock::ToolResult {
-            call_id: "call_1".into(),
-            name: Some("Bash".to_owned()),
-            content: vec![ContentBlock::text("ok")],
-            discovered_tools: None,
-            is_error: Some(false),
-            extensions: Extensions::new(),
-        }])
-        .build();
     let reply_c = ModelResponse::builder()
         .id("resp_c")
-        .model("claude-sonnet-4-5")
+        .model(CLAUDE_MODEL)
         .usage(Usage::builder().input_tokens(200).output_tokens(15).build())
-        .content(vec![ContentBlock::text("All passed")])
+        .content(vec![Block::text("All passed")])
         .build();
 
-    let c1 = CallRecord::builder()
-        .id("c1")
-        .sequence(1)
-        .user_agent("claude-code/2.0.15")
-        .thread(ThreadMetadata {
-            id: "main".to_owned(),
-            role: ThreadRole::User {
-                matches_session: true,
-            },
-            labels: BTreeMap::new(),
-            extensions: Extensions::new(),
-        })
-        .request(
-            ModelRequest::builder()
-                .model("claude-sonnet-4-5")
-                .messages(vec![user_msg.clone()])
-                .build(),
-        )
-        .outcome(CallOutcome::complete(reply_a))
-        .build();
-    let c2 = CallRecord::builder()
-        .id("c2")
-        .sequence(2)
-        .user_agent("claude-code/2.0.15")
-        .thread(ThreadMetadata {
-            id: "main".to_owned(),
-            role: ThreadRole::User {
-                matches_session: true,
-            },
-            labels: BTreeMap::new(),
-            extensions: Extensions::new(),
-        })
-        .request(
-            ModelRequest::builder()
-                .model("claude-sonnet-4-5")
-                .messages(vec![user_msg.clone()])
-                .build(),
-        )
-        .outcome(CallOutcome::complete(reply_b.clone()))
-        .build();
-    let c3 = CallRecord::builder()
-        .id("c3")
-        .sequence(3)
-        .user_agent("claude-code/2.0.15")
-        .thread(ThreadMetadata {
-            id: "main".to_owned(),
-            role: ThreadRole::User {
-                matches_session: true,
-            },
-            labels: BTreeMap::new(),
-            extensions: Extensions::new(),
-        })
-        .request(
-            ModelRequest::builder()
-                .model("claude-sonnet-4-5")
-                .messages(vec![user_msg, reply_b.to_message(), tool_res])
-                .build(),
-        )
-        .outcome(CallOutcome::complete(reply_c))
-        .build();
+    let history = [user_msg.clone(), reply_b.to_message(), bash_result("ok")];
+    let c1 = main_call("c1", 1, [user_msg.clone()], reply_a);
+    let c2 = main_call("c2", 2, [user_msg], reply_b);
+    let c3 = main_call("c3", 3, history, reply_c);
 
     // 1. Standalone CallRecord -> EventRecords -> NDJSON -> consolidate_events.
     let single_events = project_call_record_events(
@@ -1061,6 +1330,8 @@ fn projects_call_record_and_session_events_round_trip_through_consolidation() {
     let trunk = &consolidated.trajectories[0];
     assert_eq!(trunk.trajectory_id, "main");
     assert_eq!(trunk.steps.len(), 3);
+    // The tool ran after the model reply. Only the action has an observed end time.
+    assert!(trunk.steps[1].end_time.is_none());
     let action = &trunk.steps[1].actions[0];
     assert_eq!(action.errored, Some(false));
     assert_eq!(action.metrics.as_ref().unwrap().duration_ms, Some(2.0));
@@ -1086,18 +1357,20 @@ fn projects_call_record_and_session_events_round_trip_through_consolidation() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the export scenario verifies linked attributes and timing rollups together"
+)]
 fn linked_events_export_their_attributes_and_preserve_timing_rollups() {
     use mpx_graph::{Event, Signal, TraceContext};
-    use std::collections::BTreeMap;
 
     let reply = ModelResponse::builder()
         .id("resp-1")
         .model("gemini-2.5-pro")
         .content(vec![
-            ContentBlock::text("Starting"),
-            ContentBlock::tool_call("other", "noop", "{}"),
-            ContentBlock::tool_call("call_1", "shell", r#"{"cmd":"ls"}"#),
+            Block::text("Starting"),
+            Block::tool_call("other", "noop", "{}"),
+            Block::tool_call("call_1", "shell", r#"{"cmd":"ls"}"#),
         ])
         .usage(Usage::builder().input_tokens(10).output_tokens(5).build())
         .build();
@@ -1105,19 +1378,12 @@ fn linked_events_export_their_attributes_and_preserve_timing_rollups() {
         .id("c1")
         .sequence(1)
         .thread(ThreadMetadata {
-            id: "main".to_owned(),
             role: ThreadRole::User {
                 matches_session: true,
             },
-            labels: BTreeMap::new(),
-            extensions: Extensions::new(),
+            ..ThreadMetadata::new("main")
         })
-        .request(
-            ModelRequest::builder()
-                .model("gemini-2.5-pro")
-                .messages(vec![Message::text(Role::User, "run")])
-                .build(),
-        )
+        .request(ModelRequest::new("gemini-2.5-pro", [Message::user("run")]))
         .outcome(CallOutcome::complete(reply))
         .build();
     let trace_id = [

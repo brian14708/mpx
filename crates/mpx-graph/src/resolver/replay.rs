@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use mpx_protocol::{ContentBlock, Extensions, Message, Protocol, Role};
+use mpx_model::{Block, Extensions, Message, Protocol, Role};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -26,6 +26,10 @@ impl Prefix {
                 .into(),
         )
     }
+
+    fn extend(self, parts: &[Fingerprint]) -> Self {
+        parts.iter().copied().fold(self, Self::append)
+    }
 }
 
 pub(crate) struct PathNode<'a, 'nodes> {
@@ -34,7 +38,8 @@ pub(crate) struct PathNode<'a, 'nodes> {
     context: Option<ReplayContext<'nodes>>,
     prefix: Prefix,
     path_length: usize,
-    message: Option<Fingerprint>,
+    parts: Box<[Fingerprint]>,
+    instructions_only: bool,
     // Index instructions even in older captures where they precede the input.
     last_instruction: Option<&'a str>,
 }
@@ -49,6 +54,7 @@ pub(crate) fn index_paths<'a, 'nodes>(
         let mut next = call.tip;
         let mut prefix = Prefix::default();
         let mut path_length = 0;
+        let mut instructions_only = true;
         let mut replacement = None;
         let mut context = None;
         let mut last_instruction = None;
@@ -56,6 +62,7 @@ pub(crate) fn index_paths<'a, 'nodes>(
             if let Some(node) = paths.get(id) {
                 prefix = node.prefix;
                 path_length = node.path_length;
+                instructions_only = node.instructions_only;
                 replacement = node.replacement;
                 context = node.context;
                 last_instruction = node.last_instruction;
@@ -74,22 +81,20 @@ pub(crate) fn index_paths<'a, 'nodes>(
             return Err(Error::Invalid("message path length"));
         }
         while let Some((id, node)) = pending.pop() {
-            replacement = compaction::replacement(replacement, &node.message, path_length);
+            replacement =
+                compaction::replacement(replacement, &node.message, path_length, instructions_only);
+            instructions_only &= node.message.role.is(Role::System);
             context = ReplayContext::from_message(&node.message).or(context);
-            let message = if node.message.is_request_instruction() {
+            let parts = if node.message.is_request_instruction() {
                 last_instruction = Some(id);
-                None
-            } else if replay_message(&node.message) {
+                Box::default()
+            } else {
                 let instructions = (path_length == 0)
                     .then(|| replay_instructions(&node.message))
                     .flatten();
-                let message =
-                    message_fingerprint(instructions.as_ref().unwrap_or(&node.message), None)?;
-                prefix = prefix.append(message);
-                Some(message)
-            } else {
-                None
+                replay_parts(instructions.as_ref().unwrap_or(&node.message), None)?
             };
+            prefix = prefix.extend(&parts);
             path_length += 1;
             paths.insert(
                 id,
@@ -99,7 +104,8 @@ pub(crate) fn index_paths<'a, 'nodes>(
                     context,
                     prefix,
                     path_length,
-                    message,
+                    parts,
+                    instructions_only,
                     last_instruction,
                 },
             );
@@ -127,23 +133,17 @@ pub(super) fn request_instructions<'a>(
 }
 
 fn replay_instructions(message: &Message) -> Option<Message> {
-    let [
-        ContentBlock::Text {
-            text, extensions, ..
-        },
-    ] = message.content.as_slice()
-    else {
+    let [Block::Text(part)] = message.content.as_slice() else {
         return None;
     };
     if !message.role.is(Role::System) {
         return None;
     }
-    let rewritten = agents::replay_instructions(text)?;
+    let rewritten = agents::replay_instructions(part.text())?;
     let mut normalized = message.clone();
-    normalized.content = vec![ContentBlock::Text {
-        text: rewritten,
-        extensions: extensions.clone(),
-    }];
+    normalized.content = vec![Block::Text(
+        mpx_model::TextBlock::new(rewritten).with_extensions(part.extensions.clone()),
+    )];
     Some(normalized)
 }
 
@@ -158,11 +158,10 @@ pub(crate) fn link_replays(
     for (index, (call, history)) in calls.iter().zip(histories.iter().copied()).enumerate() {
         let thread = thread_ids[index];
         if let Some(reply) = &call.reply
-            && reply
-                .content
-                .iter()
-                .any(|block| !matches!(block, ContentBlock::Reasoning { .. }))
-            && replay_message(reply)
+            && reply.content.iter().any(|block| {
+                !matches!(block, Block::Reasoning(_)) && !block.is_empty_responses_reasoning_text()
+            })
+            && history.echo.is_some()
         {
             replies.push(Reply {
                 prefix: history.output,
@@ -174,10 +173,12 @@ pub(crate) fn link_replays(
                 && let Some(namespace) = call.client_namespace(thread)
                 && let Some(context) = paths[tip].context.and_then(|ctx| ctx.for_agent(namespace))
             {
-                let echo = message_fingerprint(reply, Some(context))?;
-                if history.reply != Some(echo) {
+                let echo = paths[tip]
+                    .prefix
+                    .extend(&replay_parts(reply, Some(context))?);
+                if history.echo != Some(echo) {
                     replies.push(Reply {
-                        prefix: paths[tip].prefix.append(echo),
+                        prefix: echo,
                         scope: (thread, Some(namespace)),
                         call_index: index,
                     });
@@ -240,7 +241,7 @@ fn replay_prefix<'a>(
         let node = &paths[id];
         // A filtered-out message does not extend the replay prefix. It can
         // still belong to the newly submitted suffix after the matched reply.
-        if node.message.is_some() && replies.contains_key(&node.prefix) {
+        if !node.parts.is_empty() && replies.contains_key(&node.prefix) {
             break Some(id);
         }
         skipped.push(id);
@@ -285,7 +286,8 @@ enum Replay {
 #[derive(Clone, Copy)]
 struct History {
     output: Prefix,
-    reply: Option<Fingerprint>,
+    // The same reply appended to just this call's submitted messages.
+    echo: Option<Prefix>,
     submitted_from: usize,
 }
 
@@ -301,25 +303,25 @@ fn explicit_histories(
     for (index, call) in calls.iter().enumerate() {
         let (input, submitted_from) = parents[index].map_or_else(
             || (submitted(call), 0),
-            |parent| {
-                continued_input(
-                    call.tip,
-                    submitted(calls[parent]),
-                    histories[parent],
-                    paths,
-                    &mut suffix,
-                )
-            },
+            |parent| continued_input(call.tip, histories[parent], paths, &mut suffix),
         );
         let reply = call
             .reply
             .as_deref()
-            .filter(|reply| replay_message(reply))
-            .map(|reply| message_fingerprint(reply, None))
-            .transpose()?;
+            .map(|reply| replay_parts(reply, None))
+            .transpose()?
+            .unwrap_or_default();
+        let output = input.extend(&reply);
         histories.push(History {
-            output: reply.map_or(input, |reply| input.append(reply)),
-            reply,
+            output,
+            echo: (!reply.is_empty()).then(|| {
+                let submitted = submitted(call);
+                if submitted == input {
+                    output
+                } else {
+                    submitted.extend(&reply)
+                }
+            }),
             submitted_from,
         });
     }
@@ -328,25 +330,23 @@ fn explicit_histories(
 
 fn continued_input<'a>(
     mut next: Option<&'a str>,
-    parent_submitted: Prefix,
     parent: History,
     paths: &HashMap<&str, PathNode<'a, '_>>,
     suffix: &mut Vec<Fingerprint>,
 ) -> (Prefix, usize) {
     // Require an echo of the parent's reply. A repeated prompt can be a new turn.
-    let echoed = parent
-        .reply
-        .map(|reply| [parent.output, parent_submitted.append(reply)]);
     let mut offset = 0;
     while let Some(id) = next {
         let node = &paths[id];
-        if node.message.is_some() && echoed.is_some_and(|echoed| echoed.contains(&node.prefix)) {
+        if !node.parts.is_empty()
+            && parent
+                .echo
+                .is_some_and(|echo| node.prefix == parent.output || node.prefix == echo)
+        {
             offset = node.path_length;
             break;
         }
-        if let Some(message) = node.message {
-            suffix.push(message);
-        }
+        suffix.extend(node.parts.iter().rev());
         next = node.parent;
     }
     let mut input = parent.output;
@@ -356,28 +356,39 @@ fn continued_input<'a>(
     (input, offset)
 }
 
-fn message_fingerprint(
+// A single response can be replayed as multiple consecutive assistant items
+// (e.g. Responses reasoning, commentary, and final text). Match its ordered
+// blocks across those item boundaries. Other roles retain message boundaries.
+fn replay_parts(
     message: &Message,
     replay: Option<ReplayContext<'_>>,
-) -> Result<Fingerprint> {
+) -> Result<Box<[Fingerprint]>> {
     let blocks = replay_content(message);
-    let role = message.role.value();
-    let blocks = if role == Some(&Role::Assistant) {
-        assistant_replay_blocks(blocks, replay)?
-    } else {
-        semantic_blocks(blocks, replay)?
+    if blocks.is_empty() {
+        return Ok(Box::default());
+    }
+    let role = match message.role.value() {
+        Some(Role::System) | None => message.role.text(),
+        Some(role) => role.as_str(),
     };
-    let mut blocks = Value::Array(blocks);
-    blocks.sort_all_objects();
-    Ok(mpx_protocol::json::digest_counted(&(
-        role.map_or_else(|| message.role.text(), |role| role.as_str()),
-        blocks,
-    ))?
-    .0)
+    let digest = |mut content: Value| -> Result<Fingerprint> {
+        content.sort_all_objects();
+        Ok(mpx_model::json::digest_counted(&(role, content))?.0)
+    };
+    if message.role.is(Role::Assistant) {
+        assistant_replay_blocks(blocks, replay)?
+            .into_iter()
+            .map(digest)
+            .collect()
+    } else {
+        Ok(Box::new([digest(Value::Array(semantic_blocks(
+            blocks, replay,
+        )?))?]))
+    }
 }
 
 fn assistant_replay_blocks(
-    blocks: &[ContentBlock],
+    blocks: &[Block],
     replay: Option<ReplayContext<'_>>,
 ) -> Result<Vec<Value>> {
     // Clients across protocols can omit unsigned reasoning and empty text on replay.
@@ -386,25 +397,25 @@ fn assistant_replay_blocks(
     let mut blocks = blocks.iter().peekable();
     while let Some(block) = blocks.next() {
         match block {
-            ContentBlock::Text {
-                text, extensions, ..
-            } => {
-                let signature = text_signature(extensions).or_else(|| {
+            Block::Text(part) => {
+                let signature = text_signature(&part.extensions).or_else(|| {
                     let signature = trailing_text_signature(blocks.peek().copied()?)?;
                     let _ = blocks.next();
                     Some(signature)
                 });
-                if !text.is_empty() || signature.is_some() {
-                    normalized.push(semantic_text(text, signature));
+                if !part.text().is_empty() || signature.is_some() {
+                    normalized.push(semantic_text(part.text(), signature));
                 }
             }
-            ContentBlock::Reasoning {
-                seal,
-                redacted: false,
-                ..
-            } if seal
-                .as_ref()
-                .is_none_or(|seal| seal.protocol == Protocol::Responses) => {}
+            Block::Reasoning(block)
+                if !block.content().is_redacted()
+                    && block
+                        .seal()
+                        .is_none_or(|seal| seal.protocol == Protocol::Responses) => {}
+            // Earlier captures retained the empty standalone `reasoning_text`
+            // item emitted by some Responses relays. Clients never replay it,
+            // so it cannot be part of the response prefix they echo.
+            block if block.is_empty_responses_reasoning_text() => {}
             _ => normalized.push(semantic_block(block, replay)?),
         }
     }
@@ -417,22 +428,16 @@ fn text_signature(extensions: &Extensions) -> Option<&str> {
         .as_str()
 }
 
-fn trailing_text_signature(block: &ContentBlock) -> Option<&str> {
+fn trailing_text_signature(block: &Block) -> Option<&str> {
     match block {
-        ContentBlock::Text {
-            text, extensions, ..
-        } if text.is_empty() => text_signature(extensions),
-        ContentBlock::Reasoning {
-            text,
-            summary,
-            seal: Some(seal),
-            redacted: false,
-            ..
-        } if text.is_empty()
-            && summary.is_empty()
-            && seal.protocol == Protocol::GenerateContent =>
+        Block::Text(part) if part.text().is_empty() => text_signature(&part.extensions),
+        Block::Reasoning(block)
+            if matches!(block.content(), mpx_model::ReasoningContent::Omitted) =>
         {
-            Some(seal.value.as_str())
+            block
+                .seal()
+                .filter(|s| s.protocol == Protocol::GenerateContent)
+                .map(|s| s.value.as_str())
         }
         _ => None,
     }
@@ -447,7 +452,7 @@ fn semantic_text(text: &str, signature: Option<&str>) -> Value {
 }
 
 /// The final assistant-origin segment is model output available for replay.
-fn replay_content(message: &Message) -> &[ContentBlock] {
+fn replay_content(message: &Message) -> &[Block] {
     let Some(&role) = message.role.value() else {
         return &message.content;
     };
@@ -466,37 +471,25 @@ fn replay_content(message: &Message) -> &[ContentBlock] {
     &message.content[start..]
 }
 
-/// Whether a message contains content that a later request can replay.
-fn replay_message(message: &Message) -> bool {
-    !replay_content(message).is_empty()
-}
-
-fn semantic_blocks(
-    blocks: &[ContentBlock],
-    replay: Option<ReplayContext<'_>>,
-) -> Result<Vec<Value>> {
+fn semantic_blocks(blocks: &[Block], replay: Option<ReplayContext<'_>>) -> Result<Vec<Value>> {
     blocks
         .iter()
         .map(|block| semantic_block(block, replay))
         .collect()
 }
 
-fn semantic_block(block: &ContentBlock, replay: Option<ReplayContext<'_>>) -> Result<Value> {
-    if let ContentBlock::Text {
-        text, extensions, ..
-    } = block
-    {
-        return Ok(semantic_text(text, text_signature(extensions)));
+fn semantic_block(block: &Block, replay: Option<ReplayContext<'_>>) -> Result<Value> {
+    if let Block::Text(part) = block {
+        return Ok(semantic_text(part.text(), text_signature(&part.extensions)));
     }
     let mut value = serde_json::to_value(block)?;
     let fields = semantic_fields(&mut value)?;
     match block {
-        ContentBlock::ToolCall {
-            name, arguments, ..
-        } => {
-            if let Some((namespace, _)) = block.native_tool_call_name() {
-                fields.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
-            }
+        Block::ToolCall(mpx_model::ToolCallBlock {
+            name: mpx_model::ToolName { local: name, .. },
+            arguments,
+            ..
+        }) => {
             // Compare the parsed arguments because replay can change JSON whitespace.
             if !arguments.is_text()
                 && let Ok(mut parsed) = arguments.value()
@@ -504,21 +497,14 @@ fn semantic_block(block: &ContentBlock, replay: Option<ReplayContext<'_>>) -> Re
                 if let Some(candidate) = replay.and_then(|context| context.rewrite(name, &parsed)) {
                     parsed = candidate;
                 }
-                fields.insert("arguments".to_owned(), parsed);
+                // Preserve the argument kind. A JSON object can have exactly the
+                // same shape as a serialized free-form input or invalid JSON.
+                fields.insert("arguments".to_owned(), json!({"parsed": parsed}));
             }
         }
-        ContentBlock::ToolResult {
-            content,
-            discovered_tools,
-            ..
-        } => {
-            fields.insert(
-                "content".to_owned(),
-                Value::Array(semantic_blocks(content, None)?),
-            );
-            if let Some((tools, Value::Array(values))) = discovered_tools
-                .as_ref()
-                .zip(fields.get_mut("discovered_tools"))
+        Block::ToolResult(mpx_model::ToolResultBlock { output, .. }) => {
+            if let Some((tools, Value::Array(values))) =
+                output.tools().zip(fields.get_mut("discovery"))
             {
                 for (tool, value) in tools.iter().zip(values) {
                     let fields = semantic_fields(value)?;
@@ -527,33 +513,38 @@ fn semantic_block(block: &ContentBlock, replay: Option<ReplayContext<'_>>) -> Re
                     }
                 }
             }
+            if let mpx_model::ToolOutput::Content(content) = output {
+                fields.insert(
+                    "content".into(),
+                    Value::Array(semantic_blocks(content, None)?),
+                );
+            }
         }
-        ContentBlock::WebSearchResult { .. } => {
+        Block::WebSearchResult(_) => {
             if let Some(Value::Array(results)) = fields.get_mut("results") {
                 for result in results {
                     semantic_fields(result)?;
                 }
             }
         }
-        ContentBlock::Native { fallback, .. } if !fallback.is_empty() => {
+        Block::Native(mpx_model::NativeBlock { fallback, .. }) if !fallback.is_empty() => {
             fields.insert(
                 "fallback".to_owned(),
                 Value::Array(semantic_blocks(fallback, None)?),
             );
         }
-        ContentBlock::Reasoning {
-            text,
-            summary,
-            seal,
-            ..
-        } => {
+        Block::Reasoning(block)
+            if matches!(block.content(), mpx_model::ReasoningContent::Visible { .. }) =>
+        {
             fields.remove("summary");
-            if seal
-                .as_ref()
+            fields.remove("text");
+            if block
+                .seal()
                 .is_some_and(|seal| seal.protocol == Protocol::Responses)
             {
                 fields.remove("seal");
             }
+            let (text, summary) = block.content().parts();
             let text = replay_reasoning_text(text, summary);
             if !text.is_empty() {
                 fields.insert("text".to_owned(), Value::String(text));
@@ -574,9 +565,9 @@ fn semantic_fields(value: &mut Value) -> Result<&mut Map<String, Value>> {
 
 // Responses streams expose reasoning text, while replayed conversation items
 // can carry the same content as summaries.
-fn replay_reasoning_text(text: &str, summary: &[String]) -> String {
+fn replay_reasoning_text(text: &str, summary: &[mpx_model::ReasoningSummary]) -> String {
     let mut combined = Vec::new();
-    for part in std::iter::once(text).chain(summary.iter().map(String::as_str)) {
+    for part in std::iter::once(text).chain(summary.iter().map(|part| part.text.as_str())) {
         if !part.is_empty() && !combined.contains(&part) {
             combined.push(part);
         }
@@ -586,22 +577,19 @@ fn replay_reasoning_text(text: &str, summary: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ContentBlock, Fingerprint, Message, Protocol, Role, json, message_fingerprint,
-        replay_content,
-    };
+    use super::{Block, Fingerprint, Message, Protocol, Role, json, replay_content, replay_parts};
 
-    fn assistant_fingerprint(block: ContentBlock) -> Fingerprint {
+    fn assistant_fingerprint(block: Block) -> Fingerprint {
         let message = Message::builder()
             .role(Role::Assistant)
             .content(vec![block])
             .build();
-        message_fingerprint(&message, None).unwrap()
+        replay_parts(&message, None).unwrap()[0]
     }
 
     #[test]
     fn replay_matching_ignores_unmodeled_text_extensions() {
-        let text = ContentBlock::text("answer");
+        let text = Block::text("answer");
         let mut annotated = text.clone();
         annotated.extensions_mut().unwrap().insert_wire_field(
             Protocol::Messages,
@@ -615,15 +603,47 @@ mod tests {
     }
 
     #[test]
+    fn replay_matching_ignores_empty_responses_reasoning_text_items() {
+        let answer = Message::builder()
+            .role(Role::Assistant)
+            .content(vec![Block::text("answer")])
+            .build();
+        let captured = Message::builder()
+            .role(Role::Assistant)
+            .content(vec![
+                Block::reasoning("thinking"),
+                Block::native(
+                    Protocol::Responses,
+                    json!({"type":"reasoning_text","text":""}),
+                    vec![],
+                ),
+                Block::text("answer"),
+            ])
+            .build();
+        assert_eq!(
+            replay_parts(&answer, None).unwrap(),
+            replay_parts(&captured, None).unwrap()
+        );
+
+        let nonempty = Message::builder()
+            .role(Role::Assistant)
+            .content(vec![Block::native(
+                Protocol::Responses,
+                json!({"type":"reasoning_text","text":"unexpected"}),
+                vec![],
+            )])
+            .build();
+        assert_ne!(
+            replay_parts(&answer, None).unwrap(),
+            replay_parts(&nonempty, None).unwrap()
+        );
+    }
+
+    #[test]
     fn replay_matching_uses_tool_namespaces_and_parsed_arguments() {
         let tool = |namespace: &str, arguments| {
-            let mut call = ContentBlock::tool_call("call", "lookup", arguments);
-            call.extensions_mut().unwrap().insert_wire_field(
-                Protocol::Responses,
-                "namespace",
-                json!(namespace),
-            );
-            assistant_fingerprint(call)
+            let name = mpx_model::ToolName::namespaced(namespace, "lookup");
+            assistant_fingerprint(Block::tool_call("call", name, arguments))
         };
         let original = tool("first", r#"{"extensions":{"key":1}}"#);
         assert_eq!(original, tool("first", r#"{ "extensions": { "key": 1 } }"#));
@@ -632,14 +652,28 @@ mod tests {
     }
 
     #[test]
+    fn replay_distinguishes_json_objects_from_tagged_inputs() {
+        use mpx_model::ToolArguments;
+        let call = |args| assistant_fingerprint(Block::tool_call("call", "f", args));
+        assert_ne!(
+            call(ToolArguments::json(r#"{"text":"x"}"#)),
+            call(ToolArguments::text("x"))
+        );
+        assert_ne!(
+            call(ToolArguments::json(r#"{"json":"x"}"#)),
+            call(ToolArguments::json("x"))
+        );
+    }
+
+    #[test]
     fn replay_content_is_the_final_assistant_origin_segment() {
-        let tool_result = |text| ContentBlock::tool_result("call", vec![ContentBlock::text(text)]);
+        let tool_result = |text| Block::tool_result("call", mpx_model::ToolOutput::text(text));
         let message = Message::builder()
             .role(Role::Assistant)
             .content(vec![
-                ContentBlock::reasoning(),
+                Block::Reasoning(mpx_model::ReasoningBlock::omitted()),
                 tool_result("first"),
-                ContentBlock::text("working"),
+                Block::text("working"),
                 tool_result("second"),
             ])
             .build();
@@ -648,14 +682,14 @@ mod tests {
         let message = Message::builder()
             .role(Role::Assistant)
             .content(vec![
-                ContentBlock::text("prefix"),
+                Block::text("prefix"),
                 tool_result("task"),
-                ContentBlock::text("working"),
+                Block::text("working"),
             ])
             .build();
-        assert_eq!(replay_content(&message), [ContentBlock::text("working")]);
+        assert_eq!(replay_content(&message), [Block::text("working")]);
 
         let message = Message::text(Role::User, "question");
-        assert_eq!(replay_content(&message), [ContentBlock::text("question")]);
+        assert_eq!(replay_content(&message), [Block::text("question")]);
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use mpx_protocol::BlobReference;
+use mpx_model::BlobReference;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 
@@ -68,10 +68,19 @@ pub fn apply_truncation(
     doc: &mut AtifTrajectoriesDocument,
     config: &TruncationConfig,
 ) -> Vec<OffloadedBlob> {
+    truncate_with_blobs(doc, config, BTreeMap::new())
+}
+
+// Use a single digest index for extracted media and truncated fields. The
+// reference on each field keeps its own media type even when the bytes match.
+pub(super) fn truncate_with_blobs(
+    doc: &mut AtifTrajectoriesDocument,
+    config: &TruncationConfig,
+    mut blobs: BTreeMap<String, OffloadedBlob>,
+) -> Vec<OffloadedBlob> {
     let Some(limit) = config.max_inline_bytes.filter(|&n| n > 0) else {
-        return Vec::new();
+        return blobs.into_values().collect();
     };
-    let mut blobs = BTreeMap::<String, OffloadedBlob>::new();
 
     for entry in &mut doc.trajectories {
         if let Some(agent) = entry.trajectory.agent.as_mut() {
@@ -312,8 +321,7 @@ pub(crate) fn offload_bytes(
     let digest: [u8; 32] = Sha256::digest(bytes).into();
     let urn = BlobReference::sha256_urn(&digest);
     let digest_hex = urn.strip_prefix("urn:sha256:").unwrap_or(&urn).to_owned();
-    let prefix = &digest_hex[..2];
-    let archive_path = format!("blobs/sha256/{prefix}/{digest_hex}");
+    let archive_path = BlobReference::sha256_path(&digest);
     let reference = BlobReference::builder()
         .digest(urn)
         .uri(archive_path.clone())

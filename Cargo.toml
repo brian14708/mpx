@@ -4,8 +4,9 @@ members = [
     "crates/mpx",
     "crates/mpx-atif",
     "crates/mpx-catalog",
+    "crates/mpx-codec",
     "crates/mpx-graph",
-    "crates/mpx-protocol",
+    "crates/mpx-model",
     "crates/mpx-redact",
     "crates/mpx-store",
     "crates/mpx-tower",
@@ -19,7 +20,6 @@ publish = false
 
 [workspace.dependencies]
 aho-corasick = "1"
-async-channel = "2.5"
 async-stream = "0.3.6"
 base64 = "0.23"
 bon = "3"
@@ -27,8 +27,10 @@ bytes = "1"
 clap = "4"
 criterion = { version = "0.8", default-features = false }
 eventsource-stream = "0.2.3"
+fastcdc = "5"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 form_urlencoded = "1"
+futures-executor = "0.3"
 futures-timer = "3"
 futures-util = { version = "0.3", default-features = false }
 hashlink = "0.12"
@@ -38,14 +40,14 @@ http-body = "1"
 http-body-util = "0.1"
 httpdate = "1"
 hyper = "1"
-hyper-rustls = { version = "0.27", default-features = false }
+hyper-rustls = { version = "0.27.11", default-features = false }
 hyper-util = "0.1"
-lazy-regex = "3"
 memchr = "2"
 mpx-atif = { path = "crates/mpx-atif" }
 mpx-catalog = { path = "crates/mpx-catalog" }
+mpx-codec = { path = "crates/mpx-codec" }
 mpx-graph = { path = "crates/mpx-graph" }
-mpx-protocol = { path = "crates/mpx-protocol", default-features = false }
+mpx-model = { path = "crates/mpx-model" }
 mpx-redact = { path = "crates/mpx-redact" }
 mpx-store = { path = "crates/mpx-store", default-features = false }
 mpx-tower = { path = "crates/mpx-tower" }
@@ -54,6 +56,7 @@ percent-encoding = "2"
 proptest = { version = "1.12.0", default-features = false }
 regex = "1"
 rstest = { version = "0.29", default-features = false }
+rustls = { version = "0.23", default-features = false }
 serde = "1"
 serde_json = "1"
 serde_with = { version = "3.25", default-features = false, features = ["alloc", "macros"] }

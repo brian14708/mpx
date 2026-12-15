@@ -62,6 +62,7 @@ pub(crate) fn resolve(
         .zip(compactions)
         .enumerate()
         .map(|(index, (call, compaction))| Entry {
+            call_index: call.call_index,
             id: call.id.to_owned(),
             submitted_from: offsets[index],
             request_instructions: replay::request_instructions(call.tip, &paths),
@@ -73,6 +74,7 @@ pub(crate) fn resolve(
         })
         .collect();
     entries.extend(auxiliary.iter().map(|call| Entry {
+        call_index: call.call_index,
         id: call.id.to_owned(),
         submitted_from: 0,
         request_instructions: replay::request_instructions(call.tip, &paths),

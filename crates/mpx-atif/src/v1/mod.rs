@@ -31,7 +31,8 @@ pub fn at_tip(graph: &MessageGraph, id: &str) -> mpx_graph::Result<Value> {
     .map(|branch| branch.document)
 }
 
-/// Visits every top-level tip trajectory in `graph`, embedding delegated subagents.
+/// Visits every top-level tip in `graph`, including interrupted attempts,
+/// embedding delegated subagents.
 ///
 /// # Errors
 /// Returns an error if projection or the visitor callback fails.
@@ -40,10 +41,11 @@ pub fn visit<E: From<Error>>(
     timestamps: Option<&BTreeMap<String, String>>,
     visit: impl FnMut(Value) -> Result<(), E>,
 ) -> Result<(), E> {
-    AtifExporter { graph, timestamps }.visit_tips(visit)
+    AtifExporter { graph, timestamps }.visit_tips(false, visit)
 }
 
-/// Visits the session's main thread trajectories (or all tips if no main thread is identified).
+/// Visits the main thread's trajectories, including interrupted attempts.
+/// Falls back to all tips when no main thread is identified.
 ///
 /// # Errors
 /// Returns an error if projection or the visitor callback fails.
@@ -52,21 +54,11 @@ pub fn visit_session<E: From<Error>>(
     timestamps: Option<&BTreeMap<String, String>>,
     visit: impl FnMut(Value) -> Result<(), E>,
 ) -> Result<(), E> {
-    AtifExporter { graph, timestamps }.visit_main(visit)
+    AtifExporter { graph, timestamps }.visit_tips(true, visit)
 }
 
 #[derive(Clone, Copy)]
 struct AtifExporter<'a> {
     graph: &'a MessageGraph,
     timestamps: Option<&'a BTreeMap<String, String>>,
-}
-
-/// Parses a `(name, version)` pair from the first `product/version` token of a `User-Agent` header.
-#[must_use]
-pub fn agent_from_user_agent(user_agent: &str) -> Option<(&str, &str)> {
-    let (name, version) = user_agent
-        .split_ascii_whitespace()
-        .next()?
-        .split_once('/')?;
-    (!name.is_empty() && !version.is_empty()).then_some((name, version))
 }

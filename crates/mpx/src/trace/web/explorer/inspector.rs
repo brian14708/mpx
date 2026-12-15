@@ -1,15 +1,17 @@
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use mpx_atif::v2::TrajectoryWithSteps;
-use mpx_graph::{CallOutcome, CallRecord, Locator};
-use mpx_protocol::ContentBlock;
+use mpx_graph::{CallOutcome, CallRecord, Locator, MessageGraph};
+use mpx_model::Block;
 use mpx_store::{AttemptLog, BodyAvailability, RequestLog};
 use topcoat::{
     context::Cx,
     view::{View, ViewExt, view},
 };
 
-use super::{Model, Selection, evidence, link, locator, navigation, outcome, pretty};
+use super::{
+    Model, Selection, TURNS_PER_PAGE, evidence, link, locator, navigation, outcome, pretty,
+};
 use crate::trace::web::{
     cache_hit_label, compact_duration, compact_duration_ms, format_usd, requests,
 };
@@ -54,10 +56,10 @@ fn adjacent(
 ) -> [Option<String>; 2] {
     let calls = q.tab.as_deref() == Some("calls");
     let position = if calls {
-        model
-            .calls
-            .iter()
-            .position(|id| Some(id) == q.call.as_ref())
+        q.call
+            .as_deref()
+            .and_then(|id| model.call_ordinal(id))
+            .map(|n| n - 1)
     } else {
         index
     };
@@ -110,7 +112,10 @@ fn atif_url(model: &Model, t: &TrajectoryWithSteps, q: &Selection) -> Option<Str
     ))
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the inspector panel composes summary, timing, and turn details in one view"
+)]
 pub(super) fn panel<'a>(
     cx: &'a Cx,
     model: &'a Model,
@@ -127,6 +132,10 @@ pub(super) fn panel<'a>(
     });
     let invocation = action.and_then(|a| locator(&a.extensions, "call_locator"));
     let result = action.and_then(|a| locator(&a.extensions, "result_locator"));
+    let plain_result = action.and_then(|a| match a.output.as_slice() {
+        [part] => part.text.as_deref(),
+        _ => None,
+    });
     let source = invocation
         .as_ref()
         .map(Locator::call_id)
@@ -184,19 +193,34 @@ pub(super) fn panel<'a>(
         |id| format!("{}&raw=1", target(id, None)),
     );
     let diag_count = boundary.map_or(0, |b| b.request.diagnostics.len());
+    let heading = match (&q.call, step) {
+        (Some(id), _) => model
+            .call_ordinal(id)
+            .map_or_else(|| "Model call".to_owned(), |n| format!("Model call #{n}")),
+        (None, Some(s)) => {
+            let label = action.map_or(s.source.as_str(), |a| a.name.as_deref().unwrap_or("Tool"));
+            format!("Step {} · {label}", s.step_id.unwrap_or_default())
+        }
+        (None, None) => model.branch(t).label.clone(),
+    };
 
     view! {
         <div class="inspect-head">
-            <h2 tabindex="-1">"Inspector"</h2>
-            <div class="flex items-center gap-1.5">
-                if let Some(path) = prev {
-                    <a class="btn btn-sm" data-offset="-1" data-inspect-link="true" href=(path) aria-label=(if calls_tab { "Previous call" } else { "Previous step" })>"← Prev"</a>
+            <h2 title=(&heading)>(&heading)</h2>
+            if let Some(id) = &q.call {
+                <button type="button" class="copy-btn" data-copy=(id) title="Copy call ID">"Copy ID"</button>
+            }
+            <div class="inspect-controls">
+                if prev.is_some() || next.is_some() {
+                    <a class="btn btn-sm" data-offset="-1" data-inspect-link="true"
+                        if let Some(path) = prev { href=(path) } else { aria-disabled="true" }
+                        aria-keyshortcuts="k" aria-label=(if calls_tab { "Previous call" } else { "Previous step" })>"← Prev"</a>
+                    <a class="btn btn-sm" data-offset="1" data-inspect-link="true"
+                        if let Some(path) = next { href=(path) } else { aria-disabled="true" }
+                        aria-keyshortcuts="j" aria-label=(if calls_tab { "Next call" } else { "Next step" })>"Next →"</a>
                 }
-                if let Some(path) = next {
-                    <a class="btn btn-sm" data-offset="1" data-inspect-link="true" href=(path) aria-label=(if calls_tab { "Next call" } else { "Next step" })>"Next →"</a>
-                }
-                <button type="button" class="btn btn-sm btn-ghost" data-inspect-wide="true" title="Toggle wide inspector">"Wide"</button>
-                <button type="button" class="btn btn-sm btn-ghost" data-inspect-close="true" aria-label="Close inspector">"✕"</button>
+                <button type="button" class="btn btn-sm" data-inspect-wide="true" aria-pressed="false" aria-label="Wide view">"Wide"</button>
+                <button type="button" class="btn btn-sm" data-inspect-close="true" aria-keyshortcuts="Escape" aria-label="Close inspector">"✕"</button>
             </div>
         </div>
         <nav class="inspect-tabs" aria-label="Inspector sections">
@@ -231,11 +255,12 @@ pub(super) fn panel<'a>(
                     <p class="text-xs text-muted">"No boundary diagnostics available for this item."</p>
                 }
             } else if let Some(id) = &q.call {
-                if let Some(record) = model.graph().call(id) {
+                if let Some(path) = model.graph().call_path(id) {
                     if pane == "raw" {
+                        let record = model.graph().call(id).expect("indexed call");
                         (json_box(cx, "Model call record", pretty(&record)).boxed())
                     } else {
-                        (call_view(cx, model, &record, q, boundary).boxed())
+                        (call_view(cx, model, &path.envelope, q, boundary).boxed())
                     }
                 } else if let Some(b) = boundary {
                     if pane == "raw" {
@@ -257,20 +282,8 @@ pub(super) fn panel<'a>(
                     },
                 ).boxed())
             } else {
-                <div class="inspect-section">
-                    <div class="flex flex-wrap items-center justify-between gap-2">
-                        <h3 class="text-sm font-semibold text-ink">
-                            (action.map_or_else(
-                                || step.map_or_else(
-                                    || "Branch overview".to_owned(),
-                                    |s| format!("Step {} · {}", s.step_id.unwrap_or_default(), s.source),
-                                ),
-                                |a| a.name.clone().unwrap_or_else(|| "Tool".into()),
-                            ))
-                        </h3>
-                        <span class="pill" title=(&t.trajectory_id)>(&model.branch(t).label)</span>
-                    </div>
-                    <div class="flex flex-wrap items-center gap-2 text-xs">
+                if let Some(a) = action {
+                    <div class="inspect-tool-links">
                         if let Some(id) = &source && invocation.is_some() {
                             <a class="trace-link" data-inspect-link="true" title=(id) href=(target(id, None))>"Tool request" (call_number(model, id))</a>
                         }
@@ -281,52 +294,39 @@ pub(super) fn panel<'a>(
                             <span class="text-muted">"No linked model call."</span>
                         }
                     </div>
-                </div>
-
-                if let Some(a) = action {
                     if let Some(args) = &a.arguments {
-                        <div class="inspect-section">
-                            <h4>"Arguments"</h4>
-                            (json_box(cx, "JSON", pretty(args)).boxed())
-                        </div>
+                        (json_box(cx, "Arguments", pretty(args)).boxed())
                     }
                     if !a.output.is_empty() {
-                        <div class="inspect-section">
-                            <h4>"Result"</h4>
-                            (json_box(cx, "Output", pretty(&a.output)).boxed())
-                        </div>
+                        if let Some(text) = plain_result {
+                            (code_box(cx, "Result", text.into(), false).boxed())
+                        } else {
+                            (json_box(cx, "Result", pretty(&a.output)).boxed())
+                        }
                     }
                 } else if let Some(s) = step {
-                    <div class="inspect-section">
-                        <div class="flex flex-wrap items-center gap-1.5 text-xs">
-                            if let Some(name) = s.model.as_ref().and_then(|m| m.name.as_ref()) {
-                                <span class="pill">(name)</span>
+                    for part in &s.content {
+                        if let Some(text) = &part.text {
+                            <div class="inspect-section">
+                                <div class="x-step-text" if s.source != "system" { data-markdown="true" }>(text)</div>
+                            </div>
+                        } else if let Some(reasoning) = &part.reasoning {
+                            if let Some(text) = &reasoning.text {
+                                <details class="x-reasoning">
+                                    <summary>"Reasoning"</summary>
+                                    <p class="x-reasoning-body">(text)</p>
+                                </details>
                             }
-                            if let Some(reason) = &s.stop_reason {
-                                <span class="pill">"stop: " (reason)</span>
-                            }
-                            if let Some(time) = &s.start_time {
-                                <span class="font-mono text-[11px] text-muted">(time)</span>
-                            }
-                        </div>
-                        if let Some(m) = &s.metrics {
-                            <h4>"Metrics"</h4>
-                            (metrics_grid(
-                                cx,
-                                [
-                                    m.input_tokens,
-                                    m.output_tokens,
-                                    m.cache_read_tokens,
-                                    m.cache_write_tokens,
-                                    m.reasoning_tokens,
-                                ],
-                                m.duration_ms,
-                                m.time_to_first_token_ms,
-                                m.cost_usd,
-                                m.cost_source.as_deref(),
-                            ).boxed())
+                        } else if part.action_id.is_none() {
+                            (json_box(cx, "Content", pretty(part)).boxed())
                         }
-                    </div>
+                    }
+                    if let Some(c) = &s.compaction {
+                        (super::compaction(cx, model, t, c).boxed())
+                    }
+                    if let Some(e) = &s.error {
+                        (json_box(cx, "Step error", pretty(e)).boxed())
+                    }
                     if !s.actions.is_empty() {
                         <div class="inspect-section">
                             <h4>"Tool actions (" (s.actions.len()) ")"</h4>
@@ -341,12 +341,38 @@ pub(super) fn panel<'a>(
                             </div>
                         </div>
                     }
-                    <div class="inspect-section">
-                        <details>
-                            <summary class="text-xs font-medium text-muted hover:text-ink">"Step content JSON"</summary>
-                            <div class="mt-2">(json_box(cx, "Content", pretty(&s.content)).boxed())</div>
-                        </details>
-                    </div>
+                    if s.model.is_some() || s.stop_reason.is_some() || s.start_time.is_some() || s.metrics.is_some() {
+                        <div class="inspect-section">
+                            <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                                if let Some(name) = s.model.as_ref().and_then(|m| m.name.as_ref()) {
+                                    <span class="pill">(name)</span>
+                                }
+                                if let Some(reason) = &s.stop_reason {
+                                    <span class="pill">"stop: " (reason)</span>
+                                }
+                                if let Some(time) = &s.start_time {
+                                    <span class="font-mono text-[11px] text-muted">(time)</span>
+                                }
+                            </div>
+                            if let Some(m) = &s.metrics {
+                                <h4>"Metrics"</h4>
+                                (metrics_grid(
+                                    cx,
+                                    [
+                                        m.input_tokens,
+                                        m.output_tokens,
+                                        m.cache_read_tokens,
+                                        m.cache_write_tokens,
+                                        m.reasoning_tokens,
+                                    ],
+                                    m.duration_ms,
+                                    m.time_to_first_token_ms,
+                                    m.cost_usd,
+                                    m.cost_source.as_deref(),
+                                ).boxed())
+                            }
+                        </div>
+                    }
                 } else {
                     if let Some(agent) = &t.trajectory.agent {
                         <div class="inspect-section">
@@ -395,6 +421,15 @@ pub(super) fn panel<'a>(
 }
 
 fn json_box(cx: &Cx, title: &'static str, text: String) -> impl View + use<> {
+    code_box(cx, title, text.into(), true)
+}
+
+fn code_box<'a>(
+    cx: &Cx,
+    title: &'static str,
+    text: Cow<'a, str>,
+    json: bool,
+) -> impl View + use<'a> {
     let cx = cx.clone();
     view! {
         <div class="code-box">
@@ -402,7 +437,7 @@ fn json_box(cx: &Cx, title: &'static str, text: String) -> impl View + use<> {
                 <span>(title)</span>
                 <button type="button" class="copy-btn" data-copy-pre="true">"Copy"</button>
             </div>
-            <pre data-json="true">(text)</pre>
+            <pre if json { data-json="true" }>(text.as_ref())</pre>
         </div>
     }
 }
@@ -447,7 +482,6 @@ fn call_number(model: &Model, id: &str) -> String {
         .map_or_else(String::new, |n| format!(" · Call #{n}"))
 }
 
-#[allow(clippy::too_many_lines)]
 fn call_view<'a>(
     cx: &'a Cx,
     model: &'a Model,
@@ -462,15 +496,8 @@ fn call_view<'a>(
         .transcript
         .call_metrics()
         .get(&c.id);
-    let ordinal = model.call_ordinal(&c.id);
     view! {
         <div class="inspect-section">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-                <h3 class="font-mono text-sm font-semibold text-ink" title=(&c.id)>
-                    "Model call #" (ordinal.map_or_else(|| c.sequence.to_string(), |n| n.to_string()))
-                </h3>
-                <button type="button" class="copy-btn" data-copy=(&c.id)>"Copy ID"</button>
-            </div>
             <div class="flex flex-wrap items-center gap-1.5 text-xs">
                 <span class="pill">(&c.request.model)</span>
                 <span class=(match outcome(c) {
@@ -484,7 +511,7 @@ fn call_view<'a>(
                         <span class="pill">(compact_duration(ns))</span>
                     }
                     if let Some(cost) = m.cost_usd {
-                        <span class="pill pill-accent">(format_usd(cost))</span>
+                        <span class="pill">(format_usd(cost))</span>
                     }
                 }
                 if let Some(b) = boundary {
@@ -510,12 +537,8 @@ fn call_view<'a>(
                 && q.trajectory.as_ref() == Some(&model.doc.trajectories[src.trajectory].trajectory_id)
                 && let Some(loc) = &src.locator
             {
-                <div class="inspect-section">
-                    <div class="x-highlight">
-                        <span class="text-[11px] font-semibold text-accent">(src.label)</span>
-                        <pre class="mt-1">(located(c, loc).unwrap_or_else(|| "Content unavailable".into()))</pre>
-                    </div>
-                </div>
+                let content = located(model.graph(), c, loc).unwrap_or_else(|| "Content unavailable".into());
+                (code_box(cx, src.label, content.into(), false).boxed())
             }
         }
 
@@ -524,23 +547,13 @@ fn call_view<'a>(
             if let Some(id) = c.previous_response() {
                 <p class="font-mono text-[11px] text-muted">"Continues " (id.as_str())</p>
             }
-            <details open="open">
-                <summary class="text-xs font-medium text-secondary hover:text-ink">"Messages · " (c.request.messages.len())</summary>
-                <div class="mt-2 space-y-1.5">
-                    for (index, msg) in c.request.messages.iter().enumerate() {
-                        <details class="rounded border border-edge bg-canvas/60 px-2.5 py-1.5">
-                            <summary class="font-mono text-[11px] text-muted hover:text-ink">"#" (index) " · " (msg.role.text())</summary>
-                            <div class="mt-1.5 space-y-1.5">
-                                (blocks(cx, &msg.content).boxed())
-                            </div>
-                        </details>
-                    }
-                </div>
-            </details>
-            <details>
-                <summary class="text-xs font-medium text-muted hover:text-ink">"Tools · " (c.request.tools.len())</summary>
-                <div class="mt-1.5">(json_box(cx, "Tools", pretty(&c.request.tools)).boxed())</div>
-            </details>
+            (messages(cx, model, q, &c.id).boxed())
+            if !c.request.tools.is_empty() {
+                <details>
+                    <summary class="text-xs font-medium text-muted hover:text-ink">"Tools · " (c.request.tools.len())</summary>
+                    <div class="mt-1.5">(json_box(cx, "Tools", pretty(&c.request.tools)).boxed())</div>
+                </details>
+            }
             <details>
                 <summary class="text-xs font-medium text-muted hover:text-ink">"Parameters"</summary>
                 <div class="mt-1.5">(json_box(cx, "Sampling", pretty(&c.request.sampling)).boxed())</div>
@@ -555,7 +568,7 @@ fn call_view<'a>(
                     <span class="pill">"stop: " (response.stop_reason.text())</span>
                 </div>
                 <div class="space-y-1.5">
-                    (blocks(cx, &response.content).boxed())
+                    (blocks(cx, &response.content, true).boxed())
                 </div>
                 <details>
                     <summary class="text-xs font-medium text-muted hover:text-ink">"Usage"</summary>
@@ -568,11 +581,68 @@ fn call_view<'a>(
     }
 }
 
-fn blocks<'a>(cx: &'a Cx, content: &'a [ContentBlock]) -> impl View + 'a {
+fn messages<'a>(cx: &'a Cx, model: &'a Model, q: &Selection, id: &str) -> impl View + 'a {
+    // Borrow the submitted path, keeping the latest input visible by default.
+    // Raw JSON still reconstructs the exact, complete record on demand.
+    let nodes = model.graph().submitted_nodes_rev(id).expect("indexed call");
+    let count = nodes.len();
+    let pages = count.div_ceil(TURNS_PER_PAGE).max(1);
+    let page = q.messages.unwrap_or(pages).clamp(1, pages);
+    let end = count - (pages - page) * TURNS_PER_PAGE;
+    let start = end.saturating_sub(TURNS_PER_PAGE);
+    let nodes: Vec<_> = nodes.skip(count - end).take(TURNS_PER_PAGE).collect();
+    let base = if q.tab.as_deref() == Some("calls") {
+        navigation::call_url(model, q, id)
+    } else {
+        link(
+            model.id(),
+            q.trajectory.as_deref().expect("selected branch"),
+            q.step,
+            q.action.as_deref(),
+            Some(id),
+        )
+    };
+    view! {
+        <details open="open">
+            <summary class="text-xs font-medium text-secondary hover:text-ink">"Messages · " (count)</summary>
+            if pages > 1 {
+                <nav class="x-pages" aria-label="Input messages">
+                    <span>"#" (start) "–" (end - 1)</span>
+                    <div>
+                        if page > 1 {
+                            <a class="btn btn-sm" data-inspect-link="true" href=(format!("{base}&messages={}", page - 1))>"‹ Earlier"</a>
+                        }
+                        if page < pages {
+                            <a class="btn btn-sm" data-inspect-link="true" href=(format!("{base}&messages={}", page + 1))>"Later ›"</a>
+                        }
+                    </div>
+                </nav>
+            }
+            <div class="mt-2 space-y-1.5">
+                for (i, node) in nodes.iter().rev().enumerate() {
+                    let msg = &node.message;
+                    <details class="inspect-message">
+                        <summary>
+                            <span>"#" (start + i) " · " (msg.role.text())</span>
+                            if let Some(Block::Text(part)) = msg.content.first() {
+                                <span class="truncate">(part.text().trim_start().chars().take(100).collect::<String>())</span>
+                            }
+                        </summary>
+                        <div class="mt-1.5 space-y-1.5">
+                            (blocks(cx, &msg.content, false).boxed())
+                        </div>
+                    </details>
+                }
+            </div>
+        </details>
+    }
+}
+
+fn blocks<'a>(cx: &'a Cx, content: &'a [Block], markdown: bool) -> impl View + 'a {
     view! {
         for block in content {
-            if let ContentBlock::Text { text, .. } = block {
-                (super::prompt(cx, text, false).boxed())
+            if let Block::Text(part) = block {
+                <div class="x-step-text" if markdown { data-markdown="true" }>(part.text())</div>
             } else {
                 (json_box(cx, "Block", pretty(block)).boxed())
             }
@@ -580,10 +650,10 @@ fn blocks<'a>(cx: &'a Cx, content: &'a [ContentBlock]) -> impl View + 'a {
     }
 }
 
-fn located(c: &CallRecord, loc: &Locator) -> Option<String> {
+fn located(graph: &MessageGraph, c: &CallRecord, loc: &Locator) -> Option<String> {
     let (msg, block) = match loc {
         Locator::Input { message, block, .. } => (
-            std::borrow::Cow::Borrowed(c.request.messages.get(*message)?),
+            Cow::Borrowed(&graph.submitted_node(&c.id, *message)?.message),
             block,
         ),
         Locator::Reply { block, .. } => (c.outcome.reply()?, block),

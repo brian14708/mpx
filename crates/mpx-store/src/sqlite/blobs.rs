@@ -1,7 +1,7 @@
 use super::compression::{self, Encoded};
 use super::*;
-use mpx_protocol::BlobReference;
-use std::collections::{BTreeSet, HashMap};
+use mpx_model::{BlobReference, ToolCatalog};
+use std::{borrow::Cow, collections::HashMap};
 
 pub(super) type Hash = [u8; 32];
 pub(super) type Ids = HashMap<(String, Hash), i64>;
@@ -10,7 +10,8 @@ pub(super) struct Pending {
     values: BTreeMap<String, BTreeMap<Hash, Vec<u8>>>,
 }
 impl Pending {
-    pub(super) fn add(&mut self, owner: &str, bytes: Vec<u8>) -> Result<Hash> {
+    pub(super) fn add<'a>(&mut self, owner: &str, bytes: impl Into<Cow<'a, [u8]>>) -> Result<Hash> {
+        let bytes = bytes.into();
         if bytes.len() > MAX_INGEST_BYTES {
             return Err(Error::Limit("blob size"));
         }
@@ -19,10 +20,20 @@ impl Pending {
             .entry(owner.to_owned())
             .or_default()
             .entry(hash)
-            .or_insert(bytes);
+            .or_insert_with(|| bytes.into_owned());
         Ok(hash)
     }
-    pub(super) async fn prepare(self, store: &Sqlite) -> Result<Batch> {
+    // Prepare without holding the writer lock, then commit blobs and their
+    // domain references together. Only the preflight can retry.
+    pub(super) async fn commit(
+        self,
+        store: &Sqlite,
+        write: impl AsyncFnOnce(&mut Connection, &Batch) -> Result<()>,
+    ) -> Result<()> {
+        self.prepare(store).await?.commit(store, write).await
+    }
+
+    async fn prepare(self, store: &Sqlite) -> Result<Batch> {
         let mut known = Ids::new();
         if !self.values.is_empty() {
             let mut db = store.reader().await?;
@@ -41,7 +52,7 @@ impl Pending {
             encoded: BTreeMap::new(),
             ids: known,
         };
-        if batch.pending.values.is_empty() {
+        if !batch.needs_compression() {
             return Ok(batch);
         }
         batch = blocking(move || {
@@ -79,9 +90,37 @@ pub(super) struct Batch {
     ids: Ids,
 }
 impl Batch {
+    async fn commit(
+        self,
+        store: &Sqlite,
+        write: impl AsyncFnOnce(&mut Connection, &Self) -> Result<()>,
+    ) -> Result<()> {
+        let mut batch = self;
+        let mut db = store.writer().await?;
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+        batch.recheck(&mut tx).await?;
+        if batch.needs_compression() {
+            // A concurrent collector removed a preflight hit. Release the
+            // file lock and encode all remaining values before retrying once.
+            tx.rollback().await?;
+            batch.ids.clear();
+            batch = blocking(move || {
+                batch.compress_missing()?;
+                Ok(batch)
+            })
+            .await?;
+            tx = db.begin_with("BEGIN IMMEDIATE").await?;
+            batch.recheck(&mut tx).await?;
+        }
+        batch.insert_missing(&mut tx).await?;
+        write(&mut tx, &batch).await?;
+        tx.commit().await?;
+        drop(db);
+        Ok(())
+    }
+
     fn compress_missing(&mut self) -> Result<()> {
-        let mut c = zstd::bulk::Compressor::new(3)?;
-        c.include_checksum(true)?;
+        let mut c = compression::encoder()?;
         for (owner, values) in &mut self.pending.values {
             for (key, bytes) in values {
                 let k = (owner.clone(), *key);
@@ -106,35 +145,16 @@ impl Batch {
         }
         Ok(())
     }
-    // Preflight is advisory. Resolve IDs again after obtaining the SQLite write lock.
-    pub(super) async fn start<'a>(
-        &mut self,
-        db: &'a mut Connection,
-    ) -> Result<sqlx::Transaction<'a, Database>> {
-        let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-        self.recheck(&mut tx).await?;
-        if self.pending.values.iter().any(|(owner, values)| {
+    fn needs_compression(&self) -> bool {
+        self.pending.values.iter().any(|(owner, values)| {
             values.keys().any(|key| {
                 let k = (owner.clone(), *key);
                 !self.ids.contains_key(&k) && !self.encoded.contains_key(&k)
             })
-        }) {
-            // A concurrent collector removed a preflight hit. Release the file
-            // lock and prepare all remaining values before retrying exactly once.
-            tx.rollback().await?;
-            let mut retry = Self {
-                pending: std::mem::take(&mut self.pending),
-                encoded: std::mem::take(&mut self.encoded),
-                ids: Ids::new(),
-            };
-            *self = blocking(move || {
-                retry.compress_missing()?;
-                Ok(retry)
-            })
-            .await?;
-            tx = db.begin_with("BEGIN IMMEDIATE").await?;
-            self.recheck(&mut tx).await?;
-        }
+        })
+    }
+
+    async fn insert_missing(&mut self, db: &mut Connection) -> Result<()> {
         let missing: Vec<_> = self
             .encoded
             .iter()
@@ -161,14 +181,14 @@ impl Batch {
                     .push(")");
             }
             q.push(" RETURNING id,owner,sha256");
-            for row in q.build().fetch_all(&mut *tx).await? {
+            for row in q.build().fetch_all(&mut *db).await? {
                 self.ids.insert(
                     (row.try_get("owner")?, array(row.try_get("sha256")?)?),
                     row.try_get("id")?,
                 );
             }
         }
-        Ok(tx)
+        Ok(())
     }
     pub(super) fn id(&self, owner: &str, hash: Hash) -> i64 {
         self.ids[&(owner.to_owned(), hash)]
@@ -183,7 +203,8 @@ pub(super) fn array<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
 
 #[derive(Default)]
 pub(super) struct Cache {
-    values: HashMap<i64, Vec<u8>>,
+    values: HashMap<i64, (Hash, Vec<u8>)>,
+    catalogs: HashMap<i64, ToolCatalog>,
     size: usize,
     decoder: zstd::bulk::Decompressor<'static>,
 }
@@ -193,47 +214,64 @@ impl Cache {
         db: &mut Connection,
         ids: impl IntoIterator<Item = i64>,
     ) -> Result<()> {
-        let ids: BTreeSet<_> = ids
+        let mut ids: Vec<_> = ids
             .into_iter()
             .filter(|i| !self.values.contains_key(i))
             .collect();
+        ids.sort_unstable();
+        ids.dedup();
         // One logical load can contain both the output and tools of one call.
         let mut remaining = 2 * MAX_INGEST_BYTES;
-        for chunk in ids.into_iter().collect::<Vec<_>>().chunks(128) {
-            let mut q = QueryBuilder::new("SELECT * FROM blobs WHERE id IN (");
-            for (i, id) in chunk.iter().enumerate() {
-                if i != 0 {
-                    q.push(",");
-                }
-                q.push_bind(*id);
-            }
-            q.push(")");
-            let mut rows = q.build().fetch(&mut *db);
+        for chunk in ids.chunks(128) {
+            // Drive rowid lookups from the batch. With stale statistics on a growing
+            // trace, an IN list can otherwise cause a full blobs scan per batch.
+            let mut rows = sqlx::query(
+                "SELECT b.id,b.sha256,b.compression,b.original_size,b.data
+                 FROM json_each(?) ids CROSS JOIN blobs b ON b.id=ids.value",
+            )
+            .bind(serde_json::to_string(chunk)?)
+            .fetch(&mut *db);
             while let Some(r) = rows.try_next().await? {
                 remaining = remaining
                     .checked_sub(decoded_size(r.try_get("original_size")?)?)
                     .ok_or(Error::Limit("decoded payload batch"))?;
                 let bytes = compression::decode(&r, &mut self.decoder)?;
                 self.size += bytes.len();
-                self.values.insert(r.try_get("id")?, bytes);
+                self.values
+                    .insert(r.try_get("id")?, (array(r.try_get("sha256")?)?, bytes));
             }
         }
         Ok(())
     }
+    pub(super) fn discard(&mut self, id: i64) {
+        if let Some((_, bytes)) = self.values.remove(&id) {
+            self.size -= bytes.len();
+        }
+    }
     pub(super) fn trim(&mut self) {
         if self.size >= MAX_INGEST_BYTES {
             self.values.clear();
+            self.catalogs.clear();
             self.size = 0;
         }
     }
+    pub(super) fn chunk(&self, id: i64) -> Result<&(Hash, Vec<u8>)> {
+        self.values.get(&id).ok_or(Error::Invalid("missing blob"))
+    }
     pub(super) fn get(&self, id: i64) -> Result<&[u8]> {
-        self.values
-            .get(&id)
-            .map(Vec::as_slice)
-            .ok_or(Error::Invalid("missing blob"))
+        Ok(&self.chunk(id)?.1)
     }
     pub(super) fn json<T: serde::de::DeserializeOwned>(&self, id: i64) -> Result<T> {
         Ok(serde_json::from_slice(self.get(id)?)?)
+    }
+
+    pub(super) fn tools(&mut self, id: i64) -> Result<ToolCatalog> {
+        if let Some(tools) = self.catalogs.get(&id) {
+            return Ok(tools.clone());
+        }
+        let tools: ToolCatalog = self.json(id)?;
+        self.catalogs.insert(id, tools.clone());
+        Ok(tools)
     }
 }
 
@@ -255,17 +293,17 @@ impl Sqlite {
         }
         let mut pending = Pending::default();
         let hash = pending.add(owner, bytes.to_vec())?;
-        let mut batch = pending.prepare(self).await?;
-        let mut db = self.writer().await?;
-        let mut tx = batch.start(&mut db).await?;
-        sqlx::query!(
-            "UPDATE blobs SET pinned=1 WHERE id=?",
-            batch.id(owner, hash)
-        )
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        drop(db);
+        pending
+            .commit(self, async |db, batch| {
+                sqlx::query!(
+                    "UPDATE blobs SET uploaded=1,pinned=1 WHERE id=?",
+                    batch.id(owner, hash)
+                )
+                .execute(db)
+                .await?;
+                Ok(())
+            })
+            .await?;
         Ok(BlobReference::builder()
             .digest(BlobReference::sha256_urn(&hash))
             .media_type(media_type)
@@ -273,14 +311,14 @@ impl Sqlite {
             .maybe_filename(filename.map(str::to_owned))
             .build())
     }
-    /// Read a pinned upload.
+    /// Read an upload retained by a pin or by a stored media block.
     /// # Errors
     /// Invalid identifier, corrupt content or storage failure.
     pub async fn get_blob(&self, owner: &str, digest: &str) -> Result<Option<Vec<u8>>> {
         key_part(owner)?;
         let hash = parse_sha256_digest(digest)?;
         let mut db = self.reader().await?;
-        let row = sqlx::query("SELECT * FROM blobs WHERE owner=? AND sha256=? AND pinned=1")
+        let row = sqlx::query("SELECT * FROM available_uploads WHERE owner=? AND sha256=?")
             .bind(owner)
             .bind(hash.as_slice())
             .fetch_optional(&mut *db)
@@ -289,7 +327,7 @@ impl Sqlite {
         row.map(|r| compression::decode(&r, &mut zstd::bulk::Decompressor::default()))
             .transpose()
     }
-    /// Check a pin without reading content.
+    /// Check upload availability without reading content.
     /// # Errors
     /// Invalid identifier or database failure.
     pub async fn has_blob(&self, owner: &str, digest: &str) -> Result<bool> {
@@ -297,7 +335,7 @@ impl Sqlite {
         let hash = parse_sha256_digest(digest)?;
         let mut db = self.reader().await?;
         Ok(sqlx::query!(
-            "SELECT id FROM blobs WHERE owner=? AND sha256=? AND pinned=1",
+            "SELECT id FROM available_uploads WHERE owner=? AND sha256=?",
             owner,
             hash.as_slice()
         )
@@ -323,25 +361,45 @@ impl Sqlite {
             != 0)
     }
 }
-fn parse_sha256_digest(digest: &str) -> Result<[u8; 32]> {
-    let hex = digest.strip_prefix("urn:sha256:").unwrap_or(digest);
-    if hex.len() != 64 {
-        return Err(Error::Invalid("sha256 digest must be 64 hex characters"));
-    }
-    let mut out = [0u8; 32];
-    for (idx, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let hi = hex_nibble(chunk[0])?;
-        let lo = hex_nibble(chunk[1])?;
-        out[idx] = (hi << 4) | lo;
-    }
-    Ok(out)
+fn parse_sha256_digest(digest: &str) -> Result<Hash> {
+    BlobReference::parse_sha256(digest).ok_or(Error::Invalid("expected a SHA-256 digest"))
 }
 
-const fn hex_nibble(byte: u8) -> Result<u8> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(Error::Invalid("invalid hex character in sha256 digest")),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn collected_preflight_hit_is_reencoded_before_writing_references() -> Result<()> {
+        let db = Sqlite::memory().await?;
+        let bytes = vec![7; 4096];
+        let reference = db
+            .put_blob("owner", &bytes, "application/octet-stream", None)
+            .await?;
+        let digest = reference.digest.unwrap();
+        let mut pending = Pending::default();
+        let key = pending.add("owner", bytes.clone())?;
+        let batch = pending.prepare(&db).await?;
+        assert!(batch.encoded.is_empty());
+        assert!(db.release_blob("owner", &digest).await?);
+        db.checkpoint().await?;
+        assert_eq!(db.storage_stats().await?.blob_count, 0);
+
+        let mut writes = 0;
+        batch
+            .commit(&db, async |connection, batch| {
+                writes += 1;
+                sqlx::query!(
+                    "UPDATE blobs SET uploaded=1,pinned=1 WHERE id=?",
+                    batch.id("owner", key)
+                )
+                .execute(connection)
+                .await?;
+                Ok(())
+            })
+            .await?;
+        assert_eq!(writes, 1);
+        assert_eq!(db.get_blob("owner", &digest).await?, Some(bytes));
+        Ok(())
     }
 }

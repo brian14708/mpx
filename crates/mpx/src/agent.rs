@@ -11,7 +11,7 @@ use std::{
 };
 
 use clap::ValueEnum;
-use mpx_protocol::Protocol;
+use mpx_model::Protocol;
 use mpx_store::{Recorder, RecorderConfig};
 use mpx_tower::BoxError;
 use nix::{
@@ -68,7 +68,10 @@ impl Agent {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the command combines executable, telemetry, environment, and request configuration"
+    )]
     fn command(
         self,
         executable: PathBuf,

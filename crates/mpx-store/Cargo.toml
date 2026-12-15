@@ -6,50 +6,46 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-default = ["sqlite"]
+default = ["recorder", "sqlite"]
+recorder = ["dep:tokio"]
 sqlite = [
+    "dep:fastcdc",
+    "dep:futures-executor",
     "dep:futures-util",
     "dep:percent-encoding",
+    "dep:sha2",
     "dep:sqlx",
     "dep:tempfile",
     "dep:tokio",
     "dep:zstd",
-    "tokio/sync",
+    "serde_json/raw_value",
     "tokio/time",
 ]
 conformance = []
 
 [dependencies]
-async-channel = { workspace = true }
 base64.workspace = true
+fastcdc = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 mpx-graph.workspace = true
-mpx-protocol.workspace = true
+mpx-model.workspace = true
 percent-encoding = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
-sha2.workspace = true
+sha2 = { workspace = true, optional = true }
 sqlx = { workspace = true, features = ["macros"], optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "sync"], optional = true }
 zstd = { workspace = true, optional = true }
 
 [build-dependencies]
+futures-executor = { workspace = true, optional = true }
 percent-encoding = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["rt"], optional = true }
 
 [dev-dependencies]
-bytes.workspace = true
-flate2.workspace = true
-futures-util.workspace = true
-http.workspace = true
-http-body.workspace = true
-http-body-util.workspace = true
-mpx-tower = { workspace = true, features = ["store"] }
 tokio = { workspace = true, features = ["macros"] }
-tower = { workspace = true, features = ["util"] }
 
 [lints]
 workspace = true

@@ -1,7 +1,7 @@
 use std::{env, str::FromStr};
 
 use http::{HeaderName, HeaderValue, Uri, header::AUTHORIZATION};
-use mpx_protocol::Protocol;
+use mpx_model::Protocol;
 use mpx_tower::{BoxError, Upstream};
 
 use crate::invalid;
@@ -14,6 +14,14 @@ enum Provider {
 }
 
 impl Provider {
+    const fn for_protocol(protocol: Protocol) -> Self {
+        match protocol {
+            Protocol::Messages => Self::Anthropic,
+            Protocol::GenerateContent | Protocol::Interactions => Self::Gemini,
+            _ => Self::OpenAi,
+        }
+    }
+
     const fn base(self) -> &'static str {
         match self {
             Self::Anthropic => "https://api.anthropic.com",
@@ -70,6 +78,13 @@ impl Provider {
     }
 }
 
+pub(crate) const fn client_catalog_provider(protocol: Protocol) -> &'static str {
+    match Provider::for_protocol(protocol) {
+        Provider::Gemini => "google",
+        provider => provider.name(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ModelSelector {
     provider: Provider,
@@ -117,14 +132,7 @@ impl Target {
         key_env: Option<String>,
     ) -> Result<Self, BoxError> {
         let (provider, protocol, model) = model.map_or_else(
-            || {
-                let provider = match native {
-                    Protocol::Messages => Provider::Anthropic,
-                    Protocol::GenerateContent | Protocol::Interactions => Provider::Gemini,
-                    _ => Provider::OpenAi,
-                };
-                (provider, None, None)
-            },
+            || (Provider::for_protocol(native), None, None),
             |selection| {
                 (
                     selection.provider,
@@ -156,18 +164,35 @@ impl Target {
     }
 
     pub(crate) fn catalog_provider(&self) -> Option<&'static str> {
-        let host = self.upstream.base_uri.host()?;
-        if host.eq_ignore_ascii_case("openrouter.ai") {
-            return Some("openrouter");
+        match catalog_origin(self.provider, &self.upstream.base_uri)? {
+            CatalogOrigin::Known(id) | CatalogOrigin::Reference(id) => Some(id),
         }
-        let (domain, provider) = match self.provider {
-            "anthropic" => ("api.anthropic.com", "anthropic"),
-            "openai" => ("api.openai.com", "openai"),
-            "gemini" => ("generativelanguage.googleapis.com", "google"),
-            _ => return None,
-        };
-        host.eq_ignore_ascii_case(domain).then_some(provider)
     }
+}
+
+pub(crate) enum CatalogOrigin {
+    Known(&'static str),
+    Reference(&'static str),
+}
+
+/// Custom endpoints use `OpenRouter` listings as a reference for capabilities and prices.
+/// A provider mismatch on a recognized host leaves the catalog unresolved.
+pub(crate) fn catalog_origin(provider: &str, uri: &Uri) -> Option<CatalogOrigin> {
+    let host = uri.host()?;
+    if host.eq_ignore_ascii_case("openrouter.ai") {
+        return Some(CatalogOrigin::Known("openrouter"));
+    }
+    for (domain, expected, catalog_id) in [
+        ("api.anthropic.com", "anthropic", "anthropic"),
+        ("api.openai.com", "openai", "openai"),
+        ("generativelanguage.googleapis.com", "gemini", "google"),
+    ] {
+        if host.eq_ignore_ascii_case(domain) {
+            return (provider == expected).then_some(CatalogOrigin::Known(catalog_id));
+        }
+    }
+    matches!(uri.scheme_str(), Some("http" | "https"))
+        .then_some(CatalogOrigin::Reference("openrouter"))
 }
 
 fn base_uri(base: &str, provider: Provider) -> Result<Uri, BoxError> {
@@ -330,7 +355,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(translated.provider, "openai");
-        assert_eq!(translated.catalog_provider(), None);
+        assert_eq!(translated.catalog_provider(), Some("openrouter"));
+        assert_eq!(
+            translated.upstream.base_uri,
+            "https://openai.example/prefix"
+        );
         assert_eq!(translated.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(translated.credential.0, AUTHORIZATION);
         assert_eq!(
@@ -343,6 +372,8 @@ mod tests {
         assert_eq!(translated.catalog_provider(), Some("openai"));
         translated.upstream.base_uri = "https://OpenRouter.ai/api".parse().unwrap();
         assert_eq!(translated.catalog_provider(), Some("openrouter"));
+        translated.upstream.base_uri = Provider::Anthropic.base().parse().unwrap();
+        assert_eq!(translated.catalog_provider(), None);
         assert!(translated.credential.1.is_sensitive());
 
         let gemini = Target::resolve(
@@ -353,7 +384,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gemini.provider, "gemini");
-        assert_eq!(gemini.catalog_provider(), None);
+        assert_eq!(gemini.catalog_provider(), Some("openrouter"));
         assert_eq!(gemini.credential.0, "x-goog-api-key");
         assert_eq!(gemini.credential.1.to_str().unwrap(), expected_key);
 

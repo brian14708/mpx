@@ -43,7 +43,7 @@ fn mask_fields(redactor: &mut Redactor<'_>, built: &BuiltRules, fields: &[String
 }
 
 fuzz_target!(|input: Input| {
-    let built = BuiltRules::new(&input.rules, false);
+    let built = BuiltRules::new(&input.rules);
     let fields: Vec<String> = input
         .fields
         .iter()
@@ -51,11 +51,11 @@ fuzz_target!(|input: Input| {
         .map(|tokens| render_field(tokens, &built.samples))
         .collect();
 
-    let mut redactor = input.session.build(&built.rules, false);
+    let mut redactor = input.session.build(&built.rules);
     let outcome = mask_fields(&mut redactor, &built, &fields);
     let map = redactor.finish();
 
-    let mut again = input.session.build(&built.rules, false);
+    let mut again = input.session.build(&built.rules);
     assert_eq!(
         mask_fields(&mut again, &built, &fields),
         outcome,

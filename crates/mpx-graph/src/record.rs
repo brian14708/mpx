@@ -1,7 +1,7 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
 use bon::Builder;
-use mpx_protocol::{ApiError, Extensions, Message, ModelRequest, ModelResponse, ResponseId};
+use mpx_model::{ApiError, Extensions, Message, ModelRequest, ModelResponse, Protocol, ResponseId};
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
@@ -59,6 +59,18 @@ pub enum CallOutcome {
     },
 }
 
+impl From<ModelResponse> for CallOutcome {
+    fn from(response: ModelResponse) -> Self {
+        Self::complete(response)
+    }
+}
+
+impl From<ApiError> for CallOutcome {
+    fn from(error: ApiError) -> Self {
+        Self::Error { error }
+    }
+}
+
 impl CallOutcome {
     /// Records a complete response whose replayable message is [`ModelResponse::to_message`].
     #[must_use]
@@ -91,18 +103,32 @@ impl CallOutcome {
         }
     }
 
-    pub(crate) fn observed_reply(&self) -> Option<Cow<'_, Message>> {
+    /// Borrow the captured output blocks, including a partial response when
+    /// interrupted. An explicit replay message takes precedence over the
+    /// original response.
+    #[must_use]
+    pub fn observed_blocks(&self) -> Option<&[mpx_model::Block]> {
         match self {
-            Self::Interrupted { partial, .. } => partial
-                .as_ref()
-                .map(|partial| Cow::Owned(partial.to_message())),
-            _ => self.reply(),
+            Self::Complete {
+                reply: Some(reply), ..
+            } => Some(&reply.content),
+            _ => Some(&self.observed_response()?.content),
+        }
+    }
+
+    /// Captured response, including a partial response when the call was interrupted.
+    #[must_use]
+    pub const fn observed_response(&self) -> Option<&ModelResponse> {
+        match self {
+            Self::Complete { response, .. } => Some(response),
+            Self::Interrupted { partial, .. } => partial.as_ref(),
+            Self::Error { .. } => None,
         }
     }
 
     /// ID of the completed provider response, when available.
     #[must_use]
-    pub fn response_id(&self) -> Option<&str> {
+    pub const fn response_id(&self) -> Option<&ResponseId> {
         match self {
             Self::Complete { response, .. } if !response.id.is_empty() => Some(&response.id),
             _ => None,
@@ -227,6 +253,10 @@ pub struct CallLinks {
     /// Client-assigned request ID (e.g. Claude `x-client-request-id`).
     #[builder(into)]
     pub client_request_id: Option<String>,
+    /// Non-secret provider or account namespace for continuation IDs. Calls
+    /// with different scopes cannot be linked by a previous response ID.
+    #[builder(into)]
+    pub response_scope: Option<String>,
     /// Provider HTTP request ID (e.g. `request-id` / `x-request-id`).
     #[builder(into)]
     pub request_id: Option<String>,
@@ -240,6 +270,7 @@ impl CallLinks {
     pub const fn is_empty(&self) -> bool {
         self.turn_id.is_none()
             && self.client_request_id.is_none()
+            && self.response_scope.is_none()
             && self.request_id.is_none()
             && self.trace.is_none()
     }
@@ -283,7 +314,35 @@ pub struct CallRecord {
     pub extensions: Extensions,
 }
 
+/// A response identifier in the client protocol and issuing scope where it was observed.
+/// Within a thread, identical IDs from different protocols or accounts are distinct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ResponseKey<'a> {
+    /// Provider-assigned response ID.
+    pub response_id: &'a str,
+    /// Client protocol, falling back to the observed reply when unknown.
+    pub protocol: Option<Protocol>,
+    /// Non-secret provider or account namespace recorded in [`CallLinks`].
+    pub scope: Option<&'a str>,
+}
+
 impl CallRecord {
+    /// Capture an ordinary turn with a response, an API error, or an explicit
+    /// [`CallOutcome`]. Use [`Self::builder`] to supply additional metadata.
+    pub fn new(
+        id: impl Into<String>,
+        sequence: u64,
+        request: ModelRequest,
+        outcome: impl Into<CallOutcome>,
+    ) -> Self {
+        Self::builder()
+            .id(id)
+            .sequence(sequence)
+            .request(request)
+            .outcome(outcome.into())
+            .build()
+    }
+
     /// Validate this call's identity and reported thread metadata.
     ///
     /// # Errors
@@ -297,39 +356,34 @@ impl CallRecord {
             .map_or(Ok(()), ThreadMetadata::validate)
     }
 
+    // The upstream can use a different protocol. The caller continues the ID
+    // on the client protocol, when available.
+    pub(crate) fn response_protocol(&self) -> Option<Protocol> {
+        self.request
+            .protocol
+            .or_else(|| self.outcome.observed_response()?.protocol)
+    }
+
+    /// Identity of the response this request explicitly continues.
+    #[must_use]
+    pub fn continuation_key(&self) -> Option<ResponseKey<'_>> {
+        Some(ResponseKey {
+            response_id: self.previous_response()?.as_str(),
+            protocol: self.response_protocol(),
+            scope: self.links.response_scope.as_deref(),
+        })
+    }
+
     /// ID of the provider response this request explicitly continues.
     #[must_use]
-    pub fn previous_response(&self) -> Option<&ResponseId> {
-        self.request
-            .continuation
-            .as_ref()
-            .map(|state| &state.previous_response_id)
+    pub const fn previous_response(&self) -> Option<&ResponseId> {
+        self.request.previous_response_id.as_ref()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn deserialization_defaults_fields_added_after_the_original_record_format() {
-        let record = CallRecord::builder()
-            .id("call")
-            .sequence(1)
-            .request(ModelRequest::builder().model("model").build())
-            .outcome(CallOutcome::interrupted(None))
-            .build();
-        let mut legacy = serde_json::to_value(&record).unwrap();
-        let fields = legacy.as_object_mut().unwrap();
-        for field in ["kind", "agent", "thread", "user_agent"] {
-            fields.remove(field);
-        }
-
-        assert_eq!(
-            serde_json::from_value::<CallRecord>(legacy).unwrap(),
-            record
-        );
-    }
 
     #[test]
     fn thread_metadata_round_trips_roles_and_labels() {

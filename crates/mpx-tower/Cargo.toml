@@ -22,13 +22,14 @@ http-body.workspace = true
 http-body-util.workspace = true
 httpdate.workspace = true
 memchr.workspace = true
+mpx-codec.workspace = true
 mpx-graph = { workspace = true, optional = true }
-mpx-protocol.workspace = true
+mpx-model.workspace = true
 mpx-redact.workspace = true
-mpx-store = { workspace = true, optional = true }
+mpx-store = { workspace = true, optional = true, features = ["recorder"] }
 percent-encoding.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sync_wrapper.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"], optional = true }
@@ -40,6 +41,8 @@ zstd.workspace = true
 [dev-dependencies]
 criterion = { workspace = true, features = ["async_tokio"] }
 eventsource-stream.workspace = true
+rstest.workspace = true
+mpx-store = { workspace = true, features = ["sqlite"] }
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 tower = { workspace = true, features = ["buffer", "limit", "util"] }
 
@@ -48,4 +51,8 @@ workspace = true
 
 [[bench]]
 name = "gateway"
+harness = false
+
+[[bench]]
+name = "translate"
 harness = false

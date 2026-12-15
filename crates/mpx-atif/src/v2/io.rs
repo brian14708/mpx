@@ -1,15 +1,18 @@
 //! NDJSON streaming I/O (`.atif.jsonl`, `.atif-e.jsonl`) and `.atif.tar.zst` archive packaging.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     io::{self, BufRead, BufReader, Cursor, Read, Write},
 };
 
 use flate2::read::MultiGzDecoder;
+use mpx_model::BlobReference;
+use serde::{Serialize, Serializer as _, ser::SerializeMap as _};
 
 use crate::{Error, Result};
 
 use super::{
+    archive::{self, Payloads},
     truncate::OffloadedBlob,
     wire::{
         AtifEventsDocument, AtifRecord, AtifTrajectoriesDocument, DocumentMeta, DocumentType,
@@ -40,57 +43,31 @@ pub struct ArchiveContents {
 /// 4. Pass-through `extension` records
 ///
 /// # Errors
-/// Returns an error if serialization or writing fails.
+/// Returns an error for conflicting extension targets, serialization or I/O failures.
 pub fn write_trajectories_jsonl(
     doc: &AtifTrajectoriesDocument,
     writer: &mut impl Write,
 ) -> Result<()> {
-    write_record(
-        writer,
-        &AtifRecord::Meta {
-            meta: doc.meta.clone(),
-        },
-    )?;
+    doc.validate_extension_targets()?;
+    write_record(writer, "meta", None, None, &doc.meta)?;
     for session in &doc.sessions {
         write_record(
             writer,
-            &AtifRecord::Session {
-                session_id: session.session_id.clone(),
-                session: session.session.clone(),
-            },
+            "session",
+            Some(&session.session_id),
+            None,
+            &session.session,
         )?;
     }
     for entry in &doc.trajectories {
-        write_record(
-            writer,
-            &AtifRecord::Trajectory {
-                session_id: entry.session_id.clone(),
-                trajectory_id: entry.trajectory_id.clone(),
-                trajectory: entry.trajectory.clone(),
-            },
-        )?;
+        let session = entry.session_id.as_deref();
+        let trajectory = Some(entry.trajectory_id.as_str());
+        write_record(writer, "trajectory", session, trajectory, &entry.trajectory)?;
         for step in &entry.steps {
-            write_record(
-                writer,
-                &AtifRecord::Step {
-                    session_id: entry.session_id.clone(),
-                    trajectory_id: entry.trajectory_id.clone(),
-                    step: step.clone(),
-                },
-            )?;
+            write_record(writer, "step", session, trajectory, step)?;
         }
     }
-    for ext in &doc.extensions {
-        write_record(
-            writer,
-            &AtifRecord::Extension {
-                session_id: ext.session_id.clone(),
-                trajectory_id: ext.trajectory_id.clone(),
-                extension: ext.extension.clone(),
-            },
-        )?;
-    }
-    Ok(())
+    write_extensions(writer, &doc.extensions)
 }
 
 /// Writes an `events` document as ATIF v2.0 NDJSON (`.atif-e.jsonl`).
@@ -98,37 +75,52 @@ pub fn write_trajectories_jsonl(
 /// # Errors
 /// Returns an error if serialization or writing fails.
 pub fn write_events_jsonl(doc: &AtifEventsDocument, writer: &mut impl Write) -> Result<()> {
-    write_record(
-        writer,
-        &AtifRecord::Meta {
-            meta: doc.meta.clone(),
-        },
-    )?;
+    write_record(writer, "meta", None, None, &doc.meta)?;
     for event in &doc.events {
         write_record(
             writer,
-            &AtifRecord::Event {
-                session_id: event.session_id.clone(),
-                trajectory_id: event.trajectory_id.clone(),
-                event: Box::new(event.event.clone()),
-            },
+            "event",
+            event.session_id.as_deref(),
+            event.trajectory_id.as_deref(),
+            &event.event,
         )?;
     }
-    for ext in &doc.extensions {
+    write_extensions(writer, &doc.extensions)
+}
+
+fn write_extensions(writer: &mut impl Write, extensions: &[ExtensionRecord]) -> Result<()> {
+    for ext in extensions {
         write_record(
             writer,
-            &AtifRecord::Extension {
-                session_id: ext.session_id.clone(),
-                trajectory_id: ext.trajectory_id.clone(),
-                extension: ext.extension.clone(),
-            },
+            "extension",
+            ext.session_id.as_deref(),
+            ext.trajectory_id.as_deref(),
+            &ext.extension,
         )?;
     }
     Ok(())
 }
 
-fn write_record(writer: &mut impl Write, record: &AtifRecord) -> Result<()> {
-    serde_json::to_writer(&mut *writer, record)?;
+// The discriminator doubles as the payload key. Serialize directly from
+// borrowed fields to avoid cloning each step and its potentially large outputs.
+fn write_record(
+    writer: &mut impl Write,
+    kind: &str,
+    session: Option<&str>,
+    trajectory: Option<&str>,
+    payload: &impl Serialize,
+) -> Result<()> {
+    let mut serializer = serde_json::Serializer::new(&mut *writer);
+    let mut record = serializer.serialize_map(None)?;
+    record.serialize_entry("type", kind)?;
+    if let Some(id) = session {
+        record.serialize_entry("session_id", id)?;
+    }
+    if let Some(id) = trajectory {
+        record.serialize_entry("trajectory_id", id)?;
+    }
+    record.serialize_entry(kind, payload)?;
+    record.end()?;
     writer.write_all(b"\n")?;
     Ok(())
 }
@@ -138,7 +130,10 @@ fn write_record(writer: &mut impl Write, record: &AtifRecord) -> Result<()> {
 /// # Errors
 /// Returns an error if the stream is not an `ATIF-v2.x` `trajectories` document or contains
 /// malformed records.
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "JSONL decoding keeps record framing, validation, and trajectory assembly in one streaming loop"
+)]
 pub fn read_trajectories_jsonl(reader: impl Read) -> Result<AtifTrajectoriesDocument> {
     let mut buf = BufReader::new(auto_decompress(reader)?);
     let mut line = String::new();
@@ -249,12 +244,14 @@ pub fn read_trajectories_jsonl(reader: impl Read) -> Result<AtifTrajectoriesDocu
     }
 
     let meta = meta.ok_or_else(|| Error::Invalid("missing line-1 meta record".to_owned()))?;
-    Ok(AtifTrajectoriesDocument::builder()
+    let doc = AtifTrajectoriesDocument::builder()
         .meta(meta)
         .sessions(sessions)
         .trajectories(trajectories)
         .extensions(extensions)
-        .build())
+        .build();
+    doc.validate_extension_targets()?;
+    Ok(doc)
 }
 
 /// Reads an ATIF v2.0 `events` NDJSON stream (`.atif-e.jsonl`).
@@ -263,8 +260,23 @@ pub fn read_trajectories_jsonl(reader: impl Read) -> Result<AtifTrajectoriesDocu
 /// headerless streams, and transparent `.zst`/`.gz` decompression.
 ///
 /// # Errors
-/// Returns an error if a non-final line is malformed or the header declares a non-`events` type.
+/// Rejects malformed records, including complete but invalid final records.
+/// Only a truncated JSON value at the end of the stream is recoverable.
+/// Use [`read_events_jsonl_strict`] for a finalized file.
 pub fn read_events_jsonl(reader: impl Read) -> Result<AtifEventsDocument> {
+    read_events(reader, true)
+}
+
+/// Read a finalized events file, requiring the last JSON value to be complete.
+/// As with [`read_events_jsonl`], a trailing newline is optional.
+///
+/// # Errors
+/// Rejects malformed and truncated records, including a torn final row.
+pub fn read_events_jsonl_strict(reader: impl Read) -> Result<AtifEventsDocument> {
+    read_events(reader, false)
+}
+
+fn read_events(reader: impl Read, recover_final_line: bool) -> Result<AtifEventsDocument> {
     let mut buf = BufReader::new(auto_decompress(reader)?);
     let mut meta: Option<DocumentMeta> = None;
     let mut events = Vec::new();
@@ -283,9 +295,8 @@ pub fn read_events_jsonl(reader: impl Read) -> Result<AtifEventsDocument> {
         }
         let parsed = match serde_json::from_str(trimmed) {
             Ok(record) => record,
-            Err(err) => {
-                // Crash-tolerant reader: ignore an unterminated/unparseable final line,
-                // but reject malformed lines that are followed by more data.
+            Err(err) if recover_final_line && err.is_eof() => {
+                // A crash can leave an incomplete final JSON value.
                 let mut has_more = false;
                 loop {
                     peek.clear();
@@ -302,6 +313,7 @@ pub fn read_events_jsonl(reader: impl Read) -> Result<AtifEventsDocument> {
                 }
                 break;
             }
+            Err(err) => return Err(err.into()),
         };
         match parsed {
             AtifRecord::Meta { meta: header } => {
@@ -413,13 +425,51 @@ fn auto_decompress<R: Read>(mut reader: R) -> Result<AutoReader<R>> {
 /// followed by optional `atif-e.jsonl` and deduplicated `blobs/sha256/<2-hex>/<64-hex>` entries.
 ///
 /// # Errors
-/// Returns an error if encoding, compression, or writing fails.
+/// Returns an error if a local blob is missing, malformed or corrupt, or writing fails.
+/// Use [`write_archive_tar_zst_with_resolver`] for stores with digest-only uploads.
 pub fn write_archive_tar_zst(
     doc: &AtifTrajectoriesDocument,
     blobs: &[OffloadedBlob],
     events: Option<&AtifEventsDocument>,
     writer: impl Write,
 ) -> Result<()> {
+    write_archive_tar_zst_with_resolver(doc, blobs, events, writer, |_| Ok(None))
+}
+
+/// Write an archive, resolving additional local SHA-256 references on demand.
+///
+/// The resolver receives a canonical digest URN once per missing payload across
+/// both documents. Only one resolved payload needs to be held at a time.
+/// External URLs and provider files remain external. Stage the output before
+/// publishing it, since a resolver or write error may leave a partial archive.
+///
+/// # Errors
+/// Returns an error for conflicting session IDs, missing or inconsistent
+/// payloads, or I/O failures.
+pub fn write_archive_tar_zst_with_resolver(
+    doc: &AtifTrajectoriesDocument,
+    blobs: &[OffloadedBlob],
+    events: Option<&AtifEventsDocument>,
+    writer: impl Write,
+    mut resolve: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
+) -> Result<()> {
+    let mut required = Payloads::collect(doc, events)?;
+    let mut supplied = BTreeMap::new();
+    for blob in blobs {
+        let digest = archive::verify(&blob.archive_path, &blob.bytes)?;
+        let urn = BlobReference::sha256_urn(&digest);
+        if blob.digest_hex != urn["urn:sha256:".len()..]
+            || blob.reference.digest.as_deref() != Some(urn.as_str())
+            || blob.reference.uri.as_deref() != Some(&blob.archive_path)
+        {
+            return Err(Error::Invalid(
+                "inconsistent offloaded blob metadata".into(),
+            ));
+        }
+        required.require(&blob.reference)?;
+        required.check_size(&digest, blob.bytes.len())?;
+        supplied.insert(digest, blob);
+    }
     let mut archive = tar::Builder::new(zstd::stream::write::Encoder::new(writer, 3)?);
 
     // Entry 1 (MUST be first per RFC 0004): atif.jsonl
@@ -428,16 +478,22 @@ pub fn write_archive_tar_zst(
     write_ustar_entry(&mut archive, "atif.jsonl", &atif_bytes)?;
 
     if let Some(events_doc) = events {
-        let mut events_bytes = Vec::new();
-        write_events_jsonl(events_doc, &mut events_bytes)?;
-        write_ustar_entry(&mut archive, "atif-e.jsonl", &events_bytes)?;
+        atif_bytes.clear();
+        write_events_jsonl(events_doc, &mut atif_bytes)?;
+        write_ustar_entry(&mut archive, "atif-e.jsonl", &atif_bytes)?;
     }
 
-    let mut written_paths = BTreeSet::new();
-    for blob in blobs {
-        if written_paths.insert(blob.archive_path.as_str()) {
+    for digest in required.digests() {
+        if let Some(blob) = supplied.get(digest) {
             write_ustar_entry(&mut archive, &blob.archive_path, &blob.bytes)?;
+            continue;
         }
+        let bytes = resolve(&BlobReference::sha256_urn(digest))?
+            .ok_or_else(|| Payloads::missing(digest))?;
+        let name = BlobReference::sha256_path(digest);
+        required.check_size(digest, bytes.len())?;
+        archive::verify(&name, &bytes)?;
+        write_ustar_entry(&mut archive, &name, &bytes)?;
     }
 
     archive.into_inner()?.finish()?;
@@ -448,8 +504,8 @@ pub fn write_archive_tar_zst(
 /// hardlinks, and device nodes per RFC 0004.
 ///
 /// # Errors
-/// Returns an error if the archive is malformed, contains unsafe entries, or is missing
-/// `atif.jsonl`.
+/// Returns an error for malformed entries, inconsistent session IDs,
+/// missing or corrupt local payloads, or a missing `atif.jsonl`.
 pub fn read_archive_tar_zst(reader: impl Read) -> Result<ArchiveContents> {
     let decoder = zstd::stream::read::Decoder::new(reader)?;
     let mut archive = tar::Archive::new(decoder);
@@ -476,22 +532,33 @@ pub fn read_archive_tar_zst(reader: impl Read) -> Result<ArchiveContents> {
             "atif.jsonl" if trajectories.is_none() => {
                 trajectories = Some(read_trajectories_jsonl(entry)?);
             }
-            "atif-e.jsonl" if events.is_none() => events = Some(read_events_jsonl(entry)?),
+            "atif-e.jsonl" if events.is_none() => events = Some(read_events_jsonl_strict(entry)?),
             "atif.jsonl" | "atif-e.jsonl" => {
                 return Err(Error::Invalid(format!("duplicate archive entry: {path}")));
             }
             _ => {
                 let mut bytes = Vec::new();
                 entry.read_to_end(&mut bytes)?;
+                if path.starts_with("blobs/") {
+                    archive::verify(&path, &bytes)?;
+                }
                 if blobs.insert(path, bytes).is_some() {
                     return Err(Error::Invalid("duplicate blob entry".to_owned()));
                 }
             }
         }
     }
+    let trajectories =
+        trajectories.ok_or_else(|| Error::Invalid("archive missing atif.jsonl".to_owned()))?;
+    let required = Payloads::collect(&trajectories, events.as_ref())?;
+    for digest in required.digests() {
+        let bytes = blobs
+            .get(&BlobReference::sha256_path(digest))
+            .ok_or_else(|| Payloads::missing(digest))?;
+        required.check_size(digest, bytes.len())?;
+    }
     Ok(ArchiveContents {
-        trajectories: trajectories
-            .ok_or_else(|| Error::Invalid("archive missing atif.jsonl".to_owned()))?,
+        trajectories,
         events,
         blobs,
     })

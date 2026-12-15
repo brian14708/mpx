@@ -14,11 +14,10 @@ use tower_layer::Layer;
 use tower_service::Service;
 
 #[cfg(feature = "store")]
-use mpx_protocol::ClientContext;
-use mpx_protocol::{
-    ApiError, ApiErrorKind, Endpoint, Error as ProtocolError, RequestContext, RequestExt as _,
-    Transcoder,
-};
+use mpx_codec::ClientContext;
+use mpx_codec::Error as CodecError;
+use mpx_codec::{Endpoint, RequestContext, RequestExt as _, Transcoder};
+use mpx_model::{ApiError, ApiErrorKind};
 
 use crate::{
     BoxError, ModelService, ServiceError,
@@ -215,17 +214,23 @@ where
         if let Some(capture) = capture {
             capture.endpoint(endpoint.as_ref());
         }
-        if let Some(endpoint) = &endpoint
-            && let Some(result) = transcoder.local_response(endpoint, &parts)
-        {
+        if let Some(endpoint) = endpoint.as_ref().filter(|endpoint| endpoint.is_local()) {
+            // Validate the same bodyless request the public HTTP decoder sees.
+            // Keep the selected endpoint so a custom matcher runs only once.
+            parts.extensions.insert(endpoint.clone());
+            let request = transcoder
+                .decode_request_head(parts)
+                .map_err(|error| (protocol, error.to_api_error()))?;
             #[cfg(feature = "store")]
             if let Some(capture) = capture
-                && let Ok(Some(session_id)) =
-                    transcoder.session_id_from_headers(protocol, &parts.headers)
+                && let Some(session_id) = &request.body().session_id
             {
-                capture.use_session(&session_id);
+                capture.use_session(session_id);
             }
-            return result
+            let (parts, _) = request.into_parts();
+            return endpoint
+                .local_response(&parts)
+                .expect("local endpoints provide a discovery response")
                 .map(|response| response.map(|json| bytes_body(json_bytes(json))))
                 .map_err(|error| (protocol, error.to_api_error()));
         }
@@ -247,7 +252,7 @@ where
         if let Some(capture) = capture {
             capture.reject(&error);
         }
-        encode_http_error(transcoder, protocol, &error)
+        encode_http_error(protocol, &error)
     })
 }
 
@@ -325,7 +330,7 @@ where
     let response = http::Response::from_parts(parts, body);
     match client {
         Some(client) => encode_gateway_response(transcoder, response, &client).await,
-        None => encode_native_response(transcoder, response, None),
+        None => encode_native_response(response, None),
     }
     .map_err(|error| error.to_api_error())
 }
@@ -336,7 +341,7 @@ fn api_error(error: &BoxError) -> ApiError {
     {
         return error;
     }
-    if let Some(error) = error.downcast_ref::<ProtocolError>() {
+    if let Some(error) = error.downcast_ref::<CodecError>() {
         return error.to_api_error();
     }
     if let Some(error) = error.downcast_ref::<ServiceError>() {

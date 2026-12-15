@@ -1,7 +1,7 @@
 use tower_service::Service;
 
 use crate::{BoxError, ResponseBody};
-use mpx_protocol::ModelRequest;
+use mpx_model::ModelRequest;
 
 /// A Tower service that accepts model requests and returns gateway response bodies.
 ///

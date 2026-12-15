@@ -1,24 +1,84 @@
 //! Contracts for the message graph.
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use mpx_graph::{
-    CallOutcome, CallPath, CallRecord, Error, MessageGraph, MessageNode, Result, StepPart, Thread,
+    CallOutcome, CallPath, CallRecord, Error, MessageGraph, Result, StepPart, Thread,
     ThreadMetadata, ThreadRole,
 };
-use mpx_protocol::{
-    ContentBlock, Continuation, Message, ModelRequest, ModelResponse, Role, StopReason, Transcoder,
-};
+use mpx_model::{Block, Message, ModelRequest, ModelResponse, Protocol, Role, StopReason};
 use proptest::prelude::*;
 use serde_json::json;
 
 #[test]
+fn continuations_match_only_a_unique_compatible_protocol_and_scope() -> Result<()> {
+    let parent = |id: &str, protocol, scope: &str| {
+        let mut input = request(vec![Message::user(id)], None);
+        input.protocol = protocol;
+        let mut r = CallRecord::new(id, 1, input, response("shared", "parent"));
+        r.links.response_scope = Some(scope.to_owned());
+        r
+    };
+    let check = |mut records: Vec<CallRecord>, protocol, expected: &str| -> Result<()> {
+        let mut child = request(vec![Message::user("next")], Some("shared"));
+        child.protocol = protocol;
+        let mut call = CallRecord::new("child", 2, child, response("new", "end"));
+        call.links.response_scope = Some("a".into());
+        records.push(call);
+        let g = MessageGraph::from_calls("s", records)?;
+        assert_eq!(g.thread("child").unwrap().root().id(), expected);
+        Ok(())
+    };
+    let p = Some(Protocol::Responses);
+    let r = parent("r", p, "a");
+    let i = parent("i", Some(Protocol::Interactions), "a");
+    let b = parent("b", p, "b");
+    let unknown = parent("unknown", None, "a");
+    check(vec![i.clone(), b.clone()], p, "child")?;
+    check(vec![i.clone(), b, r.clone()], p, "r")?;
+    check(vec![r.clone(), i], None, "child")?;
+    check(vec![r.clone(), unknown.clone()], p, "child")?;
+    check(vec![unknown], p, "unknown")?;
+    check(vec![r], None, "r")
+}
+
+#[test]
+fn inferring_a_thread_from_a_continuation_keeps_the_response_namespace() -> Result<()> {
+    let parent = |id, scope: &str, client, upstream| {
+        let mut input = request(vec![Message::user(id)], None);
+        input.protocol = client;
+        let mut reply = response("shared", "reply");
+        reply.protocol = Some(upstream);
+        let mut record = CallRecord::new(id, 1, input, reply);
+        record.links.response_scope = Some(scope.into());
+        record.thread = Some(ThreadMetadata::new(id));
+        record
+    };
+    let r = Protocol::Responses;
+    let i = Protocol::Interactions;
+    let mut child = request(vec![Message::user("continue")], Some("shared"));
+    child.protocol = Some(r);
+    let mut call = CallRecord::new("child", 2, child, response("next", "ok"));
+    call.links.response_scope = Some("one".into());
+    let graph = MessageGraph::from_calls(
+        "s",
+        [
+            parent("other-account", "two", Some(r), r),
+            parent("different-protocol", "one", None, i),
+            parent("correct", "one", Some(r), i),
+            call,
+        ],
+    )?;
+    let thread = graph.thread("child").unwrap();
+    assert_eq!(thread.id(), Some("correct"));
+    assert_eq!(thread.root().id(), "correct");
+    assert_eq!(thread.external_parent(), None);
+    Ok(())
+}
+
+#[test]
 fn snapshots_recover_exact_calls_and_resolve_thread_tips() -> Result<()> {
-    let user = Message::text(Role::User, "weather");
-    let tool = ContentBlock::tool_call("tool_1", "weather", r#"{ "city": "Oakland" }"#);
-    let reply = Message::builder()
-        .role(Role::Assistant)
-        .content(vec![tool])
-        .build();
+    let user = Message::user("weather");
+    let tool = Block::tool_call("tool_1", "weather", r#"{ "city": "Oakland" }"#);
+    let reply = Message::new(Role::Assistant, [tool]);
     let first = record(
         "first",
         1,
@@ -28,17 +88,12 @@ fn snapshots_recover_exact_calls_and_resolve_thread_tips() -> Result<()> {
             reply: Some(reply.clone()),
         },
     );
-    let result = Message::builder()
-        .role(Role::Tool)
-        .content(vec![ContentBlock::ToolResult {
-            call_id: "tool_1".into(),
-            name: Some("weather".to_owned()),
-            content: vec![ContentBlock::text("raining")],
-            discovered_tools: None,
-            is_error: Some(false),
-            extensions: mpx_protocol::Extensions::new(),
-        }])
-        .build();
+    let result = Message::new(
+        Role::Tool,
+        [Block::ToolResult(mpx_model::ToolResultBlock::success(
+            "tool_1", "raining",
+        ))],
+    );
     let continued = request(vec![result.clone()], Some("resp_1"));
     let final_call = record(
         "final",
@@ -53,111 +108,217 @@ fn snapshots_recover_exact_calls_and_resolve_thread_tips() -> Result<()> {
         CallOutcome::complete(response("resp_4", "rain")),
     );
 
-    let mut graph = MessageGraph::empty("conversation");
+    let mut graph = MessageGraph::new("conversation");
     graph.push_call(final_call)?;
     assert_eq!(
-        graph.thread("final").unwrap().external_parent(),
+        graph
+            .thread("final")
+            .unwrap()
+            .external_parent()
+            .map(|key| key.response_id),
         Some("resp_1")
     );
     for call in [first, inline] {
         graph.push_call(call)?;
     }
+    assert_eq!(
+        graph.calls().map(|call| call.id).collect::<Vec<_>>(),
+        ["first", "final", "inline"]
+    );
+    assert_eq!(graph.main_or_latest().map(Thread::tip_id), Some("inline"));
     assert_eq!(graph.call("final").unwrap().request, continued);
     let first = graph.thread("first").unwrap();
     assert!(first.id().is_none());
     assert_eq!(
-        first.tips().map(Thread::tip).collect::<Vec<_>>(),
-        ["inline", "final"]
-    );
-    assert_eq!(
-        graph.tips().map(Thread::tip).collect::<Vec<_>>(),
+        first.tips().map(Thread::tip_id).collect::<Vec<_>>(),
         ["inline", "final"]
     );
     for (id, from) in [("final", 0), ("inline", 2)] {
         let thread = graph.thread(id).unwrap();
         assert_eq!(thread.external_parent(), None);
+        let tip = thread.tip();
+        let submitted = tip.submitted();
+        let nodes = graph.submitted_nodes_rev(id).unwrap();
+        assert_eq!(nodes.len(), submitted.len());
+        assert!(
+            nodes
+                .map(|node| &node.message)
+                .eq(submitted.iter().rev().copied())
+        );
+        assert_eq!(tip.input().collect::<Vec<_>>(), [(from, submitted[from])]);
+        assert_eq!(
+            &graph.submitted_node(id, from).unwrap().message,
+            submitted[from]
+        );
+
         assert_eq!(
             thread
                 .calls()
                 .iter()
-                .map(|call| (call.id, call.submitted_from))
+                .map(|call| (call.id(), call.submitted_from()))
                 .collect::<Vec<_>>(),
             [("first", 0), (id, from)],
+        );
+        assert_eq!(
+            thread
+                .calls_rev()
+                .map(mpx_graph::ThreadCall::id)
+                .collect::<Vec<_>>(),
+            [id, "first"]
+        );
+        assert!(
+            thread
+                .messages_rev()
+                .eq(thread.messages().into_iter().rev())
         );
     }
     Ok(())
 }
 
 #[test]
+fn compact_snapshot_preserves_evidence_and_rejects_corrupt_nodes() -> Result<()> {
+    use mpx_graph::{CallMetrics, Event, Fact, GraphParts, Locator};
+
+    let mut graph = MessageGraph::new("conversation");
+    assert!(graph.main_or_latest().is_none());
+    let capture = |id: &str, seq| {
+        CallRecord::new(
+            id,
+            seq,
+            ModelRequest::new("model", [Message::user("shared"), Message::user(id)]),
+            ModelResponse::text(id),
+        )
+    };
+    graph.push_call(capture("z", 4))?;
+    assert_eq!(graph.call_paths().len(), 1);
+    graph.push_call(capture("a", 4))?;
+    graph.push_call(capture("earlier", 1))?;
+    let order = || {
+        graph
+            .call_paths()
+            .map(|c| c.envelope.id.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(), ["earlier", "a", "z"]);
+    assert!(graph.push_call(capture("z", 9)).is_err());
+    graph.push_event(Event::annotation(
+        "turn",
+        5,
+        Locator::Call { call: "a".into() },
+        Fact::TurnMembership("first".into()),
+    )?)?;
+    let graph = graph
+        .with_call_metrics([("a".into(), CallMetrics::builder().duration_ns(5).build())].into());
+    let bytes = serde_json::to_vec(&graph.clone().into_parts())?;
+    let mut parts: GraphParts = serde_json::from_slice(&bytes)?;
+    assert_eq!(parts.nodes.len(), 4);
+    parts.nodes.reverse();
+    parts.calls.reverse();
+    let restored = MessageGraph::try_from(parts.clone())?;
+    assert_eq!(restored, graph);
+    assert_eq!(restored.call_metrics(), graph.call_metrics());
+    assert_eq!(restored.thread("a").unwrap().turns()[0].id(), "first");
+    assert!(restored.calls().eq(graph.calls()));
+    assert!(restored.clone().into_call("missing").is_none());
+    assert_eq!(restored.into_call("a"), graph.call("a"));
+    parts.nodes[0].message = Message::user("tampered");
+    assert!(matches!(
+        MessageGraph::try_from(parts),
+        Err(Error::Invalid("message node key mismatch"))
+    ));
+    Ok(())
+}
+
+#[test]
+fn changing_the_prefix_keeps_the_same_ids_as_independent_capture() -> Result<()> {
+    use mpx_model::Extensions;
+
+    let prefix = Message::system("rule");
+    let question = Message::user("question");
+    let attachment = |value| {
+        let mut message = Message::user("same text");
+        message.extensions = Extensions::new().with_wire_field(Protocol::Responses, "score", value);
+        message
+    };
+    let items = [
+        vec![prefix.clone(), question.clone()],
+        vec![prefix.clone()],
+        vec![prefix.clone(), attachment(json!(0.0)), question.clone()],
+        vec![prefix.clone(), attachment(json!(-0.0)), question.clone()],
+        vec![prefix.clone(), question.clone()],
+        vec![],
+        vec![prefix, question],
+    ];
+    let mut graph = MessageGraph::new("session");
+    for (i, messages) in items.into_iter().enumerate() {
+        let id = i.to_string();
+        let call = CallRecord::new(
+            &id,
+            i as u64,
+            ModelRequest::new("test", messages),
+            ModelResponse::text("ok"),
+        );
+        let single = MessageGraph::from_calls("session", [call.clone()])?;
+        graph.push_call(call)?;
+        assert_eq!(graph.call_path(&id), single.call_path(&id));
+        assert_eq!(
+            serde_json::to_vec(&graph.call(&id))?,
+            serde_json::to_vec(&single.into_call(&id))?
+        );
+    }
+    assert_eq!(graph.nodes().len(), 6);
+    Ok(())
+}
+
+fn instruction(text: &str) -> Message {
+    Message::request_instruction([Block::text(text)])
+}
+
+fn developer(text: &str) -> Message {
+    Message::text(
+        mpx_model::EnumToken::with_text(Role::System, "developer"),
+        text,
+    )
+}
+
+#[test]
 fn request_only_instructions_finish_each_call_when_history_is_replayed() -> Result<()> {
-    for (first_model, next_model, previous) in [
-        ("gpt-6.1", "gpt-6.1", None),
-        ("gpt-6.1", "gpt-6.2", None),
-        ("gpt-6.2", "gpt-6.2", None),
-        ("gpt-6.2", "gpt-6.1", Some("resp_1")),
-        ("gpt-6.2", "gpt-6.2", Some("resp_1")),
+    // The graph accepts either position for request-scoped instructions.
+    for (first_index, next_index, previous) in [
+        (0, 0, None),
+        (0, 3, None),
+        (1, 3, None),
+        (1, 0, Some("resp_1")),
+        (1, 3, Some("resp_1")),
     ] {
-        let first = responses_request(&json!({
-            "model": first_model,
-            "instructions": "X",
-            "input": [{"role": "user", "content": "A"}]
-        }));
-        let second = responses_request(&json!({
-            "model": next_model,
-            "instructions": "Y",
-            "input": [
-                {"role": "user", "content": "A"},
-                {"role": "assistant", "content": "B"},
-                {"role": "user", "content": "C"}
+        let mut first = request(vec![Message::user("A")], None);
+        first.messages.insert(first_index, instruction("X"));
+        let mut second = request(
+            vec![
+                Message::user("A"),
+                Message::assistant("B"),
+                Message::user("C"),
             ],
-            "previous_response_id": previous
-        }));
-        let snapshot = MessageGraph::from_calls(
-            "conversation",
-            [
-                record(
-                    "first",
-                    1,
-                    first,
-                    CallOutcome::complete(response("resp_1", "B")),
-                ),
-                record(
-                    "second",
-                    2,
-                    second.clone(),
-                    CallOutcome::complete(response("resp_2", "D")),
-                ),
-            ],
-        )?;
-        let graph = MessageGraph::new(
-            "conversation",
-            snapshot.nodes().cloned(),
-            snapshot.calls().cloned(),
-            [],
-        )?;
+            previous,
+        );
+        second.messages.insert(next_index, instruction("Y"));
+        let graph = replay_graph(first, second.clone())?;
         assert_eq!(graph.call("second").unwrap().request, second);
 
         assert_eq!(
-            graph.tips().map(Thread::tip).collect::<Vec<_>>(),
+            graph.tips().map(Thread::tip_id).collect::<Vec<_>>(),
             ["second"]
         );
         let thread = graph.thread("second").unwrap();
-        let calls = thread.calls();
-        assert_eq!(
-            calls.iter().map(|call| call.id).collect::<Vec<_>>(),
-            ["first", "second"]
-        );
-        let (offset, indices) = if next_model == "gpt-6.1" {
+        let tip = thread.tip();
+        let (offset, indices) = if next_index == 0 {
             (3, [3, 0])
         } else {
             (2, [2, 3])
         };
-        assert_eq!(calls[1].submitted_from, offset);
+        assert_eq!(tip.submitted_from(), offset);
         assert_eq!(
-            calls[1]
-                .projected_input(offset)?
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>(),
+            tip.input().map(|(index, _)| index).collect::<Vec<_>>(),
             indices
         );
         let expected = ["A", "X", "B", "C", "Y", "D"];
@@ -166,7 +327,7 @@ fn request_only_instructions_finish_each_call_when_history_is_replayed() -> Resu
         assert_eq!(messages.len(), expected.len());
         assert_eq!(steps.len(), expected.len());
         for ((message, step), text) in messages.into_iter().zip(steps).zip(expected) {
-            let block = ContentBlock::text(text);
+            let block = Block::text(text);
             assert_eq!(message.content.as_slice(), std::slice::from_ref(&block));
             assert_eq!(step.content, [StepPart::Block(block)]);
         }
@@ -175,44 +336,155 @@ fn request_only_instructions_finish_each_call_when_history_is_replayed() -> Resu
 }
 
 #[test]
-fn changed_developer_input_still_prevents_a_replay_match() -> Result<()> {
-    let first = responses_request(&json!({
-        "model": "gpt-6.2",
-        "instructions": "X",
-        "input": [
-            {"role": "developer", "content": "Policy A"},
-            {"role": "user", "content": "A"}
-        ]
-    }));
-    let second = responses_request(&json!({
-        "model": "gpt-6.2",
-        "instructions": "Y",
-        "input": [
-            {"role": "developer", "content": "Policy B"},
-            {"role": "user", "content": "A"},
-            {"role": "assistant", "content": "B"},
-            {"role": "user", "content": "C"}
-        ]
-    }));
-    let graph = MessageGraph::from_calls(
-        "conversation",
-        [
-            record(
-                "first",
-                1,
-                first,
-                CallOutcome::complete(response("resp_1", "B")),
-            ),
-            record(
+fn responses_output_replayed_as_separate_items_links_to_one_reply() -> Result<()> {
+    use mpx_model::{ReasoningBlock, ReasoningSeal};
+
+    let reasoning = ReasoningBlock::omitted()
+        .with_seal(ReasoningSeal::new(Protocol::Responses, "opaque"))
+        .unwrap();
+    for items in [
+        [Block::Reasoning(reasoning), Block::text("answer")],
+        [Block::text("first"), Block::text("second")],
+    ] {
+        let reply = ModelResponse::builder()
+            .id("response")
+            .model("model")
+            .protocol(Protocol::Responses)
+            .content(items.clone())
+            .build();
+        let first = record(
+            "first",
+            1,
+            request(vec![Message::user("question")], None),
+            CallOutcome::complete(reply),
+        );
+        for previous in [None, Some("response")] {
+            let mut input = vec![Message::user("question")];
+            input.extend(
+                items
+                    .clone()
+                    .map(|item| Message::new(Role::Assistant, [item])),
+            );
+            input.push(Message::user("next"));
+            let second = record(
                 "second",
                 2,
-                second,
-                CallOutcome::complete(response("resp_2", "D")),
-            ),
-        ],
-    )?;
-    assert_eq!(graph.thread("second").unwrap().root().id, "second");
+                request(input, previous),
+                CallOutcome::complete(response("next", "done")),
+            );
+            let graph = MessageGraph::from_calls("session", [first.clone(), second.clone()])?;
+            let thread = graph.thread("second").unwrap();
+            assert_eq!(thread.root().id(), "first");
+            assert_eq!(thread.tip().submitted_from(), 3);
+            assert_eq!(thread.steps().len(), 4);
+            assert_eq!(thread.tip().to_record(), second);
+            assert_eq!(graph.tips().len(), 1);
+        }
+    }
     Ok(())
+}
+
+#[test]
+fn changing_a_responses_message_id_does_not_keep_a_retried_failure() -> Result<()> {
+    use mpx_model::{ApiError, ApiErrorKind};
+
+    let with_id = |id: &str, body: &str| {
+        let mut message = Message::user(body);
+        message.protocol = Some(Protocol::Responses);
+        message
+            .extensions
+            .insert_wire_field(Protocol::Responses, "id", id);
+        request(vec![message], None)
+    };
+    let failed = |id, n, body| {
+        record(
+            id,
+            n,
+            with_id(id, body),
+            CallOutcome::Error {
+                error: ApiError::new(ApiErrorKind::BadResponse, "unavailable"),
+            },
+        )
+    };
+    for retry in [
+        with_id("second", "question"),
+        request(vec![Message::user("question")], None),
+    ] {
+        let mut calls = [
+            failed("different", 1, "other"),
+            failed("first", 2, "question"),
+            record(
+                "retry",
+                3,
+                retry,
+                CallOutcome::complete(response("answer", "done")),
+            ),
+        ];
+        for call in &mut calls {
+            call.thread = Some(ThreadMetadata::new("main"));
+        }
+        let graph = MessageGraph::from_calls("session", calls.clone())?;
+        assert_eq!(
+            graph.tips().map(Thread::tip_id).collect::<Vec<_>>(),
+            ["retry", "different"]
+        );
+        for call in calls {
+            assert_eq!(graph.call(&call.id), Some(call));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_preserves_the_difference_between_system_and_developer() -> Result<()> {
+    let first = request(vec![developer("rules")], None);
+    let second = request(
+        vec![
+            Message::system("rules"),
+            Message::assistant("B"),
+            Message::user("new"),
+        ],
+        None,
+    );
+    assert_eq!(replay_graph(first, second)?.tips().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn changed_developer_input_still_prevents_a_replay_match() -> Result<()> {
+    let first = request(
+        vec![developer("Policy A"), Message::user("A"), instruction("X")],
+        None,
+    );
+    let second = request(
+        vec![
+            developer("Policy B"),
+            Message::user("A"),
+            Message::assistant("B"),
+            Message::user("C"),
+            instruction("Y"),
+        ],
+        None,
+    );
+    let graph = replay_graph(first, second)?;
+    assert_eq!(graph.thread("second").unwrap().root().id(), "second");
+    Ok(())
+}
+
+fn replay_graph(first: ModelRequest, second: ModelRequest) -> Result<MessageGraph> {
+    let before = record(
+        "first",
+        1,
+        first,
+        CallOutcome::complete(response("resp_1", "B")),
+    );
+    let after = record(
+        "second",
+        2,
+        second,
+        CallOutcome::complete(response("resp_2", "D")),
+    );
+    MessageGraph::from_calls("conversation", [before, after])
 }
 
 #[test]
@@ -220,10 +492,10 @@ fn batch_capture_preserves_signed_zero() -> Result<()> {
     let capture = |id, sequence, value| {
         let message = Message::builder()
             .role(Role::User)
-            .content(vec![ContentBlock::Json {
+            .content(vec![Block::Json(mpx_model::JsonBlock {
                 value,
-                extensions: mpx_protocol::Extensions::new(),
-            }])
+                extensions: mpx_model::Extensions::new(),
+            })])
             .build();
         record(
             id,
@@ -237,7 +509,7 @@ fn batch_capture_preserves_signed_zero() -> Result<()> {
         capture("negative", 2, json!({ "amount": -0.0 })),
     ];
     let batch = MessageGraph::from_calls("conversation", calls.clone())?;
-    let mut incremental = MessageGraph::empty("conversation");
+    let mut incremental = MessageGraph::new("conversation");
     for call in calls {
         let expected = serde_json::to_vec(&call)?;
         let recovered = batch.call(&call.id).unwrap();
@@ -251,8 +523,7 @@ fn batch_capture_preserves_signed_zero() -> Result<()> {
 
 #[test]
 fn restoring_compact_paths_preserves_shared_nodes() -> Result<()> {
-    let mut snapshot = MessageGraph::empty("conversation");
-    let shared_request = request(vec![Message::text(Role::User, "shared")], None);
+    let shared_request = ModelRequest::new("model", [Message::user("shared")]);
     let calls = ["left", "right"].map(|id| {
         record(
             id,
@@ -261,144 +532,54 @@ fn restoring_compact_paths_preserves_shared_nodes() -> Result<()> {
             CallOutcome::complete(response(id, id)),
         )
     });
-    for call in &calls {
-        snapshot.push_call(call.clone())?;
-    }
-
-    // The compact representation gives identical submitted messages the same key.
-    assert_eq!(
-        snapshot
-            .nodes()
-            .map(|node| node.id.as_str())
-            .collect::<Vec<_>>(),
-        ["j-lCwSy8muQJCtdcYYatUWlGWpu9r5kOo7BTV2toJww"]
-    );
-    let capture = rebuild_paths(&snapshot, |_| {})?;
-    assert_eq!(capture, snapshot);
-    assert_eq!(capture.calls().len(), calls.len());
-    let left = capture.submitted("left", 0)?;
-    let right = capture.submitted("right", 0)?;
-    assert!(std::ptr::eq(left[0], right[0]));
-    assert_eq!(capture.submitted("left", 1)?, [] as [&MessageNode; 0]);
-    for call in calls {
-        let recovered = capture.call(&call.id);
-        assert_eq!(recovered, Some(call));
-    }
-    let invalid = rebuild_paths(&snapshot, |call| call.length = 0);
-    assert!(matches!(
-        invalid,
-        Err(Error::Invalid("call path length mismatch"))
-    ));
-    Ok(())
-}
-
-#[test]
-fn message_node_id_uses_compact_serialization() -> Result<()> {
-    let message = json!({
-        "role": {"value": "tool", "text": "tool"},
-        "extra": {"protocol": "responses", "fields": {}, "nested": {"message": {}}},
-        "content": [{
-            "type": "tool_result", "call_id": "prior", "name": null, "is_error": false, "extra": null,
-            "content": [
-                {
-                    "type": "tool_call", "id": "nested", "name": "lookup",
-                    "arguments": "{ \"x\": 1 }",
-                    "seal": null, "extra": null
-                },
-                {
-                    "type": "tool_call", "id": "custom", "name": "write",
-                    "arguments": {"text": "free-form input"},
-                    "seal": null, "extra": null
-                },
-                {
-                    "type": "image", "extra": null,
-                    "source": {"type": "url", "url": "https://example.com/image", "media_type": null}
-                },
-                {
-                    "type": "reasoning", "text": "", "summary": [], "seal": null,
-                    "redacted": false, "extra": null
-                },
-                {
-                    "type": "web_search_result", "query": null, "extra": null,
-                    "results": [{"title": null, "url": null, "text": null, "extra": null}]
-                }
-            ],
-            "discovered_tools": [
-                {
-                    "type": "function", "name": "lookup", "parameters": {},
-                    "description": null, "strict": false, "defer_loading": null, "extra": null
-                },
-                {"type": "custom", "name": "write", "description": null, "format": null, "extra": null},
-                {
-                    "type": "hosted", "protocol": "responses", "json": {"type": "web_search"},
-                    "extra": {"protocol": "responses", "fields": {}}
-                }
-            ]
-        }]
-    });
-    let message: Message = serde_json::from_value(message)?;
-    let mut compact = serde_json::to_value(&message)?;
-    compact.sort_all_objects();
-    let (hash, _) = mpx_protocol::json::digest_counted(&(None::<&str>, &compact))?;
-    let message = serde_json::from_value(compact)?;
-    let snapshot = MessageGraph::from_calls(
-        "conversation",
-        [record(
-            "call",
-            1,
-            request(vec![message], None),
-            CallOutcome::complete(response("reply", "done")),
-        )],
+    let snapshot = MessageGraph::from_calls("conversation", calls.iter().rev().cloned())?;
+    let restored = MessageGraph::from_parts(
+        snapshot.session(),
+        snapshot.nodes().cloned(),
+        snapshot.call_paths().cloned(),
+        [],
     )?;
-    assert_eq!(
-        snapshot.nodes().next().unwrap().id,
-        URL_SAFE_NO_PAD.encode(hash)
-    );
+
+    assert_eq!(restored.calls().collect::<Vec<_>>(), calls);
+    assert_eq!(restored.nodes().len(), 1);
+    let left = restored.submitted_nodes("left").unwrap();
+    let right = restored.submitted_node("right", 0).unwrap();
+    assert!(std::ptr::eq(left[0], right));
+    assert_eq!(restored.node(&right.id), Some(right));
+    assert!(restored.submitted_node("left", 1).is_none());
+    assert!(restored.submitted_nodes("missing").is_none());
     Ok(())
 }
 
-fn rebuild_paths(
-    snapshot: &MessageGraph,
-    mut edit: impl FnMut(&mut CallPath),
-) -> Result<MessageGraph> {
-    let nodes = snapshot.nodes().cloned();
-    let calls = snapshot.calls().cloned().map(|mut path| {
-        edit(&mut path);
-        path
-    });
-    MessageGraph::new(snapshot.session(), nodes, calls, [])
-}
-
 #[test]
-fn restoring_paths_rejects_duplicate_calls() {
-    let call = CallPath {
+fn restoring_paths_rejects_duplicate_calls_and_inconsistent_lengths() {
+    let mut path = CallPath {
         envelope: record(
             "call",
-            0,
+            1,
             request(vec![], None),
-            CallOutcome::complete(response("response", "reply")),
+            CallOutcome::interrupted(None),
         ),
         tip: None,
         length: 0,
     };
     assert!(matches!(
-        MessageGraph::new("conversation", [], [call.clone(), call], []),
+        MessageGraph::from_parts("session", [], [path.clone(), path.clone()], []),
         Err(Error::Invalid("duplicate call ID"))
+    ));
+    path.length = 1;
+    assert!(matches!(
+        MessageGraph::from_parts("session", [], [path], []),
+        Err(Error::Invalid("call path length mismatch"))
     ));
 }
 
 #[test]
-fn call_serde_retains_decoded_request_flags_and_partial_outcomes() {
-    let raw = serde_json::value::RawValue::from_string(
-        r#"{"model":"model","messages":[{"role":"user","content":"hello"}],"max_completion_tokens":42,"stream":true,"stream_options":{"include_usage":true}}"#.to_owned(),
-    ).unwrap();
-    let wire = ::http::Request::post("/v1/chat/completions")
-        .body(raw)
-        .unwrap();
-    let request = Transcoder::default()
-        .decode_request(wire)
-        .unwrap()
-        .into_body();
+fn call_serde_retains_request_flags_and_partial_outcomes() {
+    let mut request = ModelRequest::new("model", [Message::user("hello")]);
+    request.protocol = Some(Protocol::ChatCompletions);
+    request.stream = true;
+    request.sampling.max_output_tokens = Some(42);
     let mut partial = response("partial", "part");
     partial.stop_reason = StopReason::Incomplete.into();
     let partial = record(
@@ -413,7 +594,7 @@ fn call_serde_retains_decoded_request_flags_and_partial_outcomes() {
     let serialized = serde_json::to_string(&partial).unwrap();
     let decoded: CallRecord = serde_json::from_str(&serialized).unwrap();
     assert_eq!(decoded, partial);
-    let mut snapshot = MessageGraph::empty("conversation");
+    let mut snapshot = MessageGraph::new("conversation");
     snapshot.push_call(decoded).unwrap();
     let recovered = snapshot.call("same").unwrap();
     assert_eq!(recovered.request, request);
@@ -432,7 +613,7 @@ fn rejected_pushes_preserve_prior_calls_and_allow_a_retry() -> Result<()> {
         )
     };
     let first = capture("first", "accepted");
-    let mut transcript = MessageGraph::empty("conversation");
+    let mut transcript = MessageGraph::new("conversation");
     transcript.push_call(first.clone())?;
     assert!(matches!(
         transcript.push_call(capture("first", "duplicate")),
@@ -467,10 +648,10 @@ proptest! {
     fn node_ids_ignore_json_key_order_and_include_the_parent(a in any::<u64>(), b in ".{0,24}") {
         let message = |value| Message::builder()
             .role(Role::User)
-            .content(vec![ContentBlock::Json {
+            .content(vec![Block::Json(mpx_model::JsonBlock {
                 value,
-                extensions: mpx_protocol::Extensions::new(),
-            }])
+                extensions: mpx_model::Extensions::new(),
+            })])
             .build();
         let build = |messages| MessageGraph::from_calls("conversation", [record(
             "call", 0, request(messages, None), CallOutcome::complete(response("id", "reply")),
@@ -487,32 +668,16 @@ proptest! {
 }
 
 fn request(messages: Vec<Message>, previous: Option<&str>) -> ModelRequest {
-    let mut request = ModelRequest::builder()
-        .model("model")
-        .messages(messages)
-        .build();
-    request.continuation = previous.map(|id| {
-        Continuation::builder()
-            .previous_response_id(id.into())
-            .build()
-    });
+    let mut request = ModelRequest::new("model", messages);
+    request.previous_response_id = previous.map(Into::into);
     request
-}
-
-fn responses_request(body: &serde_json::Value) -> ModelRequest {
-    let raw = serde_json::value::RawValue::from_string(body.to_string()).unwrap();
-    let wire = ::http::Request::post("/v1/responses").body(raw).unwrap();
-    Transcoder::default()
-        .decode_request(wire)
-        .unwrap()
-        .into_body()
 }
 
 fn response(id: &str, text: &str) -> ModelResponse {
     ModelResponse::builder()
         .id(id)
         .model("model")
-        .content(vec![ContentBlock::text(text)])
+        .content(vec![Block::text(text)])
         .build()
 }
 
@@ -546,7 +711,7 @@ fn with_thread(mut call: CallRecord, thread: ThreadMetadata) -> CallRecord {
 
 fn runtime_call(id: &str, seq: u64) -> CallRecord {
     let mut reply = response(id, "");
-    reply.content = vec![ContentBlock::tool_call("tool", "Read", "{}")];
+    reply.content = vec![Block::tool_call("tool", "Read", "{}")];
     record(
         id,
         seq,
@@ -556,19 +721,15 @@ fn runtime_call(id: &str, seq: u64) -> CallRecord {
 }
 
 #[test]
-fn trace_ids_read_persisted_bytes_and_validate_hex_width() {
+fn trace_ids_use_fixed_width_hex() {
     use mpx_graph::TraceContext;
-    let legacy = json!({"trace_id": vec![7_u8; 16], "span_id": vec![0_u8; 8], "flags": 0});
-    let trace: TraceContext = serde_json::from_value(legacy).unwrap();
-    let mut wire = serde_json::to_value(trace).unwrap();
-    assert_eq!(
-        wire,
-        json!({
-            "trace_id": "07070707070707070707070707070707",
-            "span_id": "0000000000000000",
-            "flags": 0
-        })
-    );
+    let mut wire = json!({
+        "trace_id": "07070707070707070707070707070707",
+        "span_id": "0000000000000000",
+        "flags": 0
+    });
+    let trace: TraceContext = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(trace).unwrap(), wire);
     for invalid in ["abc", "not_hex!", "000000000000000000"] {
         wire["span_id"] = json!(invalid);
         assert!(serde_json::from_value::<TraceContext>(wire.clone()).is_err());
@@ -614,7 +775,7 @@ fn runtime_events_resolve_out_of_order_and_reject_ambiguity() -> Result<()> {
         )]))
         .build();
     events.push(tool.clone());
-    let mut graph = MessageGraph::empty("test");
+    let mut graph = MessageGraph::new("test");
     for e in events.iter().rev() {
         graph.push_event(e.clone())?;
     }
@@ -643,7 +804,7 @@ fn runtime_events_resolve_out_of_order_and_reject_ambiguity() -> Result<()> {
 #[test]
 fn codex_header_groups_calls_and_scopes_tool_ids() -> Result<()> {
     use mpx_graph::{Event, Signal};
-    let mut graph = MessageGraph::empty("conv");
+    let mut graph = MessageGraph::new("conv");
     for (seq, id) in [(1, "conv"), (2, "other")] {
         let mut call = runtime_call(id, seq);
         let header = json!({"thread_id":id,"thread_source":"user","turn_id":"t1"}).to_string();
@@ -681,7 +842,7 @@ fn codex_header_groups_calls_and_scopes_tool_ids() -> Result<()> {
 #[test]
 fn typed_annotations_use_the_original_reply_locator() -> Result<()> {
     use mpx_graph::{Event, Fact, Locator, Timing};
-    let mut graph = MessageGraph::empty("test");
+    let mut graph = MessageGraph::new("test");
     let target = Locator::Reply {
         call: "second".into(),
         block: Some(0),
@@ -761,7 +922,7 @@ fn repeated_tool_ids_require_agreement_with_the_owning_call() -> Result<()> {
 fn typed_usage_and_metrics_merge_without_clobbering_partial_timing() -> Result<()> {
     use mpx_graph::{CallMetrics, Event, Fact, Locator, Signal};
     let mut graph = MessageGraph::from_calls("test", [runtime_call("a", 1)])?;
-    let usage = mpx_protocol::Usage::builder()
+    let usage = mpx_model::Usage::builder()
         .cached_input_tokens(22)
         .reasoning_tokens(9)
         .build();
@@ -832,7 +993,7 @@ fn typed_usage_and_metrics_merge_without_clobbering_partial_timing() -> Result<(
 fn late_event_and_call_refresh_an_already_resolved_graph() -> Result<()> {
     use mpx_graph::{Event, Fact, Locator};
 
-    let mut graph = MessageGraph::empty("test");
+    let mut graph = MessageGraph::new("test");
     assert_eq!(graph.tips().len(), 0);
     graph.push_event(Event::annotation(
         "membership",
@@ -843,7 +1004,7 @@ fn late_event_and_call_refresh_an_already_resolved_graph() -> Result<()> {
     assert_eq!(graph.unresolved_events().len(), 1);
 
     graph.push_call(runtime_call("a", 1))?;
-    assert_eq!(graph.tips().map(Thread::tip).collect::<Vec<_>>(), ["a"]);
+    assert_eq!(graph.tips().map(Thread::tip_id).collect::<Vec<_>>(), ["a"]);
     assert_eq!(graph.unresolved_events().len(), 0);
     assert_eq!(graph.thread("a").unwrap().turns()[0].id(), "turn-1");
     Ok(())
@@ -872,7 +1033,7 @@ fn arbitrary_source_events_keep_their_attributes_without_trace_context() -> Resu
 }
 
 #[test]
-fn with_call_metrics_invalidates_resolved_cache() -> Result<()> {
+fn replacing_external_metrics_leaves_captured_evidence_unchanged() -> Result<()> {
     use std::collections::BTreeMap;
 
     use mpx_graph::CallMetrics;

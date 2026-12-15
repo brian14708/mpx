@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use mpx_graph::{Delegation, Error, Locator, MessageGraph, MessageNode, Result, Thread};
+use mpx_graph::{Delegation, Error, Locator, MessageGraph, MessageNode, Result, Thread, TipPolicy};
 use serde_json::{Value, json};
 
 use super::{
@@ -8,31 +8,25 @@ use super::{
     projection::{LaunchPrompt, ObservationIndex, ProjectedBranch},
 };
 
-impl AtifExporter<'_> {
-    pub(super) fn visit_main<E: From<Error>>(
-        &self,
-        mut visit: impl FnMut(Value) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
-        let Some(main) = self.graph.main() else {
-            return self.visit_tips(visit);
-        };
-        let tips: Vec<_> = self.graph.tips().collect();
-        let workers = workers(&tips);
-        for tip in main.tips() {
-            let document = self
-                .project_tree(tip, &workers, &mut HashSet::new(), false)?
-                .document;
-            visit(document)?;
-        }
-        Ok(())
-    }
+const EXPORT_TIPS: TipPolicy = TipPolicy::IncludeInterrupted;
 
+impl AtifExporter<'_> {
     pub(super) fn visit_tips<E: From<Error>>(
         &self,
+        main_only: bool,
         mut visit: impl FnMut(Value) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        let tips: Vec<_> = self.graph.tips().collect();
+        let tips: Vec<_> = self.graph.tips_with_policy(EXPORT_TIPS).collect();
         let workers = workers(&tips);
+        if main_only && let Some(main) = tips.iter().find(|tip| tip.is_main()) {
+            for tip in main.tips_with_policy(EXPORT_TIPS) {
+                let document = self
+                    .project_tree(tip, &workers, &mut HashSet::new(), false)?
+                    .document;
+                visit(document)?;
+            }
+            return Ok(());
+        }
 
         // A worker can be captured before its parent thread's latest tip.
         let mut processing = tips.clone();
@@ -40,17 +34,17 @@ impl AtifExporter<'_> {
         let mut embedded = HashSet::new();
         let mut documents = HashMap::new();
         for tip in processing {
-            if embedded.contains(tip.tip()) {
+            if embedded.contains(tip.tip_id()) {
                 continue;
             }
             documents.insert(
-                tip.tip(),
+                tip.tip_id(),
                 self.project_tree(tip, &workers, &mut embedded, true)?
                     .document,
             );
         }
         for tip in tips {
-            if let Some(document) = documents.remove(tip.tip()) {
+            if let Some(document) = documents.remove(tip.tip_id()) {
                 visit(document)?;
             }
         }
@@ -69,27 +63,25 @@ impl AtifExporter<'_> {
             return Ok(branch);
         };
         for worker in children {
-            if embedded.contains(worker.thread.tip()) {
+            if embedded.contains(worker.thread.tip_id()) {
                 continue;
             }
-            let Some(observation) =
-                self.anchor(thread, worker.launches, worker.parent_tip, &branch)?
-            else {
+            let Some(observation) = self.anchor(thread, worker.launches, &branch) else {
                 continue;
             };
             // The first tip is the latest, including in the worker index.
-            let tips = worker.thread.tips();
+            let tips = worker.thread.tips_with_policy(EXPORT_TIPS);
             let count = if include_all_tips { tips.len() } else { 1 };
             let mut trajectories = Vec::new();
             for tip in tips.take(count) {
-                if embedded.contains(tip.tip()) {
+                if embedded.contains(tip.tip_id()) {
                     continue;
                 }
                 trajectories.push(
                     self.project_tree(tip, workers, embedded, include_all_tips)?
                         .document,
                 );
-                embedded.insert(tip.tip());
+                embedded.insert(tip.tip_id());
             }
             embed(&mut branch.document, trajectories, observation);
         }
@@ -100,16 +92,15 @@ impl AtifExporter<'_> {
         &self,
         parent: Thread<'_>,
         launches: &[Locator],
-        delegation_tip: &str,
         branch: &ProjectedBranch,
-    ) -> Result<Option<Anchor>> {
+    ) -> Option<Anchor> {
         if launches.is_empty() {
-            // Without a launch marker the delegation is only resolved to a parent
-            // branch. Attach it there when that branch is the resolved parent tip
-            // and every tip of the parent thread descends from one history, so the
-            // nesting cannot merge unrelated conversations.
-            let shared_root = parent.tips().all(|tip| tip.root().id == parent.root().id);
-            return Ok((shared_root && parent.tip() == delegation_tip).then_some(Anchor::Branch));
+            // Without a launch marker, attach only to the newest exported
+            // branch, and only if all branches share a history.
+            let mut tips = parent.tips_with_policy(EXPORT_TIPS);
+            return (tips.next()?.tip_id() == parent.tip_id()
+                && tips.all(|tip| tip.root().id() == parent.root().id()))
+            .then_some(Anchor::Branch);
         }
         let mut markers = Vec::new();
         let mut tools = Vec::new();
@@ -124,7 +115,7 @@ impl AtifExporter<'_> {
                     message,
                     block,
                 } => {
-                    let Some(node) = self.graph.submitted(call, *message)?.first().copied() else {
+                    let Some(node) = self.graph.submitted_node(call, *message) else {
                         continue;
                     };
                     if let Some(tool) = block
@@ -157,15 +148,12 @@ impl AtifExporter<'_> {
         }
         for tool in &tools {
             if let Some(observation) = branch.launch_observation(tool) {
-                return Ok(Some(Anchor::Observation(observation)));
+                return Some(Anchor::Observation(observation));
             }
         }
-        if (!markers.is_empty() || !call_markers.is_empty())
-            && contains_marker(self.graph, parent, &markers, &call_markers)?
-        {
-            return Ok(Some(Anchor::Branch));
-        }
-        Ok(None)
+        ((!markers.is_empty() || !call_markers.is_empty())
+            && contains_marker(self.graph, parent, &markers, &call_markers))
+        .then_some(Anchor::Branch)
     }
 }
 
@@ -188,7 +176,6 @@ fn workers<'a>(tips: &[Thread<'a>]) -> HashMap<&'a str, Vec<Worker<'a>>> {
         workers.entry(parent_id).or_default().push(Worker {
             thread: tip,
             launches,
-            parent_tip: parent.tip(),
         });
     }
     for workers in workers.values_mut() {
@@ -201,8 +188,6 @@ fn workers<'a>(tips: &[Thread<'a>]) -> HashMap<&'a str, Vec<Worker<'a>>> {
 struct Worker<'a> {
     thread: Thread<'a>,
     launches: &'a [Locator],
-    /// Parent branch this delegation resolved to, used when no launch marker exists.
-    parent_tip: &'a str,
 }
 
 #[derive(Clone, Copy)]
@@ -216,21 +201,16 @@ fn contains_marker(
     thread: Thread<'_>,
     markers: &[&MessageNode],
     calls: &[&str],
-) -> Result<bool> {
-    for call in thread.calls() {
-        if calls.contains(&call.id) {
-            return Ok(true);
-        }
-        if !markers.is_empty()
-            && graph
-                .submitted(call.id, 0)?
-                .iter()
-                .any(|message| markers.iter().any(|marker| marker.id == message.id))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+) -> bool {
+    thread.calls_rev().any(|call| {
+        calls.contains(&call.id())
+            || (!markers.is_empty()
+                && graph
+                    .submitted_nodes_rev(call.id())
+                    .is_some_and(|mut nodes| {
+                        nodes.any(|node| markers.iter().any(|marker| marker.id == node.id))
+                    }))
+    })
 }
 
 fn delegation_depth(mut thread: Thread<'_>) -> usize {

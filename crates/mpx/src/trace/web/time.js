@@ -17,6 +17,8 @@
         for (const [selector, symbol] of Object.entries(symbols)) {
             for (const el of container.querySelectorAll(selector)) {
                 icon(el, symbol, el.title || el.getAttribute('aria-label') || el.textContent);
+                const key = el.getAttribute('aria-keyshortcuts');
+                if (key) el.title += ' (' + key + ')';
             }
         }
         localizeRecordedTimes(container);

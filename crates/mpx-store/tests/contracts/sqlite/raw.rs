@@ -1,6 +1,8 @@
 //! SQLite raw HTTP body compression, deduplication, and lazy attempt scan contracts.
 
-use mpx_store::{AttemptLog, Error, RawBody, RawExchange, RequestQuery, Sqlite, StoreBackend};
+use mpx_store::{
+    AttemptLog, BodyPart, Error, RawBody, RawExchange, RequestQuery, Sqlite, StoreBackend,
+};
 use sha2::{Digest as _, Sha256};
 
 use super::{bundle, inspect, key};
@@ -55,7 +57,13 @@ async fn raw_bodies_use_adaptive_compression_and_keep_wire_bytes() -> mpx_store:
     ));
 
     let mut inspector = inspect(&path).await?;
-    let codecs:(String,String)=sqlx::query_as("SELECT x.compression,y.compression FROM requests r JOIN blobs x ON x.id=r.request_blob_id JOIN blobs y ON y.id=r.response_blob_id").fetch_one(&mut inspector).await?;
+    let codecs: (String, String) = sqlx::query_as(
+        "SELECT x.compression,y.compression FROM requests r
+         JOIN request_chunks c ON c.request_id=r.id AND c.attempt=-1
+         JOIN blobs x ON x.id=c.blob_id JOIN blobs y ON y.id=r.response_blob_id",
+    )
+    .fetch_one(&mut inspector)
+    .await?;
     assert_eq!(codecs, ("zstd".into(), "none".into()));
     let reopened = Sqlite::open(&path).await?;
     assert_eq!(
@@ -66,7 +74,7 @@ async fn raw_bodies_use_adaptive_compression_and_keep_wire_bytes() -> mpx_store:
         reopened.bundles("owner", RequestQuery::default()).await?,
         vec![record]
     );
-    sqlx::query("UPDATE blobs SET data = x'ff' WHERE id IN (SELECT request_blob_id FROM requests)")
+    sqlx::query("UPDATE blobs SET data = x'ff' WHERE id IN (SELECT blob_id FROM request_chunks WHERE attempt=-1)")
         .execute(&mut inspector)
         .await?;
     assert!(matches!(
@@ -118,9 +126,10 @@ async fn repeated_raw_requests_share_content_across_retries() -> mpx_store::Resu
     db.ingest(vec![record.clone()]).await?;
 
     let mut inspector = inspect(&path).await?;
-    let count: i64 = sqlx::query_scalar("SELECT count(DISTINCT request_blob_id) FROM attempts")
-        .fetch_one(&mut inspector)
-        .await?;
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(DISTINCT blob_id) FROM request_chunks WHERE attempt>=0")
+            .fetch_one(&mut inspector)
+            .await?;
     assert_eq!(count, 3);
     assert_eq!(
         db.request("owner", "id").await?,
@@ -131,7 +140,7 @@ async fn repeated_raw_requests_share_content_across_retries() -> mpx_store::Resu
         vec![record]
     );
     assert!(
-        sqlx::query("UPDATE attempts SET request_blob_id = NULL WHERE ordinal = 3")
+        sqlx::query("UPDATE attempts SET chunks_sha256 = NULL WHERE ordinal = 3")
             .execute(&mut inspector)
             .await
             .is_err()
@@ -169,24 +178,24 @@ async fn upstream_requests_are_independently_decodable() -> mpx_store::Result<()
     db.ingest(vec![record.clone()]).await?;
 
     let size: i64 =
-        sqlx::query_scalar("SELECT length(data) FROM blobs WHERE id=(SELECT request_blob_id FROM attempts WHERE ordinal=0)")
+        sqlx::query_scalar("SELECT length(data) FROM blobs WHERE id=(SELECT blob_id FROM request_chunks WHERE attempt=0)")
             .fetch_one(&mut inspect(&path).await?)
             .await?;
     assert_eq!(usize::try_from(size).unwrap(), upstream.len());
     let retry = db.request_exchange("owner", "id", Some(1)).await?.unwrap();
     assert_eq!(retry.raw, record.attempts[1].raw);
     assert_eq!(
-        db.exchange_body("owner", "id", Some(1), mpx_store::BodyPart::Request)
+        db.exchange_body("owner", "id", Some(1), BodyPart::Request)
             .await?,
         retry.raw.unwrap().request
     );
     assert!(
-        db.exchange_body("other", "id", Some(1), mpx_store::BodyPart::Request)
+        db.exchange_body("other", "id", Some(1), BodyPart::Request)
             .await?
             .is_none()
     );
     assert!(
-        db.exchange_body("owner", "id", Some(1), mpx_store::BodyPart::Response)
+        db.exchange_body("owner", "id", Some(1), BodyPart::Response)
             .await?
             .is_none()
     );
@@ -194,6 +203,65 @@ async fn upstream_requests_are_independently_decodable() -> mpx_store::Result<()
         db.request("owner", "id").await?,
         Some((record.request, record.attempts))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn shifted_histories_share_chunks_and_survive_pruning() -> mpx_store::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("history.sqlite3");
+    let db = Sqlite::open(&path).await?;
+    let scope = key("owner");
+    let history = (0_u32..8192)
+        .flat_map(|seed| Sha256::digest(seed.to_le_bytes()))
+        .collect::<Vec<_>>();
+    let record = |id: &str, turn: u64| {
+        let mut log = bundle(&scope, id, turn, vec![]);
+        log.call = None;
+        let raw = |model: &str| {
+            Some(RawExchange {
+                request: Some(RawBody {
+                    bytes: [model.as_bytes(), &history, id.as_bytes()].concat(),
+                    complete: true,
+                }),
+                response: Some(RawBody {
+                    bytes: b"ok".to_vec(),
+                    complete: true,
+                }),
+            })
+        };
+        log.request.raw = raw("alias");
+        log.attempts[0].raw = raw("provider/model");
+        log
+    };
+    let last = record("last", 2);
+    db.ingest(vec![record("first", 1), last.clone()]).await?;
+    db.ingest(vec![last.clone()]).await?;
+    let stats = db.storage_stats().await?;
+    assert!(stats.blob_original_bytes * 2 < stats.blob_referenced_bytes);
+    assert_eq!(db.prune("owner", 2, 10).await?, 1);
+    db.checkpoint().await?;
+    assert_eq!(db.bundles("owner", RequestQuery::default()).await?, [last]);
+    db.verify().await?;
+
+    // Each remaining chunk is valid, but the full request digest must still fail.
+    sqlx::query("DELETE FROM request_chunks WHERE attempt=0 AND position=1")
+        .execute(&mut inspect(&path).await?)
+        .await?;
+    assert!(matches!(
+        db.exchange_body("owner", "last", Some(0), BodyPart::Request)
+            .await,
+        Err(Error::Invalid("request body integrity mismatch"))
+    ));
+    assert_eq!(
+        db.exchange_body("owner", "last", Some(0), BodyPart::Response)
+            .await?
+            .unwrap()
+            .bytes,
+        b"ok"
+    );
+    assert!(db.request_metadata("owner", "last").await?.is_some());
+    assert!(db.verify().await.is_err());
     Ok(())
 }
 
@@ -225,23 +293,18 @@ async fn lazy_attempt_scan_keeps_order_and_snapshot_across_pages() -> mpx_store:
     extra.call = None;
     store.ingest(records).await?;
 
-    let (_, _, rows) = store
-        .fold_session_attempt_requests(
-            "owner",
-            "chat",
-            (store.clone(), Some(extra), Vec::new()),
-            |(writer, pending, rows), mut capture| {
-                Box::pin(async move {
-                    if let Some(extra) = pending.take() {
-                        writer.ingest(vec![extra]).await?;
-                    }
-                    let (_, body) = capture.read().await?;
-                    assert_eq!(body.bytes, capture.request_id.as_bytes());
-                    rows.push((capture.request_id.to_owned(), capture.ordinal));
-                    Ok(())
-                })
-            },
-        )
+    let mut rows = Vec::new();
+    let mut pending = Some(extra);
+    store
+        .visit_session_attempt_requests("owner", "chat", async |mut capture| {
+            if let Some(extra) = pending.take() {
+                store.ingest(vec![extra]).await?;
+            }
+            let (_, body) = capture.read().await?;
+            assert_eq!(body.bytes, capture.request_id.as_bytes());
+            rows.push((capture.request_id.to_owned(), capture.ordinal));
+            Ok(())
+        })
         .await?;
     let expected: Vec<_> = ["a", "b"]
         .into_iter()

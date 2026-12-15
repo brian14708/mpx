@@ -1,0 +1,2519 @@
+use crate::error::ApiErrorDetails as _;
+use crate::extensions::WireFields as _;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use serde_json::{Map, Value, json};
+
+use crate::json::{merge_missing, nonempty};
+use crate::{CodecContext, Endpoint, Error, Result, session::take_session_id};
+use mpx_model::{
+    ApiError, ApiErrorKind, Block, DiagnosticKind, DiagnosticSeverity, EnumToken, Extensions,
+    MediaSource, Message, ModelRequest, ModelResponse, OutputFormat, OutputFormatKind, Protocol,
+    ReasoningDisplay, ReasoningParams, ReasoningSeal, RefusalCause, Role, SamplingParams,
+    SearchResult, StopReason, Tool, ToolArguments, ToolCallId, ToolChoice, Usage,
+};
+
+use super::compat;
+use super::wire::{
+    Blob, Candidate, Content, ErrorEnvelope, FileData, FinishReason, FunctionCall,
+    FunctionCallingConfig, FunctionCallingMode, FunctionDeclaration, FunctionResponse,
+    GenerateContentRequest, GenerateContentResponse, GenerationConfig, Part, PromptFeedback,
+    ProviderError, ResponseMimeType, RpcStatus, ThinkingConfig, Tool as WireTool, ToolConfig,
+    UsageMetadata, WireRole,
+};
+
+const PROTOCOL: Protocol = Protocol::GenerateContent;
+const THOUGHT_SIGNATURE: &str = "thoughtSignature";
+/// Opens a history that would otherwise start with a model turn.
+const HISTORY_OPENING: &str = "[Continuing from previous AI thoughts...]";
+/// Follows a history that would otherwise end with a model turn.
+const HISTORY_CONTINUE: &str = "Continue.";
+const EXECUTABLE_CODE: &str = "executableCode";
+const CODE_EXECUTION_RESULT: &str = "codeExecutionResult";
+pub(super) const CODE_FIELDS: [&str; 4] = [
+    EXECUTABLE_CODE,
+    "executable_code",
+    CODE_EXECUTION_RESULT,
+    "code_execution_result",
+];
+pub(crate) const CONTINUATION_TOKEN_FIELD: &str = "continuationToken";
+// Wire sub-objects whose unmodeled fields are kept in `Extensions`.
+// The decoder consumes `candidates`. A singular `candidate` can be a vendor field.
+const CANDIDATE: &str = "candidates";
+// Candidate serde consumes this field before extensions are collected.
+const ORIGINAL_FINISH_REASON: &str = "finishReason";
+pub(super) const PROMPT_FEEDBACK: &str = "promptFeedback";
+const INLINE_DATA: &str = "inlineData";
+const FILE_DATA: &str = "fileData";
+const FUNCTION_CALL: &str = "functionCall";
+const FUNCTION_RESPONSE: &str = "functionResponse";
+const ORIGIN: &str = "mpx.generate_content";
+
+pub(super) fn take_continuation_token(fields: &mut Map<String, Value>) -> Option<Value> {
+    let snake_case = fields.remove("continuation_token");
+    fields.remove(CONTINUATION_TOKEN_FIELD).or(snake_case)
+}
+
+pub(super) fn take_continuation_token_from_extensions(
+    extensions: &mut Extensions,
+) -> Option<Value> {
+    let snake_case = extensions.remove_wire_field(PROTOCOL, "continuation_token");
+    extensions
+        .remove_wire_field(PROTOCOL, CONTINUATION_TOKEN_FIELD)
+        .or(snake_case)
+}
+
+pub(crate) fn prepare_continuation(request: &mut ModelRequest, response: &ModelResponse) -> bool {
+    if !response.stop_reason.is(StopReason::RequiresContinuation) {
+        return false;
+    }
+    let Some(token) = response
+        .extensions
+        .wire_field(PROTOCOL, CONTINUATION_TOKEN_FIELD)
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+    else {
+        return false;
+    };
+
+    if !crate::continuation::prepare_continuation_protocol(request, PROTOCOL) {
+        return false;
+    }
+    request
+        .extensions
+        .remove_wire_field(PROTOCOL, "continuation_token");
+    request
+        .extensions
+        .insert_wire_field(PROTOCOL, CONTINUATION_TOKEN_FIELD, json!(token));
+    // A fixed cumulative maximum must increase on every continuation.
+    request.sampling.max_output_tokens = None;
+    true
+}
+
+pub(super) fn decode_request(
+    endpoint: &Endpoint,
+    body: &RawValue,
+    cx: &CodecContext,
+) -> Result<ModelRequest> {
+    let wire: GenerateContentRequest = crate::json::from_raw(PROTOCOL, body)?;
+    let mut messages = Vec::with_capacity(wire.contents.len());
+    for (message_index, content) in wire.contents.into_iter().enumerate() {
+        messages.push(decode_message(
+            content,
+            &format!("contents[{message_index}]"),
+            cx,
+        )?);
+    }
+    if let Some(content) = wire.system_instruction {
+        let parts = decode_blocks(
+            content.parts,
+            "systemInstruction.parts",
+            Origin::Request,
+            cx,
+        )?;
+        let extensions = make_extra(content.extra);
+        if !parts.is_empty() || !extensions.is_empty() {
+            messages.insert(
+                0,
+                Message::builder()
+                    .role(Role::System)
+                    .content(parts)
+                    .protocol(PROTOCOL)
+                    .extensions(extensions)
+                    .build(),
+            );
+        }
+    }
+    let messages = normalize_tool_history(messages, cx)?;
+    let mut tools = decode_tools(wire.tools)?;
+    let mut extra = wire.extra;
+    let tool_choice = match wire.tool_config {
+        Some(config) => Some(decode_tool_config(config, &mut tools, &mut extra)?),
+        None => None,
+    };
+    if let Some(config) = &wire.generation_config {
+        validate_candidate_count(config)?;
+    }
+    let model = endpoint
+        .model_from_path()
+        .map(str::to_owned)
+        .or(wire.model)
+        .unwrap_or_default();
+    let (sampling, reasoning, output_format) = wire
+        .generation_config
+        .map(decode_generation_config)
+        .transpose()?
+        .unwrap_or_default();
+    let session_id = extra
+        .get_mut("labels")
+        .and_then(Value::as_object_mut)
+        .and_then(take_session_id);
+    if session_id.is_some() && extra["labels"].as_object().is_some_and(Map::is_empty) {
+        extra.remove("labels");
+    }
+    let request = ModelRequest::builder()
+        .model(model)
+        .maybe_session_id(session_id)
+        .messages(messages)
+        .tools(tools)
+        .maybe_tool_choice(tool_choice)
+        .sampling(sampling)
+        .maybe_reasoning(reasoning)
+        .maybe_output_format(output_format)
+        .stream(endpoint.stream())
+        .protocol(PROTOCOL)
+        .extensions(make_extra(extra))
+        .build();
+    Ok(request)
+}
+
+fn normalize_tool_history(messages: Vec<Message>, cx: &CodecContext) -> Result<Vec<Message>> {
+    let mut split = Vec::with_capacity(messages.len());
+    let mut soft_boundaries = HashSet::new();
+    for message in messages {
+        if message.role.is(Role::Assistant) && message.content.iter().any(is_tool_result) {
+            // Some Gemini clients put function responses in model turns. Text in
+            // such a turn does not start another exchange unless it includes a call.
+            let start = split.len();
+            crate::message::split_tool_results(message, Role::Assistant, &mut split);
+            for (offset, fragment) in split[start..].iter().enumerate() {
+                if fragment.role.is(Role::Assistant) && !fragment.content.iter().any(is_tool_call) {
+                    soft_boundaries.insert(start + offset);
+                }
+            }
+        } else {
+            split.push(message);
+        }
+    }
+    crate::tool::resolve_history_ids_with(&mut split, PROTOCOL, cx, |index, message| {
+        message.role.is(Role::Assistant) && !soft_boundaries.contains(&index)
+    })?;
+    recover_result_names(&mut split)?;
+    defer_interrupted_model_text(split, &soft_boundaries, cx)
+}
+
+const fn is_tool_result(block: &Block) -> bool {
+    matches!(block, Block::ToolResult(_))
+}
+
+const fn is_tool_call(block: &Block) -> bool {
+    matches!(block, Block::ToolCall(_))
+}
+
+fn recover_result_names(messages: &mut [Message]) -> Result<()> {
+    let mut names = HashMap::new();
+    for block in messages.iter_mut().flat_map(|message| &mut message.content) {
+        match block {
+            Block::ToolCall(call) => {
+                names.insert(&call.id, &call.name.local);
+            }
+            Block::ToolResult(result) if result.name.as_ref().is_none_or(String::is_empty) => {
+                let Some(name) = names.get(&result.call_id).filter(|s| !s.is_empty()) else {
+                    return Err(Error::Protocol {
+                        protocol: PROTOCOL,
+                        message: format!(
+                            "Gemini functionResponse `{}` has no recoverable name",
+                            result.call_id.as_str()
+                        ),
+                    });
+                };
+                result.name = Some((*name).clone());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Keeps a split-off model fragment from closing an exchange that still has
+/// results on the way. Leave its position alone if no matching result follows.
+fn defer_interrupted_model_text(
+    messages: Vec<Message>,
+    soft_boundaries: &HashSet<usize>,
+    cx: &CodecContext,
+) -> Result<Vec<Message>> {
+    if soft_boundaries.is_empty() {
+        return Ok(messages);
+    }
+    let mut output = Vec::with_capacity(messages.len());
+    let mut held = Vec::new();
+    let mut pending = HashSet::new();
+    let mut consecutive_model = false;
+    for (index, mut message) in messages.into_iter().enumerate() {
+        let soft = soft_boundaries.contains(&index);
+        let model = message.role.is(Role::Assistant) && !soft;
+        if model {
+            output.append(&mut held);
+            if !consecutive_model {
+                pending.clear();
+            }
+        }
+        consecutive_model = model;
+        if soft && !pending.is_empty() {
+            held.push(message);
+            continue;
+        }
+
+        if held.is_empty() {
+            for block in &message.content {
+                match block {
+                    Block::ToolCall(mpx_model::ToolCallBlock { id, .. }) if model => {
+                        pending.insert(id.clone());
+                    }
+                    Block::ToolResult(mpx_model::ToolResultBlock { call_id, .. }) => {
+                        pending.remove(call_id);
+                    }
+                    _ => {}
+                }
+            }
+            output.push(message);
+        } else {
+            let (results, remainder): (Vec<_>, Vec<_>) = message.content.into_iter().partition(
+                |block| matches!(block, Block::ToolResult(mpx_model::ToolResultBlock{call_id,..}) if pending.remove(call_id)),
+            );
+            message.content = remainder;
+            if !results.is_empty() {
+                cx.diagnose(
+                    DiagnosticKind::Approximated,
+                    PROTOCOL,
+                    "contents",
+                    "tool results were moved ahead of intervening assistant content",
+                )?;
+                let extensions = if message.content.is_empty() {
+                    std::mem::take(&mut message.extensions)
+                } else {
+                    Extensions::new()
+                };
+                output.push(
+                    Message::builder()
+                        .role(message.role.clone())
+                        .content(results)
+                        .maybe_protocol(message.protocol)
+                        .extensions(extensions)
+                        .build(),
+                );
+            }
+            if !message.content.is_empty() || !message.extensions.is_empty() {
+                held.push(message);
+            }
+            if pending.is_empty() {
+                output.append(&mut held);
+            }
+        }
+    }
+    output.append(&mut held);
+    Ok(output)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "request encoding keeps Gemini fields and translation together"
+)]
+pub(super) fn encode_request(
+    endpoint: &Endpoint,
+    req: &ModelRequest,
+    cx: &CodecContext,
+) -> Result<GenerateContentRequest> {
+    if req.parallel_tool_calls.is_some() {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            PROTOCOL,
+            "parallel_tool_calls",
+            "Gemini has no parallel-function-calling switch",
+        )?;
+    }
+    if !req.metadata.is_empty() {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            PROTOCOL,
+            "metadata",
+            "Gemini has no protocol-independent metadata field",
+        )?;
+    }
+
+    let (leading, history) = crate::message::split_instruction_prefix(&req.messages);
+    let contents = encode_contents(history, leading.len(), cx)?;
+    let mut parts = Vec::new();
+    let mut instruction_extra = Map::new();
+    for message in leading {
+        merge_missing(
+            &mut instruction_extra,
+            take_extra(&message.extensions, cx, "systemInstruction")?,
+        );
+        parts.extend(encode_blocks(
+            &message.content,
+            "systemInstruction.parts",
+            Target::Request,
+            cx,
+        )?);
+    }
+    let system_instruction =
+        (!parts.is_empty() || !instruction_extra.is_empty()).then_some(Content {
+            role: None,
+            parts,
+            extra: instruction_extra,
+        });
+    let generation_config = encode_generation_config(req, cx)?;
+    if let Some(config) = &generation_config {
+        validate_candidate_count(config)?;
+    }
+    let mut extra = take_extra(&req.extensions, cx, "extra")?;
+    let mut config_extra = take_object(&mut extra, "toolConfig");
+    for field in ["contents", "systemInstruction", "tools", "generationConfig"] {
+        extra.remove(field);
+    }
+    if let Some(session_id) = &req.session_id
+        && is_label_value(session_id)
+        && let Some(labels) = extra
+            .entry("labels")
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+    {
+        labels.insert("session_id".to_owned(), Value::String(session_id.clone()));
+    }
+    // A model field is not normally present in a Gemini request. Retain one
+    // supplied by same-protocol extensions, but use the path as the authority.
+    let model = extra.remove("model").and_then(|value| {
+        if endpoint_model_is_useful(&value) {
+            Some(req.model.clone())
+        } else {
+            None
+        }
+    });
+    let choice = req.tool_choice();
+    let optional_allowlist = choice.filter(|choice| {
+        matches!(
+            choice,
+            ToolChoice::AllowedFunctions {
+                required: false,
+                ..
+            }
+        )
+    });
+    let validated = compat::validated_mode(&req.tools, choice, PROTOCOL, cx)?;
+    let tools = encode_tools(
+        req.tools.iter().filter(|tool| {
+            validated
+                || matches!(tool, Tool::Hosted { .. })
+                || optional_allowlist.is_none_or(|choice| choice.allows_declaration(tool))
+        }),
+        cx,
+    )?;
+    let declared = req.tools.iter().filter_map(|tool| match tool {
+        Tool::Function { name, .. } if !name.is_empty() => Some(name.as_str()),
+        _ => None,
+    });
+    endpoint.validate_callable(choice, declared.clone().map(Some))?;
+    let mut tool_config = choice
+        .or_else(|| validated.then_some(&ToolChoice::Auto))
+        .map(|choice| encode_tool_choice(choice, declared, validated, cx))
+        .transpose()?;
+    if !config_extra.is_empty() {
+        let mut calling_extra = take_object(&mut config_extra, "functionCallingConfig");
+        config_extra.remove("function_calling_config");
+        for key in ["mode", "allowedFunctionNames", "allowed_function_names"] {
+            calling_extra.remove(key);
+        }
+        if let Some(calling) = tool_config
+            .as_mut()
+            .and_then(|c| c.function_calling_config.as_mut())
+        {
+            calling.extra.extend(calling_extra);
+        }
+        if !config_extra.is_empty() {
+            tool_config
+                .get_or_insert_default()
+                .extra
+                .extend(config_extra);
+        }
+    }
+    Ok(GenerateContentRequest {
+        contents,
+        system_instruction,
+        tools,
+        tool_config,
+        generation_config,
+        model,
+        extra,
+    })
+}
+
+fn is_label_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().take(64).count() <= 63
+        && value.chars().all(|character| {
+            (character.is_alphabetic() && !character.is_uppercase())
+                || character.is_numeric()
+                || matches!(character, '_' | '-')
+        })
+}
+
+fn endpoint_model_is_useful(value: &Value) -> bool {
+    value.as_str().is_some_and(|model| !model.is_empty())
+}
+
+pub(super) fn decode_response(body: &RawValue, cx: &CodecContext) -> Result<ModelResponse> {
+    let mut value: Value = crate::json::from_raw(PROTOCOL, body)?;
+    // Code Assist and some Vertex routes wrap the response as `{response}`.
+    if let Some(object) = value.as_object_mut()
+        && object.len() == 1
+        && object.get("response").is_some_and(Value::is_object)
+        && let Some(wrapped) = object.remove("response")
+    {
+        value = wrapped;
+    }
+    let wire: GenerateContentResponse =
+        serde_json::from_value(value).map_err(|error| crate::error::json(PROTOCOL, &error))?;
+    response_from_wire(wire, cx)
+}
+
+pub(super) fn response_from_wire(
+    mut wire: GenerateContentResponse,
+    cx: &CodecContext,
+) -> Result<ModelResponse> {
+    if wire.candidates.len() > 1 {
+        cx.diagnose(
+            DiagnosticKind::Dropped,
+            PROTOCOL,
+            "candidates",
+            "only the first Gemini candidate is represented by the model response",
+        )?;
+    }
+    let candidate = if wire.candidates.is_empty() {
+        None
+    } else {
+        Some(wire.candidates.remove(0))
+    };
+    let mut response_extra = wire.extra;
+    let mut candidate_extra = Map::new();
+    let mut feedback_extra = Map::new();
+    let mut content = Vec::new();
+    let mut finish_reason = None;
+    let mut search = None;
+    if let Some(mut candidate) = candidate {
+        if let Some(token) = take_continuation_token(&mut candidate.extra) {
+            response_extra.insert(CONTINUATION_TOKEN_FIELD.to_owned(), token);
+        }
+        search = grounding_block(&candidate.extra);
+        // Kept on the candidate, `groundingMetadata` included, for Gemini clients.
+        candidate_extra = candidate.extra;
+        finish_reason = candidate.finish_reason;
+        mark_finish_reason(finish_reason.as_ref(), &mut candidate_extra);
+        if let Some(candidate_content) = candidate.content {
+            content = decode_blocks(
+                candidate_content.parts,
+                "candidates[0].content.parts",
+                Origin::Response,
+                cx,
+            )?;
+        }
+    }
+    // Searches precede the answer they ground.
+    content.splice(0..0, search);
+    let mut blocked = false;
+    if let Some(feedback) = wire.prompt_feedback {
+        blocked = feedback.is_blocked();
+        feedback_extra = prompt_feedback_fields(feedback.block_reason, feedback.extra);
+    }
+    let has_tool_call = crate::response::has_tool_calls(&content);
+    let stop_reason = normalized_stop_reason(finish_reason.as_ref(), blocked, has_tool_call);
+    Ok(ModelResponse::builder()
+        .id(wire.response_id.unwrap_or_default())
+        .model(wire.model_version.unwrap_or_default())
+        .content(content)
+        .stop_reason(stop_reason)
+        .usage(decode_usage(wire.usage_metadata))
+        .protocol(PROTOCOL)
+        .extensions(response_extras(
+            response_extra,
+            candidate_extra,
+            feedback_extra,
+        ))
+        .build())
+}
+
+/// Keeps candidate and prompt-feedback fields apart from top-level ones.
+pub(super) fn response_extras(
+    fields: Map<String, Value>,
+    candidate: Map<String, Value>,
+    feedback: Map<String, Value>,
+) -> Extensions {
+    let mut extensions = Extensions::from_wire(PROTOCOL, fields);
+    if !candidate.is_empty() {
+        extensions.insert_wire_object(PROTOCOL, CANDIDATE, candidate);
+    }
+    if !feedback.is_empty() {
+        extensions.insert_wire_object(PROTOCOL, PROMPT_FEEDBACK, feedback);
+    }
+    extensions
+}
+
+/// Takes the unmodeled fields of the selected candidate.
+pub(super) fn take_candidate_extra(extensions: &mut Extensions) -> Map<String, Value> {
+    extensions
+        .remove_wire_object(PROTOCOL, CANDIDATE)
+        .unwrap_or_default()
+}
+
+fn take_object(fields: &mut Map<String, Value>, key: &str) -> Map<String, Value> {
+    match fields.remove(key) {
+        Some(Value::Object(object)) => object,
+        Some(other) => {
+            fields.insert(key.to_owned(), other);
+            Map::new()
+        }
+        None => Map::new(),
+    }
+}
+
+/// Filters response envelope fields that are written from the normalized response.
+pub(super) fn response_fields(mut fields: Map<String, Value>) -> Map<String, Value> {
+    fields.retain(|key, _| {
+        !matches!(
+            key.as_str(),
+            "candidates"
+                | "promptFeedback"
+                | "prompt_feedback"
+                | "usageMetadata"
+                | "usage_metadata"
+                | "modelVersion"
+                | "model_version"
+                | "responseId"
+                | "response_id"
+        )
+    });
+    fields
+}
+
+pub(super) const GROUNDING_METADATA: &str = "groundingMetadata";
+
+/// Decodes a candidate's `groundingMetadata` as search-result content other
+/// protocols can render: the queries, and the web pages found.
+pub(super) fn grounding_block(candidate: &Map<String, Value>) -> Option<Block> {
+    let metadata = candidate
+        .get(GROUNDING_METADATA)
+        .or_else(|| candidate.get("grounding_metadata"))?;
+    let field = |camel: &str, snake: &str| {
+        metadata
+            .get(camel)
+            .or_else(|| metadata.get(snake))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let queries: Vec<String> = field("webSearchQueries", "web_search_queries")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let results: Vec<SearchResult> = field("groundingChunks", "grounding_chunks")
+        .iter()
+        .filter_map(|chunk| chunk.get("web"))
+        .map(|web| {
+            SearchResult::builder()
+                .maybe_title(web["title"].as_str().map(str::to_owned))
+                .maybe_url(web["uri"].as_str().map(str::to_owned))
+                .build()
+        })
+        .collect();
+    if queries.is_empty() && results.is_empty() {
+        return None;
+    }
+    Some(Block::WebSearchResult(mpx_model::WebSearchResultBlock {
+        call_id: None,
+        query: (!queries.is_empty()).then(|| queries.join("; ")),
+        results,
+        extensions: Extensions::new(),
+    }))
+}
+
+/// Encodes search results as a candidate's `groundingMetadata`, which Gemini
+/// clients list as an answer's sources.
+pub(super) fn grounding_metadata(blocks: &[Block]) -> Option<Value> {
+    let mut queries: Vec<String> = Vec::new();
+    let mut chunks = Vec::new();
+    let mut seen = HashSet::new();
+    let mut searched = false;
+    for block in blocks {
+        let Block::WebSearchResult(mpx_model::WebSearchResultBlock { query, results, .. }) = block
+        else {
+            continue;
+        };
+        searched = true;
+        for query in query.iter().flat_map(|query| query.split("; ")) {
+            let query = query.trim();
+            if !query.is_empty() && !queries.iter().any(|known| known == query) {
+                queries.push(query.to_owned());
+            }
+        }
+        for result in results {
+            let Some(url) = result.url.as_deref().filter(|url| !url.is_empty()) else {
+                continue;
+            };
+            if seen.insert(url.to_owned()) {
+                let title = result.title.as_deref().unwrap_or(url);
+                chunks.push(json!({"web": {"uri": url, "title": title}}));
+            }
+        }
+    }
+    if !searched {
+        return None;
+    }
+    let mut metadata = json!({"groundingChunks": chunks});
+    if !queries.is_empty() {
+        metadata["webSearchQueries"] = json!(queries);
+    }
+    Some(metadata)
+}
+
+pub(super) fn normalized_stop_reason(
+    finish_reason: Option<&FinishReason>,
+    blocked: bool,
+    has_tool_call: bool,
+) -> EnumToken<StopReason> {
+    match finish_reason {
+        Some(reason) => {
+            crate::response::normalize_tool_stop_reason(reason.into(), !blocked && has_tool_call)
+        }
+        None if blocked => StopReason::Refusal(RefusalCause::ContentFilter).into(),
+        None => crate::response::inferred_stop_reason(has_tool_call),
+    }
+}
+
+pub(super) fn mark_finish_reason(reason: Option<&FinishReason>, fields: &mut Map<String, Value>) {
+    if let Some(reason) = reason
+        && FinishReason::from(&EnumToken::from(reason)) != *reason
+    {
+        fields.insert(ORIGINAL_FINISH_REASON.to_owned(), Value::Bool(true));
+    }
+}
+
+pub(super) fn encode_finish_reason(
+    reason: &EnumToken<StopReason>,
+    fields: &mut Map<String, Value>,
+) -> FinishReason {
+    if fields.remove(ORIGINAL_FINISH_REASON) == Some(Value::Bool(true))
+        && let Ok(original) = reason.text().parse::<FinishReason>()
+        && EnumToken::from(&original).value() == reason.value()
+    {
+        return original;
+    }
+    FinishReason::from(reason)
+}
+
+pub(super) fn encode_response(
+    response: &ModelResponse,
+    cx: &CodecContext,
+) -> Result<GenerateContentResponse> {
+    let mut extra = response
+        .extensions
+        .response_header_wire_for(PROTOCOL, cx, "extra")?;
+    let mut candidate_extra = take_object(&mut extra, CANDIDATE);
+    let stop_reason = encode_finish_reason(&response.stop_reason, &mut candidate_extra);
+    let feedback_extra = take_object(&mut extra, PROMPT_FEEDBACK);
+    if let Some(token) = take_continuation_token(&mut extra) {
+        candidate_extra.insert(CONTINUATION_TOKEN_FIELD.to_owned(), token);
+    }
+    let (searches, content): (Vec<Block>, Vec<Block>) = response
+        .content
+        .iter()
+        .cloned()
+        .partition(|block| matches!(block, Block::WebSearchResult(_)));
+    if !candidate_extra.contains_key(GROUNDING_METADATA)
+        && let Some(grounding) = grounding_metadata(&searches)
+    {
+        candidate_extra.insert(GROUNDING_METADATA.to_owned(), grounding);
+    }
+    Ok(GenerateContentResponse {
+        candidates: vec![Candidate {
+            content: Some(Content {
+                role: Some(WireRole::Model),
+                parts: encode_blocks(
+                    &content,
+                    "candidates[0].content.parts",
+                    Target::Response,
+                    cx,
+                )?,
+                extra: Map::new(),
+            }),
+            finish_reason: Some(stop_reason),
+            index: Some(0),
+            extra: candidate_extra,
+        }],
+        prompt_feedback: prompt_feedback(feedback_extra),
+        usage_metadata: Some(encode_usage(&response.usage, cx)?),
+        model_version: nonempty(&response.model),
+        response_id: nonempty(response.id.as_str()),
+        extra: response_fields(extra),
+    })
+}
+
+fn decode_message(content: Content, path: &str, cx: &CodecContext) -> Result<Message> {
+    let role = match content.role {
+        Some(WireRole::Model) => EnumToken::with_text(Role::Assistant, "model"),
+        Some(WireRole::Function) => EnumToken::with_text(Role::Tool, "function"),
+        Some(WireRole::User) | None => Role::User.into(),
+        Some(WireRole::Unknown(role)) => EnumToken::unknown(role),
+    };
+    Ok(Message::builder()
+        .role(role)
+        .content(decode_blocks(
+            content.parts,
+            &format!("{path}.parts"),
+            Origin::Request,
+            cx,
+        )?)
+        .protocol(PROTOCOL)
+        .extensions(make_extra(content.extra))
+        .build())
+}
+
+/// Encodes the conversation as the turns Gemini accepts.
+///
+/// Gemini wants every response to a model turn's calls in one user turn,
+/// in call order, apart from what the user said; consecutive turns of one
+/// role merged; one response per call; and a history that neither starts
+/// nor ends with a model turn.
+fn encode_contents(
+    history: &[Message],
+    first_turn: usize,
+    cx: &CodecContext,
+) -> Result<Vec<Content>> {
+    let mut contents: Vec<Content> = Vec::with_capacity(history.len());
+    let mut answered = HashSet::new();
+    for (offset, message) in history.iter().enumerate() {
+        let message_index = first_turn + offset;
+        let reminder;
+        let message = if message.role.is_instruction() {
+            reminder = crate::message::instruction_reminder(
+                message,
+                PROTOCOL,
+                format!("messages[{message_index}].role"),
+                cx,
+            )?;
+            &reminder
+        } else {
+            message
+        };
+        let message = drop_second_answers(message, message_index, &mut answered, cx)?;
+        let content = encode_message(&message, message_index, cx)?;
+        push_content(&mut contents, content);
+    }
+    order_function_responses(&mut contents);
+    sign_function_calls(&mut contents);
+    if contents
+        .first()
+        .is_some_and(|content| content.role == Some(WireRole::Model))
+    {
+        cx.diagnose(
+            DiagnosticKind::Synthesized,
+            PROTOCOL,
+            "contents[0]",
+            "a user turn was added before a history that opens with a model turn",
+        )?;
+        contents.insert(0, user_text_turn(HISTORY_OPENING));
+    }
+    if contents
+        .last()
+        .is_some_and(|content| content.role == Some(WireRole::Model))
+    {
+        cx.diagnose(
+            DiagnosticKind::Synthesized,
+            PROTOCOL,
+            "contents",
+            "a user turn was added after a history that ends with a model turn",
+        )?;
+        contents.push(user_text_turn(HISTORY_CONTINUE));
+    }
+    Ok(contents)
+}
+
+fn user_text_turn(text: &str) -> Content {
+    Content {
+        role: Some(WireRole::User),
+        parts: vec![Part {
+            text: Some(text.to_owned()),
+            ..Part::default()
+        }],
+        extra: Map::new(),
+    }
+}
+
+/// Removes a second result for a call an earlier result already answered.
+///
+/// Gemini rejects a call turn whose response count differs from its call
+/// count. A call made again under the same ID takes a new answer.
+fn drop_second_answers<'a>(
+    message: &'a Message,
+    message_index: usize,
+    answered: &mut HashSet<ToolCallId>,
+    cx: &CodecContext,
+) -> Result<Cow<'a, Message>> {
+    let mut kept: Option<Vec<Block>> = None;
+    for (index, block) in message.content.iter().enumerate() {
+        match block {
+            Block::ToolCall(mpx_model::ToolCallBlock { id, .. }) => {
+                answered.remove(id);
+            }
+            Block::ToolResult(mpx_model::ToolResultBlock { call_id, .. })
+                if !call_id.as_str().is_empty() =>
+            {
+                if !answered.insert(call_id.clone()) {
+                    cx.diagnose(
+                        DiagnosticKind::Dropped,
+                        PROTOCOL,
+                        format!("messages[{message_index}].content[{index}]"),
+                        format!("a second result for call `{call_id}` was omitted"),
+                    )?;
+                    kept.get_or_insert_with(|| message.content[..index].to_vec());
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        if let Some(kept) = &mut kept {
+            kept.push(block.clone());
+        }
+    }
+    Ok(kept.map_or(Cow::Borrowed(message), |content| {
+        Cow::Owned(
+            Message::builder()
+                .role(message.role.clone())
+                .content(content)
+                .maybe_protocol(message.protocol)
+                .extensions(message.extensions.clone())
+                .build(),
+        )
+    }))
+}
+
+fn is_response_turn(parts: &[Part]) -> bool {
+    parts.iter().any(|part| part.function_response.is_some())
+}
+
+/// Appends a content, splitting function responses from user text and
+/// merging it into the previous turn when Gemini would see one turn.
+fn push_content(contents: &mut Vec<Content>, content: Content) {
+    let Content {
+        role,
+        parts,
+        mut extra,
+    } = content;
+    let groups = if role == Some(WireRole::User) && is_response_turn(&parts) {
+        let (responses, said): (Vec<_>, Vec<_>) = parts
+            .into_iter()
+            .partition(|part| part.function_response.is_some());
+        vec![responses, said]
+    } else {
+        vec![parts]
+    };
+    for parts in groups.into_iter().filter(|parts| !parts.is_empty()) {
+        if extra.is_empty()
+            && let Some(previous) = contents.last_mut()
+            && previous.role == role
+            && (role != Some(WireRole::User)
+                || is_response_turn(&previous.parts) == is_response_turn(&parts))
+        {
+            previous.parts.extend(parts);
+            continue;
+        }
+        contents.push(Content {
+            role: role.clone(),
+            parts,
+            extra: std::mem::take(&mut extra),
+        });
+    }
+}
+
+/// Orders the responses after a model turn as its calls were made.
+fn order_function_responses(contents: &mut [Content]) {
+    for index in 1..contents.len() {
+        let (before, after) = contents.split_at_mut(index);
+        let responses = &mut after[0].parts;
+        if !is_response_turn(responses) {
+            continue;
+        }
+        let mut by_id: HashMap<&str, VecDeque<usize>> = HashMap::new();
+        let mut by_name: HashMap<&str, VecDeque<usize>> = HashMap::new();
+        for (position, call) in before[index - 1]
+            .parts
+            .iter()
+            .filter_map(|part| part.function_call.as_ref())
+            .enumerate()
+        {
+            if let Some(id) = &call.id {
+                by_id.entry(id).or_default().push_back(position);
+            } else {
+                by_name.entry(&call.name).or_default().push_back(position);
+            }
+        }
+        if by_id.is_empty() && by_name.is_empty() {
+            continue;
+        }
+        let mut keyed = Vec::with_capacity(responses.len());
+        for part in responses.drain(..) {
+            let position = part.function_response.as_ref().and_then(|response| {
+                response
+                    .id
+                    .as_deref()
+                    .and_then(|id| by_id.get_mut(id))
+                    .and_then(VecDeque::pop_front)
+                    .or_else(|| {
+                        response
+                            .name
+                            .as_deref()
+                            .and_then(|name| by_name.get_mut(name))
+                            .and_then(VecDeque::pop_front)
+                    })
+            });
+            keyed.push((position.unwrap_or(usize::MAX), part));
+        }
+        keyed.sort_by_key(|(position, _)| *position);
+        responses.extend(keyed.into_iter().map(|(_, part)| part));
+    }
+}
+
+/// Marks function calls Gemini did not sign so Gemini 3 skips validation.
+fn sign_function_calls(contents: &mut [Content]) {
+    for content in contents
+        .iter_mut()
+        .filter(|content| content.role == Some(WireRole::Model))
+    {
+        let mut calls = content
+            .parts
+            .iter_mut()
+            .filter(|part| part.function_call.is_some())
+            .peekable();
+        if calls.peek().is_none() {
+            continue;
+        }
+        let calls: Vec<&mut Part> = calls.collect();
+        if calls.iter().any(|part| part.thought_signature.is_some()) {
+            continue;
+        }
+        for part in calls {
+            part.thought_signature = Some(compat::SKIP_THOUGHT_SIGNATURE.to_owned());
+        }
+    }
+}
+
+fn encode_message(message: &Message, message_index: usize, cx: &CodecContext) -> Result<Content> {
+    let role = match message.role.value() {
+        Some(Role::Assistant) => WireRole::Model,
+        None => WireRole::Unknown(message.role.text().to_owned()),
+        _ => WireRole::User,
+    };
+    Ok(Content {
+        role: Some(role),
+        parts: encode_blocks(
+            &message.content,
+            &format!("contents[{message_index}].parts"),
+            Target::Request,
+            cx,
+        )?,
+        extra: take_extra(
+            &message.extensions,
+            cx,
+            &format!("messages[{message_index}].extra"),
+        )?,
+    })
+}
+
+/// Where decoded Gemini parts came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Origin {
+    /// Client request history. Missing IDs are resolved after all calls are known.
+    Request,
+    /// Model output from an upstream response or stream.
+    Response,
+}
+
+pub(super) fn decode_blocks(
+    parts: Vec<Part>,
+    path: &str,
+    origin: Origin,
+    cx: &CodecContext,
+) -> Result<Vec<Block>> {
+    let mut blocks = Vec::with_capacity(parts.len());
+    for (part_index, part) in parts.into_iter().enumerate() {
+        if let Some(block) = decode_part(part, origin, &format!("{path}[{part_index}]"), cx)? {
+            blocks.push(block);
+        }
+    }
+    Ok(blocks)
+}
+
+fn decode_thought(
+    text: String,
+    signature: Option<ReasoningSeal>,
+    fields: Map<String, Value>,
+) -> Result<Block> {
+    let mut reasoning = mpx_model::ReasoningBlock::visible(text);
+    reasoning
+        .set_seal(signature.map(Box::new))
+        .map_err(|err| Error::Protocol {
+            protocol: PROTOCOL,
+            message: err.to_string(),
+        })?;
+    Ok(Block::Reasoning(
+        reasoning.with_extensions(make_extra(fields)),
+    ))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "part decoding is a single exhaustive Gemini media match"
+)]
+pub(super) fn decode_part(
+    part: Part,
+    origin: Origin,
+    path: &str,
+    cx: &CodecContext,
+) -> Result<Option<Block>> {
+    let primary_count = usize::from(part.text.is_some())
+        + usize::from(part.inline_data.is_some())
+        + usize::from(part.file_data.is_some())
+        + usize::from(part.function_call.is_some())
+        + usize::from(part.function_response.is_some());
+    if primary_count > 1 {
+        return Err(Error::Protocol {
+            protocol: PROTOCOL,
+            message: format!("{path} contains more than one content variant"),
+        });
+    }
+
+    let thought_signature = part
+        .thought_signature
+        .map(|value| ReasoningSeal::new(PROTOCOL, value));
+    let part_extra = part.extra;
+    let block = if let Some(text) = part.text {
+        if part.thought.unwrap_or(false) {
+            decode_thought(text, thought_signature, part_extra)?
+        } else {
+            // Only `thought: true` parts are reasoning. A signature on
+            // visible text stays with the text and returns to Gemini on it.
+            let mut part_extra = part_extra;
+            if let Some(seal) = thought_signature {
+                part_extra.insert(THOUGHT_SIGNATURE.to_owned(), Value::String(seal.value));
+            }
+            Block::Text(mpx_model::TextBlock::new(text).with_extensions(make_extra(part_extra)))
+        }
+    } else if let Some(blob) = part.inline_data {
+        let source = MediaSource::Base64 {
+            media_type: blob.mime_type,
+            data: blob.data.into(),
+        };
+        media_block(source, extras_with(part_extra, [(INLINE_DATA, blob.extra)]))
+    } else if let Some(file) = part.file_data {
+        let uri = file.file_uri;
+        let media_type = nonempty(&file.mime_type);
+        let source = if (uri.starts_with("http://") || uri.starts_with("https://"))
+            && !crate::media::is_gemini_file_uri(&uri)
+        {
+            MediaSource::Url {
+                url: uri,
+                media_type,
+            }
+        } else {
+            MediaSource::File {
+                file_id: uri,
+                media_type,
+                owner: Some(PROTOCOL.file_store()),
+            }
+        };
+        media_block(source, extras_with(part_extra, [(FILE_DATA, file.extra)]))
+    } else if let Some(call) = part.function_call {
+        let mut id = call.id.unwrap_or_default();
+        if id.is_empty() && origin == Origin::Response {
+            cx.note(
+                DiagnosticKind::Synthesized,
+                PROTOCOL,
+                format!("{path}.functionCall.id"),
+                "missing tool-call id was synthesized",
+            )?;
+            id = crate::tool::unique_tool_call_id();
+        }
+        // A prepared reply resolves the exact wire name before applying Gemini's fallback.
+        let name = if origin == Origin::Response && cx.tool_aliases.is_none() {
+            compat::restore_function_name(&call.name).into_owned()
+        } else {
+            call.name
+        };
+        Block::ToolCall(mpx_model::ToolCallBlock {
+            executor: mpx_model::ToolExecutor::Client,
+            id: ToolCallId::new(id),
+            name: mpx_model::ToolName::new(name),
+            arguments: ToolArguments::json(call.args.to_string()),
+            seal: thought_signature.map(Box::new),
+            extensions: extras_with(part_extra, [(FUNCTION_CALL, call.extra)]),
+        })
+    } else if let Some(response) = part.function_response {
+        let call_id = response.id.unwrap_or_default();
+        let is_error = response
+            .response
+            .as_object()
+            .is_some_and(|object| object.contains_key("error"))
+            .then_some(true);
+        let content = decode_function_result(response.response, response.parts, path, cx)?;
+        Block::ToolResult(mpx_model::ToolResultBlock {
+            call_id: ToolCallId::new(call_id),
+            name: response.name,
+            output: crate::tool::decode_output(content, Protocol::GenerateContent)?,
+            status: is_error.into(),
+            extensions: extras_with(part_extra, [(FUNCTION_RESPONSE, response.extra)]),
+        })
+    } else if !part.thought.unwrap_or(false)
+        && let Some(text) = code_execution_text(&part_extra)
+    {
+        let mut part_extra = part_extra;
+        if let Some(seal) = thought_signature {
+            part_extra.insert(THOUGHT_SIGNATURE.to_owned(), Value::String(seal.value));
+        }
+        Block::Text(mpx_model::TextBlock::new(text).with_extensions(make_extra(part_extra)))
+    } else if thought_signature.is_some() || part.thought.unwrap_or(false) {
+        decode_thought(String::new(), thought_signature, part_extra)?
+    } else {
+        let value = Part {
+            extra: part_extra,
+            ..Part::default()
+        };
+        let json =
+            serde_json::to_value(value).map_err(|error| crate::error::json(PROTOCOL, &error))?;
+        if json.as_object().is_some_and(Map::is_empty) {
+            return Ok(None);
+        }
+        Block::native(PROTOCOL, json, vec![])
+    };
+    Ok(Some(block))
+}
+
+/// Renders a Gemini `executableCode` or `codeExecutionResult` part as text:
+/// code in a fence named for its language, output in a plain fence, and an
+/// outcome other than `OUTCOME_OK` beside it.
+fn code_execution_text(fields: &Map<String, Value>) -> Option<String> {
+    if let Some(code) = fields
+        .get(EXECUTABLE_CODE)
+        .or_else(|| fields.get("executable_code"))
+    {
+        let language = code["language"].as_str().unwrap_or_default();
+        let language = if language == "LANGUAGE_UNSPECIFIED" {
+            String::new()
+        } else {
+            language.to_ascii_lowercase()
+        };
+        let source = code["code"]
+            .as_str()
+            .unwrap_or_default()
+            .trim_end_matches('\n');
+        return Some(format!("\n```{language}\n{source}\n```\n"));
+    }
+    let result = fields
+        .get(CODE_EXECUTION_RESULT)
+        .or_else(|| fields.get("code_execution_result"))?;
+    let mut text = String::new();
+    if let Some(outcome) = result["outcome"]
+        .as_str()
+        .filter(|outcome| *outcome != "OUTCOME_OK")
+    {
+        text.push('\n');
+        text.push_str(outcome);
+        text.push(':');
+    }
+    if let Some(output) = result["output"]
+        .as_str()
+        .map(|output| output.trim_end_matches('\n'))
+        .filter(|output| !output.is_empty())
+    {
+        text.push_str("\n```\n");
+        text.push_str(output);
+        text.push_str("\n```\n");
+    }
+    Some(text)
+}
+
+fn media_block(source: MediaSource, extensions: Extensions) -> Block {
+    let media_type = crate::media::effective_media_type(&source);
+    let media_type = media_type.as_deref();
+    if media_type.is_some_and(|value| value.starts_with("image/")) {
+        Block::Image(mpx_model::ImageBlock {
+            source,
+            detail: None,
+            extensions,
+        })
+    } else if media_type.is_some_and(|value| value.starts_with("audio/")) {
+        Block::Audio(mpx_model::AudioBlock {
+            source,
+            extensions,
+            format: None,
+        })
+    } else {
+        Block::File(mpx_model::FileBlock {
+            source,
+            filename: None,
+            extensions,
+        })
+    }
+}
+
+fn decode_function_result(
+    response: Value,
+    parts: Vec<Part>,
+    path: &str,
+    cx: &CodecContext,
+) -> Result<Vec<Block>> {
+    let mut content = Vec::with_capacity(parts.len() + 1);
+    if !response.is_null() {
+        if let Some(text) = response
+            .as_object()
+            .filter(|fields| fields.len() == 1)
+            .and_then(|fields| fields.get("output"))
+            .and_then(Value::as_str)
+        {
+            // Remember that this text was an explicit output string on the wire.
+            let extensions = Extensions::new().with_namespace(
+                ORIGIN,
+                Map::from_iter([("output".to_owned(), Value::Bool(true))]),
+            );
+            content.push(Block::Text(
+                mpx_model::TextBlock::new(text).with_extensions(extensions),
+            ));
+        } else {
+            content.push(Block::Json(mpx_model::JsonBlock {
+                value: response,
+                extensions: Extensions::new(),
+            }));
+        }
+    }
+    for (index, part) in parts.into_iter().enumerate() {
+        if let Some(block) = decode_part(
+            part,
+            Origin::Request,
+            &format!("{path}.functionResponse.parts[{index}]"),
+            cx,
+        )? {
+            content.push(block);
+        }
+    }
+    Ok(content)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Request,
+    Response,
+}
+
+fn encode_blocks(
+    blocks: &[Block],
+    path: &str,
+    target: Target,
+    cx: &CodecContext,
+) -> Result<Vec<Part>> {
+    let mut parts = Vec::with_capacity(blocks.len());
+    for (index, block) in blocks.iter().enumerate() {
+        if let Some(part) = encode_part(block, &format!("{path}[{index}]"), target, cx)? {
+            // Gemini relays can treat empty text as an unset data field. Keep
+            // signed parts so Gemini's thought signatures survive replay.
+            if matches!(target, Target::Request)
+                && part.text.as_deref() == Some("")
+                && part.thought_signature.as_ref().is_none_or(String::is_empty)
+            {
+                continue;
+            }
+            parts.push(part);
+        }
+    }
+    Ok(parts)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "all block variants share one wire-format match so encoding rules stay adjacent"
+)]
+pub(super) fn encode_part(
+    block: &Block,
+    path: &str,
+    target: Target,
+    cx: &CodecContext,
+) -> Result<Option<Part>> {
+    let mut part = Part::default();
+    match block {
+        Block::Json(mpx_model::JsonBlock { value, extensions }) => {
+            part.text = Some(value.to_string());
+            part.extra = take_part_extra(extensions, target, cx, &format!("{path}.extra"))?;
+        }
+        Block::Text(part_text) => {
+            let text = part_text.text();
+            let extensions = &part_text.extensions;
+            let mut fields = take_part_extra(extensions, target, cx, &format!("{path}.extra"))?;
+            part.thought_signature = match fields.remove(THOUGHT_SIGNATURE) {
+                Some(Value::String(signature)) => Some(signature),
+                _ => None,
+            };
+            if let Some(rendered) = code_execution_text(&fields) {
+                if rendered == text {
+                    part.extra = fields;
+                    return Ok(Some(part));
+                }
+                // Edited display text no longer describes the original execution.
+                // Never silently replay the old code, result or signature.
+                cx.diagnose(
+                    DiagnosticKind::Fallback,
+                    PROTOCOL,
+                    path,
+                    "edited code execution content was sent as text",
+                )?;
+                part.thought_signature = None;
+                for key in CODE_FIELDS {
+                    fields.remove(key);
+                }
+            }
+            part.text = Some(text.to_owned());
+            part.extra = fields;
+        }
+        Block::Reasoning(reasoning_block) => {
+            let payload = reasoning_block.content();
+            let seal = reasoning_block.seal();
+            let extensions = &reasoning_block.extensions;
+            let (text, summary) = payload.parts();
+            let redacted = payload.is_redacted();
+            if !summary.is_empty() {
+                cx.diagnose(
+                    DiagnosticKind::Approximated,
+                    PROTOCOL,
+                    format!("{path}.summary"),
+                    "Gemini reasoning summaries were encoded as thought text",
+                )?;
+            }
+            if redacted {
+                cx.diagnose(
+                    DiagnosticKind::Approximated,
+                    PROTOCOL,
+                    format!("{path}.redacted"),
+                    "Gemini has no explicit redacted-thought marker",
+                )?;
+            }
+            let mut value = text.to_owned();
+            if !summary.is_empty() {
+                if !value.is_empty() {
+                    value.push('\n');
+                }
+                value.push_str(&summary.join("\n"));
+            }
+            part.text = Some(value);
+            part.thought = Some(true);
+            part.thought_signature = encode_seal(seal, target, cx, path)?;
+            part.extra = take_part_extra(extensions, target, cx, &format!("{path}.extra"))?;
+        }
+        Block::Image(mpx_model::ImageBlock {
+            source: media_source,
+            extensions,
+            ..
+        })
+        | Block::File(mpx_model::FileBlock {
+            source: media_source,
+            extensions,
+            ..
+        })
+        | Block::Audio(mpx_model::AudioBlock {
+            source: media_source,
+            extensions,
+            ..
+        }) => {
+            let effective = crate::media::effective_media_type(media_source);
+            if let Some(media_type) = effective.as_deref().filter(|media_type| {
+                media_type.starts_with("image/") && !compat::accepts_image_type(media_type)
+            }) {
+                cx.diagnose(
+                    DiagnosticKind::Fallback,
+                    PROTOCOL,
+                    path,
+                    format!("Gemini does not read {media_type} images; a note replaced it"),
+                )?;
+                part.text = Some(format!(
+                    "[An image of type {media_type} was left out: Gemini reads PNG, JPEG, WebP, HEIC and HEIF.]"
+                ));
+                return Ok(Some(part));
+            }
+            encode_media(media_source, effective, &mut part);
+            let mut extra = take_extra(extensions, cx, &format!("{path}.extra"))?;
+            if let Some(blob) = &mut part.inline_data {
+                blob.extra = take_object(&mut extra, INLINE_DATA);
+            }
+            if let Some(file) = &mut part.file_data {
+                file.extra = take_object(&mut extra, FILE_DATA);
+            }
+            part.extra = extra;
+            if matches!(
+                block,
+                Block::File(mpx_model::FileBlock {
+                    filename: Some(_),
+                    ..
+                })
+            ) {
+                cx.diagnose(
+                    DiagnosticKind::Dropped,
+                    PROTOCOL,
+                    format!("{path}.filename"),
+                    "Gemini fileData has no filename field",
+                )?;
+            }
+        }
+        Block::ToolCall(call) if call.executor == mpx_model::ToolExecutor::Provider => {
+            return Ok(None);
+        }
+        Block::ToolCall(mpx_model::ToolCallBlock {
+            id,
+            name,
+            arguments,
+            seal,
+            extensions,
+            ..
+        }) => {
+            let args =
+                arguments
+                    .value_or_empty_object()
+                    .map_err(|error| Error::InvalidRequest {
+                        protocol: Some(PROTOCOL),
+                        message: format!("{path}.arguments is not valid JSON: {error}"),
+                    })?;
+            let args = if args.is_object() {
+                args
+            } else {
+                cx.diagnose(
+                    DiagnosticKind::Approximated,
+                    PROTOCOL,
+                    format!("{path}.arguments"),
+                    "non-object tool call arguments were wrapped as {\"input\": ...} for Gemini",
+                )?;
+                json!({ "input": args })
+            };
+            part.thought_signature = encode_seal(seal.as_deref(), target, cx, path)?;
+            let name =
+                crate::openai_responses::qualify_name(name.namespace.as_deref(), &name.local);
+            let mut extra = take_extra(extensions, cx, &format!("{path}.extra"))?;
+            part.function_call = Some(FunctionCall {
+                id: nonempty(id.as_str()),
+                // A prepared reply has already resolved aliases. Do not escape
+                // a real client name that happens to start with our prefix.
+                name: if matches!(target, Target::Response) && compat::is_valid_name(&name) {
+                    name.into_owned()
+                } else {
+                    wire_function_name(&name, cx, &format!("{path}.name"))?
+                },
+                args,
+                extra: take_object(&mut extra, FUNCTION_CALL),
+            });
+            part.extra = extra;
+        }
+        Block::ToolResult(mpx_model::ToolResultBlock {
+            call_id,
+            name,
+            output,
+            status,
+            extensions,
+            ..
+        }) => {
+            let Some(name) = name.as_ref().filter(|name| !name.is_empty()) else {
+                return Err(Error::InvalidRequest {
+                    protocol: Some(PROTOCOL),
+                    message: format!(
+                        "{path}.name is required for Gemini functionResponse `{}`",
+                        call_id.as_str()
+                    ),
+                });
+            };
+            let (response, parts) =
+                encode_function_result(output.blocks(), status.is_error(), path, cx)?;
+            let mut extra = take_extra(extensions, cx, &format!("{path}.extra"))?;
+            part.function_response = Some(FunctionResponse {
+                id: nonempty(call_id.as_str()),
+                name: Some(wire_function_name(name, cx, &format!("{path}.name"))?),
+                response,
+                parts,
+                extra: take_object(&mut extra, FUNCTION_RESPONSE),
+            });
+            part.extra = extra;
+        }
+        Block::Refusal(mpx_model::RefusalBlock {
+            text, extensions, ..
+        }) => {
+            cx.diagnose(
+                DiagnosticKind::Fallback,
+                PROTOCOL,
+                path,
+                "a refusal block was encoded as visible Gemini text",
+            )?;
+            part.text = Some(text.clone());
+            part.extra = take_extra(extensions, cx, &format!("{path}.extra"))?;
+        }
+        Block::Native(mpx_model::NativeBlock {
+            protocol: PROTOCOL,
+            json,
+            ..
+        }) => {
+            let native =
+                Part::deserialize(json).map_err(|error| crate::error::json(PROTOCOL, &error))?;
+            return Ok(Some(native));
+        }
+        Block::Native(_) | Block::WebSearchResult(_) => {
+            if cx.options.content_fallbacks {
+                cx.diagnose(
+                    DiagnosticKind::Fallback,
+                    PROTOCOL,
+                    path,
+                    "unsupported rich content was encoded as JSON text",
+                )?;
+                part.text = Some(
+                    serde_json::to_value(block)
+                        .map_err(|error| crate::error::json(PROTOCOL, &error))?
+                        .to_string(),
+                );
+            } else {
+                cx.diagnose(
+                    DiagnosticKind::Dropped,
+                    PROTOCOL,
+                    path,
+                    "unsupported rich content was omitted",
+                )?;
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(part))
+}
+
+/// Places a source in a part with its detected media type, since Gemini
+/// rejects a part whose `mimeType` is empty or generic.
+fn encode_media(source: &MediaSource, media_type: Option<String>, part: &mut Part) {
+    let mime_type = media_type.unwrap_or_default();
+    match source {
+        MediaSource::Base64 { data, .. } => {
+            part.inline_data = Some(Blob {
+                mime_type,
+                data: data.to_string(),
+                extra: Map::new(),
+            });
+        }
+        MediaSource::Url { url: uri, .. } | MediaSource::File { file_id: uri, .. } => {
+            part.file_data = Some(FileData {
+                mime_type,
+                file_uri: uri.clone(),
+                extra: Map::new(),
+            });
+        }
+        MediaSource::Blob(blob) => {
+            part.file_data = Some(FileData {
+                mime_type,
+                file_uri: blob
+                    .uri
+                    .as_deref()
+                    .or(blob.digest.as_deref())
+                    .unwrap_or_default()
+                    .to_owned(),
+                extra: Map::new(),
+            });
+        }
+    }
+}
+
+fn encode_function_result(
+    content: &[Block],
+    is_error: bool,
+    path: &str,
+    cx: &CodecContext,
+) -> Result<(Value, Vec<Part>)> {
+    // `response` must be a JSON object, and `parts` may hold only media.
+    let mut payload = content
+        .iter()
+        .filter(|block| !matches!(block, Block::Image(_) | Block::File(_) | Block::Audio(_)));
+    let structured = match (payload.next(), payload.next()) {
+        (Some(Block::Json(mpx_model::JsonBlock { value, .. })), None) => {
+            Some(if value.is_object() {
+                value.clone()
+            } else {
+                json!({ "output": value })
+            })
+        }
+        _ => None,
+    };
+    let (mut value, parts) = if let [Block::Text(part)] = content {
+        let text = part.text();
+        let extensions = &part.extensions;
+        // Other protocols can provide a JSON object as their entire text result.
+        let object = if extensions
+            .namespace(ORIGIN)
+            .is_some_and(|fields| fields.get("output") == Some(&Value::Bool(true)))
+        {
+            None
+        } else {
+            serde_json::from_str::<Value>(text)
+                .ok()
+                .filter(Value::is_object)
+        };
+        (
+            object.unwrap_or_else(|| json!({ "output": text })),
+            Vec::new(),
+        )
+    } else {
+        let mut media = Vec::new();
+        let mut text = Vec::new();
+        for (index, block) in content.iter().enumerate() {
+            if structured.is_some()
+                && matches!(block, Block::Json(mpx_model::JsonBlock { extensions, .. }) if extensions.is_empty())
+            {
+                continue;
+            }
+            if let Some(part) = encode_part(
+                block,
+                &format!("{path}.content[{index}]"),
+                Target::Request,
+                cx,
+            )? {
+                if part.inline_data.is_some() || part.file_data.is_some() {
+                    media.push(part);
+                } else if let Some(value) = part.text {
+                    text.push(value);
+                }
+            }
+        }
+        (
+            structured.unwrap_or_else(|| json!({ "output": text.join("\n") })),
+            media,
+        )
+    };
+    if is_error
+        && value
+            .as_object()
+            .is_none_or(|object| !object.contains_key("error"))
+    {
+        value = json!({ "error": value });
+    }
+    Ok((value, parts))
+}
+
+fn decode_tools(tools: Vec<WireTool>) -> Result<Vec<Tool>> {
+    let mut decoded = Vec::new();
+    for tool in tools {
+        for declaration in tool.function_declarations {
+            if declaration.extra.contains_key("parameters") {
+                return Err(Error::InvalidRequest {
+                    protocol: Some(PROTOCOL),
+                    message: "Gemini function declarations use parametersJsonSchema".to_owned(),
+                });
+            }
+            decoded.push(Tool::Function {
+                name: declaration.name,
+                description: declaration.description,
+                parameters: declaration
+                    .parameters_json_schema
+                    .unwrap_or_else(|| Value::Object(Map::new())),
+                strict: None,
+                defer_loading: None,
+                metadata: None,
+                extensions: make_extra(declaration.extra),
+            });
+        }
+        if !tool.extra.is_empty() {
+            decoded.push(Tool::Hosted {
+                protocol: PROTOCOL,
+                json: Value::Object(tool.extra),
+                extensions: Extensions::new(),
+            });
+        }
+    }
+    Ok(decoded)
+}
+
+fn encode_tools<'a>(
+    tools: impl IntoIterator<Item = &'a Tool>,
+    cx: &CodecContext,
+) -> Result<Vec<WireTool>> {
+    let mut wire = Vec::new();
+    let mut declarations = Vec::new();
+    let mut search_added = false;
+    let flush = |wire: &mut Vec<WireTool>, declarations: &mut Vec<FunctionDeclaration>| {
+        if !declarations.is_empty() {
+            wire.push(WireTool {
+                function_declarations: std::mem::take(declarations),
+                extra: Map::new(),
+            });
+        }
+    };
+    for (index, tool) in tools.into_iter().enumerate() {
+        match tool {
+            Tool::Function {
+                name,
+                description,
+                parameters,
+                defer_loading,
+                extensions,
+                ..
+            } => {
+                if defer_loading.is_some() {
+                    cx.diagnose(
+                        DiagnosticKind::Dropped,
+                        PROTOCOL,
+                        format!("tools[{index}]"),
+                        "Gemini does not support deferred tool loading",
+                    )?;
+                }
+                declarations.push(FunctionDeclaration {
+                    name: wire_function_name(name, cx, &format!("tools[{index}].name"))?,
+                    description: description.clone(),
+                    parameters_json_schema: (!parameters.is_null()
+                        && !parameters.as_object().is_some_and(Map::is_empty))
+                    .then(|| parameters.clone()),
+                    extra: take_extra(extensions, cx, &format!("tools[{index}].extra"))?,
+                });
+            }
+            Tool::Hosted {
+                protocol: PROTOCOL,
+                json,
+                ..
+            } => {
+                flush(&mut wire, &mut declarations);
+                let hosted = WireTool::deserialize(json)
+                    .map_err(|error| crate::error::json(PROTOCOL, &error))?;
+                wire.push(hosted);
+            }
+            Tool::Hosted { json, .. } if is_foreign_web_search(json) => {
+                flush(&mut wire, &mut declarations);
+                if !search_added {
+                    search_added = true;
+                    let mut extra = Map::new();
+                    extra.insert("googleSearch".to_owned(), Value::Object(Map::new()));
+                    wire.push(WireTool {
+                        function_declarations: Vec::new(),
+                        extra,
+                    });
+                }
+                cx.diagnose(
+                    DiagnosticKind::Approximated,
+                    PROTOCOL,
+                    format!("tools[{index}]"),
+                    "a hosted web-search tool was translated to Gemini googleSearch",
+                )?;
+            }
+            Tool::Custom { .. } | Tool::Hosted { .. } => {
+                flush(&mut wire, &mut declarations);
+                cx.diagnose(
+                    DiagnosticKind::Dropped,
+                    PROTOCOL,
+                    format!("tools[{index}]"),
+                    "tool declaration is not a Gemini function declaration",
+                )?;
+            }
+        }
+    }
+    flush(&mut wire, &mut declarations);
+    Ok(wire)
+}
+
+/// Returns whether a foreign hosted tool is a web search Gemini can run as
+/// `googleSearch` (Responses `web_search*`, Messages `web_search_*`,
+/// Interactions `google_search`).
+fn is_foreign_web_search(json: &Value) -> bool {
+    json.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.starts_with("web_search") || kind == "google_search")
+}
+
+fn wire_function_name(name: &str, cx: &CodecContext, path: &str) -> Result<String> {
+    let (wire, exact) = compat::wire_function_name(name);
+    if !exact {
+        cx.diagnose(
+            DiagnosticKind::Approximated,
+            PROTOCOL,
+            path,
+            format!("function name `{name}` was truncated to Gemini's 64-byte limit"),
+        )?;
+    }
+    Ok(wire.into_owned())
+}
+
+fn decode_tool_config(
+    mut config: ToolConfig,
+    tools: &mut [Tool],
+    extra: &mut Map<String, Value>,
+) -> Result<EnumToken<ToolChoice>> {
+    let Some(calling) = config.function_calling_config else {
+        return native_tool_choice(config);
+    };
+    let mode = calling.mode.as_ref().unwrap_or(&FunctionCallingMode::Auto);
+    let choice = match (mode, calling.allowed_function_names.as_slice()) {
+        (FunctionCallingMode::Auto | FunctionCallingMode::Validated, []) => ToolChoice::Auto,
+        (FunctionCallingMode::None, _) => ToolChoice::None,
+        (FunctionCallingMode::Any, []) => ToolChoice::Required,
+        (
+            FunctionCallingMode::Any | FunctionCallingMode::Auto | FunctionCallingMode::Validated,
+            names,
+        ) => ToolChoice::AllowedFunctions {
+            names: names.to_vec(),
+            required: *mode == FunctionCallingMode::Any,
+        },
+        _ => {
+            config.function_calling_config = Some(calling);
+            return native_tool_choice(config);
+        }
+    };
+    if *mode == FunctionCallingMode::Validated {
+        compat::mark_validated(tools, &choice);
+    }
+    // Unmodeled options must not hide a known restriction from translation.
+    if !calling.extra.is_empty() {
+        config.extra.insert(
+            "functionCallingConfig".to_owned(),
+            Value::Object(calling.extra),
+        );
+    }
+    if !config.extra.is_empty() {
+        extra.insert("toolConfig".to_owned(), Value::Object(config.extra));
+    }
+    Ok(match calling.mode {
+        Some(mode) => EnumToken::with_text(choice, mode.to_string()),
+        None => choice.into(),
+    })
+}
+
+fn native_tool_choice(config: ToolConfig) -> Result<EnumToken<ToolChoice>> {
+    let text = config
+        .function_calling_config
+        .as_ref()
+        .and_then(|config| config.mode.as_ref())
+        .map(ToString::to_string);
+    let json =
+        serde_json::to_value(config).map_err(|error| crate::error::json(PROTOCOL, &error))?;
+    let choice = ToolChoice::Native {
+        protocol: PROTOCOL,
+        json,
+    };
+    Ok(match text {
+        Some(text) => EnumToken::with_text(choice, text),
+        None => choice.into(),
+    })
+}
+
+fn encode_tool_choice<'a>(
+    choice: &ToolChoice,
+    declared: impl Iterator<Item = &'a str>,
+    validated: bool,
+    cx: &CodecContext,
+) -> Result<ToolConfig> {
+    let (mode, names) = match choice {
+        ToolChoice::Auto => (if validated { "VALIDATED" } else { "AUTO" }, Vec::new()),
+        ToolChoice::None => ("NONE", Vec::new()),
+        ToolChoice::Required => ("ANY", Vec::new()),
+        ToolChoice::Named(name) => ("ANY", vec![wire_function_name(name, cx, "tool_choice")?]),
+        ToolChoice::NamedCustom(_) => {
+            return Err(Error::InvalidRequest {
+                protocol: Some(PROTOCOL),
+                message: "this protocol cannot require a free-form custom tool".to_owned(),
+            });
+        }
+        ToolChoice::AllowedFunctions { names, required } => {
+            if *required || validated {
+                let names = declared
+                    .filter(|name| names.iter().any(|allowed| allowed == name))
+                    .map(|name| wire_function_name(name, cx, "tool_choice"))
+                    .collect::<Result<Vec<_>>>()?;
+                let mode = if *required {
+                    "ANY"
+                } else if names.is_empty() {
+                    "NONE"
+                } else {
+                    "VALIDATED"
+                };
+                (mode, names)
+            } else {
+                ("AUTO", Vec::new())
+            }
+        }
+        ToolChoice::Native {
+            protocol: PROTOCOL,
+            json,
+        } => {
+            return ToolConfig::deserialize(json)
+                .map_err(|error| crate::error::json(PROTOCOL, &error));
+        }
+        ToolChoice::Native { .. } => {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                PROTOCOL,
+                "tool_choice",
+                "foreign native tool choice was replaced with AUTO",
+            )?;
+            ("AUTO", Vec::new())
+        }
+    };
+    Ok(ToolConfig {
+        function_calling_config: Some(FunctionCallingConfig {
+            mode: Some(match mode {
+                "AUTO" => FunctionCallingMode::Auto,
+                "ANY" => FunctionCallingMode::Any,
+                "NONE" => FunctionCallingMode::None,
+                "VALIDATED" => FunctionCallingMode::Validated,
+                _ => FunctionCallingMode::Unknown(mode.to_owned()),
+            }),
+            allowed_function_names: names,
+            extra: Map::new(),
+        }),
+        extra: Map::new(),
+    })
+}
+
+fn validate_candidate_count(config: &GenerationConfig) -> Result<()> {
+    if ["candidateCount", "candidate_count"].iter().any(|field| {
+        config
+            .extra
+            .get(*field)
+            .and_then(Value::as_u64)
+            .is_some_and(|count| count > 1)
+    }) {
+        return Err(Error::InvalidRequest {
+            protocol: Some(PROTOCOL),
+            message: "candidateCount exceeds the supported single candidate".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn decode_generation_config(
+    mut config: GenerationConfig,
+) -> Result<(
+    SamplingParams,
+    Option<ReasoningParams>,
+    Option<OutputFormat>,
+)> {
+    let mut opaque_thinking = None;
+    let reasoning = match config.thinking_config.take() {
+        Some(Value::Object(fields)) => Some(decode_thinking_config(
+            serde_json::from_value(Value::Object(fields))
+                .map_err(|error| crate::error::json(PROTOCOL, &error))?,
+        )?),
+        Some(value) => {
+            opaque_thinking = Some(value);
+            None
+        }
+        None => None,
+    };
+    let reasoning = reasoning.or_else(|| {
+        opaque_thinking.map(|value| {
+            ReasoningParams::builder()
+                .extensions(Extensions::from_wire_fields(
+                    PROTOCOL,
+                    [("thinkingConfig", value)],
+                ))
+                .build()
+        })
+    });
+    if config.extra.contains_key("responseSchema") || config.extra.contains_key("response_schema") {
+        return Err(Error::InvalidRequest {
+            protocol: Some(PROTOCOL),
+            message: "Gemini structured output uses responseJsonSchema".to_owned(),
+        });
+    }
+    let schema_value = config.response_json_schema;
+    let output_format = match config.response_mime_type {
+        Some(ResponseMimeType::Json) => Some(
+            OutputFormat::builder()
+                .kind(EnumToken::with_text(
+                    if schema_value.is_some() {
+                        OutputFormatKind::JsonSchema
+                    } else {
+                        OutputFormatKind::JsonObject
+                    },
+                    "application/json",
+                ))
+                .maybe_schema(schema_value)
+                .build(),
+        ),
+        Some(ResponseMimeType::Text) => Some(
+            OutputFormat::builder()
+                .kind(EnumToken::with_text(OutputFormatKind::Text, "text/plain"))
+                .maybe_schema(schema_value)
+                .build(),
+        ),
+        Some(ResponseMimeType::Unknown(mime)) => Some(
+            OutputFormat::builder()
+                .kind(EnumToken::unknown(mime))
+                .maybe_schema(schema_value)
+                .build(),
+        ),
+        None => schema_value.map(|schema| {
+            OutputFormat::builder()
+                .kind(OutputFormatKind::JsonSchema)
+                .schema(schema)
+                .build()
+        }),
+    };
+    let sampling = SamplingParams::builder()
+        .maybe_max_output_tokens(config.max_output_tokens)
+        .maybe_temperature(config.temperature)
+        .maybe_top_p(config.top_p)
+        .maybe_top_k(config.top_k)
+        .stop_sequences(config.stop_sequences)
+        .maybe_seed(config.seed)
+        .extensions(make_extra(config.extra))
+        .build();
+    Ok((sampling, reasoning, output_format))
+}
+
+fn decode_thinking_config(thinking: ThinkingConfig) -> Result<ReasoningParams> {
+    if thinking.thinking_budget.is_some() {
+        return Err(Error::InvalidRequest {
+            protocol: Some(PROTOCOL),
+            message: "Gemini reasoning uses thinkingLevel instead of thinkingBudget".to_owned(),
+        });
+    }
+    let mut thinking = thinking;
+    let effort = match thinking.thinking_level.take() {
+        Some(Value::String(text)) => Some(PROTOCOL.decode_reasoning_effort(text)),
+        Some(value) => {
+            thinking.extra.insert("thinkingLevel".to_owned(), value);
+            None
+        }
+        None => None,
+    };
+    let summary = match thinking.include_thoughts.take() {
+        Some(Value::Bool(include)) => Some(if include {
+            ReasoningDisplay::Auto
+        } else {
+            ReasoningDisplay::None
+        }),
+        Some(value) => {
+            thinking.extra.insert("includeThoughts".to_owned(), value);
+            None
+        }
+        None => None,
+    };
+    Ok(ReasoningParams::builder()
+        .maybe_effort(effort)
+        .maybe_summary(summary)
+        .extensions(make_extra(thinking.extra))
+        .build())
+}
+
+fn encode_generation_config(
+    req: &ModelRequest,
+    cx: &CodecContext,
+) -> Result<Option<GenerationConfig>> {
+    if req.sampling == SamplingParams::default()
+        && req.reasoning.is_none()
+        && req.output_format.is_none()
+    {
+        return Ok(None);
+    }
+    let sampling = &req.sampling;
+    let controls = crate::provider::SamplingControls::for_target(sampling, PROTOCOL, cx)?;
+    let mut config = GenerationConfig {
+        max_output_tokens: sampling.max_output_tokens,
+        temperature: controls.temperature,
+        top_p: controls.top_p,
+        top_k: controls.top_k,
+        stop_sequences: sampling.stop_sequences.clone(),
+        seed: sampling.seed,
+        extra: take_extra(&sampling.extensions, cx, "sampling.extra")?,
+        ..GenerationConfig::default()
+    };
+    if let Some(reasoning) = &req.reasoning {
+        config.extra.remove("thinkingConfig");
+        config.extra.remove("thinking_config");
+        let opaque = reasoning
+            .extensions
+            .wire_field(PROTOCOL, "thinkingConfig")
+            .filter(|value| !value.is_object())
+            .cloned();
+        config.thinking_config =
+            if opaque.is_some() && reasoning.effort.is_none() && reasoning.summary.is_none() {
+                opaque
+            } else {
+                encode_thinking_config(reasoning, cx)?
+                    .map(|value| serde_json::to_value(value).expect("ThinkingConfig serializes"))
+            };
+    }
+    if let Some(output) = &req.output_format {
+        match output.kind.value() {
+            Some(OutputFormatKind::Text) => {
+                config.response_mime_type = Some(ResponseMimeType::Text);
+            }
+            Some(OutputFormatKind::JsonObject | OutputFormatKind::JsonSchema) => {
+                config.response_mime_type = Some(ResponseMimeType::Json);
+            }
+            None => {
+                config.response_mime_type =
+                    Some(ResponseMimeType::Unknown(output.kind.text().to_owned()));
+            }
+        }
+        if output.kind.is(OutputFormatKind::JsonSchema) || output.kind.value().is_none() {
+            config.response_json_schema.clone_from(&output.schema);
+        }
+        merge_missing(
+            &mut config.extra,
+            take_extra(&output.extensions, cx, "output_format.extra")?,
+        );
+    }
+    Ok(Some(config))
+}
+
+fn encode_thinking_config(
+    reasoning: &ReasoningParams,
+    cx: &CodecContext,
+) -> Result<Option<ThinkingConfig>> {
+    let mut extra = take_extra(&reasoning.extensions, cx, "reasoning.extra")?;
+    extra.remove("thinkingConfig");
+    extra.remove("thinking_config");
+    if reasoning.effort.is_some() {
+        for field in [
+            "thinkingLevel",
+            "thinking_level",
+            "thinkingBudget",
+            "thinking_budget",
+        ] {
+            extra.remove(field);
+        }
+    }
+    if reasoning.summary.is_some() {
+        extra.remove("includeThoughts");
+        extra.remove("include_thoughts");
+    }
+    let thinking_level = reasoning
+        .effort
+        .as_ref()
+        .map(|effort| crate::provider::encode_effort(effort, PROTOCOL, cx))
+        .transpose()?
+        .flatten()
+        .map(Value::String);
+    let off = reasoning.effort() == Some(mpx_model::ReasoningEffort::Off)
+        || thinking_level.as_ref().and_then(Value::as_str) == Some("none");
+    let include_thoughts = if off && !cx.preserves_native(PROTOCOL) {
+        if reasoning.summary.is_some() {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                PROTOCOL,
+                "reasoning.summary",
+                "reasoning summary preference was omitted because thinking is disabled",
+            )?;
+        }
+        None
+    } else {
+        reasoning
+            .summary()
+            .map(|summary| crate::provider::summary_visibility(summary, PROTOCOL, cx))
+            .transpose()?
+    };
+    if thinking_level.is_none() && include_thoughts.is_none() && extra.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ThinkingConfig {
+        thinking_level,
+        thinking_budget: None,
+        include_thoughts: include_thoughts.map(Value::Bool),
+        extra,
+    }))
+}
+
+pub(super) fn decode_usage(usage: Option<UsageMetadata>) -> Usage {
+    usage.map_or_else(Usage::default, |usage| {
+        let cached = usage.cached_content_token_count;
+        let thoughts = usage.thoughts_token_count;
+        // totalTokenCount is derived; tool-use prompt tokens stay in extra.
+        Usage::builder()
+            .maybe_input_tokens(
+                usage
+                    .prompt_token_count
+                    .map(|count| count.saturating_sub(cached.unwrap_or(0))),
+            )
+            .maybe_output_tokens(
+                usage
+                    .candidates_token_count
+                    .or_else(|| {
+                        let input = usage.prompt_token_count?;
+                        let total = usage.total_token_count?;
+                        (input.checked_add(thoughts.unwrap_or(0))? == total).then_some(0)
+                    })
+                    .map(|count| count.saturating_add(thoughts.unwrap_or(0))),
+            )
+            .maybe_cached_input_tokens(cached)
+            .maybe_reasoning_tokens(thoughts)
+            .extensions(make_extra(usage.extra))
+            .build()
+    })
+}
+
+pub(super) fn encode_usage(usage: &Usage, cx: &CodecContext) -> Result<UsageMetadata> {
+    if usage.cache_write_tokens() != 0 {
+        cx.diagnose_with_severity(
+            DiagnosticSeverity::Info,
+            DiagnosticKind::Approximated,
+            PROTOCOL,
+            "usage.cache_writes",
+            "Gemini includes cache-write tokens in promptTokenCount without a separate cache-write count",
+        )?;
+    }
+    let mut extra = take_response_metadata(&usage.extensions, cx, "usage.extra")?;
+    extra.remove("totalTokenCount");
+    Ok(UsageMetadata {
+        prompt_token_count: crate::usage::wire_prompt_tokens(usage),
+        candidates_token_count: crate::usage::wire_visible_output_tokens(usage),
+        cached_content_token_count: usage.cached_input_tokens,
+        thoughts_token_count: usage.reasoning_tokens,
+        total_token_count: crate::usage::wire_total_tokens(usage),
+        extra,
+    })
+}
+
+pub(super) fn decode_error_from_value(value: Value) -> Result<mpx_model::StreamEvent> {
+    let envelope: ErrorEnvelope =
+        serde_json::from_value(value).map_err(|error| crate::error::json(PROTOCOL, &error))?;
+    Ok(mpx_model::StreamEvent::Error {
+        error: Box::new(api_error_from_provider(envelope.error, None)),
+    })
+}
+
+pub(super) fn decode_error(status: http::StatusCode, body: &RawValue) -> ApiError {
+    match serde_json::from_str::<ErrorEnvelope>(body.get()) {
+        Ok(envelope) => api_error_from_provider(envelope.error, Some(status)),
+        Err(_) => ApiError::new(
+            crate::error_kind(status),
+            crate::json::raw_error_text(body).into_owned(),
+        ),
+    }
+}
+
+fn api_error_from_provider(
+    provider: ProviderError,
+    http_status: Option<http::StatusCode>,
+) -> ApiError {
+    let value = serde_json::to_value(&provider).unwrap_or(Value::Null);
+    let fallback = http_status.map_or(ApiErrorKind::Upstream, crate::error_kind);
+    let code = provider.code;
+    ApiError::new(crate::error::classify(&value, fallback), provider.message)
+        .with_code(
+            provider
+                .status
+                .map(|status| status.to_string())
+                .or_else(|| code.map(|code| code.to_string())),
+        )
+        .with_details(&value)
+}
+
+pub(super) fn encode_error_value(error: &ApiError) -> ErrorEnvelope {
+    ErrorEnvelope {
+        error: ProviderError {
+            code: Some(crate::http_status(error).as_u16()),
+            message: error.message.clone(),
+            // A foreign provider code (e.g. `invalid_request_error`) is not a
+            // google.rpc status, which Gemini clients switch on.
+            status: Some(
+                error
+                    .code
+                    .as_deref()
+                    .and_then(|code| code.parse::<RpcStatus>().ok())
+                    .filter(|status| !matches!(status, RpcStatus::Other(_)))
+                    .unwrap_or_else(|| error_status(error.kind)),
+            ),
+            extra: error.retry_after.map_or_else(Map::new, |delay| {
+                let detail = serde_json::json!({
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": crate::error::protobuf_duration(delay),
+                });
+                Map::from_iter([("details".to_owned(), Value::Array(vec![detail]))])
+            }),
+        },
+    }
+}
+
+const fn error_status(kind: ApiErrorKind) -> RpcStatus {
+    match kind {
+        ApiErrorKind::InvalidRequest
+        | ApiErrorKind::Unsupported
+        | ApiErrorKind::ContextLengthExceeded => RpcStatus::InvalidArgument,
+        ApiErrorKind::Authentication => RpcStatus::Unauthenticated,
+        ApiErrorKind::Permission => RpcStatus::PermissionDenied,
+        ApiErrorKind::NotFound => RpcStatus::NotFound,
+        ApiErrorKind::RateLimit | ApiErrorKind::BodyTooLarge => RpcStatus::ResourceExhausted,
+        ApiErrorKind::Overloaded => RpcStatus::Unavailable,
+        ApiErrorKind::Timeout => RpcStatus::DeadlineExceeded,
+        ApiErrorKind::BadResponse
+        | ApiErrorKind::Interrupted
+        | ApiErrorKind::Upstream
+        | ApiErrorKind::Internal => RpcStatus::Internal,
+    }
+}
+
+pub(super) fn make_extra(fields: Map<String, Value>) -> Extensions {
+    Extensions::from_wire(PROTOCOL, fields)
+}
+
+pub(super) fn take_extra(
+    extensions: &Extensions,
+    cx: &CodecContext,
+    path: &str,
+) -> Result<Map<String, Value>> {
+    extensions.wire_fields_for(PROTOCOL, cx, path)
+}
+
+fn take_part_extra(
+    extensions: &Extensions,
+    target: Target,
+    cx: &CodecContext,
+    path: &str,
+) -> Result<Map<String, Value>> {
+    match target {
+        Target::Request => take_extra(extensions, cx, path),
+        Target::Response => take_response_metadata(extensions, cx, path),
+    }
+}
+
+pub(super) fn take_response_metadata(
+    extensions: &Extensions,
+    cx: &CodecContext,
+    path: &str,
+) -> Result<Map<String, Value>> {
+    let responses_ns = Extensions::wire_namespace(Protocol::Responses);
+    if extensions
+        .iter()
+        .all(|(ns, _)| !ns.starts_with(mpx_model::WIRE_NAMESPACE_PREFIX) || ns == responses_ns)
+        && let Some(fields) = extensions.wire(Protocol::Responses)
+    {
+        if fields.is_empty() {
+            return Ok(Map::new());
+        }
+        if fields
+            .get("annotations")
+            .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+        {
+            cx.diagnose(
+                DiagnosticKind::Dropped,
+                PROTOCOL,
+                format!("{path}.annotations"),
+                "text annotations cannot be represented by Gemini",
+            )?;
+            return Ok(Map::new());
+        }
+        let only_bookkeeping = fields.iter().all(|(key, value)| {
+            match key.as_str() {
+                "annotations" | "logprobs" => value.as_array().is_some_and(Vec::is_empty),
+                "id" => value.is_string(), // Responses item ID; not part of the answer.
+                "total_tokens" if path == "usage.extra" => value.is_u64(),
+                _ => false,
+            }
+        });
+        if !only_bookkeeping {
+            return take_extra(extensions, cx, path);
+        }
+        cx.diagnose_with_severity(
+            DiagnosticSeverity::Info,
+            DiagnosticKind::Dropped,
+            PROTOCOL,
+            path,
+            "Responses-specific metadata was omitted from the Gemini response",
+        )?;
+        return Ok(Map::new());
+    }
+    take_extra(extensions, cx, path)
+}
+
+/// Wraps an object's unmodeled fields with those of its sub-objects.
+fn extras_with<const N: usize>(
+    fields: Map<String, Value>,
+    sub_objects: [(&str, Map<String, Value>); N],
+) -> Extensions {
+    let mut extensions = Extensions::from_wire(PROTOCOL, fields);
+    for (key, fields) in sub_objects {
+        if !fields.is_empty() {
+            extensions.insert_wire_object(PROTOCOL, key, fields);
+        }
+    }
+    extensions
+}
+
+pub(super) fn prompt_feedback_fields(
+    reason: Option<super::wire::BlockReason>,
+    mut fields: Map<String, Value>,
+) -> Map<String, Value> {
+    if let Some(reason) = reason {
+        fields.insert("blockReason".to_owned(), json!(reason));
+    }
+    fields
+}
+
+/// A `promptFeedback` carrying its retained fields, when there are any.
+pub(super) fn prompt_feedback(mut extra: Map<String, Value>) -> Option<PromptFeedback> {
+    let block_reason = crate::json::take_str(&mut extra, "blockReason")
+        .and_then(|value| value.parse::<super::wire::BlockReason>().ok());
+    (block_reason.is_some() || !extra.is_empty()).then_some(PromptFeedback {
+        block_reason,
+        extra,
+    })
+}
+
+pub(super) fn encode_seal(
+    seal: Option<&ReasoningSeal>,
+    target: Target,
+    cx: &CodecContext,
+    path: &str,
+) -> Result<Option<String>> {
+    match seal {
+        // Interactions signatures are Gemini thought signatures too.
+        Some(seal) if matches!(seal.protocol, PROTOCOL | Protocol::Interactions) => {
+            Ok(Some(seal.value.clone()))
+        }
+        Some(seal) => {
+            let (severity, message) = match (target, seal.protocol) {
+                (Target::Response, Protocol::Responses) => (
+                    DiagnosticSeverity::Info,
+                    "Responses encrypted reasoning was omitted from the Gemini response",
+                ),
+                _ => (
+                    DiagnosticSeverity::Warning,
+                    "a reasoning seal from another protocol was omitted",
+                ),
+            };
+            cx.diagnose_with_severity(
+                severity,
+                DiagnosticKind::Dropped,
+                PROTOCOL,
+                format!("{path}.seal"),
+                message,
+            )?;
+            Ok(None)
+        }
+        None => Ok(None),
+    }
+}
+
+pub(super) fn response_chunk(
+    parts: Vec<Part>,
+    finish_reason: Option<FinishReason>,
+    usage: Option<UsageMetadata>,
+    model: Option<String>,
+    id: Option<String>,
+    extra: Map<String, Value>,
+) -> GenerateContentResponse {
+    GenerateContentResponse {
+        candidates: vec![Candidate {
+            content: if parts.is_empty() {
+                None
+            } else {
+                Some(Content {
+                    role: Some(WireRole::Model),
+                    parts,
+                    extra: Map::new(),
+                })
+            },
+            finish_reason,
+            index: Some(0),
+            extra: Map::new(),
+        }],
+        prompt_feedback: None,
+        usage_metadata: usage,
+        model_version: model,
+        response_id: id,
+        extra,
+    }
+}

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use mpx_protocol::{ContentBlock, Message, Role};
+use mpx_model::{Block, Message, Role};
 use serde_json::Value;
 
 use crate::{Locator, ObservedCall, ObservedMessageNode};
@@ -97,12 +97,12 @@ pub(super) fn observe<'a>(
         }
         if let Some(reply) = &call.reply {
             for (block, content) in reply.content.iter().enumerate() {
-                if let ContentBlock::ToolCall {
+                if let Block::ToolCall(mpx_model::ToolCallBlock {
                     id,
-                    name,
+                    name: mpx_model::ToolName { local: name, .. },
                     arguments,
                     ..
-                } = content
+                }) = content
                     && let Ok(arguments) = arguments.value()
                 {
                     let launch = LaunchPrompt::from_tool_call(id.as_str(), name, &arguments);
@@ -213,9 +213,10 @@ impl<'a, 'nodes> HistoryIndex<'a, 'nodes> {
                 continue;
             }
             for (block, content) in node.message.content.iter().enumerate() {
-                let ContentBlock::Text { text, .. } = content else {
+                let Block::Text(part) = content else {
                     continue;
                 };
+                let text = part.text();
                 let Some((local_id, label)) = claude::client_launch(text) else {
                     continue;
                 };
@@ -275,12 +276,12 @@ impl<'a, 'nodes> HistoryIndex<'a, 'nodes> {
         }
         for launch in successful_launches(self) {
             let root = self.roots[launch.node];
-            let ContentBlock::ToolCall {
+            let Block::ToolCall(mpx_model::ToolCallBlock {
                 id,
-                name,
+                name: mpx_model::ToolName { local: name, .. },
                 arguments,
                 ..
-            } = &self.nodes[launch.node].message.content[launch.block]
+            }) = &self.nodes[launch.node].message.content[launch.block]
             else {
                 continue;
             };
@@ -409,16 +410,16 @@ fn successful_launches<'a>(history: &HistoryIndex<'a, '_>) -> Vec<SuccessfulLaun
         pending.push((id, Some(changes.len())));
         for (index, block) in nodes[id].message.content.iter().enumerate() {
             match block {
-                ContentBlock::ToolCall { id: call_id, .. } => {
+                Block::ToolCall(mpx_model::ToolCallBlock { id: call_id, .. }) => {
                     let previous = calls.insert(call_id, (id, index));
                     changes.push((call_id, previous));
                 }
-                ContentBlock::ToolResult {
-                    call_id, is_error, ..
-                } => {
+                Block::ToolResult(mpx_model::ToolResultBlock {
+                    call_id, status, ..
+                }) => {
                     if let Some((node, index)) = calls.remove(call_id) {
                         changes.push((call_id, Some((node, index))));
-                        if *is_error != Some(true) {
+                        if !status.is_error() {
                             let result_order = history.first[id].0.order();
                             let index_in_launches =
                                 *seen.entry((node, index)).or_insert(launches.len());
@@ -482,7 +483,7 @@ fn root_for<'a>(
 
 fn user_text_blocks(message: &Message) -> impl Iterator<Item = &str> {
     message.content.iter().filter_map(|block| match block {
-        ContentBlock::Text { text, .. } if message.role.is(Role::User) => Some(text.as_str()),
+        Block::Text(part) if message.role.is(Role::User) => Some(part.text()),
         _ => None,
     })
 }

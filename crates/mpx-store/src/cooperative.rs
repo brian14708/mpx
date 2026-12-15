@@ -100,7 +100,7 @@ impl AnnotationRecord {
     pub fn validate(&self) -> Result<()> {
         key_part(&self.target_id)?;
         key_part(&self.namespace)?;
-        if !mpx_protocol::Extensions::is_valid_namespace(&self.namespace) {
+        if !mpx_model::Extensions::is_valid_namespace(&self.namespace) {
             return Err(Error::Invalid(
                 "annotation namespace must be reverse-DNS or URI",
             ));

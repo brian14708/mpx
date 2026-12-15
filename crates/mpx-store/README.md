@@ -1,46 +1,43 @@
 # MPX Store
 
-Use `mpx-store` to record gateway traffic from Rust and read or export saved
-traces. For command-line usage, see the [MPX CLI guide](../mpx/README.md).
+`mpx-store` records model traffic and conversations for later inspection.
+Use it to find a request, compare attempts, review token usage, or reopen
+a conversation with its tool calls and runtime events.
 
-## Record traffic
+The default features provide compressed local SQLite storage (`sqlite`) and
+best-effort background recording (`recorder`). Enable either independently,
+or disable both to use the shared records and queries with your own backend.
+The optional `conformance` feature checks a backend against the store contract.
 
-Enable `mpx-tower/store` and attach `StoreCapture` to the ingress layer.
+## Restore a conversation
 
-```rust
-use mpx_protocol::Transcoder;
-use mpx_store::{Recorder, RecorderConfig, Sqlite};
-use mpx_tower::{IngressLayer, StoreCapture};
+`StoreBackend::restore` preserves the compact graph, runtime events and
+per-call measurements without creating gateway request logs. Importing the
+same snapshot twice is safe. Conflicting measurements on a standalone call
+are rejected. If a request log is attached later, observed fields take
+precedence and the snapshot still supplies missing measurements.
 
-async fn setup_capture() -> mpx_store::Result<(Sqlite, Recorder, IngressLayer)> {
-    let db = Sqlite::open("requests.sqlite3").await?;
-    let recorder = Recorder::new(db.clone(), RecorderConfig::default())?;
-    let ingress = IngressLayer::new(Transcoder::default())
-        .with_store_capture(StoreCapture::new(recorder.clone()));
-    Ok((db, recorder, ingress))
-}
-```
+Restored sessions appear in the directory when they have a non-auxiliary
+call. The latest request or restored call start determines their order.
+Calls without a start time sort at zero. Request counts and gateway
+timestamps include only recorded traffic.
 
-Attach a `CaptureScope` request extension with the authenticated owner. Supply
-a conversation key to record to an existing conversation, or look up a session
-with `ConversationKey::from_session`.
+## Retain media
 
-Check `Recorder::stats()` for dropped or failed recordings, and call
-`recorder.shutdown().await` to flush queued traces before exit.
+`put_blob` pins an upload for its owner. After a successful ingest or restore,
+typed media references in submitted messages, tool results, responses,
+partial output and replay messages keep that upload available through
+`get_blob`. Release the explicit pin with `release_blob`. Compaction can
+reclaim the bytes after the last reference is gone. Both digest-only
+references and canonical `blobs/sha256/` paths retain bytes. A checksum
+on an external URL does not retain a local upload.
 
-## Read and manage traces
+Conversation snapshots carry references. Transfer the bytes separately with
+`put_blob` under the destination owner, before or after restore. A database
+backup includes the bytes. Internal request payloads alone never grant
+access through the upload API.
 
-| Task | API |
-| --- | --- |
-| Browse requests or inspect one request with attempts and bodies | `requests`, `request` |
-| Page through request summaries or aggregate usage | `Sqlite::request_summaries`, `Sqlite::usage_summary` |
-| Read submitted calls or a complete conversation | `call`, `conversation` |
-| Read request bundles with upstream attempts and decoded calls | `bundles` |
-| Read resolved thread histories and messages | `mpx_graph::MessageGraph` |
-| Store or release pinned binary uploads | `put_blob`, `get_blob`, `has_blob`, `release_blob` |
-| Append or read runtime telemetry and annotations | `append_events`, `events`, `put_annotation`, `annotations` |
-| Back up, verify, prune, or compact a SQLite store | `backup_to`, `verify`, `prune`, `delete_conversation`, `checkpoint`, `compact` |
+## Schema version
 
-Use `Sqlite::open_read_only` for live databases and `Sqlite::open_immutable`
-for static standalone snapshots. To implement a custom `StoreBackend`, disable
-default features and enable `conformance` to run the backend test suite.
+Use a fresh file when switching from an older SQLite schema. MPX does not
+migrate existing trace databases.

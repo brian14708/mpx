@@ -1,15 +1,10 @@
-#![allow(
-    clippy::non_std_lazy_statics,
-    reason = "lazy_regex validates and compiles these detector patterns once"
-)]
-
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
     ops::Range,
+    sync::LazyLock,
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use lazy_regex::{Lazy, lazy_regex};
 use memchr::{memchr, memchr_iter, memchr2, memchr3, memmem};
 use regex::Regex;
 
@@ -51,18 +46,27 @@ impl BuiltinKind {
     ];
 }
 
-static EMAIL: Lazy<Regex> = lazy_regex!(
-    r#"(?x)
+fn compile(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("built-in detector regex must compile")
+}
+
+static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r#"(?x)
     (?:[\pL\pN\pM_%+-]+(?:\.[\pL\pN\pM_%+-]+)*|"(?:[^"\\\r\n]|\\[^\r\n])*")
     @(?:(?:[\pL\pN](?:[\pL\pN\pM-]*[\pL\pN\pM])?\.)+[\pL\pM]{2,63}
-      |\[(?:(?i:IPv6):[A-Fa-f0-9:.]+|[0-9.]+)\])"#
-);
-static IPV4: Lazy<Regex> = lazy_regex!(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}");
-static IPV6: Lazy<Regex> = lazy_regex!(
-    r"(?:[A-Fa-f0-9]{1,4}:[A-Fa-f0-9]{0,4}:|::)[A-Fa-f0-9.:]*(?:%[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)?"
-);
-static API_KEY: Lazy<Regex> = lazy_regex!(
-    r"(?x)
+      |\[(?:(?i:IPv6):[A-Fa-f0-9:.]+|[0-9.]+)\])"#,
+    )
+});
+static IPV4: LazyLock<Regex> = LazyLock::new(|| compile(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}"));
+static IPV6: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r"(?:[A-Fa-f0-9]{1,4}:[A-Fa-f0-9]{0,4}:|::)[A-Fa-f0-9.:]*(?:%[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)?",
+    )
+});
+static API_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r"(?x)
       sk-[A-Za-z0-9_-]{20,}
     | [A-Za-z0-9]{2,4}_sk_[A-Za-z0-9_-]{16,}
     | ark-[A-Za-z0-9_-]{16,}
@@ -81,34 +85,46 @@ static API_KEY: Lazy<Regex> = lazy_regex!(
     | dop_v1_[A-Za-z0-9_-]{20,}
     | SG\.[A-Za-z0-9_-]{16,}
     | (?:cfut|cfat|cfk|cfoat)_[A-Za-z0-9_-]{16,}
-    | v1\.0-[A-Za-z0-9]{16,}-[A-Za-z0-9]{40,}"
-);
-static JWT: Lazy<Regex> =
-    lazy_regex!(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{8,}");
-static URL_PASSWORD: Lazy<Regex> = lazy_regex!(
-    r#"(?i)\b(?:https?|ftp)://[^/?#\s:@"'<>]*:([^@/?#\s"'<>]+)@(?:\[[A-Fa-f0-9:]|[\pL\pN])"#
-);
+    | v1\.0-[A-Za-z0-9]{16,}-[A-Za-z0-9]{40,}",
+    )
+});
+static JWT: LazyLock<Regex> =
+    LazyLock::new(|| compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{8,}"));
+static URL_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r#"(?i)\b(?:https?|ftp)://[^/?#\s:@"'<>]*:([^@/?#\s"'<>]+)@(?:\[[A-Fa-f0-9:]|[\pL\pN])"#,
+    )
+});
 // Consume URL paths and HTTP request targets without capturing a username.
-static USER_PATH: Lazy<Regex> = lazy_regex!(
-    r#"(?ix)
+static USER_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r#"(?ix)
     \b(?:[a-z][a-z0-9+.-]*://[^/?\x23\s<>"']|(?-i:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)[\t\x20]+/)[^\s<>"']*
-    |(?:/home/|[/\\]users[/\\]|documents\x20and\x20settings[/\\])(\.*[\pL\pN\pM_-][\pL\pN\pM._-]*)"#
-);
+    |(?:/home/|[/\\]users[/\\]|documents\x20and\x20settings[/\\])(\.*[\pL\pN\pM_-][\pL\pN\pM._-]*)"#,
+    )
+});
 // Only the directory prefixes in USER_PATH can introduce a username capture.
-static USER_PATH_PREFIX: Lazy<Regex> =
-    lazy_regex!(r"(?ix) /home/ | [/\\]users[/\\] | documents\x20and\x20settings[/\\]");
-static USER_HOST: Lazy<Regex> = lazy_regex!(
-    r"(?mx)
+static USER_PATH_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    compile(r"(?ix) /home/ | [/\\]users[/\\] | documents\x20and\x20settings[/\\]")
+});
+static USER_HOST: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r"(?mx)
     (?:[$>\x23][\t\x20]*|(?:^|[\t\x20;&|])(?:[^\s;&|]*/)?(?:ssh|scp|sftp|rsync|mosh|ssh-copy-id)
         (?:[\t\x20]+-[^\s]+(?:[\t\x20]+[^\s@-][^\s@]*)?)*[\t\x20]+)
-    \b([\pL_][\pL\pN\pM_.-]*)@([A-Za-z0-9][A-Za-z0-9_.-]*)\b"
-);
-static HOST_LABEL: Lazy<Regex> = lazy_regex!(
-    r"(?im)^[\t\p{Zs}]*(?:hostname|host name|computer name|machine name|device name)[\t\p{Zs}]*[:=][\t\p{Zs}]*([\pL\pN][\pL\pN\pM_.-]*)"
-);
-static USER_LABEL: Lazy<Regex> = lazy_regex!(
-    r"(?im)^[\t\p{Zs}]*(?:user|username|login|logname)[\t\p{Zs}]*[:=][\t\p{Zs}]*([\pL\pN\pM._-]+)"
-);
+    \b([\pL_][\pL\pN\pM_.-]*)@([A-Za-z0-9][A-Za-z0-9_.-]*)\b",
+    )
+});
+static HOST_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r"(?im)^[\t\p{Zs}]*(?:hostname|host name|computer name|machine name|device name)[\t\p{Zs}]*[:=][\t\p{Zs}]*([\pL\pN][\pL\pN\pM_.-]*)",
+    )
+});
+static USER_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r"(?im)^[\t\p{Zs}]*(?:user|username|login|logname)[\t\p{Zs}]*[:=][\t\p{Zs}]*([\pL\pN\pM._-]+)",
+    )
+});
 
 /// Builds the full deterministic built-in detector inventory.
 pub(crate) fn rules() -> Vec<(Matcher, Replacement)> {

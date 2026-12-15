@@ -1,0 +1,124 @@
+use futures_util::{TryStreamExt as _, stream};
+use mpx_codec::{ClientContext, Endpoint, SseEvent, Transcoder, WireResponseBody};
+use mpx_model::{Extensions, Message, ModelRequest, Protocol, Role};
+use proptest::prelude::*;
+use serde_json::{Value, json};
+
+use super::{encode_request_json, request};
+
+proptest! {
+    #[test]
+    fn edited_chat_requests_round_trip_normalized_text_and_keep_extensions(
+        prompt in ".{1,60}", model in "[a-z][a-z0-9-]{1,30}",
+        limit in 1..100_000u32, extension in any::<u64>(),
+        effort in prop::sample::select(vec!["low", "medium", "high"]),
+    ) {
+        let transcoder = Transcoder::default();
+        let input = json!({
+            "model": "client", "max_completion_tokens": limit, "reasoning_effort": effort,
+            "vendor_field": extension,
+            "messages": [{"role": "user", "content": prompt}],
+        });
+        let mut decoded = transcoder.decode_json_request(request("/v1/chat/completions", &input)).unwrap();
+        decoded.body_mut().model.clone_from(&model);
+        let wire = encode_request_json(&transcoder, &decoded, Protocol::ChatCompletions);
+        prop_assert_eq!(&wire["model"], &json!(model));
+        prop_assert_eq!(&wire["max_completion_tokens"], &json!(limit));
+        prop_assert_eq!(&wire["reasoning_effort"], &json!(effort));
+        prop_assert!(wire.get("max_tokens").is_none());
+        prop_assert_eq!(&wire["vendor_field"], &json!(extension));
+
+        let round_trip = transcoder.decode_json_request(request("/v1/chat/completions", &wire)).unwrap();
+        prop_assert_eq!(&round_trip.body().messages, &decoded.body().messages);
+        prop_assert_eq!(round_trip.body().sampling.max_output_tokens, Some(limit));
+    }
+
+    #[test]
+    fn chat_extensions_cannot_shadow_modeled_request_fields(
+        prompt in ".{1,40}", shadow in ".{1,40}", extension in any::<bool>(),
+    ) {
+        let transcoder = Transcoder::default();
+        let model = ModelRequest::builder()
+            .model("target")
+            .protocol(Protocol::ChatCompletions)
+            .messages(vec![Message::text(Role::User, &prompt)])
+            .extensions(Extensions::from_wire_fields(
+                Protocol::ChatCompletions,
+                [
+                    ("model", json!(shadow)),
+                    ("messages", json!(shadow)),
+                    ("stream", json!(true)),
+                    ("vendor", json!(extension)),
+                ],
+            ))
+            .build();
+        let wire = encode_request_json(&transcoder, &::http::Request::new(model), Protocol::ChatCompletions);
+        prop_assert_eq!(&wire["model"], &json!("target"));
+        prop_assert_eq!(&wire["messages"][0]["content"], &json!(prompt));
+        prop_assert!(wire.get("stream").is_none());
+        prop_assert_eq!(&wire["vendor"], &json!(extension));
+    }
+
+    #[test]
+    fn tool_ids_and_tool_schema_survive_translation(
+        suffix in "[a-z0-9]{1,16}", property in "[a-z]{1,12}", return_value in any::<i64>(),
+    ) {
+        let transcoder = Transcoder::default();
+        let id = format!("call_{suffix}");
+        let schema = json!({
+            "type":"object", "properties":{(property.as_str()):{"type":["string","null"]}},
+            "required":[property], "additionalProperties":false
+        });
+        let input = json!({
+            "model":"target", "tools":[{"type":"function","function":{"name":"lookup","parameters":schema}}],
+            "messages":[
+                {"role":"user","content":"Look this up"},
+                {"role":"assistant","tool_calls":[{"type":"function","id":id,
+                    "function":{"name":"lookup","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":id,"content":return_value.to_string()},
+            ],
+        });
+        let decoded = transcoder.decode_json_request(request("/v1/chat/completions", &input)).unwrap();
+        let wire = encode_request_json(&transcoder, &decoded, Protocol::Responses);
+        prop_assert_eq!(&wire["tools"][0]["parameters"], &schema);
+        for item in ["function_call", "function_call_output"] {
+            let wire_item = wire["input"].as_array().unwrap().iter().find(|value| value["type"] == item);
+            prop_assert_eq!(wire_item.map(|value| &value["call_id"]), Some(&json!(id)));
+        }
+
+        let gemini = encode_request_json(&transcoder, &decoded, Protocol::GenerateContent);
+        prop_assert_eq!(&gemini["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"], &schema);
+        prop_assert_eq!(&gemini["contents"][1]["parts"][0]["functionCall"]["id"], &json!(id));
+        prop_assert_eq!(&gemini["contents"][2]["parts"][0]["functionResponse"]["id"], &json!(id));
+    }
+
+    #[test]
+    fn translated_stream_has_one_terminal_event_and_preserves_text(parts in prop::collection::vec(".{1,20}", 1..8)) {
+        let transcoder = Transcoder::default();
+        let expected = parts.concat();
+        let frames = parts.into_iter().map(|part| json!({
+            "object":"chat.completion.chunk", "id":"test", "model":"target",
+            "choices":[{"index":0,"delta":{"content":part},"finish_reason":null}]
+        })).chain([json!({
+            "object":"chat.completion.chunk", "id":"test", "model":"target",
+            "choices":[{"index":0,"delta":{},"finish_reason":"stop"}]
+        })]);
+        let frames = frames.map(|v| v.to_string()).chain(["[DONE]".into()])
+            .map(|data| Ok(SseEvent {data, ..SseEvent::default()}));
+        let source = WireResponseBody::sse(stream::iter(frames));
+        let reply = transcoder.decode_reply(http::Response::new(source), Protocol::ChatCompletions).unwrap();
+        let client = ClientContext::new(Endpoint::from(Protocol::Responses).with_stream(true));
+        let WireResponseBody::Sse(frames) = transcoder.encode_reply(reply, &client).unwrap().into_body() else {
+            panic!("expected a stream")
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let events = runtime.block_on(frames.map_ok(|frame| serde_json::from_str::<Value>(&frame.data).unwrap()).try_collect::<Vec<_>>()).unwrap();
+        let completed = events.iter().filter(|event| event["type"] == "response.completed").count();
+        prop_assert_eq!(completed, 1);
+        prop_assert_eq!(&events.last().unwrap()["type"], &json!("response.completed"));
+        let text: String = events.iter().filter(|event| event["type"] == "response.output_text.delta")
+            .map(|event| event["delta"].as_str().unwrap()).collect();
+        prop_assert_eq!(text, expected);
+    }
+
+}

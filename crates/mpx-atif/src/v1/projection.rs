@@ -4,20 +4,20 @@ use std::{
 };
 
 use mpx_graph::{CallOutcome, CallRecord, Error, MessageGraph, Result, Thread};
-use mpx_protocol::{ContentBlock, Message, ModelResponse, Role, Tool, ToolArguments, ToolCallId};
+use mpx_model::{Block, Message, ModelResponse, Role, Tool, ToolArguments, ToolCallId};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{ATIF_SCHEMA, AtifExporter, agent_from_user_agent, media};
-use crate::events;
+use super::{ATIF_SCHEMA, AtifExporter, media};
+use crate::{agent_from_user_agent, events};
 
 impl AtifExporter<'_> {
     pub(super) fn project_atif(&self, thread: Thread<'_>) -> Result<ProjectedBranch> {
         let mut project = Projection::default();
         let mut agent = None;
         for entry in thread.calls() {
-            let record = entry.record();
+            let record = entry.envelope();
             if let Some((name, version)) =
                 record.user_agent.as_deref().and_then(agent_from_user_agent)
             {
@@ -26,28 +26,27 @@ impl AtifExporter<'_> {
             project.define_tools(&record.request.tools);
             let timestamp = self
                 .timestamps
-                .and_then(|timestamps| timestamps.get(entry.id))
+                .and_then(|timestamps| timestamps.get(entry.id()))
                 .map(String::as_str);
             // Render the full captured replacement context in the audit history.
-            let from = if entry.compaction.is_some() {
-                0
-            } else {
-                entry.submitted_from
-            };
-            let mut submitted = entry.projected_input(from)?.peekable();
-            if let Some(compaction) = entry.compaction {
-                let end = compaction.context_end;
-                if end >= entry.path().length {
-                    return Err(Error::Invalid("ATIF compaction positions"));
-                }
-                let replacement = std::iter::from_fn(|| {
-                    submitted.next_if(|(index, node)| {
-                        *index <= end && !node.message.is_request_instruction()
-                    })
-                });
-                project.compaction(replacement.map(|(_, node)| &node.message), timestamp);
+            if let Some(compaction) = entry.compaction() {
+                let submitted = entry.submitted();
+                let replacement = submitted
+                    .get(..=compaction.context_end)
+                    .ok_or(Error::Invalid("ATIF compaction positions"))?;
+                project.compaction(
+                    replacement
+                        .iter()
+                        .copied()
+                        .filter(|message| !message.is_request_instruction()),
+                    timestamp,
+                );
             }
-            project.submitted(submitted.map(|(_, node)| &node.message));
+            project.submitted(entry.input().filter_map(|(index, message)| {
+                (message.is_request_instruction()
+                    || entry.compaction().is_none_or(|c| index > c.context_end))
+                .then_some(message)
+            }));
             if let Some(index) = project.outcome(record, self.graph)
                 && let Some(timestamp) = timestamp
             {
@@ -56,7 +55,7 @@ impl AtifExporter<'_> {
         }
         let (name, version) = agent.unwrap_or(("unknown", "unknown"));
         let agent = json!({ "name": name, "version": version });
-        Ok(project.document(self.graph.session(), thread.tip(), agent))
+        Ok(project.document(self.graph.session(), thread.tip_id(), agent))
     }
 }
 
@@ -212,7 +211,7 @@ impl Projection {
         self.steps.push(step);
     }
 
-    fn message(&mut self, role: Role, blocks: &[ContentBlock]) -> Option<usize> {
+    fn message(&mut self, role: Role, blocks: &[Block]) -> Option<usize> {
         let source = match role {
             Role::Assistant => "agent",
             Role::System => "system",
@@ -224,30 +223,30 @@ impl Projection {
         let mut observations = Vec::new();
         for block in blocks {
             match block {
-                ContentBlock::Reasoning { text, summary, .. } if source == "agent" => {
+                Block::Reasoning(block) if source == "agent" => {
+                    let (text, summary) = block.content().parts();
                     reasoning.extend(
                         std::iter::once(text)
-                            .chain(summary)
-                            .map(String::as_str)
+                            .chain(summary.iter().map(|part| part.text.as_str()))
                             .filter(|line| !line.is_empty()),
                     );
                 }
-                ContentBlock::ToolCall {
+                Block::ToolCall(mpx_model::ToolCallBlock {
                     id,
-                    name,
+                    name: mpx_model::ToolName { local: name, .. },
                     arguments,
                     ..
-                } if source == "agent" => {
+                }) if source == "agent" => {
                     calls.push(self.project_tool_call(id, name, arguments, calls.len()));
                 }
-                ContentBlock::ToolResult {
+                Block::ToolResult(mpx_model::ToolResultBlock {
                     call_id,
-                    content,
-                    is_error,
-                    discovered_tools,
+                    output,
+                    status,
                     ..
-                } => {
-                    if let Some(tools) = discovered_tools {
+                }) => {
+                    let content = output.blocks();
+                    if let Some(tools) = output.tools() {
                         self.define_tools(tools);
                     }
                     let mut result = json!({"content": render_content(content.iter().filter_map(content_part).collect())});
@@ -263,7 +262,7 @@ impl Projection {
                                 *observation = json!({"results": [result]});
                                 0
                             };
-                        if *is_error != Some(true)
+                        if !status.is_error()
                             && let Some(launch) = call.launch
                         {
                             self.launches
@@ -391,7 +390,7 @@ impl Projection {
             let tools = blocks
                 .iter()
                 .enumerate()
-                .filter(|(_, block)| matches!(block, ContentBlock::ToolCall { .. }));
+                .filter(|(_, block)| matches!(block, Block::ToolCall(_)));
             for (call, (index, _)) in calls.iter_mut().zip(tools) {
                 if let Some(events) =
                     events::payload(graph.events_for_reply_block(&record.id, index))
@@ -403,12 +402,7 @@ impl Projection {
         if !response.model.is_empty() {
             step["model_name"] = json!(response.model);
         }
-        if let Some(effort) = record
-            .request
-            .reasoning
-            .as_ref()
-            .and_then(|reasoning| reasoning.effort.as_ref())
-        {
+        if let Some(effort) = record.request.reasoning_effort_label() {
             step["reasoning_effort"] = json!(effort);
         }
         if let Some(metrics) = response_metrics(response) {
@@ -487,17 +481,24 @@ enum ContentPart<'a> {
     Media(Value),
 }
 
-fn content_part(block: &ContentBlock) -> Option<ContentPart<'_>> {
+fn content_part(block: &Block) -> Option<ContentPart<'_>> {
     match block {
-        ContentBlock::Text { text, .. } | ContentBlock::Refusal { text, .. } => {
+        Block::Text(part) => Some(ContentPart::Text(Cow::Borrowed(part.text()))),
+        Block::Refusal(mpx_model::RefusalBlock { text, .. }) => {
             Some(ContentPart::Text(Cow::Borrowed(text)))
         }
-        ContentBlock::Json { value, .. } => Some(ContentPart::Text(Cow::Owned(value.to_string()))),
-        ContentBlock::Native { json, .. } if block.native_compaction().is_none() => {
+        Block::Json(mpx_model::JsonBlock { value, .. }) => {
+            Some(ContentPart::Text(Cow::Owned(value.to_string())))
+        }
+        Block::Native(_) if block.is_empty_responses_reasoning_text() => None,
+        Block::Native(mpx_model::NativeBlock { json, .. })
+            if block.native_compaction().is_none() =>
+        {
             Some(ContentPart::Text(Cow::Owned(json.to_string())))
         }
-        ContentBlock::Image { source, .. } | ContentBlock::Audio { source, .. } => {
-            media::part(block.kind(), source).map(ContentPart::Media)
+        Block::Image(mpx_model::ImageBlock { source, .. })
+        | Block::Audio(mpx_model::AudioBlock { source, .. }) => {
+            media::part(block.kind().into(), source).map(ContentPart::Media)
         }
         _ => None,
     }
@@ -548,13 +549,13 @@ impl LaunchPrompt {
         }
     }
 
-    pub(super) fn from_block(block: &ContentBlock) -> Option<Self> {
-        let ContentBlock::ToolCall {
+    pub(super) fn from_block(block: &Block) -> Option<Self> {
+        let Block::ToolCall(mpx_model::ToolCallBlock {
             id,
-            name,
+            name: mpx_model::ToolName { local: name, .. },
             arguments,
             ..
-        } = block
+        }) = block
         else {
             return None;
         };

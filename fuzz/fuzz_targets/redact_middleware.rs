@@ -8,11 +8,12 @@ use std::collections::BTreeMap;
 use arbitrary::{Arbitrary, Unstructured};
 use futures_util::{StreamExt, stream};
 use libfuzzer_sys::fuzz_target;
+use mpx_codec::{EventStream, ModelResponseBody};
 use mpx_fuzz::{block_on, split_str};
-use mpx_protocol::{
-    BlockDelta, ContentBlock, EventStream, Extensions, Message, ModelRequest, ModelResponse,
-    ModelResponseBody, OutputFormat, OutputFormatKind, Protocol, ReasoningParams,
-    ResponseAccumulator, Role, SearchResult, StreamEvent, Tool, ToolArguments,
+use mpx_model::{
+    Block, BlockDelta, Extensions, Message, ModelRequest, ModelResponse, OutputFormat,
+    OutputFormatKind, Protocol, ReasoningParams, ResponseAccumulator, Role, SearchResult,
+    StreamEvent, Tool, ToolArguments,
 };
 use mpx_redact::{Matcher, Redactor, Replacement, ReplacementMap, Rules};
 use mpx_tower::{BoxError, RedactionLayer};
@@ -130,59 +131,53 @@ fn build_request(input: &Input, secret: &str) -> ModelRequest {
             Place::Instructions => request
                 .messages
                 .push(Message::text(Role::System, format!("system {secret}"))),
-            Place::Text => blocks.push(ContentBlock::text(format!("text {secret}"))),
-            Place::StructuredText => blocks.push(ContentBlock::text(value.to_string())),
+            Place::Text => blocks.push(Block::text(format!("text {secret}"))),
+            Place::StructuredText => blocks.push(Block::text(value.to_string())),
             Place::ToolCall => {
-                blocks.push(ContentBlock::tool_call(
-                    "call-1",
-                    "lookup",
-                    value.to_string(),
-                ));
+                blocks.push(Block::tool_call("call-1", "lookup", value.to_string()));
             }
             Place::Reasoning => {
-                let mut block = ContentBlock::reasoning();
-                if let ContentBlock::Reasoning { text, summary, .. } = &mut block {
-                    *text = format!("reasoning {secret}");
-                    summary.push(format!("earlier {secret}"));
-                }
-                blocks.push(block);
+                blocks.push(Block::Reasoning(mpx_model::ReasoningBlock::new(
+                    format!("reasoning {secret}"),
+                    vec![format!("earlier {secret}").into()],
+                )));
             }
             Place::Summary => {
-                let mut block = ContentBlock::reasoning();
-                if let ContentBlock::Reasoning { summary, .. } = &mut block {
-                    summary.push(format!("first {secret}"));
-                    summary.push(format!("summary {secret}"));
-                }
-                blocks.push(block);
+                blocks.push(Block::Reasoning(mpx_model::ReasoningBlock::new(
+                    String::new(),
+                    vec![
+                        format!("first {secret}").into(),
+                        format!("summary {secret}").into(),
+                    ],
+                )));
             }
-            Place::Refusal => blocks.push(ContentBlock::Refusal {
+            Place::Refusal => blocks.push(Block::Refusal(mpx_model::RefusalBlock {
                 text: format!("refusal {secret}"),
                 extensions: Extensions::new(),
-            }),
-            Place::ToolResult => blocks.push(ContentBlock::ToolResult {
+            })),
+            Place::ToolResult => blocks.push(Block::ToolResult(mpx_model::ToolResultBlock {
                 call_id: "call-1".into(),
                 name: Some("lookup".into()),
-                content: vec![ContentBlock::text(value.to_string())],
-                discovered_tools: None,
-                is_error: Some(false),
+                output: mpx_model::ToolOutput::content(vec![Block::text(value.to_string())])
+                    .unwrap(),
+                status: mpx_model::ToolResultStatus::Success,
                 extensions: Extensions::new(),
-            }),
-            Place::WebSearch => blocks.push(ContentBlock::WebSearchResult {
-                query: Some(format!("query {secret}")),
-                results: vec![
-                    SearchResult::builder()
-                        .title(format!("title {secret}"))
-                        .url(format!("https://example.org/{secret}"))
-                        .text(secret.to_owned())
-                        .build(),
-                ],
-                extensions: Extensions::new(),
-            }),
-            Place::Native => blocks.push(ContentBlock::native(
-                Protocol::Responses,
-                value.clone(),
-                vec![],
-            )),
+            })),
+            Place::WebSearch => {
+                blocks.push(Block::WebSearchResult(mpx_model::WebSearchResultBlock {
+                    call_id: None,
+                    query: Some(format!("query {secret}")),
+                    results: vec![
+                        SearchResult::builder()
+                            .title(format!("title {secret}"))
+                            .url(format!("https://example.org/{secret}"))
+                            .text(secret.to_owned())
+                            .build(),
+                    ],
+                    extensions: Extensions::new(),
+                }))
+            }
+            Place::Native => blocks.push(Block::native(Protocol::Responses, value.clone(), vec![])),
             Place::Metadata => {
                 request.metadata.insert("nested".to_owned(), value.clone());
             }
@@ -264,22 +259,32 @@ fn strings(value: &Value, output: &mut Vec<String>) {
 /// Text carried by deltas, or `None` for blocks emitted whole.
 type Delta = fn(String) -> BlockDelta;
 
-fn delta_text(block: &mut ContentBlock) -> Option<(String, Delta)> {
+fn delta_text(block: &mut Block) -> Option<(String, Delta)> {
     Some(match block {
-        ContentBlock::Text { text, .. } => (std::mem::take(text), BlockDelta::Text),
-        ContentBlock::ToolCall { arguments, .. } => {
+        Block::Text(part) => (part.edit_clearing_spans(std::mem::take), BlockDelta::Text),
+        Block::ToolCall(mpx_model::ToolCallBlock { arguments, .. }) => {
             let text = arguments.as_str().to_owned();
             *arguments = ToolArguments::json("");
             (text, BlockDelta::ToolArguments)
         }
-        ContentBlock::Reasoning { text, summary, .. } if text.is_empty() && !summary.is_empty() => {
-            (
-                std::mem::take(summary.last_mut().unwrap()),
-                BlockDelta::ReasoningSummary,
-            )
+        Block::Reasoning(block) => block.edit_visible(|text, summary| -> (String, Delta) {
+            if text.is_empty()
+                && let Some(last) = summary.last_mut()
+            {
+                (std::mem::take(&mut last.text), |text| {
+                    BlockDelta::SummaryPart {
+                        extensions: Extensions::new(),
+                        index: 1,
+                        text,
+                    }
+                })
+            } else {
+                (std::mem::take(text), BlockDelta::Reasoning)
+            }
+        })?,
+        Block::Refusal(mpx_model::RefusalBlock { text, .. }) => {
+            (std::mem::take(text), BlockDelta::Refusal)
         }
-        ContentBlock::Reasoning { text, .. } => (std::mem::take(text), BlockDelta::Reasoning),
-        ContentBlock::Refusal { text, .. } => (std::mem::take(text), BlockDelta::Refusal),
         _ => return None,
     })
 }
@@ -335,13 +340,17 @@ fn interleaved(response: ModelResponse, cuts: &[u16], close_blocks: bool) -> Vec
 }
 
 /// Checks that text emitted before a stream failure is a prefix of the restored text.
-fn assert_partial(events: &[StreamEvent], expected: &[ContentBlock]) {
+fn assert_partial(events: &[StreamEvent], expected: &[Block]) {
     let mut texts = BTreeMap::<u32, String>::new();
     for event in events {
         match event {
             StreamEvent::BlockStart {
                 index,
-                block: ContentBlock::Text { text, .. } | ContentBlock::Refusal { text, .. },
+                block: Block::Text(part),
+            } => texts.entry(*index).or_default().push_str(part.text()),
+            StreamEvent::BlockStart {
+                index,
+                block: Block::Refusal(mpx_model::RefusalBlock { text, .. }),
             } => texts.entry(*index).or_default().push_str(text),
             StreamEvent::BlockDelta {
                 index,
@@ -351,10 +360,11 @@ fn assert_partial(events: &[StreamEvent], expected: &[ContentBlock]) {
         }
     }
     for (index, text) in texts {
-        if let Some(
-            ContentBlock::Text { text: full, .. } | ContentBlock::Refusal { text: full, .. },
-        ) = expected.get(index as usize)
-        {
+        if let Some(full) = expected.get(index as usize).and_then(|block| match block {
+            Block::Text(part) => Some(part.text()),
+            Block::Refusal(part) => Some(part.text.as_str()),
+            _ => None,
+        }) {
             assert!(
                 full.starts_with(&text),
                 "partial {text:?} is not a prefix of {full:?}"
@@ -366,23 +376,12 @@ fn assert_partial(events: &[StreamEvent], expected: &[ContentBlock]) {
 fuzz_target!(|input: Input| {
     let secret = format!("secret:{}:末", input.secret);
     let request = build_request(&input, &secret);
-    let mut expected = ModelResponse::builder()
+    // The echo supplies the same stop reason for buffered and streamed replies.
+    let expected = ModelResponse::builder()
         .id("echo")
         .model("fuzz-model")
         .content(request.messages.last().unwrap().content.clone())
         .build();
-    // Streams run through the accumulator, which turns a completed turn with
-    // tool calls into a tool-use stop; a complete response passes unchanged.
-    if matches!(input.upstream, Upstream::Stream { .. })
-        && expected
-            .content
-            .iter()
-            .any(|block| matches!(block, mpx_protocol::ContentBlock::ToolCall { .. }))
-    {
-        // Normalization changes the meaning while retaining the provider token.
-        expected.stop_reason =
-            mpx_protocol::EnumToken::with_text(mpx_protocol::StopReason::ToolUse, "end_turn");
-    }
     let rules = Rules::new([(
         Matcher::literal(secret.clone()),
         Replacement::marker("SECRET").unwrap(),
@@ -393,7 +392,10 @@ fuzz_target!(|input: Input| {
     if let SessionId::Id(id) = input.session_id {
         scoped = scoped.with_scope(format!("scope-{id}"));
     }
-    let marker = scoped.mask(&secret).expect("lone secret masks").into_owned();
+    let marker = scoped
+        .mask(&secret)
+        .expect("lone secret masks")
+        .into_owned();
 
     let upstream_secret = secret.clone();
     let cuts = input.cuts.clone();
@@ -428,7 +430,7 @@ fuzz_target!(|input: Input| {
                         .map(Ok)
                         .collect();
                     events.truncate(usize::from(at));
-                    events.push(Err(mpx_protocol::Error::Body {
+                    events.push(Err(mpx_codec::Error::Body {
                         message: "upstream failed".to_owned(),
                     }));
                     ModelResponseBody::Stream(EventStream::from_stream(stream::iter(events)))
@@ -491,7 +493,7 @@ fuzz_target!(|input: Input| {
             assert!(!failed, "restored stream failed");
             let mut accumulator = ResponseAccumulator::new();
             accumulator.extend(collected);
-            accumulator.finish()
+            accumulator.finish().unwrap()
         }
         body => panic!("unexpected echo response: {body:?}"),
     };

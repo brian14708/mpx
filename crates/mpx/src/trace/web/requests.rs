@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use mpx_protocol::{Diagnostic, DiagnosticKind, DiagnosticSeverity};
+use mpx_model::{Diagnostic, DiagnosticKind, DiagnosticSeverity};
 use mpx_store::{
     AttemptLog, BodyAvailability, Cursor, HttpHeader, Outcome, RequestCompletion, RequestLog,
     RequestQuery, StreamEnd,
@@ -17,8 +17,8 @@ use topcoat::{
 };
 
 use super::{
-    EXPLORER_SCRIPT, Viewer,
-    browse::pagination::{Direction, PAGE_SIZE, PageQuery, Pagination, page_url},
+    EXPLORER_SCRIPT, TURNS_PER_PAGE, Viewer,
+    browse::pagination::{Direction, PageQuery, Pagination, page_url},
     cache_hit_label, compact_duration, compact_number, cost_label, document, identifier, payload,
     query, recorded_time, topbar, url, usage_prompt_tokens,
 };
@@ -72,7 +72,10 @@ pub(super) async fn requests_page(cx: &Cx) -> Result<impl View> {
     requests_view(cx).await
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "request listing keeps filtering, aggregation, and table rendering together"
+)]
 async fn requests_view(cx: &Cx) -> Result<impl View> {
     let filter: RequestsFilter = query(cx)?;
     let outcome = parse_outcome(filter.outcome.as_deref())?;
@@ -94,11 +97,10 @@ async fn requests_view(cx: &Cx) -> Result<impl View> {
         ..RequestQuery::default()
     };
 
-    let store = &context::<Viewer>(cx).store;
-    let usage = store.usage_summary(OWNER, base_query.clone()).await?;
-
-    let mut page_query = base_query;
-    page_query.limit = PAGE_SIZE + 1;
+    let viewer = context::<Viewer>(cx);
+    let store = &viewer.store;
+    let mut page_query = base_query.clone();
+    page_query.limit = TURNS_PER_PAGE + 1;
     let mut rows = if let Some(ref b) = boundary {
         page_query.cursor = Some(Cursor {
             started_at: b.started_at,
@@ -112,6 +114,17 @@ async fn requests_view(cx: &Cx) -> Result<impl View> {
     } else {
         store.request_summaries(OWNER, page_query).await?
     };
+    let mut visible: HashMap<_, _> = rows
+        .iter_mut()
+        .map(|row| (row.request_id.as_str(), &mut row.cost))
+        .collect();
+    let usage = viewer
+        .usage_with_estimates(base_query, |id, estimate| {
+            if let Some(cost) = visible.remove(id) {
+                *cost = Some(estimate.clone());
+            }
+        })
+        .await?;
 
     let outcome_str = outcome.map_or_default(Outcome::as_str);
     let status_str = status.map_or_default(|s| s.to_string());
@@ -140,6 +153,7 @@ async fn requests_view(cx: &Cx) -> Result<impl View> {
 
     let pagination = Pagination::new(
         &mut rows,
+        TURNS_PER_PAGE,
         boundary.as_ref(),
         |row| (row.started_at, row.request_id.as_str()),
         |cursor| {
@@ -219,7 +233,7 @@ async fn requests_view(cx: &Cx) -> Result<impl View> {
                 <input type="text" class="filter-input w-36" name="model" value=(&model_val) placeholder="Model…" aria-label="Filter by model">
                 <input type="text" class="filter-input w-32" name="protocol" value=(&protocol_val) placeholder="Protocol…" aria-label="Filter by protocol">
                 <input type="text" class="filter-input w-36" name="session" value=(&session_val) placeholder="Session ID…" aria-label="Filter by session ID">
-                <input type="number" min="100" max="599" class="filter-input w-24" name="status" value=(&status_str) placeholder="HTTP…" aria-label="Filter by HTTP status">
+                <input type="number" min="100" max="599" class="filter-input w-24" name="status" value=(&status_str) placeholder="Status" aria-label="Filter by HTTP status">
                 if !outcome_str.is_empty() {
                     <input type="hidden" name="outcome" value=(outcome_str)>
                 }
@@ -299,11 +313,9 @@ async fn requests_view(cx: &Cx) -> Result<impl View> {
                                     </div>
                                 </td>
                                 <td data-label="Tokens" class="font-mono text-xs">
-                                    <span class="text-metric-in">(compact_number(prompt_toks))</span>
-                                    <span class="text-muted">" / "</span>
-                                    <span class="text-metric-out">(compact_number(out_toks))</span>
+                                    <span>(compact_number(prompt_toks)) " / " (compact_number(out_toks))</span>
                                     if let Some(pct) = &row_cache {
-                                        <span class="block text-[11px] text-metric-cache">(pct) " cached"</span>
+                                        <span class="block text-[11px] text-muted">(pct) " cached"</span>
                                     }
                                 </td>
                                 <td data-label="Duration" class="font-mono text-xs text-secondary">(compact_duration(row.duration_ns))</td>
@@ -323,11 +335,11 @@ async fn requests_view(cx: &Cx) -> Result<impl View> {
 pub(super) async fn request_detail_page(cx: &Cx) -> Result<impl View> {
     let RequestIdQuery { id } = query(cx)?;
     identifier(&id)?;
-    let store = &context::<Viewer>(cx).store;
-    let Some((req, attempts)) = store.request_metadata(OWNER, &id).await? else {
+    let viewer = context::<Viewer>(cx);
+    let Some((req, attempts)) = viewer.request_metadata(&id).await? else {
         return Err(not_found().into());
     };
-    let bodies = store.request_bodies(OWNER, &id).await?;
+    let bodies = viewer.store.request_bodies(OWNER, &id).await?;
     let session_link = req.conversation.as_ref().map(|c| {
         url(
             "/session",
@@ -455,7 +467,7 @@ pub(super) fn boundary_panel<'a>(
                         if let Some(ref est) = attempt.estimate {
                             <details>
                                 <summary class="text-xs text-muted hover:text-ink" title=(&est.source)>
-                                    "Cost breakdown · " (&est.model) " (" (short_source(&est.source)) ")"
+                                    "Cost breakdown · " (&est.provider) " / " (&est.model) " (" (short_source(&est.source)) ")"
                                     if est.partial { " · partial" }
                                 </summary>
                                 <div class="mt-2 space-y-1">
@@ -493,13 +505,18 @@ pub(super) fn diagnostics_panel<'a>(
             && req.event.protocol.is_some()
             && a.event.protocol != req.event.protocol
     });
+    let same_protocol = req.event.protocol.is_some()
+        && !attempts.is_empty()
+        && attempts
+            .iter()
+            .all(|a| a.event.protocol == req.event.protocol);
     view! {
         <div class="space-y-3">
             <div class="flex flex-wrap items-center gap-2 text-xs">
                 if translated {
                     <span class="pill pill-accent">"Translated across protocols"</span>
-                } else {
-                    <span class="pill">"Same-protocol pass-through"</span>
+                } else if same_protocol {
+                    <span class="pill">"Same protocol"</span>
                 }
                 if req.event.streaming {
                     <span class="pill">"Streaming"</span>
@@ -513,7 +530,7 @@ pub(super) fn diagnostics_panel<'a>(
             </div>
 
             if req.diagnostics.is_empty() {
-                <p class="text-xs text-muted">"No translation diagnostics or loss recorded for this request."</p>
+                <p class="text-xs text-muted">"No translation diagnostics recorded for this request."</p>
             } else {
                 <div class="space-y-2">
                     for diag in &req.diagnostics {
@@ -542,6 +559,7 @@ fn diagnostic_card<'a>(cx: &'a Cx, diag: &'a Diagnostic) -> impl View + 'a {
             <div class="flex flex-wrap items-center gap-1.5">
                 <span class=(if sev == "info" { "pill" } else { "pill pill-warning" })>(kind_label)</span>
                 <span class="pill">(diag.stage.as_str())</span>
+                <span class="pill">(diag.protocol.as_str())</span>
                 <code class="font-mono text-[11px] text-ink">(&diag.path)</code>
             </div>
             <p class="text-xs text-secondary">(&diag.message)</p>
@@ -565,6 +583,9 @@ fn event_summary<'a>(cx: &'a Cx, event: &'a RequestCompletion) -> impl View + 'a
             }
             if let Some(resp_model) = &event.response_model && event.model.as_deref() != Some(resp_model.as_str()) {
                 <dt>"Resolved model"</dt><dd>(resp_model)</dd>
+            }
+            if let Some(cost) = &event.cost {
+                <dt>"Cost"</dt><dd>(cost_label(Some(cost)))</dd>
             }
             if let Some(ttft) = event.time_to_first_token_ns {
                 <dt>"Time to first token"</dt><dd>(compact_duration(ttft))</dd>

@@ -2,39 +2,13 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
+use super::resolve;
 use crate::{
-    CallKind, Compaction, Locator, ObservedCall, ObservedMessageNode, Result, ThreadMetadata,
-    ThreadRole, lineage::Resolved,
+    CallKind, Compaction, Locator, ObservedCall, ObservedMessageNode, ThreadMetadata, ThreadRole,
+    lineage::{Resolved, call},
 };
-use mpx_protocol::{
-    ContentBlock, Extensions, Message, Protocol, ReasoningSeal, Role, ToolArguments,
-};
+use mpx_model::{Block, Extensions, Message, Protocol, ReasoningSeal, Role, ToolArguments};
 use proptest::prelude::*;
-
-fn resolve<'a>(
-    session: &str,
-    calls: &[ObservedCall<'a>],
-    nodes: &BTreeMap<&'a str, ObservedMessageNode<'a>>,
-) -> Result<Resolved> {
-    super::resolve(session, calls, nodes)
-}
-
-const fn call(id: &str, sequence: u64) -> ObservedCall<'_> {
-    ObservedCall {
-        id,
-        sequence,
-        kind: CallKind::Turn,
-        agent: None,
-        tip: None,
-        length: 0,
-        previous_response_id: None,
-        response_id: None,
-        reply: None,
-        interrupted: false,
-        user_agent: None,
-        thread: None,
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BranchCall<'a> {
@@ -51,22 +25,23 @@ struct History<'a> {
 impl Resolved {
     fn branch(&self, id: &str) -> Option<History<'_>> {
         let index = self.index(id)?;
+        let mut calls: Vec<_> = self
+            .calls_rev(index)
+            .map(|entry| BranchCall {
+                id: &entry.id,
+                submitted_from: entry.submitted_from,
+                compaction: entry.compaction.as_deref(),
+            })
+            .collect();
+        calls.reverse();
         Some(History {
-            calls: self
-                .calls(index)
-                .into_iter()
-                .map(|entry| BranchCall {
-                    id: &entry.id,
-                    submitted_from: entry.submitted_from,
-                    compaction: entry.compaction.as_deref(),
-                })
-                .collect(),
+            calls,
             external_parent: self.root(index).previous_response_id.as_deref(),
         })
     }
 
     fn tips(&self) -> impl ExactSizeIterator<Item = &str> {
-        self.tip_indices()
+        self.tip_indices(crate::TipPolicy::Conversation)
             .iter()
             .map(|&index| self.entries()[index].id.as_str())
     }
@@ -94,8 +69,8 @@ fn observation(id: &str, parent: Option<&str>) -> Cow<'static, ThreadMetadata> {
     })
 }
 
-fn compaction_item() -> ContentBlock {
-    ContentBlock::native(
+fn compaction_item() -> Block {
+    Block::native(
         Protocol::Responses,
         serde_json::json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque"}),
         vec![],
@@ -105,7 +80,7 @@ fn compaction_item() -> ContentBlock {
 fn agent_message() -> Message {
     Message::builder()
         .role(Role::User)
-        .content(vec![ContentBlock::native(
+        .content(vec![Block::native(
             Protocol::Responses,
             serde_json::json!({
                 "type": "agent_message",
@@ -113,7 +88,7 @@ fn agent_message() -> Message {
                 "recipient": "/root/worker",
                 "content": [{"type":"input_text","text":"continue"}]
             }),
-            vec![ContentBlock::text("continue")],
+            vec![Block::text("continue")],
         )])
         .build()
 }
@@ -127,7 +102,7 @@ fn responses_wire_metadata_does_not_prevent_replay_links() {
             .content(content)
             .build()
     };
-    let tool_call = ContentBlock::tool_call("tool", "lookup", r#"{"query":"weather"}"#);
+    let tool_call = Block::tool_call("tool", "lookup", r#"{"query":"weather"}"#);
     let mut captured_tool_call = tool_call.clone();
     captured_tool_call
         .extensions_mut()
@@ -137,23 +112,26 @@ fn responses_wire_metadata_does_not_prevent_replay_links() {
             "encrypted_function_args",
             serde_json::json!(["opaque"]),
         );
-    let reply = assistant(vec![ContentBlock::text("I'll check."), captured_tool_call]);
+    let reply = assistant(vec![Block::text("I'll check."), captured_tool_call]);
     let echoed_reply = assistant(vec![
-        ContentBlock::Reasoning {
-            text: String::new(),
-            summary: vec!["checking".to_owned()],
-            seal: Some(Box::new(ReasoningSeal::new(Protocol::Responses, "opaque"))),
-            redacted: false,
-            extensions: Extensions::new(),
+        {
+            let mut block = mpx_model::ReasoningBlock::new(String::new(), vec!["checking".into()]);
+            block
+                .set_seal(Some(Box::new(ReasoningSeal::new(
+                    Protocol::Responses,
+                    "opaque",
+                ))))
+                .unwrap();
+            Block::Reasoning(block)
         },
-        ContentBlock::text("I'll check."),
+        Block::text("I'll check."),
         tool_call,
     ]);
     let tool_result = Message::builder()
         .role(Role::Tool)
-        .content(vec![ContentBlock::tool_result(
+        .content(vec![Block::tool_result(
             "tool",
-            vec![ContentBlock::text("Sunny")],
+            mpx_model::ToolOutput::text("Sunny"),
         )])
         .build();
     let nodes = BTreeMap::from([
@@ -201,30 +179,29 @@ fn gemini_replay_links_signed_output_across_antigravity_rule_changes() {
             .content(content)
             .build()
     };
-    let tool = ContentBlock::ToolCall {
+    let tool = Block::ToolCall(mpx_model::ToolCallBlock {
         id: "call".into(),
-        name: "lookup".into(),
+        name: mpx_model::ToolName::new("lookup"),
         arguments: ToolArguments::json("{}"),
-        executor: mpx_protocol::ToolExecutor::Client,
+        executor: mpx_model::ToolExecutor::Client,
         seal: Some(Box::new(ReasoningSeal::new(
             Protocol::GenerateContent,
             "tool-signature",
         ))),
         extensions: Extensions::new(),
+    });
+    let reasoning = {
+        let mut block = mpx_model::ReasoningBlock::new("thinking", Vec::new());
+        block.set_seal(None).unwrap();
+        Block::Reasoning(block)
     };
-    let reasoning = ContentBlock::Reasoning {
-        text: "thinking".into(),
-        summary: Vec::new(),
-        seal: None,
-        redacted: false,
-        extensions: Extensions::new(),
-    };
-    let signed_text = |text: &str, value| ContentBlock::Text {
-        text: text.into(),
-        extensions: Extensions::from_wire_fields(
-            Protocol::GenerateContent,
-            [("thoughtSignature", value)],
-        ),
+    let signed_text = |text: &str, value| {
+        Block::Text(
+            mpx_model::TextBlock::new(text).with_extensions(Extensions::from_wire_fields(
+                Protocol::GenerateContent,
+                [("thoughtSignature", value)],
+            )),
+        )
     };
     let nodes = BTreeMap::from([
         ("system", node(None, base)),
@@ -257,7 +234,7 @@ fn gemini_replay_links_signed_output_across_antigravity_rule_changes() {
             reply: Some(Cow::Owned(assistant(vec![
                 reasoning,
                 tool,
-                ContentBlock::text(""),
+                Block::text(""),
             ]))),
             ..call("first", 1)
         },
@@ -265,7 +242,7 @@ fn gemini_replay_links_signed_output_across_antigravity_rule_changes() {
             tip: Some("tool"),
             length: 3,
             reply: Some(Cow::Owned(assistant(vec![
-                ContentBlock::text("answer"),
+                Block::text("answer"),
                 signed_text("", "signature"),
             ]))),
             ..call("second", 2)
@@ -299,19 +276,22 @@ fn gemini_replay_links_trailing_reasoning_seal_moved_onto_text() {
             .content(content)
             .build()
     };
-    let reasoning = |text: &str, seal: Option<&str>| ContentBlock::Reasoning {
-        text: text.into(),
-        summary: Vec::new(),
-        seal: seal.map(|value| Box::new(ReasoningSeal::new(Protocol::GenerateContent, value))),
-        redacted: false,
-        extensions: Extensions::new(),
+    let reasoning = |text: &str, seal: Option<&str>| {
+        let mut block = mpx_model::ReasoningBlock::new(text, Vec::new());
+        block
+            .set_seal(
+                seal.map(|value| Box::new(ReasoningSeal::new(Protocol::GenerateContent, value))),
+            )
+            .unwrap();
+        Block::Reasoning(block)
     };
-    let signed_text = |text: &str, value| ContentBlock::Text {
-        text: text.into(),
-        extensions: Extensions::from_wire_fields(
-            Protocol::GenerateContent,
-            [("thoughtSignature", value)],
-        ),
+    let signed_text = |text: &str, value| {
+        Block::Text(
+            mpx_model::TextBlock::new(text).with_extensions(Extensions::from_wire_fields(
+                Protocol::GenerateContent,
+                [("thoughtSignature", value)],
+            )),
+        )
     };
     let nodes = BTreeMap::from([
         (
@@ -350,7 +330,7 @@ fn gemini_replay_links_trailing_reasoning_seal_moved_onto_text() {
             length: 1,
             reply: Some(Cow::Owned(assistant(vec![
                 reasoning("thinking", None),
-                ContentBlock::text("answer"),
+                Block::text("answer"),
                 reasoning("", Some("sig-1")),
             ]))),
             ..call("first", 1)
@@ -377,12 +357,10 @@ fn gemini_replay_links_trailing_reasoning_seal_moved_onto_text() {
 
 #[test]
 fn replay_links_when_client_drops_unsigned_reasoning_on_any_protocol() {
-    let reasoning = ContentBlock::Reasoning {
-        text: "private chain of thought".into(),
-        summary: Vec::new(),
-        seal: None,
-        redacted: false,
-        extensions: Extensions::new(),
+    let reasoning = {
+        let mut block = mpx_model::ReasoningBlock::new("private chain of thought", Vec::new());
+        block.set_seal(None).unwrap();
+        Block::Reasoning(block)
     };
     let nodes = BTreeMap::from([
         (
@@ -396,7 +374,7 @@ fn replay_links_when_client_drops_unsigned_reasoning_on_any_protocol() {
                 Message::builder()
                     .role(Role::Assistant)
                     .protocol(Protocol::ChatCompletions)
-                    .content(vec![ContentBlock::text("final answer")])
+                    .content(vec![Block::text("final answer")])
                     .build(),
             ),
         ),
@@ -413,7 +391,7 @@ fn replay_links_when_client_drops_unsigned_reasoning_on_any_protocol() {
                 Message::builder()
                     .role(Role::Assistant)
                     .protocol(Protocol::ChatCompletions)
-                    .content(vec![reasoning, ContentBlock::text("final answer")])
+                    .content(vec![reasoning, Block::text("final answer")])
                     .build(),
             )),
             ..call("first", 1)
@@ -602,7 +580,7 @@ fn native_compaction_links_by_item_id_and_keeps_an_explicit_parent() {
         .content(vec![item])
         .build();
     let mut produced = replacement.clone();
-    produced.content.insert(0, ContentBlock::text("metadata"));
+    produced.content.insert(0, Block::text("metadata"));
     let nodes = BTreeMap::from([("item", node(None, replacement))]);
     let calls = [
         ObservedCall {
@@ -632,7 +610,7 @@ fn native_compaction_links_by_item_id_and_keeps_an_explicit_parent() {
         assert_eq!(
             branch.calls[1].compaction,
             Some(&Compaction {
-                summary: summary_at(tip, 0),
+                marker: marker_at(tip, 0),
                 context_end: 0,
                 source: Some(reply_at("producer", 1)),
             })
@@ -674,11 +652,11 @@ fn explicit_native_compaction_keeps_the_resolved_input_offset() {
     let branch = graph.branch("resume").unwrap();
     assert_eq!(branch.calls[1].submitted_from, 2);
     let compacted = branch.calls[1].compaction.unwrap();
-    assert_eq!(compacted.summary, summary_at("resume", 1));
+    assert_eq!(compacted.marker, marker_at("resume", 1));
     assert_eq!(compacted.source, Some(reply_at("earlier", 0)));
 }
 
-fn summary_at(call: &str, message: usize) -> Locator {
+fn marker_at(call: &str, message: usize) -> Locator {
     Locator::Input {
         call: call.to_owned(),
         message,
@@ -942,12 +920,12 @@ fn compaction_inherits_the_thread_and_requires_a_unique_summarizer() {
             .map(|entry| (
                 entry.id,
                 entry.submitted_from,
-                entry.compaction.map(|context| &context.summary)
+                entry.compaction.map(|context| &context.marker)
             ))
             .collect::<Vec<_>>(),
         [
             ("summarizer", 0, None),
-            ("resumed", 0, Some(&summary_at("resumed", 0))),
+            ("resumed", 0, Some(&marker_at("resumed", 0))),
             ("tail", 2, None)
         ]
     );
@@ -976,123 +954,184 @@ const CODEX_SUMMARY: &str = concat!(
 );
 
 #[test]
-fn a_known_agent_uses_its_own_summary_format() {
+fn codex_compaction_ignores_empty_standalone_reasoning_text_items() {
+    let summary = Message::builder()
+        .role(Role::Assistant)
+        .content(vec![
+            Block::reasoning("thinking"),
+            Block::native(
+                Protocol::Responses,
+                serde_json::json!({"type":"reasoning_text","text":""}),
+                vec![],
+            ),
+            Block::text("Progress"),
+        ])
+        .build();
     let nodes = BTreeMap::from([
+        ("prompt", node(None, Message::user("Summarize"))),
         (
-            "antigravity",
-            node(
-                None,
-                Message::text(Role::User, "<CONTEXT_SUMMARY>Progress</CONTEXT_SUMMARY>"),
-            ),
+            "handoff",
+            node(None, Message::user(format!("{CODEX_SUMMARY}\nProgress"))),
         ),
-        (
-            "claude",
-            node(
-                None,
-                Message::text(
-                    Role::User,
-                    "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\nProgress",
-                ),
-            ),
-        ),
+    ]);
+    let calls = [
+        ObservedCall {
+            kind: CallKind::Compaction,
+            agent: Some("codex"),
+            thread: Some(observation("codex:main", None)),
+            tip: Some("prompt"),
+            length: 1,
+            reply: Some(Cow::Borrowed(&summary)),
+            ..call("compactor", 1)
+        },
+        ObservedCall {
+            thread: Some(observation("codex:main", None)),
+            tip: Some("handoff"),
+            length: 1,
+            ..call("resume", 2)
+        },
+    ];
+    let graph = resolve("session", &calls, &nodes).unwrap();
+    assert_eq!(graph.tips().collect::<Vec<_>>(), ["resume"]);
+    let branch = graph.branch("resume").unwrap();
+    assert_eq!(
+        branch.calls.iter().map(|call| call.id).collect::<Vec<_>>(),
+        ["compactor", "resume"]
+    );
+    assert_eq!(
+        branch.calls[1].compaction.unwrap().source,
+        Some(Locator::Reply {
+            call: "compactor".into(),
+            block: Some(2),
+        })
+    );
+}
+
+#[test]
+fn tool_only_codex_compaction_uses_the_latest_text_in_the_same_turn() {
+    let tool = Message::new(Role::Assistant, [Block::tool_call("id", "exec", "{}")]);
+    let progress = Message::new(
+        Role::Assistant,
+        [
+            Block::Reasoning(mpx_model::ReasoningBlock::omitted()),
+            Block::text("Latest"),
+            Block::tool_call("previous", "exec", "{}"),
+        ],
+    );
+    let handoff = |text: &str| node(None, Message::user(format!("{CODEX_SUMMARY}\n{text}")));
+    let nodes = BTreeMap::from([
+        ("old", node(None, Message::assistant("Earlier"))),
+        ("progress", node(Some("old"), progress)),
+        ("tool", node(Some("progress"), tool.clone())),
+        ("compact", node(Some("tool"), Message::user("Summarize"))),
+        ("handoff", handoff("Latest")),
+        ("stale", handoff("Earlier")),
+    ]);
+    let turn = crate::CallLinks::builder().turn_id("turn").build();
+    let other = crate::CallLinks::builder().turn_id("other").build();
+    let source = Locator::Input {
+        call: "compactor".into(),
+        message: 1,
+        block: Some(1),
+    };
+    for (tip, links, thread, expected) in [
+        ("handoff", &turn, "codex:main", Some(source)),
+        ("stale", &turn, "codex:main", None),
+        ("handoff", &other, "codex:main", None),
+        ("handoff", &turn, "codex:worker", None),
+    ] {
+        let calls = [
+            ObservedCall {
+                kind: CallKind::Compaction,
+                thread: Some(observation("codex:main", None)),
+                links: &turn,
+                tip: Some("compact"),
+                length: 4,
+                reply: Some(Cow::Borrowed(&tool)),
+                ..call("compactor", 1)
+            },
+            ObservedCall {
+                thread: Some(observation(thread, None)),
+                links,
+                tip: Some(tip),
+                length: 1,
+                ..call("resume", 2)
+            },
+        ];
+        let graph = resolve("session", &calls, &nodes).unwrap();
+        let branch = graph.branch("resume").unwrap();
+        let compact = branch.calls.last().unwrap().compaction.unwrap();
+        assert_eq!(compact.source, expected, "{tip} in {thread}");
+        assert_eq!(branch.calls.len(), if expected.is_some() { 2 } else { 1 });
+    }
+}
+
+fn claude_summary(body: &str) -> Message {
+    let prefix = concat!(
+        "This session is being continued from a previous conversation that ran out of context. ",
+        "The summary below covers the earlier portion of the conversation."
+    );
+    Message::user(format!("{prefix}\n{body}"))
+}
+
+#[test]
+fn initial_handoffs_follow_instructions_and_respect_the_client_format() {
+    let antigravity = Message::user("<CONTEXT_SUMMARY>Progress</CONTEXT_SUMMARY>");
+    let claude = claude_summary("Progress");
+    let nodes = BTreeMap::from([
+        ("policy", node(None, Message::system("policy"))),
+        ("antigravity", node(Some("policy"), antigravity.clone())),
+        ("claude", node(Some("policy"), claude.clone())),
         (
             "quoted",
             node(
                 Some("claude"),
-                Message::text(Role::User, format!("{CODEX_SUMMARY}\nQuoted format")),
+                Message::user(format!("{CODEX_SUMMARY}\nQuoted format")),
             ),
         ),
+        ("user", node(Some("policy"), Message::user("new turn"))),
+        ("late-claude", node(Some("user"), claude)),
+        ("late-antigravity", node(Some("user"), antigravity)),
     ]);
     let calls = [
-        ObservedCall {
-            tip: Some("antigravity"),
-            length: 1,
-            thread: Some(observation("codex:main", None)),
-            ..call("codex", 1)
-        },
-        ObservedCall {
-            tip: Some("antigravity"),
-            length: 1,
-            ..call("unidentified", 2)
-        },
-        ObservedCall {
-            tip: Some("quoted"),
-            length: 2,
-            thread: Some(observation("claude:worker", None)),
-            user_agent: Some("Codex-TUI/fixture"),
-            ..call("claude", 3)
-        },
-    ];
-    let graph = resolve("session", &calls, &nodes).unwrap();
-    assert_eq!(
-        graph.tips().collect::<Vec<_>>(),
-        ["claude", "unidentified", "codex"]
-    );
-    assert!(graph.branch("codex").unwrap().calls[0].compaction.is_none());
-    assert!(
-        graph.branch("unidentified").unwrap().calls[0]
-            .compaction
-            .is_some()
-    );
-    let context = graph.branch("claude").unwrap().calls[0].compaction.unwrap();
-    assert_eq!(context.summary, summary_at("claude", 0));
-}
-
-#[test]
-fn compaction_summary_matching_requires_the_complete_body() {
-    let prompt = Message::text(
-        Role::User,
-        "Your task is to create a detailed summary of the conversation so far",
-    );
-    let summary = Message::text(Role::Assistant, "<summary>Progress</summary>");
-    let replacement = Message::text(
-        Role::User,
-        concat!(
-            "This session is being continued from a previous conversation that ran out of context. ",
-            "The summary below covers the earlier portion of the conversation.\n",
-            "Earlier progress Progress with more detail",
+        ("codex", "antigravity", 2, Some("codex:main"), None),
+        ("unidentified", "antigravity", 2, None, None),
+        (
+            "claude",
+            "quoted",
+            3,
+            Some("claude:worker"),
+            Some("Codex-TUI/fixture"),
         ),
-    );
-    let nodes = BTreeMap::from([
-        ("prompt", node(None, prompt)),
-        ("replacement", node(None, replacement)),
-    ]);
-    let calls = [
-        ObservedCall {
-            tip: Some("prompt"),
-            length: 1,
-            reply: Some(Cow::Owned(summary)),
-            user_agent: Some("claude-cli/1.0"),
-            kind: CallKind::Compaction,
-            ..call("summarizer", 1)
-        },
-        ObservedCall {
-            tip: Some("replacement"),
-            length: 1,
-            user_agent: Some("claude-cli/1.0"),
-            ..call("resume", 2)
-        },
-    ];
-
+        ("late-claude", "late-claude", 3, None, None),
+        ("late-antigravity", "late-antigravity", 3, None, None),
+    ]
+    .map(|(id, tip, length, thread, user_agent)| ObservedCall {
+        tip: Some(tip),
+        length,
+        thread: thread.map(|id| observation(id, None)),
+        user_agent,
+        ..call(id, 1)
+    });
     let graph = resolve("session", &calls, &nodes).unwrap();
-    assert_eq!(graph.tips().collect::<Vec<_>>(), ["resume", "summarizer"]);
-    assert_eq!(
-        detached_start(&graph.branch("resume").unwrap()),
-        Some("resume")
-    );
-    assert!(
-        graph.branch("resume").unwrap().calls[0]
-            .compaction
-            .unwrap()
-            .source
-            .is_none()
-    );
+    for id in ["claude", "unidentified"] {
+        let context = graph.branch(id).unwrap().calls[0].compaction.unwrap();
+        assert_eq!(context.marker, marker_at(id, 1));
+    }
+    for id in ["codex", "late-claude", "late-antigravity"] {
+        assert!(
+            graph.branch(id).unwrap().calls[0].compaction.is_none(),
+            "{id}"
+        );
+    }
 }
 
 #[test]
 fn codex_compaction_follows_retained_context_and_has_a_detached_fallback() {
     let mut reply = Message::text(Role::Assistant, "Fixture summary");
-    reply.content.insert(0, ContentBlock::reasoning());
+    reply
+        .content
+        .insert(0, Block::Reasoning(mpx_model::ReasoningBlock::omitted()));
     let prompt = Message::text(
         Role::User,
         "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary.",
@@ -1172,12 +1211,12 @@ fn codex_compaction_follows_retained_context_and_has_a_detached_fallback() {
             .map(|entry| (
                 entry.id,
                 entry.submitted_from,
-                entry.compaction.map(|context| &context.summary)
+                entry.compaction.map(|context| &context.marker)
             ))
             .collect::<Vec<_>>(),
         [
             ("summarizer", 0, None),
-            ("resume", 0, Some(&summary_at("resume", 2))),
+            ("resume", 0, Some(&marker_at("resume", 2))),
             ("latest", 5, None)
         ]
     );
@@ -1321,40 +1360,29 @@ fn summary_like_text_in_an_explicit_continuation_keeps_retained_history() {
 }
 
 #[test]
-fn claude_compaction_links_only_the_unique_summary_in_the_same_thread() {
-    let retained = Message::text(Role::Assistant, "Reply retained across the reset");
-    let summary = concat!(
-        "This session is being continued from a previous conversation that ran out of context. ",
-        "The summary below covers the earlier portion of the conversation.",
-        "\n\nFixture summary\n\nClient footer.",
-    );
+fn claude_compaction_requires_a_complete_summary_in_a_compatible_thread() {
+    let retained = Message::assistant("Reply retained across the reset");
     let nodes = BTreeMap::from([
-        (
-            "before",
-            node(None, Message::text(Role::User, "Start the fixture")),
-        ),
+        ("before", node(None, Message::user("Start"))),
         (
             "prompt",
-            node(
-                Some("before"),
-                Message::text(Role::User, "Summarize progress"),
-            ),
-        ),
-        ("retained-reply", node(Some("summary"), retained.clone())),
-        ("summary", node(None, Message::text(Role::User, summary))),
-        (
-            "next",
-            node(
-                Some("retained-reply"),
-                Message::text(Role::User, "Resume the fixture"),
-            ),
+            node(Some("before"), Message::user("Summarize progress")),
         ),
         (
-            "follow-up",
-            node(Some("next"), Message::text(Role::User, "Follow-up")),
+            "summary",
+            node(None, claude_summary("\nFixture summary\n\nClient footer.")),
+        ),
+        ("retained", node(Some("summary"), retained.clone())),
+        ("next", node(Some("retained"), Message::user("Resume"))),
+        (
+            "partial",
+            node(
+                None,
+                claude_summary("Earlier Fixture summary with more detail"),
+            ),
         ),
     ]);
-    let mut calls = [
+    let calls = [
         ObservedCall {
             tip: Some("before"),
             length: 1,
@@ -1365,9 +1393,8 @@ fn claude_compaction_links_only_the_unique_summary_in_the_same_thread() {
         ObservedCall {
             tip: Some("prompt"),
             length: 2,
-            reply: Some(Cow::Owned(Message::text(
-                Role::Assistant,
-                "<analysis>Fixture private draft</analysis>\n<summary>\nFixture summary\n</summary>",
+            reply: Some(Cow::Owned(Message::assistant(
+                "<analysis>Draft</analysis>\n<summary>\nFixture summary\n</summary>",
             ))),
             thread: Some(observation("main", None)),
             kind: CallKind::Compaction,
@@ -1375,53 +1402,47 @@ fn claude_compaction_links_only_the_unique_summary_in_the_same_thread() {
             ..call("summarizer", 2)
         },
         ObservedCall {
-            tip: Some("follow-up"),
-            length: 4,
+            tip: Some("next"),
+            length: 3,
             ..call("resume", 3)
         },
+        ObservedCall {
+            tip: Some("next"),
+            length: 3,
+            thread: Some(observation("worker", None)),
+            ..call("worker", 4)
+        },
+        ObservedCall {
+            tip: Some("partial"),
+            length: 1,
+            user_agent: Some("claude-cli/1.0"),
+            ..call("partial", 5)
+        },
     ];
-    let linked = resolve("session", &calls, &nodes).unwrap();
-    let branch = linked.branch("resume").unwrap();
+    let graph = resolve("session", &calls, &nodes).unwrap();
+    let linked = graph.branch("resume").unwrap();
+    assert_eq!(linked.calls[0].id, "summarizer");
+    assert_eq!(graph.thread_for_call("resume").unwrap().id, "main");
     assert_eq!(
-        branch
-            .calls
-            .iter()
-            .map(|entry| (entry.id, entry.submitted_from, entry.compaction))
-            .collect::<Vec<_>>(),
-        [
-            ("summarizer", 0, None),
-            (
-                "resume",
-                0,
-                Some(&Compaction {
-                    summary: summary_at("resume", 0),
-                    context_end: 1,
-                    source: Some(reply_at("summarizer", 0)),
-                })
-            )
-        ]
+        linked.calls[1].compaction,
+        Some(&Compaction {
+            marker: marker_at("resume", 0),
+            context_end: 1,
+            source: Some(reply_at("summarizer", 0)),
+        })
     );
-    let linked_thread = linked.thread_for_call("resume").unwrap();
-    assert_eq!(linked_thread.id, "main");
-
-    calls[2].thread = Some(observation("worker", None));
-    let fallback = resolve("session", &calls, &nodes).unwrap();
-    assert_eq!(
-        detached_start(&fallback.branch("resume").unwrap()),
-        Some("resume")
-    );
-    let detached_thread = fallback.thread_for_call("resume").unwrap();
-    assert_eq!(detached_thread.id, "worker");
-    let branch = fallback.branch("resume").unwrap();
-    let context = branch.calls[0].compaction.unwrap();
-    assert_eq!(context.context_end, 1);
-    assert!(context.source.is_none());
+    assert_eq!(graph.thread_for_call("worker").unwrap().id, "worker");
+    for id in ["worker", "partial"] {
+        let branch = graph.branch(id).unwrap();
+        assert_eq!(detached_start(&branch), Some(id));
+        assert!(branch.calls[0].compaction.unwrap().source.is_none());
+    }
 }
 
 fn bash(args: &str) -> Message {
     Message::builder()
         .role(Role::Assistant)
-        .content(vec![ContentBlock::tool_call(
+        .content(vec![Block::tool_call(
             "fixture-tool",
             "Bash",
             ToolArguments::json(args),

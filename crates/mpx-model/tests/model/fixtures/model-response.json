@@ -1,0 +1,102 @@
+{
+  "id": "r",
+  "model": "m",
+  "content": [
+    {
+      "type": "text",
+      "text": "Look up Zürich 🦉\n"
+    },
+    {
+      "type": "reasoning",
+      "seal": {
+        "protocol": "generate_content",
+        "value": "opaque-seal",
+        "kind": "signature"
+      },
+      "extensions": {
+        "mpx.wire.generate_content": {
+          "trace": [
+            null,
+            {
+              "visible": false
+            }
+          ]
+        }
+      },
+      "visibility": "visible",
+      "text": "I need the exact spelling.",
+      "summary": [
+        {
+          "text": "Resolve the city name"
+        },
+        {
+          "text": "Look up the current weather"
+        }
+      ]
+    },
+    {
+      "type": "reasoning",
+      "visibility": "redacted"
+    },
+    {
+      "type": "tool_call",
+      "id": "call_1",
+      "name": {
+        "local": "lookup"
+      },
+      "arguments": {
+        "json": "{\"city\": \"Zürich\"}"
+      }
+    },
+    {
+      "type": "tool_call",
+      "id": "call_2",
+      "name": {
+        "local": "lookup"
+      },
+      "arguments": {
+        "json": "{\"city\":"
+      }
+    },
+    {
+      "type": "native",
+      "protocol": "generate_content",
+      "json": {
+        "vendor": [
+          "",
+          null,
+          false
+        ]
+      }
+    }
+  ],
+  "stop_reason": {
+    "value": "tool_use",
+    "text": "tool_use"
+  },
+  "usage": {
+    "input_tokens": 18446744073709551615,
+    "output_tokens": 3,
+    "cached_input_tokens": 4,
+    "reasoning_tokens": 1,
+    "cache_writes": [
+      {
+        "tokens": 0
+      }
+    ]
+  },
+  "extensions": {
+    "mpx.wire.generate_content": {
+      "native": {
+        "source": "fixture"
+      },
+      "safetyRatings": [
+        {
+          "category": "harm",
+          "blocked": true,
+          "reason": "provider policy"
+        }
+      ]
+    }
+  }
+}

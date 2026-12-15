@@ -1,0 +1,145 @@
+[
+  {
+    "type": "text",
+    "text": "a🦉é",
+    "annotations": [
+      {
+        "protocol": "responses",
+        "index": 0,
+        "source": {
+          "url": "https://example.org"
+        },
+        "span": {
+          "start": 1,
+          "end": 2
+        },
+        "fields": {
+          "type": "url_citation"
+        }
+      }
+    ]
+  },
+  {
+    "type": "reasoning",
+    "seal": {
+      "protocol": "responses",
+      "value": "opaque",
+      "kind": "encrypted_content"
+    },
+    "visibility": "visible",
+    "summary": [
+      {
+        "text": "first"
+      },
+      {
+        "text": "second"
+      }
+    ]
+  },
+  {
+    "type": "reasoning",
+    "seal": {
+      "protocol": "messages",
+      "value": "hidden",
+      "kind": "redacted_content"
+    },
+    "visibility": "redacted"
+  },
+  {
+    "type": "tool_call",
+    "id": "c",
+    "name": {
+      "local": "read",
+      "namespace": "files"
+    },
+    "arguments": {
+      "json": ""
+    }
+  },
+  {
+    "type": "tool_result",
+    "call_id": "c",
+    "status": "success",
+    "content": [
+      {
+        "type": "json",
+        "value": {
+          "ok": true
+        }
+      }
+    ]
+  },
+  {
+    "type": "tool_result",
+    "call_id": "d",
+    "discovery": []
+  },
+  {
+    "type": "native",
+    "protocol": "messages",
+    "json": {
+      "type": "unknown"
+    },
+    "fallback": [
+      {
+        "type": "text",
+        "text": "portable"
+      }
+    ]
+  },
+  {
+    "type": "file",
+    "source": {
+      "type": "file",
+      "file_id": "v",
+      "owner": "gemini",
+      "media_type": "video/mp4"
+    }
+  },
+  {
+    "type": "json",
+    "value": null
+  },
+  {
+    "type": "image",
+    "source": {
+      "type": "url",
+      "url": "https://example.org/a.png"
+    }
+  },
+  {
+    "type": "audio",
+    "source": {
+      "type": "base64",
+      "media_type": "audio/wav",
+      "data": "UklGRg=="
+    }
+  },
+  {
+    "type": "web_search_result",
+    "call_id": "s",
+    "results": []
+  },
+  {
+    "type": "refusal",
+    "text": ""
+  },
+  {
+    "type": "reasoning",
+    "visibility": "omitted"
+  },
+  {
+    "type": "tool_call",
+    "id": "t",
+    "name": {
+      "local": "write"
+    },
+    "arguments": {
+      "text": "{}"
+    }
+  },
+  {
+    "type": "text",
+    "text": ""
+  }
+]

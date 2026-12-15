@@ -10,7 +10,7 @@ base64.workspace = true
 bon.workspace = true
 flate2.workspace = true
 mpx-graph.workspace = true
-mpx-protocol.workspace = true
+mpx-model.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde_with.workspace = true
@@ -22,8 +22,8 @@ zstd.workspace = true
 
 [dev-dependencies]
 http.workspace = true
-mpx-tower.workspace = true
-proptest = { workspace = true, features = ["std"] }
+mpx-codec.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 
 [lints]
 workspace = true

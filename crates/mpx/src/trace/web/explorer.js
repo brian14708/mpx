@@ -131,6 +131,12 @@
     }
 
     function enhanceMarkdown(root) {
+        for (const preview of root.querySelectorAll('.x-prompt:has([data-markdown]) .x-preview')) {
+            const text = preview.textContent;
+            if (preview.childElementCount || !/[`*]/.test(text) || text.includes('```')) continue;
+            preview.replaceChildren();
+            appendInlineMarkdown(preview, text);
+        }
         for (const el of root.querySelectorAll('[data-markdown="true"]')) {
             if (el.dataset.mdDone || el.closest('details:not([open])')) continue;
             const raw = el.textContent || '';
@@ -255,26 +261,45 @@
         return details;
     }
 
+    function literalPattern(term) {
+        const query = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(query, 'iu');
+    }
+
+    function highlight(parent, text, pattern) {
+        const hit = pattern.exec(text);
+        if (!hit) {
+            parent.textContent = text.slice(0, 160) + (text.length > 160 ? '…' : '');
+            return false;
+        }
+        const start = Math.max(0, hit.index - 48);
+        const end = hit.index + hit[0].length;
+        parent.append((start ? '…' : '') + text.slice(start, hit.index),
+            element('mark', '', hit[0]), text.slice(end, end + 100) + (end + 100 < text.length ? '…' : ''));
+        return true;
+    }
+
+    function previewMatches(panel, term) {
+        const pattern = literalPattern(term);
+        const bodies = '.x-prompt .x-step-text, .x-reasoning-body, .x-action-io pre, .x-compaction-box .x-step-text';
+        for (const body of panel.querySelectorAll(bodies)) {
+            const summary = body.closest('details').querySelector('summary');
+            if (summary.querySelector('mark')) continue;
+            const preview = element('span', 'x-preview x-match');
+            if (!highlight(preview, body.textContent, pattern)) continue;
+            const original = summary.querySelector('.x-preview');
+            if (original) original.replaceWith(preview);
+            else summary.append(preview);
+        }
+    }
+
     function jsonMatches(data, term) {
         const results = element('div', 'json-tree json-results');
         const status = element('div', 'json-status');
         status.setAttribute('role', 'status');
         results.append(status);
-        const query = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const pattern = new RegExp(query, 'iu');
+        const pattern = literalPattern(term);
         const matches = [];
-
-        function highlight(parent, text) {
-            const hit = pattern.exec(text);
-            if (!hit) {
-                parent.textContent = text.slice(0, 160) + (text.length > 160 ? '…' : '');
-                return;
-            }
-            const start = Math.max(0, hit.index - 48);
-            const end = hit.index + hit[0].length;
-            parent.append((start ? '…' : '') + text.slice(start, hit.index),
-                element('mark', '', hit[0]), text.slice(end, end + 100) + (end + 100 < text.length ? '…' : ''));
-        }
 
         function visit(value, path, key) {
             const nested = isContainer(value);
@@ -297,12 +322,12 @@
             const { path, text, nested } = matches[index];
             const row = element('div', 'json-hit');
             const label = element('span', 'json-path');
-            highlight(label, path);
+            highlight(label, path, pattern);
             const copy = copyButton(path);
             copy.title = 'Copy JSON path';
             copy.setAttribute('aria-label', copy.title);
             const preview = element('div', nested ? 'json-meta' : 'json-preview');
-            highlight(preview, text);
+            highlight(preview, text, pattern);
             row.append(label, copy, preview);
             return row;
         });
@@ -453,6 +478,13 @@
     const branchButton = wb.querySelector('[data-tree-toggle]');
     let modal;
 
+    function syncWidth(wide = wb.hasAttribute('data-wide')) {
+        wb.toggleAttribute('data-wide', wide);
+        const button = inspect.querySelector('[data-inspect-wide]');
+        button.setAttribute('aria-pressed', String(wide));
+        button.title = wide ? 'Restore panel width' : 'Widen panel';
+    }
+
     function syncPanels() {
         if (!narrow.matches) delete wb.dataset.mobilePane;
         modal = narrow.matches ? (wb.dataset.inspecting ? inspect : wb.dataset.mobilePane ? tree : null) : null;
@@ -468,7 +500,10 @@
             }
         }
         branchButton?.setAttribute('aria-expanded', String(narrow.matches ? modal === tree : !wb.dataset.treeCollapsed));
-        if (modal && !modal.contains(document.activeElement)) modal.querySelector('button, h2')?.focus();
+        if (modal && !modal.contains(document.activeElement)) {
+            const target = modal === inspect ? inspect : modal.querySelector('button');
+            target?.focus({ preventScroll: true });
+        }
     }
     narrow.addEventListener('change', syncPanels);
 
@@ -494,6 +529,7 @@
             const startWidth = target.getBoundingClientRect().width;
             const onMove = (ev) => {
                 const delta = ev.clientX - startX;
+                if (which === 'inspect' && wb.hasAttribute('data-wide')) syncWidth(false);
                 const next = which === 'tree'
                     ? Math.max(190, Math.min(420, startWidth + delta))
                     : Math.max(320, Math.min(window.innerWidth * 0.72, startWidth - delta));
@@ -503,6 +539,7 @@
                 handle.removeEventListener('pointermove', onMove);
                 handle.removeEventListener('pointerup', onUp);
                 handle.removeEventListener('pointercancel', onUp);
+                if (which === 'inspect' && wb.hasAttribute('data-wide')) return;
                 const finalWidth = Math.round(target.getBoundingClientRect().width);
                 localStorage.setItem(which === 'tree' ? 'mpx-tree-w' : 'mpx-inspect-w', String(finalWidth));
             };
@@ -528,7 +565,7 @@
 
     function inspectorUrlWithoutSelection() {
         const url = new URL(location.href);
-        for (const key of ['step', 'action', 'call', 'pane', 'raw']) url.searchParams.delete(key);
+        for (const key of ['step', 'action', 'call', 'pane', 'raw', 'messages']) url.searchParams.delete(key);
         return url;
     }
 
@@ -542,10 +579,15 @@
         delete wb.dataset.inspecting;
         delete wb.dataset.mobilePane;
         syncPanels();
-        if (updateHistory) history.replaceState(history.state, '', inspectorUrlWithoutSelection());
+        if (updateHistory) {
+            const url = inspectorUrlWithoutSelection();
+            if (pageNumber() > 1 && !isFiltered()) url.searchParams.set('page', pageNumber());
+            else url.searchParams.delete('page');
+            history.replaceState(history.state, '', url);
+        }
         updateCurrentHighlight(new URL(location.href));
         if (restoreFocus) {
-            inspectorOrigin?.focus();
+            inspectorOrigin?.focus({ preventScroll: true });
             if (document.activeElement !== inspectorOrigin) filterInput.focus();
         }
     }
@@ -581,8 +623,10 @@
         inspect.removeAttribute('data-failed');
         syncPanels();
         const row = updateCurrentHighlight(targetUrl);
-        if (opening || origin) inspectorOrigin = origin || (row ? rowLink(row) : filterInput);
-        inspect.querySelector('h2').focus({ preventScroll: true });
+        if (opening || origin || (row && !row.contains(inspectorOrigin))) {
+            inspectorOrigin = origin || (row ? rowLink(row) : filterInput);
+        }
+        inspect.focus({ preventScroll: true });
         inspect.querySelector('.inspect-body').textContent = 'Loading...';
         inspect.setAttribute('aria-busy', 'true');
         try {
@@ -597,8 +641,9 @@
             if (!doc.querySelector('.inspect-body')) throw new Error('Invalid inspector response');
             const hadFocus = inspect.contains(document.activeElement);
             inspect.replaceChildren(...doc.body.childNodes);
-            if (hadFocus) inspect.querySelector('h2').focus({ preventScroll: true });
             enhanceControls(inspect);
+            syncWidth();
+            if (hadFocus && document.activeElement !== inspect) inspect.focus({ preventScroll: true });
             enhanceMarkdown(inspect);
             enhanceJson(inspect);
             syncAdjacent();
@@ -619,24 +664,14 @@
         }
     }
 
-    function updateCurrentHighlight(targetUrl) {
-        const params = targetUrl.searchParams;
-        const row = feedItems.find(item => item.dataset.callId
-            ? item.dataset.callId === params.get('call') : item.dataset.index === params.get('step'));
-        for (const item of feedItems) item.removeAttribute('aria-current');
-        if (row) {
-            row.setAttribute('aria-current', 'location');
-            if (row.hidden) resetFilters();
-            row.scrollIntoView({block:'nearest'});
-            chart?.selectRow(row);
-        }
-        return row;
-    }
-
-    window.addEventListener('popstate', () => {
+    window.addEventListener('popstate', async () => {
         const u = new URL(location.href);
-        for (const item of feedItems) item.removeAttribute('aria-current');
-        restoreFilters();
+        const state = filters();
+        const page = restoreFilters();
+        if (page !== pageNumber() || JSON.stringify(state) !== JSON.stringify(filters()) || pageRequest) {
+            await applyFeedFilters(page);
+            if (location.href !== u.href) return;
+        }
         if (
             u.searchParams.has('step') ||
             u.searchParams.has('call') ||
@@ -660,8 +695,7 @@
             return;
         }
         if (event.target.closest('[data-inspect-wide]')) {
-            if (wb.dataset.inspectWide === 'true') delete wb.dataset.inspectWide;
-            else wb.dataset.inspectWide = 'true';
+            syncWidth(!wb.hasAttribute('data-wide'));
             return;
         }
         if (event.target.closest('[data-tree-toggle]')) {
@@ -683,19 +717,7 @@
             branchButton.focus();
             return;
         }
-        const quickFilter = event.target.closest('[data-quick-filter]');
-        if (quickFilter) {
-            const flag = quickFilter.dataset.quickFilter;
-            const targetBtn = feed.querySelector(`[data-filter-flag="${flag}"]`);
-            if (targetBtn) {
-                targetBtn.setAttribute('aria-pressed', 'true');
-                applyFeedFilters();
-                targetBtn.scrollIntoView({ block: 'nearest' });
-            }
-            return;
-        }
-
-        const link = event.target.closest('a[data-inspect-link="true"]');
+        const link = event.target.closest('a[href][data-inspect-link="true"]');
         if (link && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
             event.preventDefault();
             loadInspector(link.href, true, feed.contains(link) ? link : undefined);
@@ -704,106 +726,256 @@
         }
     });
 
-    // In-Session Search, Flag Filters & Chart Zoom Sync
+    // Only the current page has DOM nodes. The index spans all matching pages.
+    const calls = wb.dataset.mode === 'calls';
     const toolbar = feed.querySelector('[data-feed-filter]');
-    const filterInput = toolbar?.querySelector('[data-filter-text]');
-    const flagButtons = toolbar ? [...toolbar.querySelectorAll('[data-filter-flag]')] : [];
-    const expandAllBtn = toolbar?.querySelector('[data-expand-all]');
-    const feedItems = [...feed.querySelectorAll('.x-list > :is(.x-step, .x-call)')];
-    let zoomRange = null; // [startIdx, endIdx) or null
-    const filterCount = document.createElement('span');
-    filterCount.className = 'filter-count';
-    filterCount.dataset.filterCount = 'true';
+    new ResizeObserver(() => {
+        feed.style.setProperty('--toolbar-height', `${toolbar.offsetHeight}px`);
+    }).observe(toolbar);
+    const filterInput = toolbar.querySelector('[data-filter-text]');
+    const filterToggle = toolbar.querySelector('[aria-controls="feed-filters"]');
+    const filterGroup = toolbar.querySelector('#feed-filters');
+    const flagCount = filterToggle.querySelector('[data-filter-count]');
+    const flagButtons = [...toolbar.querySelectorAll('[data-filter-flag]')];
+    const expandAllBtn = toolbar.querySelector('[data-expand-all]');
+    const filterStatus = element('div', 'filter-status');
+    const filterCount = element('span', 'filter-count');
     filterCount.setAttribute('role', 'status');
-    toolbar?.append(filterCount);
-    const searchText = feedItems.map(item => [item.textContent, item.dataset.callId,
-        ...Array.from(item.querySelectorAll('[title]'), el => el.title)].join(' ').toLowerCase());
+    const clearFilters = element('button', 'trace-link', 'Clear filters');
+    clearFilters.type = 'button';
+    clearFilters.onclick = resetFilters;
+    filterStatus.append(filterCount, clearFilters);
+    filterStatus.hidden = true;
+    toolbar.append(filterStatus);
+    const feedback = element('p', 'filter-empty');
+    feedback.setAttribute('role', 'status');
+    toolbar.after(feedback);
     const rowLink = row => row.matches('a') ? row : row.querySelector('.x-select');
-    let visibleRows = feedItems;
+    let panel = feed.querySelector('.x-window');
+    let points = [];
+    let positions = new Map();
+    let rows = [];
+    let current = -1;
+    let pageRequest;
+    let indexedFilters;
+    let searchTimer;
+    const pageSize = Number(panel.dataset.pageSize);
+    const pageNumber = () => Number(panel.dataset.page);
+    const pageStart = () => (pageNumber() - 1) * pageSize;
+
+    function sessionUrl(path) {
+        const url = new URL(path, location.origin);
+        url.searchParams.set('id', wb.dataset.sessionId);
+        url.searchParams.set('trajectory', wb.dataset.trajectory);
+        if (calls) url.searchParams.set('tab', 'calls');
+        return url;
+    }
+
+    function pointUrl(point, params) {
+        const url = sessionUrl('/session');
+        if (!calls) url.searchParams.set('step', point.index);
+        if (point.call && (calls || params?.has('call'))) url.searchParams.set('call', point.call);
+        for (const key of ['pane', 'raw']) {
+            if (params?.has(key)) url.searchParams.set(key, params.get(key));
+        }
+        return url;
+    }
+
     function syncAdjacent() {
-        const index = visibleRows.findIndex(row => row.hasAttribute('aria-current'));
-        if (index < 0) return;
+        if (current < 0) return;
         const params = new URL(location.href).searchParams;
         for (const link of inspect.querySelectorAll('[data-offset]')) {
-            const row = visibleRows[index + Number(link.dataset.offset)];
-            link.hidden = !row;
-            if (!row) continue;
-            const url = new URL(rowLink(row).href);
-            const source = row.querySelector('.x-source')?.title;
-            if (source && params.has('call')) url.searchParams.set('call', source);
-            for (const key of ['pane','raw']) {
-                if (params.has(key)) url.searchParams.set(key, params.get(key));
+            const point = points[current + Number(link.dataset.offset)];
+            if (point) {
+                link.href = pointUrl(point, params);
+                link.removeAttribute('aria-disabled');
+            } else {
+                link.removeAttribute('href');
+                link.setAttribute('aria-disabled', 'true');
             }
-            link.href = url.href;
         }
+    }
+
+    function updateCurrentHighlight(url, reveal = true) {
+        const key = url.searchParams.get(calls ? 'call' : 'step');
+        current = positions.get(key) ?? -1;
+        panel.querySelector('[aria-current]')?.removeAttribute('aria-current');
+        const row = rows[current - pageStart()];
+        if (row) {
+            row.setAttribute('aria-current', 'location');
+            if (reveal) row.scrollIntoView({ block: 'nearest' });
+        } else if (reveal && current >= 0) {
+            applyFeedFilters(Math.floor(current / pageSize) + 1);
+        } else if (reveal && key && isFiltered()) {
+            resetFilters();
+        }
+        if (reveal && current >= 0) chart.select(current);
+        return row;
+    }
+
+    function filters() {
+        return {
+            search: filterInput.value.trim(),
+            flags: flagButtons.filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.filterFlag),
+        };
+    }
+
+    function isFiltered(state = filters()) {
+        return !!(state.search || state.flags.length);
+    }
+
+    function showFilters(open) {
+        filterGroup.hidden = !open;
+        filterToggle.setAttribute('aria-expanded', String(open));
+    }
+    filterToggle.onclick = () => showFilters(filterGroup.hidden);
+
+    function restoreFilters() {
+        const params = new URLSearchParams(location.search);
+        const state = history.state ?? {
+            search: params.get('search'),
+            flags: params.get('flags')?.split(','),
+        };
+        filterInput.value = state.search || '';
+        for (const btn of flagButtons) {
+            btn.setAttribute('aria-pressed', String(!!state.flags?.includes(btn.dataset.filterFlag)));
+        }
+        showFilters(!!state.flags?.length);
+        return state.page || pageNumber();
     }
 
     function resetFilters() {
         filterInput.value = '';
         for (const button of flagButtons) button.setAttribute('aria-pressed', 'false');
-        zoomRange = null;
         applyFeedFilters();
         filterInput.focus();
     }
 
-    function applyFeedFilters() {
-        const term = (filterInput?.value || '').trim().toLowerCase();
-        const activeFlags = new Set(
-            flagButtons.filter((b) => b.getAttribute('aria-pressed') === 'true').map((b) => b.dataset.filterFlag),
-        );
-        feedItems.forEach((item, idx) => {
-            let visible = true;
-            if (zoomRange && (idx < zoomRange[0] || idx >= zoomRange[1])) {
-                visible = false;
+    function renderPage(next, state, initial = false) {
+        const index = next.querySelector('template[data-points]');
+        if (index) {
+            points = JSON.parse(index.content.textContent);
+            index.remove();
+            indexedFilters = JSON.stringify(state);
+            positions = new Map();
+            points.forEach((p, i) => positions.set(calls ? p.call : String(p.index), i));
+        }
+        if (next !== panel) {
+            panel.replaceWith(next);
+            panel = next;
+            enhanceMarkdown(panel);
+            enhanceJson(panel);
+        }
+        rows = [...panel.querySelectorAll('.x-list > :is(.x-step, .x-call)')];
+        if (calls) waterfall(rows);
+        else if (state.search) previewMatches(panel, state.search);
+        const url = new URL(location.href);
+        // A direct call link may have been resolved to a step by the server.
+        if (!calls && !url.searchParams.has('step') && url.searchParams.has('call')) {
+            const selected = panel.querySelector('[aria-current]');
+            if (selected) {
+                url.searchParams.set('step', selected.dataset.index);
+                url.searchParams.set('trajectory', wb.dataset.trajectory);
+                history.replaceState(history.state, '', url);
             }
-            if (visible && activeFlags.has('error') && !item.dataset.error && !item.querySelector('.x-action[data-error="true"]')) {
-                visible = false;
-            }
-            if (visible && activeFlags.has('warning') && !item.dataset.warning) {
-                visible = false;
-            }
-            if (visible && activeFlags.has('tools') && !(Number(item.dataset.actions) > 0)) {
-                visible = false;
-            }
-            if (visible && activeFlags.has('compaction') && !item.dataset.compaction) {
-                visible = false;
-            }
-            if (visible && term && !searchText[idx].includes(term)) {
-                visible = false;
-            }
-            item.hidden = !visible;
-        });
-        visibleRows = feedItems.filter(item => !item.hidden);
-        syncExpansion();
-        const shown = visibleRows.length;
-        if (feed.querySelector('.x-list > [aria-current][hidden]')) closeInspector();
-        chart?.refresh();
+        }
+        const row = updateCurrentHighlight(url, false);
+        if (!initial && url.searchParams.has(calls ? 'call' : 'step') && current < 0) closeInspector();
+        if (row && !inspectorOrigin?.isConnected) inspectorOrigin = rowLink(row);
         syncAdjacent();
-        history.replaceState({search:filterInput.value, flags:[...activeFlags], zoomRange}, '');
-        filterCount.textContent = `${shown} shown`;
-        filterCount.hidden = shown === feedItems.length && !term && activeFlags.size === 0 && !zoomRange;
-        let empty = feed.querySelector('[data-filter-empty]');
-        if (!shown && feedItems.length) {
-            if (!empty) {
-                empty = document.createElement('p');
-                empty.dataset.filterEmpty = 'true';
-                empty.className = 'filter-empty';
-                const clear = document.createElement('button');
-                clear.className = 'trace-link';
-                clear.textContent = 'Clear filters';
-                clear.onclick = resetFilters;
-                empty.append('No matching items. ', clear);
-                toolbar?.after(empty);
+        syncExpansion();
+        if (index) chart.refresh();
+        else chart.select(current < 0 ? pageStart() : current, current < 0);
+        filterStatus.hidden = !isFiltered(state);
+        flagCount.textContent = state.flags.length || '';
+        filterCount.textContent = points.length === 1 ? '1 match' : `${points.length.toLocaleString()} matches`;
+        feedback.hidden = true;
+        if (!points.length && isFiltered(state)) {
+            feedback.textContent = calls ? 'No matching calls.' : 'No matching steps.';
+            feedback.hidden = false;
+        }
+        const page = pageNumber();
+        // Keep typed searches local to this history entry. A shared link to
+        // a step can locate its page even outside the current search.
+        const address = new URL(location.href);
+        for (const key of ['page', 'revision', 'search', 'flags']) address.searchParams.delete(key);
+        if (page > 1 && !isFiltered(state) && current < 0) address.searchParams.set('page', page);
+        history.replaceState({ ...state, page }, '', address);
+        if (row) row.scrollIntoView({ block: 'nearest' });
+        else if (!initial) feed.scrollTop = 0;
+    }
+
+    async function applyFeedFilters(page) {
+        clearTimeout(searchTimer);
+        pageRequest?.abort();
+        const request = new AbortController();
+        pageRequest = request;
+        const state = filters();
+        const url = sessionUrl('/session/feed');
+        if (indexedFilters === JSON.stringify(state)) url.searchParams.set('revision', panel.dataset.revision);
+        if (state.search) url.searchParams.set('search', state.search);
+        if (state.flags.length) url.searchParams.set('flags', state.flags.join(','));
+        if (page) url.searchParams.set('page', page);
+        else {
+            const key = calls ? 'call' : 'step';
+            const value = new URL(location.href).searchParams.get(key);
+            if (value) url.searchParams.set(key, value);
+        }
+        panel.setAttribute('aria-busy', 'true');
+        try {
+            const response = await fetch(url, { signal: request.signal });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const html = await response.text();
+            if (request.signal.aborted) return;
+            const doc = new DOMParser().parseFromString(html, 'text/html');
+            const next = doc.querySelector('.x-window');
+            if (!next) throw new Error('Invalid feed response');
+            renderPage(next, state);
+        } catch (error) {
+            if (request.signal.aborted) return;
+            const retry = element('button', 'trace-link', 'Retry');
+            retry.onclick = () => applyFeedFilters(page);
+            feedback.replaceChildren('Could not load this page. ', retry);
+            feedback.hidden = false;
+            feedback.scrollIntoView({ block: 'nearest' });
+        } finally {
+            if (pageRequest === request) {
+                pageRequest = null;
+                panel.removeAttribute('aria-busy');
             }
-            empty.hidden = false;
-        } else if (empty) {
-            empty.hidden = true;
         }
     }
 
-    if (filterInput) {
-        filterInput.addEventListener('input', applyFeedFilters);
+    function goToPage(page) {
+        if (page === pageNumber()) return;
+        const url = sessionUrl('/session');
+        if (page > 1 && !isFiltered()) url.searchParams.set('page', page);
+        history.pushState({ ...filters(), page }, '', url);
+        closeInspector(false);
+        applyFeedFilters(page);
+        feed.focus({ preventScroll: true });
     }
+
+    feed.addEventListener('click', event => {
+        const link = event.target.closest('a[data-page]');
+        if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        goToPage(Number(link.dataset.page));
+    });
+    feed.addEventListener('focusin', event => {
+        if (event.target.matches('.x-pages input')) event.target.select();
+    });
+    feed.addEventListener('keydown', event => {
+        const input = event.target;
+        if (event.key === 'Enter' && input.matches('.x-pages input') && input.value && input.reportValidity()) {
+            goToPage(input.valueAsNumber);
+        }
+    });
+    filterInput.addEventListener('input', () => {
+        pageRequest?.abort();
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(applyFeedFilters, 150);
+    });
     for (const btn of flagButtons) {
         btn.addEventListener('click', () => {
             const pressed = btn.getAttribute('aria-pressed') === 'true';
@@ -811,20 +983,27 @@
             applyFeedFilters();
         });
     }
-    const disclosures = '.x-list > .x-step:not([hidden]) details:not(.json-tree details)';
+    const disclosures = '.x-step details:not(.json-tree details)';
     function syncExpansion() {
         if (!expandAllBtn) return;
-        expandAllBtn.disabled = !feed.querySelector(disclosures);
-        expandAllBtn.textContent = feed.querySelector(`${disclosures}[open]`) ? 'Collapse all' : 'Expand all';
+        expandAllBtn.disabled = !panel.querySelector(disclosures);
+        const action = panel.querySelector(`${disclosures}[open]`) ? 'Collapse' : 'Expand';
+        expandAllBtn.textContent = action;
+        expandAllBtn.title = action + (points.length > pageSize ? ' page' : ' all');
+        expandAllBtn.setAttribute('aria-label', expandAllBtn.title);
     }
     if (expandAllBtn) {
+        let frame;
         feed.addEventListener('toggle', event => {
-            if (event.target.matches(disclosures)) syncExpansion();
+            if (!event.target.matches(disclosures) || frame) return;
+            frame = requestAnimationFrame(() => {
+                frame = null;
+                syncExpansion();
+            });
         }, true);
         expandAllBtn.addEventListener('click', () => {
-            const expand = !feed.querySelector(`${disclosures}[open]`);
-            for (const d of feed.querySelectorAll(disclosures)) d.open = expand;
-            syncExpansion();
+            const expand = !panel.querySelector(`${disclosures}[open]`);
+            for (const d of panel.querySelectorAll(disclosures)) d.open = expand;
         });
     }
 
@@ -844,6 +1023,17 @@
         if (event.key === 'Escape') {
             if (exportMenu?.open) {
                 exportMenu.open = false;
+                exportMenu.querySelector('summary').focus();
+                return;
+            }
+            if (!filterGroup.hidden && (filterToggle === event.target || filterGroup.contains(event.target))) {
+                showFilters(false);
+                filterToggle.focus();
+                return;
+            }
+            if (event.target.matches('.x-pages input')) {
+                event.target.value = pageNumber();
+                feed.focus({ preventScroll: true });
                 return;
             }
             if (inInput && event.target.value) {
@@ -872,23 +1062,17 @@
             else if (!modal) branchButton?.click();
         } else if (event.key === 'i') {
             if (wb.dataset.inspecting === 'true') closeInspector();
-            else if (!modal && visibleRows.length) {
-                const row = visibleRows.find(item => item.contains(inspectorOrigin)) || visibleRows[0];
+            else if (!modal && rows.length) {
+                const row = rows.find(item => item.contains(inspectorOrigin)) || rows[0];
                 loadInspector(rowLink(row).href, true);
             }
         } else if (event.key === 'j' || event.key === 'k') {
             if (modal && modal === tree) return;
-            const visible = visibleRows;
-            if (!visible.length) return;
-            const cur = visible.findIndex((el) => el.getAttribute('aria-current') === 'location');
-            const nextIdx = cur < 0
-                ? 0
-                : Math.max(0, Math.min(visible.length - 1, cur + (event.key === 'j' ? 1 : -1)));
-            if (cur === nextIdx) return;
-            const adjacent = inspect.querySelector(`[data-offset="${event.key === 'j' ? 1 : -1}"]`);
-            if (cur >= 0 && !inspectorRequest && !inspect.dataset.failed && adjacent && !adjacent.hidden) return adjacent.click();
+            const offset = event.key === 'j' ? 1 : -1;
+            const next = points[current < 0 ? pageStart() : current + offset];
+            if (!next) return;
             event.preventDefault();
-            loadInspector(rowLink(visible[nextIdx]).href, true);
+            loadInspector(pointUrl(next, new URL(location.href).searchParams).href, true);
         }
     });
 
@@ -920,7 +1104,7 @@
         const axis = document.createElement('div');
         axis.className = 'x-time-axis';
         const label = document.createElement('span');
-        label.textContent = 'Boundary waterfall (orange = TTFT)';
+        label.textContent = 'Page timing · Orange shows time to first token';
         const ticks = document.createElement('span');
         for (const fraction of [0, 0.5, 1]) {
             const tick = document.createElement('span');
@@ -968,15 +1152,6 @@
 
     function readColors() {
         return {
-            User: cssVar('--color-role-user', '#818cf8'),
-            System: cssVar('--color-role-system', '#94a3b8'),
-            Agent: cssVar('--color-success', '#34d399'),
-            Assistant: cssVar('--color-success', '#34d399'),
-            Tool: cssVar('--color-role-tool', '#38bdf8'),
-            Summary: cssVar('--color-role-compaction', '#c084fc'),
-            Error: cssVar('--color-failure', '#fb7185'),
-            Complete: cssVar('--color-success', '#34d399'),
-            Interrupted: cssVar('--color-warning', '#fbbf24'),
             'Other input': cssVar('--color-metric-in', '#818cf8'),
             'Cache read': cssVar('--color-metric-cache', '#5cc8f5'),
             Output: cssVar('--color-metric-out', '#34d399'),
@@ -986,369 +1161,276 @@
             USD: cssVar('--color-metric-cost', '#ff8a4c'),
             grid: cssVar('--color-edge', '#262b36'),
             muted: cssVar('--color-muted', '#8b93a6'),
-            accent: cssVar('--color-accent', '#ff8a4c'),
         };
     }
 
-    function traceChart(rows, calls) {
-        if (!rows.length) return;
-        if (calls) waterfall(rows);
-
-        const allPoints = rows.map((row, ordinal) => {
-            const d = row.dataset;
-            const role = d.role || 'Step';
-            const kind = d.error
-                ? 'Error'
-                : d.compaction
-                    ? 'Summary'
-                    : Number(d.actions)
-                        ? 'Tool'
-                        : role[0].toUpperCase() + role.slice(1);
-            const duration = calls ? Number(d.durationNs) / 1e6 : Number(d.duration);
-            const first = calls ? Number(d.firstNs) / 1e6 : Number(d.first);
-            return {
-                row, ordinal,
-                kind,
-                duration,
-                first,
-                input: Number(d.input),
-                cacheRead: Number(d.cacheRead),
-                output: Number(d.output),
-                cost: Number(d.cost),
-                label: `${calls ? 'Call' : 'Step'} ${d.index}`,
-                link: calls ? row : row.querySelector('.x-select'),
-                actions: Number(d.actions),
-            };
-        });
-
-        let points = allPoints;
-        const valid = (n) => Number.isFinite(n) && n >= 0;
-        const money = (n) => `$${Number(n.toPrecision(4))}`;
+    function traceChart() {
+        const valid = n => Number.isFinite(n) && n >= 0;
+        const money = n => `$${Number(n.toPrecision(4))}`;
+        const label = p => `${calls ? 'Call' : 'Step'} ${p.index}`;
         const modes = {
-            Activity: (p) => [[p.kind, 1]],
-            Tokens: (p) => {
-                const cacheRead = valid(p.input) ? Math.min(p.cacheRead, p.input) : p.cacheRead;
-                const otherInput = valid(cacheRead) ? p.input - cacheRead : p.input;
-                return [['Other input', otherInput], ['Cache read', cacheRead], ['Output', p.output]];
+            Tokens: {
+                has: p => valid(p.input) || valid(p.cacheRead) || valid(p.output),
+                parts(p) {
+                    const read = valid(p.input) ? Math.min(p.cacheRead, p.input) : p.cacheRead;
+                    return [['Other input', valid(read) ? p.input - read : p.input], ['Cache read', read], ['Output', p.output]];
+                },
             },
-            Latency: (p) =>
-                valid(p.first) && p.first <= p.duration
+            Latency: {
+                has: p => valid(p.duration),
+                parts: p => valid(p.first) && p.first <= p.duration
                     ? [['First token', p.first], ['Remaining', p.duration - p.first]]
                     : [['Duration', p.duration]],
-            Cost: (p) => [['USD', p.cost]],
+            },
+            Cost: { has: p => valid(p.cost), parts: p => [['USD', p.cost]] },
         };
-
-        const box = document.createElement('section');
-        box.className = 'trace-chart';
+        const colors = readColors();
+        const toggle = element('button', 'btn btn-sm', 'Chart');
+        toggle.title = 'View chart';
+        const box = element('section', 'trace-chart');
         box.id = 'trace-chart';
-        const toggle = document.createElement('button');
-        toggle.className = 'btn btn-sm';
-        toggle.textContent = 'Chart';
         toggle.setAttribute('aria-controls', box.id);
-        function setExpanded(open) {
-            toggle.setAttribute('aria-expanded', String(open));
-            box.hidden = !open || !points.length;
-        }
-        setExpanded(localStorage.getItem('mpx-chart') === 'true');
-        toggle.onclick = () => {
-            setExpanded(box.hidden);
-            localStorage.setItem('mpx-chart', String(!box.hidden));
-        };
-        toolbar.append(toggle);
+        toolbar.insertBefore(toggle, filterGroup);
+        toolbar.after(box);
         box.setAttribute('aria-label', calls ? 'Call overview' : 'Trajectory overview');
-        const tabs = document.createElement('div');
-        tabs.className = 'trace-modes';
-        const summary = document.createElement('div');
-        summary.className = 'trace-summary';
-        const legend = document.createElement('div');
-        legend.className = 'trace-legend';
-        const readout = document.createElement('a');
+        const tabs = element('div', 'trace-modes');
+        const summary = element('div', 'trace-summary');
+        const legend = element('div', 'trace-legend');
+        const readout = element('a', '');
         readout.dataset.inspectLink = 'true';
+        const plot = element('div', 'trace-plot');
         const canvas = document.createElement('canvas');
+        const cursor = element('span', 'trace-cursor');
+        const axis = element('div', 'trace-axis');
+        const density = element('span', '');
         canvas.tabIndex = 0;
         canvas.setAttribute('role', 'slider');
         canvas.setAttribute('aria-label', calls ? 'Select call' : 'Select step');
         canvas.setAttribute('aria-valuemin', '1');
-        canvas.title = 'Drag to zoom and filter range';
-        box.append(tabs, summary, canvas, legend, readout);
-
-        toolbar.after(box);
-
+        canvas.title = 'Click to inspect · Arrow keys to select · Enter to inspect';
+        plot.append(canvas, cursor, axis);
+        box.append(tabs, summary, plot, legend, readout);
+        const ctx = canvas.getContext('2d');
+        let expanded = localStorage.getItem('mpx-chart') === 'true';
+        let metric = calls ? 'Latency' : 'Tokens';
         let index = 0;
-        let drag = null;
         let series;
-        let keys;
         let peak;
         let gutter = 0;
-        const colors = readColors();
-        const ctx = canvas.getContext('2d');
+        let slot = 0;
+        let columns = [];
+        const start = col => Math.floor(col * points.length / columns.length);
+        const column = i => Math.ceil((i + 1) * columns.length / points.length) - 1;
+        const format = n => metric === 'Latency' ? elapsed(n) : metric === 'Cost' ? money(n) : n.toLocaleString();
 
-        const fit = document.createElement('button');
-        fit.type = 'button';
-        fit.textContent = 'Reset zoom';
-        fit.addEventListener('click', () => {
-            zoomRange = null;
-            applyFeedFilters();
-            canvas.focus();
-        });
-
-        function draw() {
-            const w = canvas.clientWidth;
-            const h = canvas.clientHeight;
-            if (!w || !series || !points.length) return;
-            const scale = window.devicePixelRatio || 1;
-            if (canvas.width !== Math.round(w * scale) || canvas.height !== Math.round(h * scale)) {
-                canvas.width = Math.round(w * scale);
-                canvas.height = Math.round(h * scale);
-            }
-            ctx.setTransform(scale, 0, 0, scale, 0, 0);
-            ctx.clearRect(0, 0, w, h);
-            const activity = box.dataset.metric === 'Activity';
-            const fmt = (n) =>
-                box.dataset.metric === 'Latency'
-                    ? elapsed(n)
-                    : (box.dataset.metric === 'Cost' ? '$' : '') +
-                      n.toLocaleString(undefined, { notation: 'compact', maximumSignificantDigits: 3 });
-            const labels = activity ? keys : [fmt(peak), fmt(peak / 2), '0'];
-            ctx.font = '11px ui-monospace, monospace';
-            ctx.textBaseline = 'middle';
-            gutter = Math.min(w * 0.32, Math.ceil(Math.max(...labels.map((k) => ctx.measureText(k).width))) + 14);
-            const slot = (w - gutter) / points.length;
-            const center = (i) => gutter + (i + 0.5) * slot;
-            const y = (i) => (activity ? ((i + 0.5) * h) / labels.length : 8 + (i * (h - 16)) / 2);
-            const lane = (i) => y(keys.indexOf(points[i].kind));
-
-            labels.forEach((key, i) => {
-                ctx.fillStyle = colors.grid;
-                ctx.fillRect(gutter, y(i), w - gutter, 1);
-                ctx.fillStyle = activity ? colors[key] || colors.muted : colors.muted;
-                ctx.fillText(key, 0, y(i), gutter - 6);
-            });
-
-            ctx.fillStyle = 'rgba(255, 138, 76, 0.12)';
-            const band = Math.min(64, slot);
-            ctx.fillRect(center(index) - band / 2, 0, band, h);
-
-            if (activity) {
-                ctx.beginPath();
-                ctx.moveTo(center(0), lane(0));
-                for (let i = 1; i < points.length; i++) {
-                    const mid = center(i) - slot / 2;
-                    ctx.bezierCurveTo(mid, lane(i - 1), mid, lane(i), center(i), lane(i));
-                }
-                ctx.strokeStyle = colors.muted;
-                ctx.lineWidth = 1.25;
-                ctx.stroke();
-            }
-
-            for (let i = 0; i < points.length; i++) {
-                const segments = series[i];
-                const x = center(i);
-                const width = Math.max(1.5, Math.min(28, slot * 0.72));
-                let bottom = h - 8;
-                for (const [name, n] of segments) {
-                    ctx.fillStyle = colors[name] || colors.muted;
-                    if (activity) {
-                        ctx.beginPath();
-                        ctx.arc(x, lane(i), Math.max(2, Math.min(i === index ? 5.5 : 3.5, slot / 2)), 0, 2 * Math.PI);
-                        ctx.fill();
-                    } else {
-                        const height = peak ? (n / peak) * (h - 16) : 0;
-                        bottom -= height;
-                        ctx.fillRect(x - width / 2, bottom, width, height);
-                    }
-                }
-                if (!activity && bottom === h - 8) {
-                    ctx.fillStyle = colors.grid;
-                    ctx.fillRect(x - width / 2, bottom, width, 2);
-                }
-            }
-
-            if (drag && drag.moved) {
-                ctx.fillStyle = 'rgba(255, 138, 76, 0.25)';
-                ctx.fillRect(
-                    center(Math.min(drag.from, index)) - slot / 2,
-                    0,
-                    (Math.abs(drag.from - index) + 1) * slot,
-                    h,
-                );
-            }
-
-            ctx.strokeStyle = colors.accent;
-            ctx.lineWidth = 1.25;
-            ctx.beginPath();
-            if (activity) ctx.arc(center(index), lane(index), 7.5, 0, 2 * Math.PI);
-            else {
-                ctx.moveTo(center(index), 0);
-                ctx.lineTo(center(index), h);
-            }
-            ctx.stroke();
+        // Pointer motion only moves the cursor over the existing bars.
+        function moveCursor() {
+            if (columns.length) cursor.style.left = `${gutter + (column(index) + 0.5) * slot}px`;
         }
 
-        function select(i) {
-            if (!points.length) return;
+        function draw() {
+            if (box.hidden || !series) return;
+            const w = canvas.clientWidth;
+            const h = canvas.clientHeight;
+            if (!w || !h) return;
+            const scale = window.devicePixelRatio || 1;
+            canvas.width = Math.round(w * scale);
+            canvas.height = Math.round(h * scale);
+            ctx.setTransform(scale, 0, 0, scale, 0, 0);
+            const fmt = n => metric === 'Latency' ? elapsed(n) :
+                (metric === 'Cost' ? '$' : '') + n.toLocaleString(undefined, { notation: 'compact', maximumSignificantDigits: 3 });
+            const labels = [fmt(peak), fmt(peak / 2), '0'];
+            ctx.font = '11px ui-monospace, monospace';
+            ctx.textBaseline = 'middle';
+            gutter = Math.min(w * 0.32, Math.ceil(Math.max(...labels.map(k => ctx.measureText(k).width))) + 14);
+            axis.style.marginLeft = `${gutter}px`;
+            labels.forEach((text, i) => {
+                const y = 8 + (i * (h - 16)) / 2;
+                ctx.fillStyle = colors.grid;
+                ctx.fillRect(gutter, y, w - gutter, 1);
+                ctx.fillStyle = colors.muted;
+                ctx.fillText(text, 0, y, gutter - 6);
+            });
+
+            // Pick one real, highest-total sample per column. Summing or averaging
+            // would distort spikes and mixing segments could invent a larger peak.
+            const count = Math.max(1, Math.min(points.length, Math.floor((w - gutter) / 2)));
+            columns = new Array(count);
+            slot = (w - gutter) / count;
+            const width = Math.min(28, slot < 4 ? slot : slot * 0.75);
+            density.textContent = count === points.length ? '' : 'Peak per group';
+            for (let col = 0; col < count; col++) {
+                const end = start(col + 1);
+                let best = start(col);
+                for (let i = best + 1; i < end; i++) {
+                    if (series[i].total > series[best].total) best = i;
+                }
+                columns[col] = best;
+                const x = gutter + (col + 0.5) * slot - width / 2;
+                let bottom = h - 8;
+                for (const [name, n] of series[best].parts) {
+                    const height = peak ? (n / peak) * (h - 16) : 0;
+                    bottom -= height;
+                    ctx.fillStyle = colors[name];
+                    ctx.fillRect(x, bottom, width, height);
+                }
+                if (bottom === h - 8) {
+                    ctx.fillStyle = colors.grid;
+                    ctx.fillRect(x, bottom, width, 2);
+                }
+            }
+            moveCursor();
+        }
+
+        function select(i, preferRecorded = false) {
+            if (box.hidden || !series) return;
             index = Math.max(0, Math.min(points.length - 1, i));
+            if (preferRecorded && series[index].total < 0) {
+                const end = Math.min(index + pageSize, points.length);
+                for (let next = index + 1; next < end; next++) {
+                    if (series[next].total >= 0) { index = next; break; }
+                }
+            }
             const p = points[index];
-            let value = p.actions ? `${p.actions} tool action${p.actions === 1 ? '' : 's'}` : '';
-            if (box.dataset.metric === 'Tokens') {
-                value = series[index].map(([k, n]) => `${n.toLocaleString()} ${k.toLowerCase()}`).join(' / ');
+            const { parts, total } = series[index];
+            let value = 'Not recorded';
+            if (parts.length) {
+                if (metric === 'Tokens') {
+                    value = parts.map(([k, n]) => `${n.toLocaleString()} ${k.toLowerCase()}`).join(' / ');
+                } else {
+                    value = format(total) + (parts.length === 2 ? ` · ${elapsed(p.first)} TTFT` : '');
+                }
             }
-            if (box.dataset.metric === 'Latency') {
-                value = valid(p.duration)
-                    ? elapsed(p.duration) + (series[index].length === 2 ? ` · ${elapsed(p.first)} TTFT` : '')
-                    : '';
-            }
-            if (box.dataset.metric === 'Cost') {
-                value = valid(p.cost) ? money(p.cost) : '';
-            }
-            if (!value && box.dataset.metric !== 'Activity') value = 'Not recorded';
-            readout.textContent = [p.label, p.kind, value].filter(Boolean).join(' · ');
-            if (p.link) readout.href = p.link.href;
+            const kind = p.kind[0].toUpperCase() + p.kind.slice(1);
+            readout.replaceChildren(element('strong', '', label(p)), ` · ${kind} · ${value}`);
+            readout.title = `Inspect ${label(p).toLowerCase()}`;
+            readout.href = pointUrl(p);
             canvas.setAttribute('aria-valuenow', String(index + 1));
             canvas.setAttribute('aria-valuetext', readout.textContent);
-            draw();
+            moveCursor();
         }
 
         function switchTo(name) {
-            box.dataset.metric = name;
+            metric = name;
+            box.dataset.metric = metric;
             for (const button of tabs.children) {
-                button.setAttribute('aria-pressed', String(button.textContent === name));
+                button.setAttribute('aria-pressed', String(button.textContent === metric));
             }
-            series = points.map((p) => modes[name](p).filter(([, n]) => valid(n)));
-            keys = [...new Set(series.flatMap((parts) => parts.map(([k]) => k)))];
-            const totals = series.map((parts) => (parts.length ? parts.reduce((sum, [, n]) => sum + n, 0) : -1));
-            peak = totals.reduce((max, n) => Math.max(max, n), 0);
-            canvas.style.height = `${name === 'Activity' ? Math.max(56, keys.length * 20) : 76}px`;
-            summary.replaceChildren();
-            canvas.setAttribute('aria-valuemax', String(points.length));
-            if (zoomRange) summary.append(fit);
-
-            const jump = (text, i, cls) => {
-                const a = document.createElement('a');
-                if (points[i]?.link) a.href = points[i].link.href;
-                a.dataset.inspectLink = 'true';
-                a.title = points[i].label;
-                a.textContent = text;
-                a.className = cls;
-                a.addEventListener('mouseenter', () => select(i));
-                a.addEventListener('focus', () => select(i));
-                summary.append(a);
-            };
-            const errors = points.filter((p) => p.kind === 'Error');
-            if (errors.length) {
-                jump(`${errors.length} error${errors.length === 1 ? '' : 's'}`, points.indexOf(errors[0]), 'text-failure');
-            }
-            if (name !== 'Activity' && keys.length) {
-                const value = name === 'Latency' ? elapsed(peak) : name === 'Cost' ? money(peak) : peak.toLocaleString();
-                jump(`Peak ${value}`, totals.indexOf(peak), 'text-ink');
-            } else if (name === 'Activity') {
-                const actions = points.reduce((sum, p) => sum + (p.actions || 0), 0);
-                if (actions) {
-                    jump(`${actions} tool action${actions === 1 ? '' : 's'}`, points.findIndex((p) => p.actions), 'text-role-tool');
+            const keys = new Set();
+            let peakIndex = 0;
+            let errors = 0;
+            let firstError;
+            peak = -1;
+            series = points.map((p, i) => {
+                if (p.kind === 'Error') {
+                    firstError ??= i;
+                    errors++;
                 }
+                const parts = modes[metric].parts(p).filter(([, n]) => valid(n));
+                let total = parts.length ? 0 : -1;
+                for (const [key, n] of parts) {
+                    keys.add(key);
+                    total += n;
+                }
+                if (total > peak) {
+                    peak = total;
+                    peakIndex = i;
+                }
+                return { parts, total };
+            });
+            canvas.setAttribute('aria-valuemax', String(points.length));
+            summary.replaceChildren();
+            function jump(text, i, cls) {
+                const a = element('a', cls, text);
+                a.href = pointUrl(points[i]);
+                a.dataset.inspectLink = 'true';
+                a.title = label(points[i]);
+                a.onmouseenter = a.onfocus = () => select(i);
+                summary.append(a);
             }
-
+            if (errors) jump(`${errors} error${errors === 1 ? '' : 's'}`, firstError, 'text-failure');
+            jump(`Peak ${format(peak)}`, peakIndex, 'text-ink');
             legend.replaceChildren();
-            for (const key of name === 'Activity' ? [] : keys) {
-                const item = document.createElement('span');
-                const mark = document.createElement('i');
-                mark.style.backgroundColor = colors[key] || colors.muted;
+            for (const key of keys) {
+                const item = element('span', '');
+                const mark = element('i', '');
+                mark.style.backgroundColor = colors[key];
                 item.append(mark, key);
                 legend.append(item);
             }
-            select(index);
-        }
-
-        const available = Object.keys(modes).filter((name) =>
-            points.some((p) => modes[name](p).some(([, n]) => valid(n))),
-        );
-        for (const name of available) {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.textContent = name;
-            button.addEventListener('click', () => switchTo(name));
-            tabs.append(button);
-        }
-        box.dataset.metric = calls && available.includes('Latency') ? 'Latency' : 'Activity';
-
-        const pointAt = (e) =>
-            Math.floor(((e.offsetX - gutter) / (canvas.clientWidth - gutter)) * points.length);
-
-        canvas.addEventListener('pointerdown', (e) => {
-            if (!e.isPrimary || e.button !== 0 || e.offsetX < gutter) return;
-            canvas.setPointerCapture(e.pointerId);
-            select(pointAt(e));
-            drag = { from: index, x: e.clientX, moved: false };
-        });
-        canvas.addEventListener('pointermove', (e) => {
-            if (!e.isPrimary) return;
-            if (drag && Math.abs(drag.x - e.clientX) > 6) drag.moved = true;
-            if ((drag || e.offsetX >= gutter) && pointAt(e) !== index) select(pointAt(e));
-        });
-        canvas.addEventListener('pointercancel', () => {
-            drag = null;
+            axis.replaceChildren(label(points[0]), density, points.length > 1 ? label(points.at(-1)) : '');
             draw();
-        });
-        canvas.addEventListener('pointerup', (e) => {
-            if (!drag || !e.isPrimary) return;
-            const { from, moved } = drag;
-            drag = null;
-            if (!moved) {
-                if (readout.href) loadInspector(readout.href, true, canvas);
+            select(index, current < 0);
+        }
+
+        function refresh() {
+            series = null;
+            columns = [];
+            const available = Object.keys(modes).filter(name => points.some(modes[name].has));
+            toggle.hidden = !available.length;
+            box.hidden = !expanded || toggle.hidden;
+            toggle.setAttribute('aria-expanded', String(!box.hidden));
+            if (box.hidden) return;
+            tabs.replaceChildren();
+            for (const name of available) {
+                const button = element('button', '', name);
+                button.type = 'button';
+                button.onclick = () => switchTo(name);
+                tabs.append(button);
+            }
+            index = current >= 0 ? current : pageStart();
+            switchTo(available.includes(metric) ? metric : available[0]);
+        }
+        toggle.onclick = () => {
+            if (!box.hidden && box.getBoundingClientRect().top < toolbar.getBoundingClientRect().bottom - 1) {
+                feed.scrollTop = 0;
                 return;
             }
-            if (index !== from) {
-                zoomRange = [points[Math.min(index, from)].ordinal, points[Math.max(index, from)].ordinal + 1];
-                applyFeedFilters();
-            } else {
-                draw();
-            }
+            expanded = !expanded;
+            localStorage.setItem('mpx-chart', String(expanded));
+            refresh();
+            if (expanded) feed.scrollTop = 0;
+        };
+
+        function pointAt(e) {
+            if (e.offsetX < gutter || !columns.length) return undefined;
+            return columns[Math.min(columns.length - 1, Math.floor((e.offsetX - gutter) / slot))];
+        }
+        canvas.addEventListener('pointermove', e => {
+            const i = pointAt(e);
+            if (e.isPrimary && i !== undefined && i !== index) select(i);
         });
-        canvas.addEventListener('keydown', (e) => {
+        canvas.addEventListener('click', e => {
+            const i = pointAt(e);
+            if (i === undefined) return;
+            select(i);
+            loadInspector(readout.href, true, canvas);
+        });
+        canvas.addEventListener('keydown', e => {
             const moves = {
-                ArrowLeft: index - 1,
-                ArrowDown: index - 1,
-                ArrowRight: index + 1,
-                ArrowUp: index + 1,
-                Home: 0,
-                End: points.length - 1,
+                ArrowLeft: index - 1, ArrowDown: index - 1,
+                ArrowRight: index + 1, ArrowUp: index + 1,
+                PageDown: index + pageSize, PageUp: index - pageSize,
+                Home: 0, End: points.length - 1,
             };
-            if (e.key === 'Enter' && readout.href) loadInspector(readout.href, true, canvas);
+            if (e.key === 'Enter') loadInspector(readout.href, true, canvas);
             if (Object.hasOwn(moves, e.key)) {
                 e.preventDefault();
                 select(moves[e.key]);
             }
         });
         new ResizeObserver(draw).observe(canvas);
-        return {
-            refresh() {
-                drag = null;
-                points = allPoints.filter(point => !point.row.hidden);
-                toggle.disabled = !points.length;
-                setExpanded(toggle.getAttribute('aria-expanded') === 'true');
-                index = Math.max(0, points.findIndex(p => p.row.hasAttribute('aria-current')));
-                switchTo(box.dataset.metric);
-            },
-            selectRow(row) { select(points.findIndex(point => point.row === row)); },
-        };
+        return { refresh, select };
     }
 
-    const chart = traceChart(feedItems, wb.dataset.mode === 'calls');
-    function restoreFilters() {
-        const state = history.state || {};
-        filterInput.value = state.search ?? filterInput.value;
-        zoomRange = state.zoomRange || null;
-        for (const btn of flagButtons) btn.setAttribute('aria-pressed', String(!!state.flags?.includes(btn.dataset.filterFlag)));
-        applyFeedFilters();
+    const chart = traceChart();
+    const savedPage = restoreFilters();
+    if ((history.state && isFiltered()) || savedPage !== pageNumber() || !panel.querySelector('template[data-points]')) {
+        applyFeedFilters(savedPage);
+    } else {
+        renderPage(panel, filters(), true);
     }
-    restoreFilters();
     syncPanels();
-    if (wb.dataset.inspecting) {
-        const selected = feedItems.find(row => row.hasAttribute('aria-current'));
-        if (selected) {
-            inspectorOrigin = rowLink(selected);
-            selected.scrollIntoView({block:'nearest'});
-        }
-        inspect.querySelector('h2').focus();
-    }
+    syncWidth();
+    if (wb.dataset.inspecting) inspect.focus({ preventScroll: true });
 })();

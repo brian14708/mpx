@@ -15,10 +15,8 @@ use http::Uri;
 use tower_service::Service;
 
 use http_body_util::{BodyExt, Full};
-use mpx_protocol::{
-    Error, ModelRequest, ModelResponseBody, Protocol, ResponseId, Transcoder, UpstreamScope,
-    codec::Codec,
-};
+use mpx_codec::{Error, ModelResponseBody, Transcoder, UpstreamScope, continuation_id_field};
+use mpx_model::{ModelRequest, Protocol, ResponseId};
 
 use crate::{BoxError, ResponseBody, ServiceError};
 
@@ -131,21 +129,22 @@ pub struct ContinuationOrigin {
 fn validate_origin(
     request: &http::Request<ModelRequest>,
     upstream: &Upstream,
-) -> mpx_protocol::Result<()> {
-    let Some(continuation) = request.body().continuation.as_ref() else {
+) -> mpx_codec::Result<()> {
+    let Some(previous) = &request.body().previous_response_id else {
         return Ok(());
     };
-    let (protocol, field) = match upstream.protocol {
-        Some(Protocol::Responses) => (Protocol::Responses, "previous_response_id"),
-        Some(Protocol::Interactions) => (Protocol::Interactions, "previous_interaction_id"),
-        _ => return Ok(()),
+    let Some(protocol) = upstream.protocol else {
+        return Ok(());
+    };
+    let Some(field) = continuation_id_field(protocol) else {
+        return Ok(());
     };
     let extensions = request.extensions();
     if extensions
         .get::<ContinuationOrigin>()
         .is_some_and(|origin| {
             origin.upstream == *upstream
-                && origin.response_id == continuation.previous_response_id
+                && &origin.response_id == previous
                 && extensions.get::<UpstreamIdentity>() == Some(&origin.identity)
                 && !origin.identity.0.is_empty()
         })
@@ -196,43 +195,17 @@ impl<C> UpstreamService<C> {
             .or(self.default_upstream.as_ref())
     }
 
-    pub(crate) fn continuation_codec(
+    pub(crate) fn prepare_cache_retry(
         &self,
         request: &http::Request<ModelRequest>,
-    ) -> Option<Arc<dyn Codec>> {
-        let protocol = self.upstream_for(request)?.protocol?;
-        let codec = self.transcoder.codec(protocol)?;
-        codec.capabilities().pause_turn.then_some(codec)
-    }
-
-    pub(crate) fn prepare_retry(
-        &self,
-        request: &mut http::Request<ModelRequest>,
         response: &http::Response<ResponseBody>,
     ) -> bool {
-        let ResponseBody::Model(ModelResponseBody::Error(error)) = response.body() else {
-            return false;
-        };
-        self.scope_for(request).is_some_and(|upstream| {
-            self.transcoder.prepare_retry(
-                request,
-                &upstream,
-                response.status(),
-                response.extensions(),
-                error,
-            )
-        })
-    }
-
-    pub(crate) fn apply_cached_repair(&self, request: &mut http::Request<ModelRequest>) {
-        if let Some(upstream) = self.scope_for(request) {
-            self.transcoder.apply_cached_repair(request, &upstream);
-        }
-    }
-
-    fn scope_for(&self, request: &http::Request<ModelRequest>) -> Option<UpstreamScope> {
-        self.upstream_for(request)
-            .and_then(|upstream| Self::scope(upstream, request))
+        matches!(
+            response.body(),
+            ResponseBody::Model(ModelResponseBody::Error(_))
+        ) && self
+            .transcoder
+            .prepare_cache_retry(request, response.extensions())
     }
 
     fn scope(upstream: &Upstream, request: &http::Request<ModelRequest>) -> Option<UpstreamScope> {

@@ -11,34 +11,35 @@ path = "src/main.rs"
 bench = false
 
 [dependencies]
-base64.workspace = true
 bytes.workspace = true
 clap = { workspace = true, features = ["derive"] }
 flate2.workspace = true
-form_urlencoded = { workspace = true }
+form_urlencoded.workspace = true
 futures-util.workspace = true
-hashlink = { workspace = true }
+hashlink.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
-hyper-rustls = { workspace = true, features = ["http1", "http2", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { workspace = true, features = ["http1", "http2", "tls12", "webpki-tokio"] }
 hyper-util = { workspace = true, features = ["client-legacy", "server-graceful", "tokio"] }
 mpx-atif.workspace = true
 mpx-catalog.workspace = true
+mpx-codec.workspace = true
 mpx-graph.workspace = true
-mpx-protocol.workspace = true
+mpx-model.workspace = true
 mpx-redact.workspace = true
-mpx-store = { workspace = true, features = ["sqlite"] }
+mpx-store = { workspace = true, features = ["recorder", "sqlite"] }
 mpx-tower = { workspace = true, features = ["store"] }
 nix = { workspace = true, features = ["signal"] }
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "logs", "trace"] }
 prost = "0.14"
+rustls = { workspace = true, features = ["aws_lc_rs", "prefer-post-quantum"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 signal-hook = { workspace = true, features = ["extended-siginfo"] }
-subtle = { workspace = true }
-tempfile = { workspace = true }
+subtle.workspace = true
+tempfile.workspace = true
 time = { workspace = true, features = ["formatting"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io"] }

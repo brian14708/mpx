@@ -1,4 +1,4 @@
-use mpx_protocol::{ContentBlock, Message, Role};
+use mpx_model::{Block, Message, Role};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -63,9 +63,10 @@ impl<'a> ReplayContext<'a> {
             return None;
         }
         message.content.iter().find_map(|block| {
-            let ContentBlock::Text { text, .. } = block else {
+            let Block::Text(part) = block else {
                 return None;
             };
+            let text = part.text();
             text.lines().find_map(|line| {
                 let directory = line.trim().strip_prefix("- Primary working directory: ")?;
                 (directory.starts_with('/')
@@ -133,8 +134,8 @@ impl super::Agent for Claude {
         .then_some(CallKind::Compaction)
     }
 
-    fn resumed_history<'a>(&self, text: &'a str, message_index: usize) -> Option<&'a str> {
-        (message_index == 0)
+    fn resumed_history<'a>(&self, text: &'a str, initial: bool) -> Option<&'a str> {
+        initial
             .then(|| summary_body(text, SUMMARY_PREFIX))
             .flatten()
     }
@@ -186,6 +187,7 @@ mod tests {
             request_kind(Capture {
                 session: "session",
                 headers,
+                request: None,
             })
         };
         let header = "x-claude-code-request-class";
