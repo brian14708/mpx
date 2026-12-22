@@ -150,9 +150,16 @@ async fn verify_relations(db: &mut Connection) -> Result<()> {
          WHERE a.owner!=r.owner OR a.request_external_id!=r.external_id
             OR a.conversation_id IS NOT r.conversation_id
          UNION ALL
-         SELECT 1 FROM request_chunks c JOIN requests r ON r.id=c.request_id
-         LEFT JOIN attempts a ON a.request_id=c.request_id AND a.ordinal=c.attempt
-         WHERE CASE WHEN c.attempt=-1 THEN r.request_complete ELSE a.request_complete END IS NULL
+         SELECT 1 FROM http_warcs w JOIN requests r ON r.id=w.request_id
+         LEFT JOIN attempts a ON a.request_id=w.request_id AND a.ordinal=w.attempt
+         WHERE w.owner!=r.owner
+            OR (w.attempt=-1 AND r.captured!=1)
+            OR (w.attempt>=0 AND (a.id IS NULL OR a.owner!=w.owner OR a.captured!=1))
+         UNION ALL
+         SELECT 1 FROM http_warc_chunks c
+         LEFT JOIN http_warcs w
+           ON w.request_id=c.request_id AND w.attempt=c.attempt AND w.direction=c.direction
+         WHERE w.request_id IS NULL OR w.owner!=c.owner
          UNION ALL
          SELECT 1 FROM requests r LEFT JOIN conversations c ON r.conversation_id=c.id
          WHERE (r.metadata ->> '$.conversation.conversation') IS NOT c.external_id

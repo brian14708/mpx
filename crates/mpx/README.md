@@ -75,3 +75,17 @@ Exports include interrupted final attempts and any partial reply. The archive
 writer resolves local uploads for the trace owner, verifies the digest and
 size, and fails if a payload is missing. External URLs and provider file IDs
 remain external. See `mpx trace export --help` for available formats.
+
+To export the captured gateway and upstream HTTP exchanges as WARC 1.1, use
+`--format warc`. The same downloads are available from **Export** in the trace
+viewer as `.warc` and `.warc.gz`. Partial bodies are included with
+`WARC-Truncated`.
+
+```sh
+mpx trace export SESSION_ID --format warc --output session.warc
+mpx trace export SESSION_ID --format warc --output session.warc.gz
+```
+
+An output path ending in `.gz` writes each WARC record as an independently
+compressed gzip member, as recommended by WARC 1.1. WARC written to stdout is
+uncompressed.

@@ -90,6 +90,8 @@ pub(crate) enum ExportFormat {
     V2,
     /// ATIF v2.0 (RFC 0004) append-only events NDJSON (.atif-e.jsonl).
     V2Events,
+    /// WARC 1.1 archive of captured gateway and upstream HTTP exchanges.
+    Warc,
 }
 
 #[derive(Subcommand)]
@@ -99,16 +101,16 @@ enum TraceAction {
         /// SQLite file to inspect. Defaults to the shared trace database.
         path: Option<PathBuf>,
     },
-    /// Export one session as ATIF (v2 by default, or v1 with --format v1).
+    /// Export one session as ATIF (v2 by default) or WARC.
     Export {
         /// Session ID from `mpx trace list`.
         session_id: String,
         /// SQLite file to export. Defaults to the shared trace database.
         path: Option<PathBuf>,
-        /// ATIF format version to export.
+        /// Export format.
         #[arg(short, long, value_enum, default_value_t = ExportFormat::V2)]
         format: ExportFormat,
-        /// Output file (.tar.zst archive for v2; JSONL file for v1 / v2-events). Defaults to stdout.
+        /// Output file (.tar.zst for v2, JSONL for v1/v2-events, .warc or .warc.gz for warc). Defaults to stdout. A .gz suffix compresses WARC output.
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
     },

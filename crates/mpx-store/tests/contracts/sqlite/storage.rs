@@ -692,8 +692,9 @@ async fn backup_preserves_history_evidence_and_separate_blob_pins() -> mpx_store
     assert!(!db.has_blob("owner", digest).await?);
     let stats = db.storage_stats().await?;
     assert_eq!(stats.blob_reference_count, 5);
-    assert_eq!(stats.blob_count, 4);
-    assert!(stats.blob_original_bytes < stats.blob_referenced_bytes);
+    assert_eq!(stats.blob_count, 6);
+    assert_eq!(stats.pending_blobs, 1);
+    assert!(stats.blob_original_bytes >= stats.blob_referenced_bytes);
     let archive = OtlpArchive {
         id: "archive".into(),
         agent: "codex".into(),

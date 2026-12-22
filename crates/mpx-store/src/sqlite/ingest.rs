@@ -1,6 +1,7 @@
 use super::*;
 use blobs::{Batch, Hash, Pending};
 use graph::Transcript;
+use warc::Direction as WarcDirection;
 
 pub(super) fn identity(bundle: &mut Bundle) -> Result<(Hash, usize)> {
     bundle.validate()?;
@@ -36,25 +37,24 @@ fn hash_exchange(hash: &mut Sha256, raw: Option<&RawExchange>) -> usize {
     raw.json_field_bytes()
 }
 
-struct RequestBody {
+struct WarcRecord {
     digest: Hash,
     complete: bool,
     chunks: Vec<Hash>,
 }
-impl RequestBody {
-    fn prepare(owner: &str, body: RawBody, pending: &mut Pending) -> Result<Self> {
-        let RawBody { bytes, complete } = body;
-        // Keep small bodies (including a captured empty body) in one blob.
+impl WarcRecord {
+    fn prepare(owner: &str, bytes: &[u8], complete: bool, pending: &mut Pending) -> Result<Self> {
+        // Keep small records in one blob.
         // Content-defined boundaries re-align after a prefix edit or model rewrite.
         let chunks = if bytes.len() <= 16 * 1024 {
-            vec![pending.add(owner, bytes)?]
+            vec![pending.add(owner, bytes.to_vec())?]
         } else {
-            fastcdc::v2020::FastCDC::new(&bytes, 2048, 8192, 65536)
+            fastcdc::v2020::FastCDC::new(bytes, 2048, 8192, 65536)
                 .map(|c| pending.add(owner, &bytes[c.offset..c.offset + c.length]))
                 .collect::<Result<_>>()?
         };
         // Each blob is verified separately. Bind their order and multiplicity
-        // without hashing the entire request a second time.
+        // without hashing the entire WARC record a second time.
         let digest = Sha256::digest(chunks.as_flattened()).into();
         Ok(Self {
             digest,
@@ -66,23 +66,57 @@ impl RequestBody {
 
 struct Capture {
     captured: bool,
-    request: Option<RequestBody>,
-    response: Option<(Hash, bool)>,
+    request: Option<WarcRecord>,
+    response: Option<WarcRecord>,
 }
 impl Capture {
-    fn prepare(owner: &str, raw: Option<RawExchange>, pending: &mut Pending) -> Result<Self> {
+    fn prepare(
+        owner: &str,
+        request_id: &str,
+        attempt: Option<u32>,
+        event: &RequestCompletion,
+        raw: Option<RawExchange>,
+        pending: &mut Pending,
+    ) -> Result<Self> {
         let captured = raw.is_some();
         let raw = raw.unwrap_or_default();
+        let request_present = raw.request.is_some();
+        let request = raw
+            .request
+            .map(|body| {
+                let complete = body.complete;
+                let bytes = warc::encode_record(
+                    owner,
+                    request_id,
+                    attempt,
+                    WarcDirection::Request,
+                    event,
+                    &body,
+                    false,
+                )?;
+                WarcRecord::prepare(owner, &bytes, complete, pending)
+            })
+            .transpose()?;
+        let response = raw
+            .response
+            .map(|body| {
+                let complete = body.complete;
+                let bytes = warc::encode_record(
+                    owner,
+                    request_id,
+                    attempt,
+                    WarcDirection::Response,
+                    event,
+                    &body,
+                    request_present,
+                )?;
+                WarcRecord::prepare(owner, &bytes, complete, pending)
+            })
+            .transpose()?;
         Ok(Self {
             captured,
-            request: raw
-                .request
-                .map(|body| RequestBody::prepare(owner, body, pending))
-                .transpose()?,
-            response: raw
-                .response
-                .map(|body| pending.add(owner, body.bytes).map(|h| (h, body.complete)))
-                .transpose()?,
+            request,
+            response,
         })
     }
 }
@@ -120,11 +154,13 @@ fn prepare(bundles: Vec<Bundle>) -> Result<(Pending, Vec<Prepared>, Vec<Transcri
             }
             continue;
         }
-        let capture = Capture::prepare(&owner, r.raw.take(), &mut pending)?;
+        let raw = r.raw.take();
+        let capture = Capture::prepare(&owner, &id, None, &r.event, raw, &mut pending)?;
         let mut attempts = Vec::new();
         for mut a in bundle.attempts {
             metadata::validate_time(&a.event)?;
-            let raw = Capture::prepare(&owner, a.raw.take(), &mut pending)?;
+            let raw = a.raw.take();
+            let raw = Capture::prepare(&owner, &id, Some(a.ordinal), &a.event, raw, &mut pending)?;
             attempts.push((serde_json::to_string(&a)?, raw));
         }
         if let (Some(k), Some(call)) = (&r.conversation, bundle.call) {
@@ -157,34 +193,37 @@ fn prepare(bundles: Vec<Bundle>) -> Result<(Pending, Vec<Prepared>, Vec<Transcri
 }
 type Links = BTreeMap<(String, String), i64>;
 
-fn bind_capture(q: &mut QueryBuilder<Database>, owner: &str, c: &Capture, batch: &Batch) {
-    q.push(",")
-        .push_bind(c.captured)
-        .push(",")
-        .push_bind(c.request.as_ref().map(|r| r.digest.as_slice()))
-        .push(",")
-        .push_bind(c.response.map(|(h, _)| batch.id(owner, h)))
-        .push(",")
-        .push_bind(c.request.as_ref().map(|r| r.complete))
-        .push(",")
-        .push_bind(c.response.map(|(_, complete)| complete))
-        .push(")");
-}
-
-async fn write_chunks(
+async fn write_warcs(
     db: &mut Connection,
     batch: &Batch,
     inserted: &[(i64, &Prepared)],
 ) -> Result<()> {
-    let mut rows = Vec::new();
+    let mut records = Vec::new();
+    let mut chunks = Vec::new();
     for &(id, log) in inserted {
         let captures = std::iter::once(&log.capture).chain(log.attempts.iter().map(|(_, c)| c));
         for (index, capture) in captures.enumerate() {
-            if let Some(r) = &capture.request {
-                for (position, hash) in r.chunks.iter().enumerate() {
-                    rows.push((
+            let attempt = sql_size(index) - 1;
+            for (direction, record) in [
+                (WarcDirection::Request, capture.request.as_ref()),
+                (WarcDirection::Response, capture.response.as_ref()),
+            ] {
+                let Some(record) = record else {
+                    continue;
+                };
+                records.push((
+                    id,
+                    attempt,
+                    direction.as_str(),
+                    &log.owner,
+                    record.digest.as_slice(),
+                    record.complete,
+                ));
+                for (position, hash) in record.chunks.iter().enumerate() {
+                    chunks.push((
                         id,
-                        sql_size(index) - 1,
+                        attempt,
+                        direction.as_str(),
                         sql_size(position),
                         &log.owner,
                         batch.id(&log.owner, *hash),
@@ -193,30 +232,45 @@ async fn write_chunks(
             }
         }
     }
-    for chunk in rows.chunks(128) {
+    for chunk in records.chunks(128) {
         let mut q = QueryBuilder::new(
-            "INSERT INTO request_chunks(request_id,attempt,position,owner,blob_id) ",
+            "INSERT INTO http_warcs(request_id,attempt,direction,owner,chunks_sha256,complete) ",
         );
-        q.push_values(chunk, |mut row, &(id, attempt, position, owner, blob)| {
-            row.push_bind(id)
-                .push_bind(attempt)
-                .push_bind(position)
-                .push_bind(owner)
-                .push_bind(blob);
-        });
+        q.push_values(
+            chunk,
+            |mut row, &(id, attempt, direction, owner, digest, complete)| {
+                row.push_bind(id)
+                    .push_bind(attempt)
+                    .push_bind(direction)
+                    .push_bind(owner)
+                    .push_bind(digest)
+                    .push_bind(complete);
+            },
+        );
+        q.build().execute(&mut *db).await?;
+    }
+    for chunk in chunks.chunks(128) {
+        let mut q = QueryBuilder::new(
+            "INSERT INTO http_warc_chunks(request_id,attempt,direction,position,owner,blob_id) ",
+        );
+        q.push_values(
+            chunk,
+            |mut row, &(id, attempt, direction, position, owner, blob)| {
+                row.push_bind(id)
+                    .push_bind(attempt)
+                    .push_bind(direction)
+                    .push_bind(position)
+                    .push_bind(owner)
+                    .push_bind(blob);
+            },
+        );
         q.build().execute(&mut *db).await?;
     }
     Ok(())
 }
 
 async fn write_logs(db: &mut Connection, batch: &Batch, logs: &[Prepared]) -> Result<Links> {
-    let mut latest = BTreeMap::new();
-    for log in logs {
-        if let Some(key) = &log.key {
-            let time = latest.entry(key).or_insert(log.started);
-            *time = (*time).max(log.started);
-        }
-    }
+    let latest = latest_activity(logs);
     let mut scopes = BTreeMap::new();
     for (key, time) in latest {
         scopes.insert(key, ensure_scope(db, key, Some(time)).await?);
@@ -226,8 +280,9 @@ async fn write_logs(db: &mut Connection, batch: &Batch, logs: &[Prepared]) -> Re
     for chunk in logs.chunks(64) {
         let mut q = QueryBuilder::new(
             "INSERT INTO requests(owner,conversation_id,bundle_sha256,metadata,trace_id,
-                has_warnings,captured,chunks_sha256,response_blob_id,request_complete,response_complete)
-             VALUES ");
+                has_warnings,captured)
+             VALUES ",
+        );
         for (i, log) in chunk.iter().enumerate() {
             if i != 0 {
                 q.push(",");
@@ -243,8 +298,10 @@ async fn write_logs(db: &mut Connection, batch: &Batch, logs: &[Prepared]) -> Re
                 .push("),")
                 .push_bind(log.trace.as_ref().map(<[u8; 16]>::as_slice))
                 .push(",")
-                .push_bind(log.warnings);
-            bind_capture(&mut q, &log.owner, &log.capture, batch);
+                .push_bind(log.warnings)
+                .push(",")
+                .push_bind(log.capture.captured)
+                .push(")");
         }
         q.push(" ON CONFLICT(owner,external_id) DO NOTHING RETURNING id,owner,external_id");
         for row in q.build().fetch_all(&mut *db).await? {
@@ -281,7 +338,7 @@ async fn write_logs(db: &mut Connection, batch: &Batch, logs: &[Prepared]) -> Re
     for chunk in attempts.chunks(64) {
         let mut q = QueryBuilder::new(
             "INSERT INTO attempts(owner,conversation_id,request_id,request_external_id,metadata,
-                captured,chunks_sha256,response_blob_id,request_complete,response_complete)
+                captured)
              VALUES ",
         );
         for (i, (log, request, meta, capture)) in chunk.iter().enumerate() {
@@ -298,13 +355,25 @@ async fn write_logs(db: &mut Connection, batch: &Batch, logs: &[Prepared]) -> Re
                 .push_bind(&log.id)
                 .push(",jsonb(")
                 .push_bind(*meta)
+                .push("),")
+                .push_bind(capture.captured)
                 .push(")");
-            bind_capture(&mut q, &log.owner, capture, batch);
         }
         q.build().execute(&mut *db).await?;
     }
-    write_chunks(db, batch, &inserted).await?;
+    write_warcs(db, batch, &inserted).await?;
     Ok(links)
+}
+
+fn latest_activity(logs: &[Prepared]) -> BTreeMap<&ConversationKey, i64> {
+    let mut latest = BTreeMap::new();
+    for log in logs {
+        if let Some(key) = &log.key {
+            let time = latest.entry(key).or_insert(log.started);
+            *time = (*time).max(log.started);
+        }
+    }
+    latest
 }
 
 pub(super) async fn ingest(store: &Sqlite, bundles: Vec<Bundle>) -> Result<()> {

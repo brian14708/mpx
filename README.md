@@ -8,7 +8,7 @@ provider or route requests to another model.
 
 The [CLI guide](crates/mpx/README.md) covers Codex, Claude Code, and Google
 Antigravity CLI. It explains how to record a session, open the trace viewer,
-and export a conversation in ATIF format.
+and export a conversation in ATIF or WARC format, including `.warc.gz`.
 
 ## Build with MPX
 

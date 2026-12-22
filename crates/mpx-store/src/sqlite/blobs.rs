@@ -209,6 +209,82 @@ pub(super) struct Cache {
     decoder: zstd::bulk::Decompressor<'static>,
 }
 impl Cache {
+    pub(super) async fn load_parallel(
+        &mut self,
+        db: &mut Connection,
+        ids: impl IntoIterator<Item = i64>,
+    ) -> Result<()> {
+        let mut ids: Vec<_> = ids
+            .into_iter()
+            .filter(|id| !self.values.contains_key(id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.values.reserve(ids.len());
+        let encoded = load_encoded(db, &ids).await?;
+        let bytes = encoded
+            .iter()
+            .fold(0_usize, |total, blob| total.saturating_add(blob.size));
+        let tasks = decode_task_count(encoded.len(), bytes);
+        if tasks <= 1 {
+            for blob in encoded {
+                let bytes = compression::decode_parts(
+                    &mut self.decoder,
+                    blob.compression,
+                    &blob.data,
+                    blob.size,
+                    &blob.hash,
+                )?;
+                self.insert(blob.id, blob.hash, bytes);
+            }
+            return Ok(());
+        }
+
+        let mut encoded = encoded.into_iter();
+        let mut groups = Vec::with_capacity(tasks);
+        while groups.len() < tasks {
+            let count = encoded.len().div_ceil(tasks - groups.len());
+            groups.push(encoded.by_ref().take(count).collect::<Vec<_>>());
+        }
+        let mut handles = Vec::with_capacity(tasks);
+        for group in groups {
+            handles.push(tokio::task::spawn_blocking(
+                move || -> Result<Vec<(i64, Hash, Vec<u8>)>> {
+                    let mut decoder = zstd::bulk::Decompressor::new()?;
+                    let mut results = Vec::with_capacity(group.len());
+                    for blob in group {
+                        let bytes = compression::decode_parts(
+                            &mut decoder,
+                            blob.compression,
+                            &blob.data,
+                            blob.size,
+                            &blob.hash,
+                        )?;
+                        results.push((blob.id, blob.hash, bytes));
+                    }
+                    Ok(results)
+                },
+            ));
+        }
+        for handle in handles {
+            let decoded = handle
+                .await
+                .map_err(|error| Error::Backend(Box::new(error)))??;
+            for (id, hash, bytes) in decoded {
+                self.insert(id, hash, bytes);
+            }
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, id: i64, hash: Hash, bytes: Vec<u8>) {
+        self.size = self.size.saturating_add(bytes.len());
+        self.values.insert(id, (hash, bytes));
+    }
+
     pub(super) async fn load(
         &mut self,
         db: &mut Connection,
@@ -273,6 +349,61 @@ impl Cache {
         self.catalogs.insert(id, tools.clone());
         Ok(tools)
     }
+}
+
+struct EncodedBlob {
+    id: i64,
+    hash: Hash,
+    compression: &'static str,
+    size: usize,
+    data: Vec<u8>,
+}
+
+async fn load_encoded(db: &mut Connection, ids: &[i64]) -> Result<Vec<EncodedBlob>> {
+    let mut blobs = Vec::with_capacity(ids.len());
+    let mut remaining = 2 * MAX_INGEST_BYTES;
+    let mut rows = sqlx::query(
+        "SELECT b.id,b.sha256,b.compression,b.original_size,b.data
+         FROM json_each(?) ids CROSS JOIN blobs b ON b.id=ids.value",
+    )
+    .bind(serde_json::to_string(ids)?)
+    .fetch(&mut *db);
+    while let Some(row) = rows.try_next().await? {
+        let size = decoded_size(row.try_get("original_size")?)?;
+        if size > MAX_INGEST_BYTES {
+            return Err(Error::Limit("blob size"));
+        }
+        remaining = remaining
+            .checked_sub(size)
+            .ok_or(Error::Limit("decoded payload batch"))?;
+        let compression = match row.try_get::<&str, _>("compression")? {
+            "none" => "none",
+            "zstd" => "zstd",
+            _ => return Err(Error::Invalid("invalid blob encoding or size")),
+        };
+        blobs.push(EncodedBlob {
+            id: row.try_get("id")?,
+            hash: array(row.try_get("sha256")?)?,
+            compression,
+            size,
+            data: row.try_get("data")?,
+        });
+    }
+    Ok(blobs)
+}
+
+fn decode_task_count(blobs: usize, bytes: usize) -> usize {
+    const TARGET_BYTES_PER_TASK: usize = 1024 * 1024;
+    const MAX_TASKS: usize = 16;
+    if blobs < 2 {
+        return 1;
+    }
+    let wanted = bytes.div_ceil(TARGET_BYTES_PER_TASK).clamp(1, MAX_TASKS);
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_TASKS)
+        .min(blobs)
+        .min(wanted)
 }
 
 impl Sqlite {

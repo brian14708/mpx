@@ -56,14 +56,6 @@ CREATE TABLE requests (
     usage BLOB AS (jsonb_extract(metadata,'$.event.usage')) STORED NOT NULL,
     cost BLOB AS (jsonb_extract(metadata,'$.event.cost')) STORED,
     captured INTEGER NOT NULL CHECK(captured IN (0,1)),
-    chunks_sha256 BLOB CHECK(length(chunks_sha256)=32),
-    response_blob_id INTEGER,
-    request_complete INTEGER CHECK(request_complete IN (0,1)),
-    response_complete INTEGER CHECK(response_complete IN (0,1)),
-    CHECK((chunks_sha256 IS NULL) = (request_complete IS NULL)),
-    CHECK((response_blob_id IS NULL) = (response_complete IS NULL)),
-    CHECK(captured=1 OR (chunks_sha256 IS NULL AND response_blob_id IS NULL)),
-    FOREIGN KEY(owner,response_blob_id) REFERENCES blobs(owner,id),
     CHECK(owner IS (metadata ->> '$.owner')),
     UNIQUE(owner,external_id),
     UNIQUE(owner,id),
@@ -97,18 +89,10 @@ CREATE TABLE attempts (
     usage BLOB AS (jsonb_extract(metadata,'$.event.usage')) VIRTUAL NOT NULL,
     cost BLOB AS (jsonb_extract(metadata,'$.event.cost')) VIRTUAL,
     captured INTEGER NOT NULL CHECK(captured IN (0,1)),
-    chunks_sha256 BLOB CHECK(length(chunks_sha256)=32),
-    response_blob_id INTEGER,
-    request_complete INTEGER CHECK(request_complete IN (0,1)),
-    response_complete INTEGER CHECK(response_complete IN (0,1)),
-    CHECK((chunks_sha256 IS NULL) = (request_complete IS NULL)),
-    CHECK((response_blob_id IS NULL) = (response_complete IS NULL)),
-    CHECK(captured=1 OR (chunks_sha256 IS NULL AND response_blob_id IS NULL)),
-    FOREIGN KEY(owner,response_blob_id) REFERENCES blobs(owner,id),
     UNIQUE(request_id,ordinal)
 ) STRICT;
 CREATE INDEX attempts_dispatch ON attempts(conversation_id,started_at_ns,request_external_id,ordinal)
-    WHERE request_complete=1;
+    WHERE captured=1;
 CREATE TRIGGER attempt_parent BEFORE INSERT ON attempts
 WHEN NOT EXISTS (SELECT 1 FROM requests WHERE id=NEW.request_id AND owner=NEW.owner
     AND external_id=NEW.request_external_id AND conversation_id IS NEW.conversation_id)
@@ -116,26 +100,55 @@ BEGIN
     SELECT RAISE(ABORT,'attempt parent mismatch');
 END;
 
--- A gateway request uses attempt -1. Upstream attempts use their dispatch
--- ordinal. Only the ordered references are repeated as a history grows.
-CREATE TABLE request_chunks (
+-- Captured HTTP directions are stored as WARC 1.1 records. The
+-- ordered chunk references let histories share content-defined WARC chunks.
+-- Gateway requests use attempt -1; upstream attempts use their dispatch ordinal.
+CREATE TABLE http_warcs (
     request_id INTEGER NOT NULL,
     attempt INTEGER NOT NULL CHECK(attempt>=-1),
+    direction TEXT NOT NULL CHECK(direction IN ('request','response')),
+    owner TEXT NOT NULL,
+    chunks_sha256 BLOB NOT NULL CHECK(length(chunks_sha256)=32),
+    complete INTEGER NOT NULL CHECK(complete IN (0,1)),
+    PRIMARY KEY(request_id,attempt,direction),
+    FOREIGN KEY(owner,request_id) REFERENCES requests(owner,id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE http_warc_chunks (
+    request_id INTEGER NOT NULL,
+    attempt INTEGER NOT NULL CHECK(attempt>=-1),
+    direction TEXT NOT NULL CHECK(direction IN ('request','response')),
     position INTEGER NOT NULL CHECK(position>=0),
     owner TEXT NOT NULL,
     blob_id INTEGER NOT NULL,
-    PRIMARY KEY(request_id,attempt,position),
+    PRIMARY KEY(request_id,attempt,direction,position),
     FOREIGN KEY(owner,request_id) REFERENCES requests(owner,id) ON DELETE CASCADE,
+    FOREIGN KEY(request_id,attempt,direction) REFERENCES http_warcs(request_id,attempt,direction) ON DELETE CASCADE,
     FOREIGN KEY(owner,blob_id) REFERENCES blobs(owner,id)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX request_chunks_blob ON request_chunks(blob_id);
+CREATE INDEX http_warc_chunks_blob ON http_warc_chunks(blob_id);
 
-CREATE VIEW gateway_captures AS
-    SELECT r.*, (SELECT json_group_array(blob_id ORDER BY position) FROM request_chunks
-                WHERE request_id=r.id AND attempt=-1) AS chunks FROM requests r;
-CREATE VIEW attempt_captures AS
-    SELECT a.*, (SELECT json_group_array(blob_id ORDER BY position) FROM request_chunks
-                WHERE request_id=a.request_id AND attempt=a.ordinal) AS chunks FROM attempts a;
+CREATE TRIGGER http_warc_parent BEFORE INSERT ON http_warcs
+WHEN NEW.attempt=-1 AND NOT EXISTS (
+    SELECT 1 FROM requests r WHERE r.id=NEW.request_id AND r.owner=NEW.owner AND r.captured=1
+) OR NEW.attempt>=0 AND NOT EXISTS (
+    SELECT 1 FROM attempts a JOIN requests r ON r.id=a.request_id
+    WHERE a.request_id=NEW.request_id AND a.ordinal=NEW.attempt
+      AND a.owner=NEW.owner AND a.captured=1 AND r.owner=NEW.owner
+)
+BEGIN
+    SELECT RAISE(ABORT,'http warc parent mismatch');
+END;
+
+CREATE TRIGGER http_warc_chunk_owner BEFORE INSERT ON http_warc_chunks
+WHEN NOT EXISTS (
+    SELECT 1 FROM http_warcs w
+    WHERE w.request_id=NEW.request_id AND w.attempt=NEW.attempt
+      AND w.direction=NEW.direction AND w.owner=NEW.owner
+)
+BEGIN
+    SELECT RAISE(ABORT,'http warc chunk owner mismatch');
+END;
 
 CREATE TABLE messages (
     id INTEGER PRIMARY KEY,
@@ -261,17 +274,13 @@ END;
 CREATE TRIGGER release_tip AFTER DELETE ON calls BEGIN
     UPDATE messages SET gc_pending=1 WHERE id=OLD.last_message_id;
 END;
-CREATE INDEX requests_response_blob_id ON requests(response_blob_id) WHERE response_blob_id IS NOT NULL;
-CREATE INDEX attempts_response_blob_id ON attempts(response_blob_id) WHERE response_blob_id IS NOT NULL;
 CREATE INDEX calls_tools_blob_id ON calls(tools_blob_id) WHERE tools_blob_id IS NOT NULL;
 CREATE INDEX calls_output_blob_id ON calls(output_blob_id) WHERE output_blob_id IS NOT NULL;
 CREATE INDEX archives_payload_blob_id ON otlp_archives(payload_blob_id);
 CREATE INDEX messages_content_blob_id ON messages(content_blob_id) WHERE content_blob_id IS NOT NULL;
 CREATE VIEW blob_references AS
     SELECT blob_id FROM media_references
-    UNION ALL SELECT blob_id FROM request_chunks
-    UNION ALL SELECT response_blob_id AS blob_id FROM requests WHERE response_blob_id IS NOT NULL
-    UNION ALL SELECT response_blob_id AS blob_id FROM attempts WHERE response_blob_id IS NOT NULL
+    UNION ALL SELECT blob_id FROM http_warc_chunks
     UNION ALL SELECT tools_blob_id AS blob_id FROM calls WHERE tools_blob_id IS NOT NULL
     UNION ALL SELECT output_blob_id AS blob_id FROM calls WHERE output_blob_id IS NOT NULL
     UNION ALL SELECT payload_blob_id AS blob_id FROM otlp_archives

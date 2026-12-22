@@ -1,39 +1,34 @@
 use super::*;
 use blobs::Cache;
+use warc::Direction as WarcDirection;
 
-struct Body {
+struct WarcBody {
     ids: Vec<i64>,
     complete: bool,
-    digest: Option<blobs::Hash>,
+    digest: blobs::Hash,
 }
-impl Body {
-    fn read(row: &SqliteRow, part: BodyPart) -> Result<Option<Self>> {
-        match part {
-            BodyPart::Request => {
-                let Some(complete) = row.try_get("request_complete")? else {
-                    return Ok(None);
-                };
-                Ok(Some(Self {
-                    ids: serde_json::from_str(row.try_get("chunks")?)?,
-                    complete,
-                    digest: Some(blobs::array(row.try_get("chunks_sha256")?)?),
-                }))
-            }
-            BodyPart::Response => {
-                let Some(complete) = row.try_get("response_complete")? else {
-                    return Ok(None);
-                };
-                Ok(Some(Self {
-                    ids: vec![row.try_get("response_blob_id")?],
-                    complete,
-                    digest: None,
-                }))
-            }
-        }
+
+impl WarcBody {
+    fn read(row: &SqliteRow, direction: WarcDirection) -> Result<Option<Self>> {
+        let Some(complete) = row.try_get(format!("{}_complete", direction.as_str()).as_str())?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            ids: serde_json::from_str(
+                row.try_get(format!("{}_ids", direction.as_str()).as_str())?,
+            )?,
+            complete,
+            digest: blobs::array(row.try_get(format!("{}_sha256", direction.as_str()).as_str())?)?,
+        }))
     }
 
-    fn decode(&self, cache: &Cache, budget: &mut usize) -> Result<RawBody> {
-        // Bound the expanded body even when many positions reuse one blob.
+    fn decode(
+        &self,
+        cache: &Cache,
+        budget: &mut usize,
+        direction: WarcDirection,
+    ) -> Result<RawBody> {
         let start = *budget;
         let mut digest = Sha256::new();
         for &id in &self.ids {
@@ -41,63 +36,85 @@ impl Body {
             digest.update(hash);
             *budget = budget
                 .checked_sub(bytes.len())
-                .ok_or(Error::Limit("stored raw body bytes"))?;
+                .ok_or(Error::Limit("stored WARC bytes"))?;
         }
-        if self.ids.is_empty()
-            || self
-                .digest
-                .is_some_and(|d| digest.finalize().as_slice() != d)
-        {
-            return Err(Error::Invalid("request body integrity mismatch"));
+        if self.ids.is_empty() || digest.finalize().as_slice() != self.digest {
+            return Err(Error::Invalid("WARC chunk integrity mismatch"));
         }
         let mut bytes = Vec::with_capacity(start - *budget);
         for &id in &self.ids {
             bytes.extend_from_slice(cache.get(id)?);
         }
-        Ok(RawBody {
-            bytes,
-            complete: self.complete,
-        })
+        let decoded = warc::decode_record(&bytes, direction)?;
+        if decoded.complete != self.complete {
+            return Err(Error::Invalid("WARC completion marker mismatch"));
+        }
+        Ok(decoded)
     }
 
-    async fn load(&self, db: &mut Connection) -> Result<RawBody> {
+    async fn load(&self, db: &mut Connection, direction: WarcDirection) -> Result<RawBody> {
         let mut cache = Cache::default();
         cache.load(db, self.ids.iter().copied()).await?;
         let mut budget = MAX_INGEST_BYTES;
-        self.decode(&cache, &mut budget)
+        self.decode(&cache, &mut budget, direction)
     }
 }
 
 struct Capture {
     captured: bool,
-    request: Option<Body>,
-    response: Option<Body>,
+    request: Option<WarcBody>,
+    response: Option<WarcBody>,
 }
+
 impl Capture {
     fn read(row: &SqliteRow) -> Result<Self> {
         Ok(Self {
             captured: row.try_get("captured")?,
-            request: Body::read(row, BodyPart::Request)?,
-            response: Body::read(row, BodyPart::Response)?,
+            request: WarcBody::read(row, WarcDirection::Request)?,
+            response: WarcBody::read(row, WarcDirection::Response)?,
         })
     }
+
     fn ids(&self) -> impl Iterator<Item = i64> + '_ {
         self.request
             .iter()
             .chain(&self.response)
-            .flat_map(|b| b.ids.iter().copied())
+            .flat_map(|body| body.ids.iter().copied())
     }
+
     fn raw(&self, cache: &Cache, budget: &mut usize) -> Result<Option<RawExchange>> {
         if !self.captured {
             return Ok(None);
         }
-        let mut body = |b: &Body| b.decode(cache, budget);
         Ok(Some(RawExchange {
-            request: self.request.as_ref().map(&mut body).transpose()?,
-            response: self.response.as_ref().map(body).transpose()?,
+            request: self
+                .request
+                .as_ref()
+                .map(|body| body.decode(cache, budget, WarcDirection::Request))
+                .transpose()?,
+            response: self
+                .response
+                .as_ref()
+                .map(|body| body.decode(cache, budget, WarcDirection::Response))
+                .transpose()?,
         }))
     }
 }
+
+const WARC_SELECT: &str = "
+    wr.complete AS request_complete,
+    wr.chunks_sha256 AS request_sha256,
+    (SELECT json_group_array(c.blob_id ORDER BY c.position)
+     FROM http_warc_chunks c
+     WHERE c.request_id=wr.request_id AND c.attempt=wr.attempt
+       AND c.direction='request') AS request_ids,
+    ws.complete AS response_complete,
+    ws.chunks_sha256 AS response_sha256,
+    (SELECT json_group_array(c.blob_id ORDER BY c.position)
+     FROM http_warc_chunks c
+     WHERE c.request_id=ws.request_id AND c.attempt=ws.attempt
+       AND c.direction='response') AS response_ids";
+
 async fn exchange_row(
     db: &mut Connection,
     owner: &str,
@@ -107,29 +124,48 @@ async fn exchange_row(
 ) -> Result<Option<SqliteRow>> {
     key_part(owner)?;
     key_part(id)?;
-    let mut q = QueryBuilder::new(
-        "SELECT captured,chunks_sha256,response_blob_id,request_complete,response_complete",
-    );
-    if !matches!(part, Some(BodyPart::Response)) {
-        q.push(",chunks");
-    }
+    let capture = match attempt {
+        Some(_) => "a.captured",
+        None => "r.captured",
+    };
+    let mut query = QueryBuilder::new(format!("SELECT {capture} AS captured,{WARC_SELECT}"));
     if part.is_none() {
-        q.push(",json(metadata) AS document");
+        let document = match attempt {
+            Some(_) => ",json(a.metadata) AS document",
+            None => ",json(r.metadata) AS document",
+        };
+        query.push(document);
     }
-    if let Some(n) = attempt {
-        q.push(" FROM attempt_captures WHERE request_id=(SELECT id FROM requests WHERE owner=")
-            .push_bind(owner)
-            .push(" AND external_id=")
-            .push_bind(id)
-            .push(") AND ordinal=")
-            .push_bind(n);
-    } else {
-        q.push(" FROM gateway_captures WHERE owner=")
-            .push_bind(owner)
-            .push(" AND external_id=")
-            .push_bind(id);
+    query.push(" FROM requests r LEFT JOIN ");
+    match attempt {
+        Some(ordinal) => {
+            query
+                .push("attempts a ON a.request_id=r.id AND a.ordinal=")
+                .push_bind(ordinal);
+        }
+        None => {
+            query.push("attempts a ON 0");
+        }
     }
-    Ok(q.build().fetch_optional(db).await?)
+    let capture_attempt = attempt.map_or(-1_i64, i64::from);
+    query
+        .push(" LEFT JOIN http_warcs wr ON wr.request_id=r.id AND wr.attempt=")
+        .push_bind(capture_attempt)
+        .push(" AND wr.direction='request'")
+        .push(" LEFT JOIN http_warcs ws ON ws.request_id=r.id AND ws.attempt=")
+        .push_bind(capture_attempt)
+        .push(" AND ws.direction='response'")
+        .push(" WHERE r.owner=")
+        .push_bind(owner)
+        .push(" AND r.external_id=")
+        .push_bind(id);
+    if attempt.is_some() {
+        query.push(" AND a.id IS NOT NULL");
+    }
+    if part.is_some() {
+        query.push(" AND ").push(capture).push("=1");
+    }
+    Ok(query.build().fetch_optional(db).await?)
 }
 
 pub(super) async fn read_attempt_request(
@@ -138,18 +174,26 @@ pub(super) async fn read_attempt_request(
     ordinal: i64,
 ) -> Result<(RequestCompletion, RawBody)> {
     let row = sqlx::query(
-        "SELECT metadata -> '$.event' AS event,chunks_sha256,request_complete,chunks
-         FROM attempt_captures WHERE request_id=? AND ordinal=? AND request_complete=1",
+        "SELECT a.metadata -> '$.event' AS event,
+                w.complete AS request_complete,w.chunks_sha256 AS request_sha256,
+                (SELECT json_group_array(c.blob_id ORDER BY c.position)
+                 FROM http_warc_chunks c
+                 WHERE c.request_id=a.request_id AND c.attempt=a.ordinal
+                   AND c.direction='request') AS request_ids
+         FROM attempts a JOIN http_warcs w
+           ON w.request_id=a.request_id AND w.attempt=a.ordinal
+          AND w.direction='request'
+         WHERE a.request_id=? AND a.ordinal=? AND w.complete=1",
     )
     .bind(key)
     .bind(ordinal)
     .fetch_one(&mut *db)
     .await?;
-    let body =
-        Body::read(&row, BodyPart::Request)?.ok_or(Error::Invalid("missing attempt body"))?;
+    let body = WarcBody::read(&row, WarcDirection::Request)?
+        .ok_or(Error::Invalid("missing attempt request WARC"))?;
     Ok((
         serde_json::from_str(row.try_get("event")?)?,
-        body.load(db).await?,
+        body.load(db, WarcDirection::Request).await?,
     ))
 }
 
@@ -183,6 +227,7 @@ impl Sqlite {
         .await?;
         Ok(value.as_deref().map(serde_json::from_str).transpose()?)
     }
+
     /// List captured directions without reading bodies.
     /// # Errors
     /// Invalid identity or storage failure.
@@ -195,10 +240,20 @@ impl Sqlite {
         key_part(id)?;
         let mut db = self.reader().await?;
         let rows = sqlx::query(
-            "WITH r AS (SELECT * FROM requests WHERE owner=? AND external_id=?)
-             SELECT NULL AS ordinal,request_complete IS NOT NULL,response_blob_id IS NOT NULL FROM r WHERE captured=1
-             UNION ALL SELECT ordinal,request_complete IS NOT NULL,response_blob_id IS NOT NULL
-             FROM attempts WHERE request_id=(SELECT id FROM r) AND captured=1",
+            "WITH r AS (SELECT id,captured FROM requests WHERE owner=? AND external_id=?)
+             SELECT -1 AS attempt,
+                    EXISTS(SELECT 1 FROM http_warcs w WHERE w.request_id=r.id
+                           AND w.attempt=-1 AND w.direction='request') AS request,
+                    EXISTS(SELECT 1 FROM http_warcs w WHERE w.request_id=r.id
+                           AND w.attempt=-1 AND w.direction='response') AS response
+             FROM r WHERE r.captured=1
+             UNION ALL
+             SELECT a.ordinal,
+                    EXISTS(SELECT 1 FROM http_warcs w WHERE w.request_id=a.request_id
+                           AND w.attempt=a.ordinal AND w.direction='request') AS request,
+                    EXISTS(SELECT 1 FROM http_warcs w WHERE w.request_id=a.request_id
+                           AND w.attempt=a.ordinal AND w.direction='response') AS response
+             FROM r JOIN attempts a ON a.request_id=r.id AND a.captured=1",
         )
         .bind(owner)
         .bind(id)
@@ -206,17 +261,27 @@ impl Sqlite {
         .await?;
         drop(db);
         rows.iter()
-            .map(|r| {
+            .map(|row| {
+                let attempt = row.try_get::<i64, _>(0)?;
+                let attempt = if attempt < 0 {
+                    None
+                } else {
+                    Some(
+                        u32::try_from(attempt)
+                            .map_err(|_| Error::Invalid("invalid attempt ordinal"))?,
+                    )
+                };
                 Ok((
-                    r.try_get(0)?,
+                    attempt,
                     BodyAvailability {
-                        request: r.try_get(1)?,
-                        response: r.try_get(2)?,
+                        request: row.try_get(1)?,
+                        response: row.try_get(2)?,
                     },
                 ))
             })
             .collect()
     }
+
     /// Load one gateway or upstream exchange.
     /// # Errors
     /// Invalid identity, corrupt data or storage failure.
@@ -231,26 +296,27 @@ impl Sqlite {
         let Some(row) = exchange_row(&mut tx, owner, id, attempt, None).await? else {
             return Ok(None);
         };
-        let c = Capture::read(&row)?;
+        let capture = Capture::read(&row)?;
         let mut cache = Cache::default();
-        cache.load(&mut tx, c.ids()).await?;
+        cache.load(&mut tx, capture.ids()).await?;
         tx.commit().await?;
         drop(db);
-        let value = row.try_get("document")?;
+        let document = row.try_get("document")?;
         let (event, raw_omission) = if attempt.is_some() {
-            let a: AttemptLog = serde_json::from_str(value)?;
-            (a.event, a.raw_omission)
+            let attempt: AttemptLog = serde_json::from_str(document)?;
+            (attempt.event, attempt.raw_omission)
         } else {
-            let r: RequestLog = serde_json::from_str(value)?;
-            (r.event, r.raw_omission)
+            let request: RequestLog = serde_json::from_str(document)?;
+            (request.event, request.raw_omission)
         };
         let mut budget = MAX_INGEST_BYTES;
         Ok(Some(HttpExchange {
             event,
             raw_omission,
-            raw: c.raw(&cache, &mut budget)?,
+            raw: capture.raw(&cache, &mut budget)?,
         }))
     }
+
     /// Read one body without loading the opposite direction.
     /// # Errors
     /// Invalid identity, corrupt content or storage failure.
@@ -266,14 +332,19 @@ impl Sqlite {
         let Some(row) = exchange_row(&mut tx, owner, id, attempt, Some(part)).await? else {
             return Ok(None);
         };
-        let Some(body) = Body::read(&row, part)? else {
+        let direction = match part {
+            BodyPart::Request => WarcDirection::Request,
+            BodyPart::Response => WarcDirection::Response,
+        };
+        let Some(body) = WarcBody::read(&row, direction)? else {
             return Ok(None);
         };
-        let body = body.load(&mut tx).await?;
+        let body = body.load(&mut tx, direction).await?;
         tx.commit().await?;
         drop(db);
         Ok(Some(body))
     }
+
     pub(super) async fn request_logs(
         &self,
         owner: &str,
@@ -294,14 +365,15 @@ impl Sqlite {
         else {
             return Ok(None);
         };
-        let b = load_logs(&mut tx, &[key], raw)
+        let bundle = load_logs(&mut tx, &[key], raw)
             .await?
             .pop()
             .ok_or(Error::Invalid("missing request"))?;
         tx.commit().await?;
         drop(db);
-        Ok(Some((b.request, b.attempts)))
+        Ok(Some((bundle.request, bundle.attempts)))
     }
+
     /// Gateway observation times for explicitly linked calls.
     /// # Errors
     /// Invalid key or storage failure.
@@ -321,9 +393,10 @@ impl Sqlite {
         .await?;
         drop(db);
         rows.iter()
-            .map(|r| Ok((r.try_get(0)?, time(r.try_get(1)?))))
+            .map(|row| Ok((row.try_get(0)?, time(row.try_get(1)?))))
             .collect()
     }
+
     /// Find a session with a linked non-auxiliary call.
     /// # Errors
     /// Invalid key or storage failure.
@@ -348,6 +421,7 @@ impl Sqlite {
             conversation: session_id.into(),
         }))
     }
+
     /// Visit upstream attempts with complete request bodies in dispatch order.
     ///
     /// The async callback can borrow local state and call [`CapturedAttemptRequest::read`]
@@ -367,10 +441,14 @@ impl Sqlite {
         let mut cursor = (-1_i64, String::new(), -1_i64);
         loop {
             let rows = sqlx::query(
-                "SELECT started_at_ns,request_external_id,ordinal,request_id FROM attempts
-                 WHERE conversation_id=(SELECT id FROM conversations WHERE owner=? AND external_id=?) AND request_complete=1
-                 AND (started_at_ns,request_external_id,ordinal)>(?,?,?)
-                 ORDER BY started_at_ns,request_external_id,ordinal LIMIT ?",
+                "SELECT a.started_at_ns,a.request_external_id,a.ordinal,a.request_id
+                 FROM attempts a JOIN http_warcs w
+                   ON w.request_id=a.request_id AND w.attempt=a.ordinal
+                  AND w.direction='request'
+                 WHERE a.conversation_id=(SELECT id FROM conversations WHERE owner=? AND external_id=?)
+                   AND a.captured=1 AND w.complete=1
+                   AND (a.started_at_ns,a.request_external_id,a.ordinal)>(?,?,?)
+                 ORDER BY a.started_at_ns,a.request_external_id,a.ordinal LIMIT ?",
             )
             .bind(owner)
             .bind(session_id)
@@ -380,12 +458,12 @@ impl Sqlite {
             .bind(READ_BATCH_SIZE)
             .fetch_all(&mut *tx)
             .await?;
-            for r in &rows {
-                cursor = (r.try_get(0)?, r.try_get(1)?, r.try_get(2)?);
+            for row in &rows {
+                cursor = (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
                 visit(CapturedAttemptRequest {
                     request_id: &cursor.1,
-                    ordinal: r.try_get(2)?,
-                    request_key: r.try_get(3)?,
+                    ordinal: row.try_get(2)?,
+                    request_key: row.try_get(3)?,
                     db: &mut tx,
                 })
                 .await?;
@@ -402,27 +480,55 @@ impl Sqlite {
 
 async fn load_logs(db: &mut Connection, keys: &[i64], raw: bool) -> Result<Vec<Bundle>> {
     let keys_json = serde_json::to_string(keys)?;
-    let rows = sqlx::query(
-        "SELECT r.id,json(r.metadata) AS document,r.captured,r.chunks_sha256,r.response_blob_id,
-         r.request_complete,r.response_complete,CASE WHEN ? THEN r.chunks END AS chunks
-         FROM json_each(?) j JOIN gateway_captures r ON r.id=j.value ORDER BY j.key",
-    )
-    .bind(raw)
-    .bind(&keys_json)
-    .fetch_all(&mut *db)
-    .await?;
+    let mut request_query =
+        QueryBuilder::new("SELECT r.id,json(r.metadata) AS document,r.captured");
+    if raw {
+        request_query.push(",").push(WARC_SELECT);
+    }
+    request_query.push(" FROM json_each(?) j JOIN requests r ON r.id=j.value");
+    if raw {
+        request_query.push(
+            " LEFT JOIN http_warcs wr ON wr.request_id=r.id AND wr.attempt=-1
+               AND wr.direction='request'
+              LEFT JOIN http_warcs ws ON ws.request_id=r.id AND ws.attempt=-1
+               AND ws.direction='response'",
+        );
+    }
+    request_query.push(" ORDER BY j.key");
+    let rows = request_query
+        .build()
+        .bind(&keys_json)
+        .fetch_all(&mut *db)
+        .await?;
     let mut attempts = BTreeMap::<i64, Vec<SqliteRow>>::new();
-    for row in sqlx::query(
-        "SELECT request_id,json(metadata) AS document,captured,chunks_sha256,response_blob_id,
-         request_complete,response_complete,CASE WHEN ? THEN chunks END AS chunks
-         FROM attempt_captures WHERE request_id IN (SELECT value FROM json_each(?)) ORDER BY request_id,ordinal",
-    )
-    .bind(raw)
-    .bind(keys_json)
-    .fetch_all(&mut *db)
-    .await?
+    let mut attempt_query =
+        QueryBuilder::new("SELECT a.request_id,json(a.metadata) AS document,a.captured");
+    if raw {
+        attempt_query.push(",").push(WARC_SELECT);
+    }
+    attempt_query.push(" FROM attempts a");
+    if raw {
+        attempt_query.push(
+            " LEFT JOIN http_warcs wr ON wr.request_id=a.request_id
+               AND wr.attempt=a.ordinal AND wr.direction='request'
+              LEFT JOIN http_warcs ws ON ws.request_id=a.request_id
+               AND ws.attempt=a.ordinal AND ws.direction='response'",
+        );
+    }
+    attempt_query.push(
+        " WHERE a.request_id IN (SELECT value FROM json_each(?))
+          ORDER BY a.request_id,a.ordinal",
+    );
+    for row in attempt_query
+        .build()
+        .bind(&keys_json)
+        .fetch_all(&mut *db)
+        .await?
     {
-        attempts.entry(row.try_get("request_id")?).or_default().push(row);
+        attempts
+            .entry(row.try_get("request_id")?)
+            .or_default()
+            .push(row);
     }
     let mut cache = Cache::default();
     let mut results = Vec::new();
@@ -433,7 +539,11 @@ async fn load_logs(db: &mut Connection, keys: &[i64], raw: bool) -> Result<Vec<B
         let mut request: RequestLog = serde_json::from_str(row.try_get("document")?)?;
         let mut logs = children
             .iter()
-            .map(|r| Ok(serde_json::from_str::<AttemptLog>(r.try_get("document")?)?))
+            .map(|row| {
+                Ok(serde_json::from_str::<AttemptLog>(
+                    row.try_get("document")?,
+                )?)
+            })
             .collect::<Result<Vec<_>>>()?;
         if raw {
             let captures = std::iter::once(&row)
@@ -468,12 +578,13 @@ pub(super) async fn read_bundles(
         .await?;
     load_bundles(db, &keys).await
 }
+
 pub(super) async fn load_bundles(db: &mut Connection, keys: &[i64]) -> Result<Vec<Bundle>> {
     let mut out = Vec::new();
     for page in keys.chunks(64) {
         let mut bundles = load_logs(db, page, true).await?;
         let ids = serde_json::to_string(page)?;
-        let linked: BTreeMap<i64,i64> = sqlx::query_as(
+        let linked: BTreeMap<i64, i64> = sqlx::query_as(
             "SELECT request_id,conversation_id FROM calls WHERE request_id IN (SELECT value FROM json_each(?))",
         )
         .bind(ids)
@@ -496,7 +607,7 @@ pub(super) async fn load_bundles(db: &mut Connection, keys: &[i64]) -> Result<Ve
                 .ok_or(Error::Invalid("missing conversation"))?;
             let ids = indices
                 .iter()
-                .map(|&i| bundles[i].request.request_id.as_str())
+                .map(|&index| bundles[index].request.request_id.as_str())
                 .collect::<Vec<_>>();
             let snapshot = graph::selected_calls(db, key, scope, &ids, &mut cache).await?;
             for index in indices {

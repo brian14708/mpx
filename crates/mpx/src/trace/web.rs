@@ -164,6 +164,7 @@ async fn viewer_router(store: Sqlite, pricing: Option<Pricing>) -> Router {
         .page(explorer::feed::fragment)
         .route(payload::body_endpoint)
         .route(export::download_atif)
+        .route(export::download_warc)
         .route(export::download_markdown)
         .route(asset_route(
             FAVICON,

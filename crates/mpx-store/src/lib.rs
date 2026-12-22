@@ -16,7 +16,7 @@ pub use recorder::{Recorder, RecorderConfig, RecorderStats};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
     BodyAvailability, BodyPart, CapturedAttemptRequest, HttpExchange, Sqlite, SqliteChangeReader,
-    UnpricedRequest,
+    UnpricedRequest, WarcExportStats,
 };
 
 use std::collections::BTreeMap;
@@ -30,7 +30,7 @@ use serde_json::Value;
 
 /// SQLite schema revision in UTC (`YYYYMMDDHH`). Update only when the schema changes.
 #[expect(clippy::inconsistent_digit_grouping, reason = "group by date and hour")]
-pub const SCHEMA_VERSION: i32 = 2026_12_19_09;
+pub const SCHEMA_VERSION: i32 = 2026_12_22_01;
 
 #[cfg(any(feature = "sqlite", feature = "recorder"))]
 const MAX_INGEST_BUNDLES: usize = 1024;

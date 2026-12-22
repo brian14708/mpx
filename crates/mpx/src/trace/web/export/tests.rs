@@ -1,9 +1,12 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, io::Read as _};
 
 use http::{StatusCode, header};
-use mpx_graph::{CallKind, CallOutcome, ThreadMetadata, ThreadRole};
+use mpx_graph::{CallKind, CallOutcome, MessageGraph, ThreadMetadata, ThreadRole};
 use mpx_model::{Block, Message, ModelResponse, Role};
-use mpx_store::{Bundle, Sqlite, StoreBackend as _};
+use mpx_store::{
+    Bundle, Conversation, ConversationKey, HttpHeader, HttpMetadata, RawBody, RawExchange, Sqlite,
+    StoreBackend as _,
+};
 use serde_json::{Value, json};
 use topcoat::router::{Router, to_bytes};
 
@@ -73,6 +76,185 @@ async fn downloads_match_direct_exports_and_refresh_after_a_commit() {
     for url in [atif.as_str(), events.as_str(), markdown] {
         assert!(page(&router, url).await.contains("new input"));
     }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture verifies raw and gzip WARC downloads and errors"
+)]
+async fn warc_download_streams_gateway_and_attempt_http_records() {
+    let store = Sqlite::memory().await.unwrap();
+    let mut bundle = bundle("request", 1, vec![Message::user("hello")]);
+    bundle.request.event.http = HttpMetadata {
+        method: Some("POST".into()),
+        url: Some("https://api.example/v1/chat".into()),
+        version: Some("1.1".into()),
+        status: Some(200),
+        request_headers: Some(vec![
+            HttpHeader {
+                name: "host".into(),
+                value: "api.example".into(),
+            },
+            HttpHeader {
+                name: "authorization".into(),
+                value: "[redacted]".into(),
+            },
+        ]),
+        response_headers: Some(vec![HttpHeader {
+            name: "content-type".into(),
+            value: "application/json".into(),
+        }]),
+        ..HttpMetadata::default()
+    };
+    bundle.request.raw = Some(RawExchange {
+        request: Some(RawBody {
+            bytes: b"gateway-request".to_vec(),
+            complete: true,
+        }),
+        response: Some(RawBody {
+            bytes: b"gateway-response".to_vec(),
+            complete: false,
+        }),
+    });
+    bundle.attempts[0].event = bundle.request.event.clone();
+    bundle.attempts[0].raw = Some(RawExchange {
+        request: Some(RawBody {
+            bytes: b"upstream-request".to_vec(),
+            complete: true,
+        }),
+        response: Some(RawBody {
+            bytes: b"upstream-response".to_vec(),
+            complete: true,
+        }),
+    });
+    store.ingest(vec![bundle]).await.unwrap();
+    let router = viewer_router(&store).await;
+    let session = page(&router, "/session?id=session").await;
+    assert!(session.contains("/conversation/warc?id=session"));
+    assert!(session.contains("HTTP archive (.warc)"));
+    assert!(session.contains("HTTP archive (.warc.gz)"));
+    assert!(session.contains("gzip=true"));
+
+    let response = router.handle(get("/conversation/warc?id=session")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers();
+    assert_eq!(headers[header::CONTENT_TYPE], "application/warc");
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION],
+        r#"attachment; filename="session.warc""#
+    );
+    let size = headers[header::CONTENT_LENGTH]
+        .to_str()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.len(), size);
+    assert!(body.starts_with(b"WARC/1.1\r\n"));
+    assert_eq!(count(&body, b"WARC-Type: warcinfo\r\n"), 1);
+    assert_eq!(count(&body, b"WARC-Type: request\r\n"), 2);
+    assert_eq!(count(&body, b"WARC-Type: response\r\n"), 2);
+    assert_eq!(count(&body, b"WARC-Truncated: unspecified\r\n"), 1);
+    for needle in [
+        b"gateway-request".as_slice(),
+        b"gateway-response",
+        b"upstream-request",
+        b"upstream-response",
+        b"POST /v1/chat HTTP/1.1\r\n",
+        b"WARC-Target-URI: https://api.example/v1/chat\r\n",
+        b"authorization: [redacted]\r\n",
+    ] {
+        assert!(
+            body.windows(needle.len()).any(|window| window == needle),
+            "missing {}",
+            String::from_utf8_lossy(needle)
+        );
+    }
+
+    let response = router
+        .handle(get("/conversation/warc?id=session&gzip=true"))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers();
+    assert_eq!(headers[header::CONTENT_TYPE], "application/warc");
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION],
+        r#"attachment; filename="session.warc.gz""#
+    );
+    let size = headers[header::CONTENT_LENGTH]
+        .to_str()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let compressed = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(compressed.len(), size);
+    assert!(compressed.starts_with(&[0x1f, 0x8b]));
+    assert_eq!(gunzip(&compressed).as_slice(), body.as_ref());
+
+    assert_eq!(
+        router
+            .handle(get("/conversation/warc?id=missing"))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        router.handle(get("/conversation/warc?id=")).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        router
+            .handle(get("/conversation/warc?id=session&gzip=maybe"))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn warc_download_allows_a_restored_session_without_requests() {
+    let store = Sqlite::memory().await.unwrap();
+    let key = ConversationKey::new("local", "session").unwrap();
+    let call = bundle("restored", 1, vec![]).call.unwrap();
+    let transcript = MessageGraph::from_calls(&key.conversation, [call]).unwrap();
+    store
+        .restore(Conversation { key, transcript })
+        .await
+        .unwrap();
+    let router = viewer_router(&store).await;
+
+    let response = router.handle(get("/conversation/warc?id=session")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(body.starts_with(b"WARC/1.1\r\n"));
+    assert_eq!(count(&body, b"WARC-Type: warcinfo\r\n"), 1);
+    assert_eq!(count(&body, b"WARC-Type: request\r\n"), 0);
+    assert_eq!(count(&body, b"WARC-Type: response\r\n"), 0);
+
+    let response = router
+        .handle(get("/conversation/warc?id=session&gzip=true"))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let decoded = gunzip(&body);
+    assert!(decoded.starts_with(b"WARC/1.1\r\n"));
+    assert_eq!(count(&decoded, b"WARC-Type: warcinfo\r\n"), 1);
+}
+
+fn count(bytes: &[u8], needle: &[u8]) -> usize {
+    bytes
+        .windows(needle.len())
+        .filter(|window| *window == needle)
+        .count()
+}
+
+fn gunzip(bytes: &[u8]) -> Vec<u8> {
+    let mut output = Vec::new();
+    flate2::read::MultiGzDecoder::new(bytes)
+        .read_to_end(&mut output)
+        .unwrap();
+    output
 }
 
 #[tokio::test]

@@ -518,6 +518,8 @@ pub(super) async fn workspace(cx: &Cx, model: Arc<Model>) -> Result<BoxView<'_>>
                             <a href=(url("/conversation/atif", [("id", id.as_str()), ("format", "v2")]))>"Session (JSONL)"</a>
                             <a href=(url("/conversation/atif", [("id", id.as_str()), ("format", "v2-events")]))>"Events (JSONL)"</a>
                             <a href=(url("/conversation/atif", [("id", id.as_str()), ("format", "v2-archive")]))>"Session archive (.tar.zst)"</a>
+                            <a href=(url("/conversation/warc", [("id", id.as_str())]))>"HTTP archive (.warc)"</a>
+                            <a href=(url("/conversation/warc", [("id", id.as_str()), ("gzip", "true")]))>"HTTP archive (.warc.gz)"</a>
                             <hr>
                             <a href=(url("/conversation/markdown", [("id", id.as_str())]))>"Markdown transcript (.md)"</a>
                             <a href=(url("/conversation/atif", [("id", id.as_str()), ("format", "v1")]))>"Legacy format (v1)"</a>

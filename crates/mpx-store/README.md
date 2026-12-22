@@ -37,6 +37,17 @@ Conversation snapshots carry references. Transfer the bytes separately with
 backup includes the bytes. Internal request payloads alone never grant
 access through the upload API.
 
+## HTTP captures
+
+Captured gateway and upstream HTTP exchanges are stored as WARC 1.1 records
+with textual HTTP/1.x `application/http` blocks. The original HTTP version,
+when known, is stored in `MPX-HTTP-Version`. HTTP framing headers are
+normalized to match the captured body bytes. Records include target URIs,
+truncation markers, and SHA-256 block and payload digests.
+`export_session_warc` streams the session's `warcinfo` and exchange records
+in exchange start-time order. Stored blobs use zstd compression; callers
+can wrap each exported record in an independent gzip member for `.warc.gz`.
+
 ## Schema version
 
 Use a fresh file when switching from an older SQLite schema. MPX does not

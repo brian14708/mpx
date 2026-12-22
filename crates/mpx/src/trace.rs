@@ -63,6 +63,12 @@ pub(crate) async fn inspect(action: TraceAction) -> Result<(), BoxError> {
             if id.contains(',') || id.eq_ignore_ascii_case("all") || id == "*" {
                 return Err(invalid("specify one session ID from 'mpx trace list'"));
             }
+            let gzip = format == ExportFormat::Warc
+                && output
+                    .as_deref()
+                    .and_then(Path::extension)
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("gz"));
             mpx_store::key_part(id)?;
             let store = open(path).await?;
             match format {
@@ -73,6 +79,9 @@ pub(crate) async fn inspect(action: TraceAction) -> Result<(), BoxError> {
                 ExportFormat::V2Events => {
                     export_atif_v2_events(&store, id, output.as_deref(), &mut writer).await?;
                 }
+                ExportFormat::Warc => {
+                    export_warc(&store, id, gzip, output.as_deref(), &mut writer).await?;
+                }
             }
         }
         TraceAction::Serve { path, host, port } => {
@@ -80,6 +89,64 @@ pub(crate) async fn inspect(action: TraceAction) -> Result<(), BoxError> {
         }
     }
     writer.flush()?;
+    Ok(())
+}
+
+async fn export_warc(
+    store: &Sqlite,
+    id: &str,
+    gzip: bool,
+    output: Option<&Path>,
+    writer: &mut impl Write,
+) -> Result<(), BoxError> {
+    if let Some(path) = output {
+        let parent = path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        write_exported_warc(store, id, gzip, &mut staged).await?;
+        staged.persist_noclobber(path)?;
+    } else {
+        write_exported_warc(store, id, gzip, writer).await?;
+    }
+    Ok(())
+}
+
+async fn write_exported_warc(
+    store: &Sqlite,
+    id: &str,
+    gzip: bool,
+    writer: &mut impl Write,
+) -> Result<(), BoxError> {
+    if !write_session_warc(store, id, gzip, writer).await? {
+        return Err(invalid(format!("no session found for {id}")));
+    }
+    Ok(())
+}
+
+/// Stream one session's WARC records, optionally as independent gzip members.
+pub(crate) async fn write_session_warc(
+    store: &Sqlite,
+    id: &str,
+    gzip: bool,
+    writer: &mut impl Write,
+) -> mpx_store::Result<bool> {
+    Ok(store
+        .export_session_warc(OWNER, id, |bytes| write_warc_record(writer, gzip, bytes))
+        .await?
+        .is_some())
+}
+
+fn write_warc_record(writer: &mut impl Write, gzip: bool, bytes: &[u8]) -> mpx_store::Result<()> {
+    if gzip {
+        let mut encoder =
+            flate2::write::GzEncoder::new(&mut *writer, flate2::Compression::default());
+        encoder.write_all(bytes)?;
+        encoder.finish()?;
+    } else {
+        writer.write_all(bytes)?;
+    }
     Ok(())
 }
 

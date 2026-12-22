@@ -55,15 +55,28 @@ pub(super) fn decode(
     if size > MAX_INGEST_BYTES {
         return Err(Error::Limit("blob size"));
     }
-    let frame: &[u8] = row.try_get("data")?;
-    let bytes = match row.try_get::<&str, _>("compression")? {
+    decode_parts(
+        decoder,
+        row.try_get("compression")?,
+        row.try_get("data")?,
+        size,
+        row.try_get("sha256")?,
+    )
+}
+
+pub(super) fn decode_parts(
+    decoder: &mut zstd::bulk::Decompressor<'_>,
+    compression: &str,
+    frame: &[u8],
+    size: usize,
+    hash: &[u8],
+) -> Result<Vec<u8>> {
+    let bytes = match compression {
         "none" if frame.len() == size => frame.to_vec(),
         "zstd" => decompress(decoder, frame, Some(size))?,
         _ => return Err(Error::Invalid("invalid blob encoding or size")),
     };
-    if bytes.len() != size
-        || Sha256::digest(&bytes).as_slice() != row.try_get::<&[u8], _>("sha256")?
-    {
+    if bytes.len() != size || Sha256::digest(&bytes).as_slice() != hash {
         return Err(Error::Invalid("blob integrity mismatch"));
     }
     Ok(bytes)

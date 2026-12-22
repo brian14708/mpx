@@ -15,7 +15,9 @@ use topcoat::{
 };
 
 use super::{Viewer, explorer, identifier, query};
-use crate::trace::{AtifSession, AtifV2Session, atif_output, finish_atif_output};
+use crate::trace::{
+    AtifSession, AtifV2Session, atif_output, finish_atif_output, write_session_warc,
+};
 
 #[cfg(test)]
 mod tests;
@@ -176,6 +178,44 @@ pub(super) async fn download_atif(cx: &Cx) -> Result<([(header::HeaderName, Stri
             (
                 header::CONTENT_DISPOSITION,
                 format!("attachment; filename=\"session.atif.{extension}\""),
+            ),
+        ],
+        Body::new(StreamBody::new(chunks)),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct WarcQuery {
+    id: String,
+    #[serde(default)]
+    gzip: bool,
+}
+
+#[route(GET "/conversation/warc")]
+pub(super) async fn download_warc(cx: &Cx) -> Result<([(header::HeaderName, String); 3], Body)> {
+    let WarcQuery { id, gzip } = query(cx)?;
+    identifier(&id)?;
+    let store = context::<Viewer>(cx).store.clone();
+    let mut staged = atif_output().map_err(Error::from)?;
+    if !write_session_warc(&store, &id, gzip, &mut staged).await? {
+        return Err(not_found().into());
+    }
+    let file = finish_atif_output(staged).map_err(Error::from)?;
+    let size = file.metadata().map_err(Error::from)?.len();
+    let chunks = ReaderStream::with_capacity(tokio::fs::File::from_std(file), 128 * 1024)
+        .map_ok(Frame::data);
+    let filename = if gzip {
+        "session.warc.gz"
+    } else {
+        "session.warc"
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/warc".into()),
+            (header::CONTENT_LENGTH, size.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
             ),
         ],
         Body::new(StreamBody::new(chunks)),

@@ -10,6 +10,8 @@ mod maintenance;
 mod metadata;
 mod requests;
 mod sessions;
+mod warc;
+mod warc_export;
 
 use std::{
     collections::BTreeMap,
@@ -63,8 +65,17 @@ pub struct HttpExchange {
     pub raw_omission: Option<String>,
 }
 
+/// Counts from one WARC 1.1 session export.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WarcExportStats {
+    /// Gateway requests visited in the session.
+    pub requests: u64,
+    /// Captured HTTP WARC records written, excluding the opening `warcinfo`.
+    pub records: u64,
+}
+
 /// Captured bodies available for an HTTP exchange.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BodyAvailability {
     /// A request body was captured.
     pub request: bool,
