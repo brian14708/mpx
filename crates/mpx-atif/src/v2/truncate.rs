@@ -1,4 +1,4 @@
-//! Inline preview truncation (`truncated_fields`) and content-addressed blob offloading.
+//! Inline preview truncation (`modified_fields`) and content-addressed blob offloading.
 
 use std::collections::BTreeMap;
 
@@ -7,11 +7,11 @@ use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 
 use super::wire::{
-    AtifTrajectoriesDocument, ContentPart, OutputContentPart, TruncatedFields, TruncationInfo,
+    AtifTrajectoriesDocument, ContentPart, ModifiedFields, OutputContentPart, TruncationInfo,
     TruncationStrategy,
 };
 
-/// Recommended RFC 0004 default inline preview threshold (16 KiB).
+/// Recommended ATIF v2.0 inline preview threshold (16 KiB).
 pub const DEFAULT_INLINE_LIMIT_BYTES: usize = 16 * 1024;
 
 /// Configuration for Phase 3 inline preview truncation and blob offloading.
@@ -60,9 +60,9 @@ pub struct OffloadedBlob {
     pub bytes: Vec<u8>,
 }
 
-/// Applies RFC 0004 inline preview truncation across a consolidated document.
+/// Applies ATIF v2.0 inline preview truncation across a consolidated document.
 ///
-/// Pre-existing entries in `truncated_fields` are preserved untouched.
+/// Preserves existing truncation, redaction, and extension metadata.
 #[must_use]
 pub fn apply_truncation(
     doc: &mut AtifTrajectoriesDocument,
@@ -88,18 +88,18 @@ pub(super) fn truncate_with_blobs(
                 truncate_string_field(
                     instructions,
                     "system_instructions",
-                    &mut agent.truncated_fields,
+                    &mut agent.modified_fields,
                     limit,
                     config,
                     &mut blobs,
                 );
             }
-            for sub in &mut agent.subagents {
+            for sub in agent.subagents.iter_mut().flatten() {
                 if let Some(instructions) = sub.system_instructions.as_mut() {
                     truncate_string_field(
                         instructions,
                         "system_instructions",
-                        &mut sub.truncated_fields,
+                        &mut sub.modified_fields,
                         limit,
                         config,
                         &mut blobs,
@@ -117,7 +117,7 @@ pub(super) fn truncate_with_blobs(
                     truncate_json_object_fields(
                         arguments,
                         "arguments",
-                        &mut action.truncated_fields,
+                        &mut action.modified_fields,
                         limit,
                         config,
                         &mut blobs,
@@ -143,7 +143,7 @@ fn truncate_content_part(
         truncate_string_field(
             text,
             "text",
-            &mut part.truncated_fields,
+            &mut part.modified_fields,
             limit,
             config,
             blobs,
@@ -155,7 +155,7 @@ fn truncate_content_part(
         truncate_string_field(
             text,
             "reasoning.text",
-            &mut part.truncated_fields,
+            &mut part.modified_fields,
             limit,
             config,
             blobs,
@@ -165,7 +165,7 @@ fn truncate_content_part(
         truncate_json_object_fields(
             data,
             "data",
-            &mut part.truncated_fields,
+            &mut part.modified_fields,
             limit,
             config,
             blobs,
@@ -183,7 +183,7 @@ fn truncate_output_part(
         truncate_string_field(
             text,
             "text",
-            &mut part.truncated_fields,
+            &mut part.modified_fields,
             limit,
             config,
             blobs,
@@ -195,7 +195,7 @@ fn truncate_output_part(
         truncate_string_field(
             text,
             "reasoning.text",
-            &mut part.truncated_fields,
+            &mut part.modified_fields,
             limit,
             config,
             blobs,
@@ -205,7 +205,7 @@ fn truncate_output_part(
         truncate_json_object_fields(
             data,
             "data",
-            &mut part.truncated_fields,
+            &mut part.modified_fields,
             limit,
             config,
             blobs,
@@ -216,7 +216,7 @@ fn truncate_output_part(
 fn truncate_json_object_fields(
     map: &mut Map<String, Value>,
     prefix: &str,
-    truncated_fields: &mut TruncatedFields,
+    modified_fields: &mut ModifiedFields,
     limit: usize,
     config: &TruncationConfig,
     blobs: &mut BTreeMap<String, OffloadedBlob>,
@@ -224,7 +224,10 @@ fn truncate_json_object_fields(
     let keys: Vec<String> = map.keys().cloned().collect();
     for key in keys {
         let field_path = format!("{prefix}.{key}");
-        if truncated_fields.contains_key(&field_path) {
+        if modified_fields
+            .get(&field_path)
+            .is_some_and(|field| field.truncation.is_some())
+        {
             continue;
         }
         let Some(value) = map.get_mut(&key) else {
@@ -232,7 +235,7 @@ fn truncate_json_object_fields(
         };
         match value {
             Value::String(text) => {
-                truncate_string_field(text, &field_path, truncated_fields, limit, config, blobs);
+                truncate_string_field(text, &field_path, modified_fields, limit, config, blobs);
             }
             Value::Array(_) | Value::Object(_) => {
                 let Ok(serialized) = serde_json::to_vec(value) else {
@@ -283,7 +286,7 @@ fn truncate_json_object_fields(
                     .maybe_blob(blob)
                     .build();
                 *value = preview;
-                truncated_fields.insert(field_path, info);
+                modified_fields.entry(field_path).or_default().truncation = Some(info);
             }
             _ => {}
         }
@@ -293,12 +296,16 @@ fn truncate_json_object_fields(
 fn truncate_string_field(
     text: &mut String,
     field_key: &str,
-    truncated_fields: &mut TruncatedFields,
+    modified_fields: &mut ModifiedFields,
     limit: usize,
     config: &TruncationConfig,
     blobs: &mut BTreeMap<String, OffloadedBlob>,
 ) {
-    if truncated_fields.contains_key(field_key) || text.len() <= limit {
+    if text.len() <= limit
+        || modified_fields
+            .get(field_key)
+            .is_some_and(|field| field.truncation.is_some())
+    {
         return;
     }
     let Some((preview, mut info)) = truncate_utf8_preview(text, limit, config.strategy) else {
@@ -309,7 +316,10 @@ fn truncate_string_field(
         info.blob = Some(blob);
     }
     *text = preview;
-    truncated_fields.insert(field_key.to_owned(), info);
+    modified_fields
+        .entry(field_key.to_owned())
+        .or_default()
+        .truncation = Some(info);
 }
 
 /// Registers logical bytes into the deduplicated blob map and returns a `BlobReference`.

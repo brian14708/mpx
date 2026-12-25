@@ -1743,6 +1743,7 @@ dependencies = [
  "mpx-codec",
  "mpx-graph",
  "mpx-model",
+ "percent-encoding",
  "serde",
  "serde_json",
  "serde_with",

@@ -121,6 +121,14 @@ fn check_projections(
             let options = ConsolidateOptions::builder().delta_mode(delta).build();
             let (mut rebuilt, _) = consolidate_events(&decoded, &options).unwrap();
             check(&direct);
+            for record in &mut rebuilt.sessions {
+                let session = &mut record.session;
+                omit_epoch_bounds(
+                    &mut session.start_time,
+                    &mut session.end_time,
+                    session.final_metrics.as_mut(),
+                );
+            }
             assert_eq!(direct.sessions, rebuilt.sessions);
 
             // Direct projection visits branches by recency, events by fork position.
@@ -132,24 +140,103 @@ fn check_projections(
             for (mut expected, mut branch) in
                 direct.trajectories.into_iter().zip(rebuilt.trajectories)
             {
-                expected.trajectory.child_trajectory_ids.sort_unstable();
-                branch.trajectory.child_trajectory_ids.sort_unstable();
-                // Only the event export carries references to its source events.
-                branch.trajectory.parent_event_id = None;
-                for step in &mut branch.steps {
-                    step.event_ids.clear();
-                    for action in &mut step.actions {
-                        action.event_ids.clear();
-                    }
-                    if let Some(compaction) = &mut step.compaction {
-                        compaction.event_id_start = None;
-                        compaction.event_id_end = None;
-                    }
-                }
+                normalize_event_projection(&mut expected, &mut branch);
                 assert_eq!(expected, branch, "evidence={evidence}, delta={delta}");
             }
         }
     }
+}
+
+fn normalize_event_projection(
+    expected: &mut TrajectoryWithSteps,
+    branch: &mut TrajectoryWithSteps,
+) {
+    expected.trajectory.child_trajectory_ids.sort_unstable();
+    branch.trajectory.child_trajectory_ids.sort_unstable();
+    // Only the event export carries references to its source events.
+    branch.trajectory.parent_event_id = None;
+    omit_epoch_bounds(
+        &mut branch.trajectory.start_time,
+        &mut branch.trajectory.end_time,
+        branch.trajectory.final_metrics.as_mut(),
+    );
+    for (step, direct_step) in branch.steps.iter_mut().zip(&mut expected.steps) {
+        omit_epoch_bounds(&mut step.start_time, &mut step.end_time, None);
+        if let Some(metrics) = &mut step.metrics
+            && metrics
+                .response_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("mpx-turn:"))
+        {
+            metrics.response_id = None;
+        }
+        step.extensions.remove_namespace("mpx.event");
+        step.event_ids.clear();
+        for (action, direct_action) in step.actions.iter_mut().zip(&mut direct_step.actions) {
+            action.event_ids.clear();
+            if action.end_time.as_deref() == Some(EPOCH) {
+                action.end_time = None;
+            }
+            fold_plain_text(
+                &mut direct_action.output,
+                |part| part.modified_fields.is_empty() && part.extensions.is_empty(),
+                |part| &mut part.text,
+            );
+        }
+        if step.source == "agent" {
+            fold_plain_text(
+                &mut direct_step.content,
+                |part| part.modified_fields.is_empty() && part.extensions.is_empty(),
+                |part| &mut part.text,
+            );
+        }
+        if let Some(compaction) = &mut step.compaction {
+            compaction.event_id_start = None;
+            compaction.event_id_end = None;
+        }
+    }
+}
+
+const EPOCH: &str = "1970-01-01T00:00:00Z";
+
+fn omit_epoch_bounds(
+    start: &mut Option<String>,
+    end: &mut Option<String>,
+    metrics: Option<&mut mpx_atif::v2::FinalMetrics>,
+) {
+    if start.as_deref() == Some(EPOCH)
+        && end.as_deref() == Some(EPOCH)
+        && let Some(metrics) = metrics
+    {
+        metrics.total_duration_ms = None;
+    }
+    if start.as_deref() == Some(EPOCH) {
+        *start = None;
+    }
+    if end.as_deref() == Some(EPOCH) {
+        *end = None;
+    }
+}
+
+fn fold_plain_text<T>(
+    parts: &mut Vec<T>,
+    eligible: impl Fn(&T) -> bool,
+    text: impl Fn(&mut T) -> &mut Option<String>,
+) {
+    let mut folded: Vec<T> = Vec::with_capacity(parts.len());
+    for mut part in parts.drain(..) {
+        if let Some(previous) = folded.last_mut()
+            && eligible(previous)
+            && eligible(&part)
+            && let (Some(previous), Some(next)) =
+                (text(previous).as_mut(), text(&mut part).as_deref())
+        {
+            previous.push_str(next);
+        } else {
+            folded.push(part);
+        }
+    }
+    *parts = folded;
 }
 
 #[test]
@@ -231,7 +318,11 @@ fn tool_discovery_keeps_the_result_and_each_namespaced_definition() {
             let main = trajectory(doc, "main");
             let tools = &main.trajectory.agent.as_ref().unwrap().tools;
             assert_eq!(
-                tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+                tools
+                    .iter()
+                    .flatten()
+                    .map(|t| t.name.as_str())
+                    .collect::<Vec<_>>(),
                 ["devices.read", "files.read"]
             );
             for (id, count) in [("main", 2), ("main#rewind-1", 0)] {

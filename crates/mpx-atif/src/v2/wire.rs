@@ -1,6 +1,6 @@
-//! Strongly typed ATIF v2.0 (RFC 0004) NDJSON wire types and in-memory document models.
+//! Strongly typed ATIF v2.0 NDJSON wire types and in-memory document models.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU32};
 
 use bon::Builder;
 pub use mpx_model::Citation;
@@ -55,15 +55,59 @@ pub struct TruncationInfo {
     pub strategy: Option<TruncationStrategy>,
     /// Optional content-addressed or external blob containing the full payload.
     pub blob: Option<BlobReference>,
+    /// Namespaced truncation metadata.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
 }
 
-/// Local field-path truncation map attached directly to an owning object.
+/// Redaction already applied to a field.
+#[non_exhaustive]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
+pub struct RedactionInfo {
+    /// Open-vocabulary strategy, such as `omitted`, `masked`, or `hashed`.
+    #[builder(into)]
+    pub strategy: Option<String>,
+    /// Open-vocabulary reason, such as `pii`, `secret`, or `policy`.
+    #[builder(into)]
+    pub reason: Option<String>,
+    /// Machine-readable rule, detector, or entity code.
+    #[builder(into)]
+    pub code: Option<String>,
+    /// Number of redacted spans or removed elements, when known.
+    #[serde(default, with = "OptionalInteger")]
+    pub count: Option<NonZeroU32>,
+    /// Namespaced redaction metadata.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
+}
+
+/// Transformations applied to a field before export.
+#[non_exhaustive]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
+pub struct FieldModification {
+    /// Inline preview and optional reference to the full post-redaction payload.
+    pub truncation: Option<TruncationInfo>,
+    /// Redactions applied before truncation.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redactions: Vec<RedactionInfo>,
+    /// Namespaced transformation metadata.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
+    pub extensions: Extensions,
+}
+
+/// Local field-path modification map attached directly to an owning object.
 ///
 /// Keys are local paths such as `"text"`, `"reasoning.text"`, or
 /// `"arguments.content"` so consolidation never needs to rewrite array indices.
-pub type TruncatedFields = BTreeMap<String, TruncationInfo>;
+pub type ModifiedFields = BTreeMap<String, FieldModification>;
 
-/// Canonical schema version string for RFC 0004.
+/// Canonical schema version string for ATIF v2.0.
 pub const SCHEMA_VERSION: &str = "ATIF-v2.0";
 
 /// NDJSON document type declared on line 1 (`type: "meta"`).
@@ -278,6 +322,8 @@ pub struct AtifEventsDocument {
     /// Out-of-band extension records.
     #[builder(default)]
     pub extensions: Vec<ExtensionRecord>,
+    #[builder(skip)]
+    pub(super) future_rows: Option<super::io::FutureRows>,
 }
 
 /// Canonical in-memory `trajectories` document.
@@ -294,6 +340,8 @@ pub struct AtifTrajectoriesDocument {
     /// Out-of-band extension records.
     #[builder(default)]
     pub extensions: Vec<ExtensionRecord>,
+    #[builder(skip)]
+    pub(super) future_rows: Option<super::io::FutureRows>,
 }
 
 /// Caller or actor identity.
@@ -410,10 +458,10 @@ pub struct Trajectory {
     /// Human or harness notes.
     #[builder(into)]
     pub notes: Option<String>,
-    /// Local field-path truncation metadata.
+    /// Local field-path modification metadata.
     #[builder(default)]
-    #[serde(default, skip_serializing_if = "TruncatedFields::is_empty")]
-    pub truncated_fields: TruncatedFields,
+    #[serde(default, skip_serializing_if = "ModifiedFields::is_empty")]
+    pub modified_fields: ModifiedFields,
     /// Reverse-DNS/URI-namespaced metadata.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Extensions::is_empty")]
@@ -487,14 +535,13 @@ pub struct Step {
 
     /// Inference token, cost, latency, and RL metrics.
     pub metrics: Option<StepMetrics>,
-    /// Local field-path truncation metadata.
+    /// Local field-path modification metadata.
     #[builder(default)]
-    #[serde(default, skip_serializing_if = "TruncatedFields::is_empty")]
-    pub truncated_fields: TruncatedFields,
+    #[serde(default, skip_serializing_if = "ModifiedFields::is_empty")]
+    pub modified_fields: ModifiedFields,
     /// Reverse-DNS/URI-namespaced metadata.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Extensions::is_empty")]
-    #[serde(with = "crate::events::extensions")]
     pub extensions: Extensions,
 }
 
@@ -515,9 +562,9 @@ pub struct ContentPart {
     pub source: Option<MediaSource>,
     /// Positional action reference (when `type == "action"`).
     pub action_id: Option<String>,
-    /// Local field-path truncation metadata.
-    #[serde(default, skip_serializing_if = "TruncatedFields::is_empty")]
-    pub truncated_fields: TruncatedFields,
+    /// Local field-path modification metadata.
+    #[serde(default, skip_serializing_if = "ModifiedFields::is_empty")]
+    pub modified_fields: ModifiedFields,
     /// Reverse-DNS/URI-namespaced metadata.
     #[serde(default, skip_serializing_if = "Extensions::is_empty")]
     pub extensions: Extensions,
@@ -583,7 +630,7 @@ impl ContentPart {
         self.part_type = self.inferred_type().map(str::to_owned);
     }
 
-    /// Infers the RFC 0004 `type` discriminator from the populated payload field.
+    /// Infers the ATIF v2.0 `type` discriminator from the populated payload field.
     #[must_use]
     pub fn inferred_type(&self) -> Option<&'static str> {
         if self.text.is_some() {
@@ -604,7 +651,7 @@ impl ContentPart {
     /// Returns whether this part is eligible for adjacent folding during consolidation.
     #[must_use]
     pub fn is_fold_eligible(&self) -> bool {
-        self.truncated_fields.is_empty() && self.extensions.is_empty()
+        self.modified_fields.is_empty() && self.extensions.is_empty()
     }
 }
 
@@ -623,9 +670,9 @@ pub struct OutputContentPart {
     pub data: Option<Map<String, Value>>,
     /// Media payload reference.
     pub source: Option<MediaSource>,
-    /// Local field-path truncation metadata.
-    #[serde(default, skip_serializing_if = "TruncatedFields::is_empty")]
-    pub truncated_fields: TruncatedFields,
+    /// Local field-path modification metadata.
+    #[serde(default, skip_serializing_if = "ModifiedFields::is_empty")]
+    pub modified_fields: ModifiedFields,
     /// Reverse-DNS/URI-namespaced metadata.
     #[serde(default, skip_serializing_if = "Extensions::is_empty")]
     pub extensions: Extensions,
@@ -684,7 +731,7 @@ impl OutputContentPart {
     /// Returns whether this part is eligible for adjacent folding during consolidation.
     #[must_use]
     pub fn is_fold_eligible(&self) -> bool {
-        self.truncated_fields.is_empty() && self.extensions.is_empty()
+        self.modified_fields.is_empty() && self.extensions.is_empty()
     }
 }
 
@@ -831,14 +878,13 @@ pub struct Action {
     /// RFC 3339 execution end timestamp.
     #[builder(into)]
     pub end_time: Option<String>,
-    /// Local field-path truncation metadata.
+    /// Local field-path modification metadata.
     #[builder(default)]
-    #[serde(default, skip_serializing_if = "TruncatedFields::is_empty")]
-    pub truncated_fields: TruncatedFields,
+    #[serde(default, skip_serializing_if = "ModifiedFields::is_empty")]
+    pub modified_fields: ModifiedFields,
     /// Reverse-DNS/URI-namespaced metadata.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Extensions::is_empty")]
-    #[serde(with = "crate::events::extensions")]
     pub extensions: Extensions,
 }
 
@@ -873,10 +919,10 @@ pub struct ApprovalInfo {
 pub struct CanonicalMcpProvenance {
     /// Originating MCP server name.
     #[builder(into)]
-    pub server: Option<String>,
+    pub server_name: Option<String>,
     /// Tool name on the MCP server.
     #[builder(into)]
-    pub tool: Option<String>,
+    pub tool_name: Option<String>,
     /// Optional ARD URN for the MCP server.
     #[builder(into)]
     pub server_identifier: Option<String>,
@@ -884,8 +930,11 @@ pub struct CanonicalMcpProvenance {
 
 /// Canonical shell command overlay (`canonical.shell_command`).
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
 pub struct CanonicalShellCommand {
+    /// Background task or persistent shell identifier.
+    #[builder(into)]
+    pub task_id: Option<String>,
     /// Working directory.
     #[builder(into)]
     pub cwd: Option<String>,
@@ -895,6 +944,8 @@ pub struct CanonicalShellCommand {
     /// Process exit code.
     #[serde(default, with = "OptionalInteger")]
     pub exit_code: Option<i32>,
+    /// Execution timeout in seconds.
+    pub timeout_sec: Option<f64>,
 }
 
 /// Canonical file read overlay (`canonical.file_read`).
@@ -907,20 +958,50 @@ pub struct CanonicalFileRead {
     /// Target file path.
     #[builder(into)]
     pub path: Option<String>,
+    /// First requested line, inclusive and one-based.
+    #[serde(default, with = "OptionalInteger")]
+    pub line_start: Option<u32>,
+    /// Last requested line, inclusive and one-based.
+    #[serde(default, with = "OptionalInteger")]
+    pub line_end: Option<u32>,
+    /// SHA-256 URN of the file version read.
+    #[builder(into)]
+    pub digest: Option<String>,
 }
 
 /// Canonical file write/edit overlay (`canonical.file_write`).
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
 pub struct CanonicalFileWrite {
+    /// Logical storage scope.
+    #[builder(into)]
+    pub scope: Option<String>,
     /// Target file path.
     #[builder(into)]
     pub path: Option<String>,
+    /// Write operation (`create`, `edit`, or `append`).
+    #[builder(into)]
+    pub operation: Option<String>,
+    /// Patch or diff for the write.
+    #[builder(into)]
+    pub diff: Option<String>,
+    /// Number of lines added.
+    #[serde(default, with = "OptionalInteger")]
+    pub lines_added: Option<u32>,
+    /// Number of lines deleted.
+    #[serde(default, with = "OptionalInteger")]
+    pub lines_deleted: Option<u32>,
+    /// SHA-256 URN of the file before the write.
+    #[builder(into)]
+    pub before_digest: Option<String>,
+    /// SHA-256 URN of the file after the write.
+    #[builder(into)]
+    pub after_digest: Option<String>,
 }
 
 /// Canonical subagent delegation overlay (`canonical.subagent`).
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
 pub struct CanonicalSubagent {
     /// Same-file or warehouse child `trajectory_id`.
     #[builder(into)]
@@ -930,28 +1011,36 @@ pub struct CanonicalSubagent {
     pub uri: Option<String>,
     /// Subagent role or template name.
     #[builder(into)]
-    pub role: Option<String>,
+    pub agent_name: Option<String>,
+    /// Resource identifier for the subagent.
+    #[builder(into)]
+    pub agent_identifier: Option<String>,
+    /// Task prompt delegated to the subagent.
+    #[builder(into)]
+    pub prompt: Option<String>,
+    /// Informational usage for the child run.
+    pub usage: Option<FinalMetrics>,
 }
 
 /// Canonical background task status overlay (`canonical.task_status`).
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Builder, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
 pub struct CanonicalTaskStatus {
     /// Correlated background task identifier.
     #[builder(into)]
     pub task_id: Option<String>,
-    /// Reported status string.
-    #[builder(into)]
-    pub status: Option<String>,
+    /// Whether the invocation waits for the task.
+    pub wait: Option<bool>,
+    /// Maximum wait in seconds.
+    pub wait_timeout_sec: Option<f64>,
 }
 
 /// Canonical multi-action batch overlay (`canonical.multi`).
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Builder, Serialize, Deserialize)]
 pub struct CanonicalMultiAction {
     /// Contained canonical sub-actions.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub actions: Vec<CanonicalAction>,
+    pub actions: Option<Vec<CanonicalAction>>,
 }
 
 /// Domain-specific namespaced canonical action (`canonical.extension`).
@@ -973,6 +1062,9 @@ pub struct CanonicalAction {
     #[serde(rename = "type")]
     #[builder(into)]
     pub action_type: Option<String>,
+    /// Explanation supplied by the agent for invoking this action.
+    #[builder(into)]
+    pub reason: Option<String>,
     /// Orthogonal MCP server/tool provenance.
     pub mcp: Option<CanonicalMcpProvenance>,
     /// Shell command invocation.
@@ -989,7 +1081,7 @@ pub struct CanonicalAction {
     pub multi: Option<CanonicalMultiAction>,
     /// Namespaced custom canonical action.
     pub extension: Option<CanonicalExtension>,
-    /// Additional 0004-A canonical variants preserved verbatim.
+    /// Additional ATIF v2.0 canonical action variants preserved verbatim.
     #[builder(default)]
     #[serde(flatten)]
     pub extra_variants: BTreeMap<String, Value>,
@@ -1002,6 +1094,11 @@ pub struct CanonicalAction {
 impl CanonicalAction {
     /// Populates `action_type` from the active variant key (or `"mcp_tool"` when only `mcp` is set).
     pub fn populate_type(&mut self) {
+        if let Some(actions) = self.multi.as_mut().and_then(|multi| multi.actions.as_mut()) {
+            for action in actions {
+                action.populate_type();
+            }
+        }
         if self.action_type.is_some() {
             return;
         }
@@ -1210,25 +1307,17 @@ pub struct AgentMetadata {
     #[builder(into)]
     pub system_instructions: Option<String>,
     /// Discovered skills catalog.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skills: Vec<SkillDefinition>,
+    pub skills: Option<Vec<SkillDefinition>>,
     /// Configured MCP servers catalog.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mcp_servers: Vec<McpServerDefinition>,
+    pub mcp_servers: Option<Vec<McpServerDefinition>>,
     /// Configured subagent templates catalog.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub subagents: Vec<SubagentDefinition>,
+    pub subagents: Option<Vec<SubagentDefinition>>,
     /// MCP-aligned tool definitions catalog.
+    pub tools: Option<Vec<ToolDefinition>>,
+    /// Local field-path modification metadata.
     #[builder(default)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tools: Vec<ToolDefinition>,
-    /// Local field-path truncation metadata.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "TruncatedFields::is_empty")]
-    pub truncated_fields: TruncatedFields,
+    #[serde(default, skip_serializing_if = "ModifiedFields::is_empty")]
+    pub modified_fields: ModifiedFields,
     /// Reverse-DNS/URI-namespaced metadata.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Extensions::is_empty")]
@@ -1487,10 +1576,10 @@ pub struct SubagentDefinition {
     /// Optional ARD URN.
     #[builder(into)]
     pub identifier: Option<String>,
-    /// Local field-path truncation metadata.
+    /// Local field-path modification metadata.
     #[builder(default)]
-    #[serde(default, skip_serializing_if = "TruncatedFields::is_empty")]
-    pub truncated_fields: TruncatedFields,
+    #[serde(default, skip_serializing_if = "ModifiedFields::is_empty")]
+    pub modified_fields: ModifiedFields,
     /// Reverse-DNS/URI-namespaced metadata.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Extensions::is_empty")]
@@ -1552,9 +1641,7 @@ pub struct SessionPatch {
     /// Caller/actor identity.
     pub principal: Option<Principal>,
     /// Session tags.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
+    pub tags: Option<Vec<String>>,
     /// Explicit vendor-reported totals.
     pub final_metrics: Option<FinalMetrics>,
     /// Reverse-DNS/URI-namespaced metadata.
@@ -1597,22 +1684,18 @@ pub struct TrajectoryPatch {
     /// Partial or full agent configuration.
     pub agent: Option<AgentMetadata>,
     /// Environment definitions (upserted by `name`).
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub environments: Vec<EnvironmentDefinition>,
+    pub environments: Option<Vec<EnvironmentDefinition>>,
     /// Explicit vendor-reported totals.
     pub final_metrics: Option<FinalMetrics>,
     /// Trajectory tags.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
+    pub tags: Option<Vec<String>>,
     /// Human or harness notes.
     #[builder(into)]
     pub notes: Option<String>,
-    /// Local field-path truncation metadata.
+    /// Local field-path modification metadata.
     #[builder(default)]
-    #[serde(default, skip_serializing_if = "TruncatedFields::is_empty")]
-    pub truncated_fields: TruncatedFields,
+    #[serde(default, skip_serializing_if = "ModifiedFields::is_empty")]
+    pub modified_fields: ModifiedFields,
     /// Reverse-DNS/URI-namespaced metadata.
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Extensions::is_empty")]

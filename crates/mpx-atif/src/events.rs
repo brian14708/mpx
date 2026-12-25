@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use mpx_graph::{Annotation, Event, Signal};
+use mpx_model::Extensions;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 pub(crate) const NAMESPACE: &str = "mpx.events";
 
@@ -67,57 +68,9 @@ pub(crate) fn payload<'a>(events: impl ExactSizeIterator<Item = &'a Event>) -> O
     )
 }
 
-// Protocol extensions group fields in objects. Only ATIF step and action JSON
-// use a bare array for the reserved mpx.events namespace.
-pub(crate) mod extensions {
-    use mpx_model::Extensions;
-    use serde::{
-        Deserialize, Deserializer, Serializer,
-        ser::{Error as _, SerializeMap},
-    };
-    use serde_json::{Map, Value};
-
-    pub(crate) fn insert(extensions: &mut Extensions, events: Vec<Value>) {
-        extensions.insert_namespace(
-            super::NAMESPACE,
-            Map::from_iter([("events".into(), Value::Array(events))]),
-        );
-    }
-
-    pub(crate) fn serialize<S: Serializer>(
-        extensions: &Extensions,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(extensions.len()))?;
-        for (name, fields) in extensions.iter() {
-            if name == super::NAMESPACE {
-                let events = fields
-                    .get("events")
-                    .and_then(Value::as_array)
-                    .filter(|_| fields.len() == 1)
-                    .ok_or_else(|| S::Error::custom("mpx.events requires an event array"))?;
-                map.serialize_entry(name, events)?;
-            } else {
-                map.serialize_entry(name, fields)?;
-            }
-        }
-        map.end()
-    }
-
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Extensions, D::Error> {
-        #[derive(Deserialize)]
-        struct Wire {
-            #[serde(rename = "mpx.events")]
-            events: Option<Vec<Value>>,
-            #[serde(flatten)]
-            other: Extensions,
-        }
-        let Wire { events, mut other } = Wire::deserialize(deserializer)?;
-        if let Some(events) = events {
-            insert(&mut other, events);
-        }
-        Ok(other)
-    }
+pub(crate) fn insert(extensions: &mut Extensions, events: Vec<Value>) {
+    extensions.insert_namespace(
+        NAMESPACE,
+        Map::from_iter([("events".into(), Value::Array(events))]),
+    );
 }

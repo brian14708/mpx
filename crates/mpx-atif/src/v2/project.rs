@@ -227,6 +227,7 @@ impl ProjectedThread<'_> {
                 if delta {
                     branch.tws.trajectory.parent_steps_excluded = Some(true);
                 } else {
+                    branch.tws.trajectory.parent_steps_excluded = Some(false);
                     let reason = &branch.tws.trajectory.parent_reason;
                     let prefix = trunk.tws.steps[..shared].iter().cloned().map(|mut step| {
                         step.original_trajectory_id = Some(trunk.tws.trajectory_id.clone());
@@ -564,7 +565,7 @@ fn project_thread_to_v2<'a>(
             }) = &ir_act.call_locator
                 && let Some(data) = events::payload(graph.events_for_reply_block(call, *block))
             {
-                events::extensions::insert(&mut act_ext, data);
+                events::insert(&mut act_ext, data);
             }
             if options.include_evidence_extensions {
                 let mut ev = Map::new();
@@ -605,7 +606,6 @@ fn project_thread_to_v2<'a>(
                             .transpose()?,
                     )
                     .maybe_approval(ir_act.approval.as_ref().map(project_approval).transpose()?)
-                    .maybe_metrics(action_metrics(ir_act))
                     .maybe_errored(ir_act.errored)
                     .name(tool_name(
                         ir_act.name.namespace.as_deref(),
@@ -659,7 +659,7 @@ fn project_thread_to_v2<'a>(
             && let Some(call) = ir_step.call_id.as_deref()
             && let Some(data) = events::payload(graph.events_for_call(call))
         {
-            events::extensions::insert(&mut step_ext, data);
+            events::insert(&mut step_ext, data);
         }
         if options.include_evidence_extensions {
             let mut ev = Map::new();
@@ -844,7 +844,7 @@ pub(crate) fn build_session_record<'a>(
         .build()
 }
 
-/// Computes `FinalMetrics` over `steps` obeying RFC 0004's inclusive token, `total_llm_calls`,
+/// Computes `FinalMetrics` over `steps` using ATIF v2.0's inclusive token, `total_llm_calls`,
 /// all-or-nothing `total_cost_usd`, and uniform `cost_source` rollup rules.
 #[must_use]
 pub(crate) fn compute_final_metrics(
@@ -862,6 +862,7 @@ pub(crate) fn compute_final_metrics(
 #[derive(Default)]
 struct MetricsRollup {
     totals: FinalMetrics,
+    granular: BTreeMap<(Option<String>, Option<String>), GranularTokenUsage>,
     steps: u64,
     calls: u64,
     missing_cost: bool,
@@ -881,9 +882,7 @@ impl MetricsRollup {
             }
         }
         for action in &step.actions {
-            if let Some(metrics) = &action.metrics
-                && action_is_llm_call(action, metrics)
-            {
+            if let Some(metrics) = &action.metrics {
                 self.calls = self.calls.saturating_add(1);
                 self.add_metrics(metrics);
             }
@@ -894,6 +893,26 @@ impl MetricsRollup {
         fn add(total: &mut Option<u64>, value: Option<u64>) {
             if let Some(value) = value {
                 *total = Some(total.unwrap_or_default().saturating_add(value));
+            }
+        }
+
+        for slice in &metrics.granular {
+            let key = (slice.model_name.clone(), slice.modality.clone());
+            let total = self
+                .granular
+                .entry(key)
+                .or_insert_with(|| GranularTokenUsage {
+                    model_name: slice.model_name.clone(),
+                    modality: slice.modality.clone(),
+                    ..Default::default()
+                });
+            add(&mut total.input_tokens, slice.input_tokens);
+            add(&mut total.output_tokens, slice.output_tokens);
+            add(&mut total.cache_read_tokens, slice.cache_read_tokens);
+            add(&mut total.cache_write_tokens, slice.cache_write_tokens);
+            add(&mut total.reasoning_tokens, slice.reasoning_tokens);
+            if let Some(cost) = slice.cost_usd {
+                *total.cost_usd.get_or_insert(0.0) += cost;
             }
         }
 
@@ -922,10 +941,11 @@ impl MetricsRollup {
 
     fn finish(self, start_time: Option<&str>, end_time: Option<&str>) -> FinalMetrics {
         let mut totals = self.totals;
+        totals.granular = self.granular.into_values().collect();
         totals.total_steps = Some(self.steps);
         totals.total_llm_calls = Some(self.calls);
 
-        // RFC 0004 only permits a token subset alongside its inclusive total.
+        // ATIF v2.0 requires an inclusive total alongside a token subset.
         if totals.total_input_tokens.is_none() {
             totals.total_cache_read_tokens = None;
             totals.total_cache_write_tokens = None;
@@ -1009,7 +1029,7 @@ fn is_copied_context(step: &Step) -> bool {
         .unwrap_or(false)
 }
 
-/// Derives `Trajectory.status` from the last step's `stop_reason` per RFC 0004 Phase 3 Rule 6.
+/// Derives `Trajectory.status` from the last step's `stop_reason` during consolidation.
 #[must_use]
 pub(crate) fn derive_trajectory_status(steps: &[Step]) -> String {
     let Some(last) = steps.last() else {
@@ -1028,7 +1048,7 @@ pub(crate) fn derive_trajectory_status(steps: &[Step]) -> String {
     .to_owned()
 }
 
-/// Builds lightweight `meta.manifest` previews (omitting heavy catalogs per RFC 0004).
+/// Builds lightweight ATIF v2.0 `meta.manifest` previews.
 #[must_use]
 pub(crate) fn build_manifest(
     sessions: &[SessionRecord],
@@ -1366,7 +1386,7 @@ pub(crate) fn project_output_block(
         reasoning: cp.reasoning,
         data: cp.data,
         source: cp.source,
-        truncated_fields: cp.truncated_fields,
+        modified_fields: cp.modified_fields,
         extensions: cp.extensions,
     })
 }
@@ -1403,11 +1423,11 @@ fn project_media_source(
             }
         }
         ProtoMediaSource::File {
+            owner,
             file_id,
             media_type,
-            ..
         } => BlobReference::builder()
-            .uri(file_id.clone())
+            .uri(provider_file_uri(*owner, file_id))
             .media_type(
                 media_type
                     .clone()
@@ -1416,6 +1436,18 @@ fn project_media_source(
             .build(),
     };
     Some(MediaSource::builder().blob(blob).build())
+}
+
+fn provider_file_uri(owner: Option<mpx_model::FileStore>, file_id: &str) -> String {
+    use mpx_model::FileStore;
+    let provider = match owner {
+        Some(FileStore::OpenAi) => "openai",
+        Some(FileStore::Anthropic) => "anthropic",
+        Some(FileStore::Gemini) => "gemini",
+        _ => "unknown",
+    };
+    let id = percent_encoding::utf8_percent_encode(file_id, percent_encoding::NON_ALPHANUMERIC);
+    format!("mpx-file:{provider}/{id}")
 }
 
 fn decode_base64_lenient(data: &str) -> Option<Vec<u8>> {
@@ -1567,7 +1599,7 @@ fn attach_subagent_canonical(action: &mut Action, child_trajectory_id: &str) {
         }
         Some(existing) if existing.multi.is_some() => {
             if let Some(multi) = existing.multi.as_mut() {
-                multi.actions.push(
+                multi.actions.get_or_insert_default().push(
                     CanonicalAction::builder()
                         .action_type("subagent")
                         .subagent(new_sub)
@@ -1778,17 +1810,6 @@ fn project_approval(value: &mpx_graph::ApprovalInfo) -> Result<super::ApprovalIn
         .build())
 }
 
-const fn action_is_llm_call(action: &Action, m: &StepMetrics) -> bool {
-    action.model.is_some()
-        || m.input_tokens.is_some()
-        || m.output_tokens.is_some()
-        || m.cache_read_tokens.is_some()
-        || m.cache_write_tokens.is_some()
-        || m.reasoning_tokens.is_some()
-        || m.cost_usd.is_some()
-        || m.response_id.is_some()
-}
-
 pub(super) fn prune_turn_directory(tws: &mut TrajectoryWithSteps) {
     let remaining: HashSet<String> = tws
         .steps
@@ -1821,16 +1842,4 @@ pub(super) fn prune_turn_directory(tws: &mut TrajectoryWithSteps) {
                 .insert_namespace(MPX_TURN_NAMESPACE, turn_ns);
         }
     }
-}
-
-fn action_metrics(action: &mpx_graph::Action) -> Option<StepMetrics> {
-    let start = action.start_time_ns.filter(|&ns| ns != 0)?;
-    let end = action.end_time_ns.filter(|&ns| ns != 0)?;
-    let ns = end.checked_sub(start)?;
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "step durations are intentionally represented as floating-point milliseconds"
-    )]
-    let ms = ns as f64 / 1e6;
-    Some(StepMetrics::builder().duration_ms(ms).build())
 }

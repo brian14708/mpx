@@ -1,7 +1,7 @@
 //! Projection from [`mpx_graph::CallRecord`] and [`mpx_graph::MessageGraph`] sessions
-//! into ATIF v2.0 `events` documents (`.atif-e.jsonl`, RFC 0004).
+//! into ATIF v2.0 `events` documents (`.atif-e.jsonl`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bon::Builder;
 use mpx_graph::{CallMetrics, CallRecord, ThreadRole};
@@ -81,8 +81,10 @@ const EPOCH_TIMESTAMP: &str = "1970-01-01T00:00:00Z";
 /// 2. Prompt history `{ step }` / `{ action }` events from `record.request.messages`
 /// 3. The assistant response `{ step }` (or error/cancelled step) from `record.outcome`
 ///
-/// Event IDs follow RFC 0004's 1-to-K fan-out convention (`"<call_id>#1"`, ..., `"<call_id>"`
+/// Event IDs follow ATIF v2.0's 1-to-K fan-out convention (`"<call_id>#1"`, ..., `"<call_id>"`
 /// last) so later references to `<call_id>` resolve cleanly.
+/// Agent events use call-scoped correlation IDs so separately projected calls
+/// can be appended to the same trajectory. Step metrics retain provider IDs.
 ///
 /// # Errors
 /// Returns an error if graph projection or timestamp formatting fails.
@@ -320,6 +322,13 @@ fn emit_trunk(
         );
     }
     writer.steps(steps, &mut trunk_spans, None);
+    if let Some(branch) = writer.pending_branch.take() {
+        writer.push(TrajectoryEvent {
+            timestamp: writer.last_timestamp(),
+            branch: Some(branch),
+            ..TrajectoryEvent::default()
+        });
+    }
     if let Some(status) = meta.status {
         writer.patch(
             meta.end_time.unwrap_or_else(|| writer.last_timestamp()),
@@ -340,6 +349,7 @@ struct TrajectoryEvents<'a> {
     session_id: Option<&'a str>,
     trajectory_id: &'a str,
     call_id: Option<&'a str>,
+    provider_ids: HashSet<String>,
     pending_branch: Option<EventBranch>,
 }
 
@@ -358,6 +368,7 @@ impl<'a> TrajectoryEvents<'a> {
             session_id,
             trajectory_id,
             call_id,
+            provider_ids: HashSet::new(),
             pending_branch: None,
         };
         writer.patch(timestamp, header);
@@ -410,6 +421,26 @@ impl<'a> TrajectoryEvents<'a> {
         }
     }
 
+    // Each projected step is a complete turn. Reusing a correlation ID would
+    // fold it into an earlier step. Keep the provider ID in the step metrics.
+    fn turn_id(&mut self, step: &Step) -> Option<String> {
+        if step.source != "agent" {
+            return None;
+        }
+        let index = self.events.len() - self.start + 1;
+        if let Some(call) = self.call_id {
+            // Standalone calls may be appended to the same trajectory.
+            return Some(format!("mpx-turn:{call}#{index}"));
+        }
+        if let Some(id) = step.metrics.as_ref().and_then(|m| m.response_id.as_ref())
+            && !id.starts_with("mpx-turn:")
+            && self.provider_ids.insert(id.clone())
+        {
+            return Some(id.clone());
+        }
+        Some(format!("mpx-turn:{index}"))
+    }
+
     fn step(
         &mut self,
         mut step: Step,
@@ -451,19 +482,31 @@ impl<'a> TrajectoryEvents<'a> {
             .or_else(|| step.end_time.clone())
             .unwrap_or_else(|| self.last_timestamp());
         let action_ts = step.end_time.as_ref().unwrap_or(&timestamp).clone();
-        let mut fields = Map::from_iter([("complete_step".to_owned(), Value::Bool(true))]);
-        if let Some(metadata) = metadata {
-            fields.insert("branch".to_owned(), metadata);
+        let extensions = metadata.map_or_else(Extensions::new, |metadata| {
+            Extensions::new().with_namespace(
+                MPX_EVENT_NAMESPACE,
+                Map::from_iter([("branch".to_owned(), metadata)]),
+            )
+        });
+
+        if step.source == "agent" && step.content.is_empty() && step.actions.is_empty() {
+            // A recorded empty model turn still has provenance. A bare
+            // metrics or stop update would attach to the previous turn.
+            step.extensions.insert_namespace(
+                MPX_EVENT_NAMESPACE,
+                Map::from_iter([("observed_turn".to_owned(), Value::Bool(true))]),
+            );
         }
 
         let first = self.events.len();
         let branch = self.pending_branch.take();
+        let response_id = self.turn_id(&step);
         self.push(TrajectoryEvent {
             timestamp,
             branch,
-            response_id: step.metrics.as_ref().and_then(|m| m.response_id.clone()),
+            response_id,
             step: Some(step),
-            extensions: Extensions::new().with_namespace(MPX_EVENT_NAMESPACE, fields),
+            extensions,
             ..TrajectoryEvent::default()
         });
 
@@ -471,10 +514,6 @@ impl<'a> TrajectoryEvents<'a> {
             self.push(TrajectoryEvent {
                 timestamp: action.end_time.as_ref().unwrap_or(&action_ts).clone(),
                 action: Some(action),
-                extensions: Extensions::new().with_namespace(
-                    MPX_EVENT_NAMESPACE,
-                    Map::from_iter([("complete_result".to_owned(), Value::Bool(true))]),
-                ),
                 ..TrajectoryEvent::default()
             });
         }

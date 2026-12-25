@@ -1,5 +1,7 @@
-//! ATIF v2.0 (RFC 0004) implementation: wire types, graph projection, stream consolidation,
+//! [ATIF v2.0 final] wire types, graph projection, stream consolidation,
 //! inline truncation, and NDJSON / `.atif.tar.zst` I/O.
+//!
+//! [ATIF v2.0 final]: https://github.com/harbor-framework/atif/blob/66dfa36c57b2797b57950b589353c360404ecec0/spec/v2.0/SPEC.md
 
 mod archive;
 pub mod consolidate;
@@ -10,7 +12,9 @@ pub mod project;
 pub mod truncate;
 pub mod wire;
 
-pub use consolidate::{ConsolidateOptions, consolidate_events};
+pub use consolidate::{
+    ConsolidateOptions, ConsolidationFinding, consolidate_events, consolidate_events_with_findings,
+};
 pub use events::{EventsOptions, project_call_record_events, project_session_events};
 pub use io::{
     ArchiveContents, format_timestamp_ns, parse_timestamp_ns, read_archive_tar_zst,
@@ -25,9 +29,10 @@ pub use wire::{
     CanonicalMcpProvenance, CanonicalMultiAction, CanonicalShellCommand, CanonicalSubagent,
     CanonicalTaskStatus, Citation, CompactionInfo, ContentPart, DocumentManifest, DocumentMeta,
     DocumentType, EnvironmentDefinition, ErrorInfo, EventBranch, EventRecord, ExtensionPayload,
-    ExtensionRecord, FinalMetrics, GranularTokenUsage, McpServerDefinition, MediaSource,
-    ModelMetadata, OutputContentPart, Principal, ReasoningContent, SCHEMA_VERSION, SandboxInfo,
-    Session, SessionPatch, SessionRecord, SkillDefinition, Step, StepMetrics, SubagentDefinition,
-    ToolDefinition, Trajectory, TrajectoryEvent, TrajectoryPatch, TrajectoryRecord,
-    TrajectoryWithSteps, TruncatedFields, TruncationInfo, TruncationStrategy, VcsInfo,
+    ExtensionRecord, FieldModification, FinalMetrics, GranularTokenUsage, McpServerDefinition,
+    MediaSource, ModelMetadata, ModifiedFields, OutputContentPart, Principal, ReasoningContent,
+    RedactionInfo, SCHEMA_VERSION, SandboxInfo, Session, SessionPatch, SessionRecord,
+    SkillDefinition, Step, StepMetrics, SubagentDefinition, ToolDefinition, Trajectory,
+    TrajectoryEvent, TrajectoryPatch, TrajectoryRecord, TrajectoryWithSteps, TruncationInfo,
+    TruncationStrategy, VcsInfo,
 };

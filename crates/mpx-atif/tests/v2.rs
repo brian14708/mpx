@@ -1,4 +1,4 @@
-//! Integration tests verifying RFC 0004 (ATIF-v2.0) compliance across consolidation,
+//! Integration tests for final ATIF v2.0 across consolidation,
 //! `MessageGraph` projection, Delta/Self-Contained branching, truncation, and `.atif.tar.zst` I/O.
 
 use std::{
@@ -10,8 +10,8 @@ use mpx_atif::v2::{
     AtifEventsDocument, ConsolidateOptions, DocumentMeta, DocumentType, EventsOptions,
     ProjectOptions, SCHEMA_VERSION, SessionInput, TruncationConfig, TruncationInfo,
     TruncationStrategy, consolidate_events, project_call_record_events, project_session_events,
-    project_sessions, read_archive_tar_zst, read_events_jsonl, read_trajectories_jsonl,
-    write_archive_tar_zst, write_events_jsonl, write_trajectories_jsonl,
+    project_sessions, read_archive_tar_zst, read_events_jsonl, read_events_jsonl_strict,
+    read_trajectories_jsonl, write_archive_tar_zst, write_events_jsonl, write_trajectories_jsonl,
 };
 use mpx_graph::{CallMetrics, CallOutcome, CallRecord, MessageGraph, ThreadMetadata, ThreadRole};
 use mpx_model::{
@@ -165,7 +165,7 @@ fn local_media_requires_verified_bytes_once_across_both_documents() {
 }
 
 #[test]
-fn media_and_truncated_fields_share_bytes_but_keep_their_own_media_types() {
+fn media_and_modified_fields_share_bytes_but_keep_their_own_media_types() {
     let image = Block::Image(mpx_model::ImageBlock::new(mpx_model::MediaSource::Base64 {
         media_type: "image/png".into(),
         data: "aGVsbG8=".into(),
@@ -196,7 +196,10 @@ fn media_and_truncated_fields_share_bytes_but_keep_their_own_media_types() {
         let media = &steps[0].content[0].source.as_ref().unwrap().blob;
         assert_eq!(media.media_type, "image/png");
         if limit.is_some() {
-            let text = steps[1].content[0].truncated_fields["text"]
+            let text = steps[1].content[0].modified_fields["text"]
+                .truncation
+                .as_ref()
+                .unwrap()
                 .blob
                 .as_ref()
                 .unwrap();
@@ -326,7 +329,7 @@ fn trajectory_ownership_is_checked_before_deduplicating_events() {
 
 #[test]
 fn extension_ownership_must_agree_with_the_target_trajectory() {
-    let mut events = read_events_jsonl(RFC0004B_SESSION_EVENTS.as_bytes()).unwrap();
+    let mut events = read_events_jsonl(REFERENCE_SESSION_EVENTS.as_bytes()).unwrap();
     let (mut doc, _) = consolidate_events(&events, &ConsolidateOptions::default()).unwrap();
     events.extensions[0].session_id = Some("other".into());
     assert!(consolidate_events(&events, &ConsolidateOptions::default()).is_err());
@@ -376,12 +379,58 @@ fn consolidation_preserves_deep_ancestry_and_rejects_cycles() {
 }
 
 #[test]
+fn crash_recovery_accepts_only_torn_final_utf8() {
+    let first = br#"{"type":"event","trajectory_id":"t","event":{"timestamp":"2026-10-30T18:00:01Z","event_id":"one","step":{"source":"user"}}}
+"#;
+    let second = br#"{"type":"event","trajectory_id":"t","event":{"event_id":"two","step":{"source":"user","content":[{"text":""#;
+    for split in 1..4 {
+        let torn = [&first[..], second, &"🌍".as_bytes()[..split]].concat();
+        let recovered = read_events_jsonl(&torn[..]).unwrap();
+        assert_eq!(recovered.events.len(), 1);
+        assert_eq!(recovered.events[0].event.event_id, "one");
+        assert!(read_events_jsonl_strict(&torn[..]).is_err());
+        let middle = [&torn[..], b"\n", first].concat();
+        assert!(read_events_jsonl(&middle[..]).is_err());
+    }
+    let invalid = [&first[..], second, b"\xff"].concat();
+    assert!(read_events_jsonl(&invalid[..]).is_err());
+}
+
+#[test]
+fn repeated_event_headers_cannot_change_schema_mid_stream() {
+    let current =
+        r#"{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events"}}"#;
+    let future = current.replace("v2.0", "v2.1");
+    let event = r#"{"type":"event","trajectory_id":"t","event":{"timestamp":"2026-10-30T18:00:01Z","event_id":"one","step":{"source":"user"}}}"#;
+    let next = event.replace("one", "two");
+    for (a, b) in [
+        (current, future.as_str()),
+        (&future, current),
+        ("", &future),
+    ] {
+        let mixed = format!("{a}\n{event}\n{b}\n{next}\n");
+        assert!(read_events_jsonl(mixed.as_bytes()).is_err());
+        assert!(read_events_jsonl_strict(mixed.as_bytes()).is_err());
+    }
+    for header in [current, &future] {
+        let input = format!("{header}\n{event}\n{header}\n{next}\n");
+        let doc = read_events_jsonl_strict(input.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        write_events_jsonl(&doc, &mut out).unwrap();
+        let reread = read_events_jsonl_strict(&out[..]).unwrap();
+        assert_eq!(reread.events.len(), 2);
+        assert_eq!(reread.events, doc.events);
+    }
+}
+
+#[test]
 fn finalized_events_require_complete_values_but_no_trailing_newline() {
-    let valid = br#"{"type":"event","trajectory_id":"t","event":{"timestamp":"2026-10-30T18:00:01Z","event_id":"one"}}"#;
-    let complete = mpx_atif::v2::read_events_jsonl_strict(valid.as_slice()).unwrap();
+    let valid = br#"{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events"}}
+{"type":"event","trajectory_id":"t","event":{"timestamp":"2026-10-30T18:00:01Z","event_id":"one","step":{"source":"user"}}}"#;
+    let complete = read_events_jsonl_strict(valid.as_slice()).unwrap();
     assert_eq!(complete.events.len(), 1);
     let truncated = &valid[..valid.len() - 1];
-    assert!(mpx_atif::v2::read_events_jsonl_strict(truncated).is_err());
+    assert!(read_events_jsonl_strict(truncated).is_err());
     assert_eq!(read_events_jsonl(truncated).unwrap().events.len(), 0);
     let broken_middle = [truncated, b"\n", valid].concat();
     assert!(read_events_jsonl(broken_middle.as_slice()).is_err());
@@ -427,7 +476,7 @@ fn readers_skip_unknown_rows_but_reject_malformed_known_rows() {
     assert!(read_trajectories_jsonl(Cursor::new(dup_traj)).is_err());
 }
 
-const RFC0004B_SESSION_EVENTS: &str = r#"{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events","create_time":"2026-10-30T18:00:00Z"}}
+const REFERENCE_SESSION_EVENTS: &str = r#"{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events","create_time":"2026-10-30T18:00:00Z"}}
 {"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-0","timestamp":"2026-10-30T18:00:00Z","trajectory":{"agent":{"name":"claude-code","version":"2.0.15","model":{"name":"claude-sonnet-4-5","provider":"anthropic"}},"environments":[{"os":"linux","cwd":"/workspace"}]}}}
 {"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-1","timestamp":"2026-10-30T18:00:01Z","step":{"source":"user","content":[{"text":"Run pytest on auth."}]}}}
 {"type":"event","session_id":"sess-1","trajectory_id":"traj-1","event":{"event_id":"ev-2","timestamp":"2026-10-30T18:00:02Z","response_id":"msg_01","step":{"source":"agent","content":[{"reasoning":{"text":"I'll run pytest on test_auth.py."}}],"metrics":{"input_tokens":1200,"output_tokens":0,"cache_read_tokens":1000}}}}
@@ -440,8 +489,8 @@ const RFC0004B_SESSION_EVENTS: &str = r#"{"type":"meta","meta":{"schema_version"
 "#;
 
 #[test]
-fn consolidates_rfc0004b_reference_fixture() {
-    let events = read_events_jsonl(Cursor::new(RFC0004B_SESSION_EVENTS)).unwrap();
+fn consolidates_reference_session() {
+    let events = read_events_jsonl(Cursor::new(REFERENCE_SESSION_EVENTS)).unwrap();
     assert_eq!(events.meta.schema_version, SCHEMA_VERSION);
     assert_eq!(events.meta.document_type, DocumentType::Events);
     assert_eq!(events.events.len(), 8);
@@ -458,6 +507,76 @@ fn consolidates_rfc0004b_reference_fixture() {
 
     assert_reference_rollup(&doc);
     assert_reference_trajectories(&doc);
+}
+
+#[test]
+fn final_field_modifications_survive_consolidation_and_offloading() {
+    let input = br#"{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events"}}
+{"type":"event","trajectory_id":"t1","event":{"event_id":"e0","timestamp":"2026-10-30T18:00:00Z","trajectory":{"agent":{"name":"fixture"}}}}
+{"type":"event","trajectory_id":"t1","event":{"event_id":"e1","timestamp":"2026-10-30T18:00:01Z","step":{"source":"user","content":[{"text":"before"},{"text":"[masked] work item","modified_fields":{"text":{"redactions":[{"strategy":"masked","reason":"secret","count":1},{}],"extensions":{"com.example.review":{"source":"fixture"}}}}}]}}}
+"#;
+    let events = read_events_jsonl(input.as_slice()).unwrap();
+    let options = ConsolidateOptions::builder()
+        .truncation(TruncationConfig {
+            max_inline_bytes: Some(8),
+            offload_blobs: true,
+            ..TruncationConfig::default()
+        })
+        .build();
+    let (doc, blobs) = consolidate_events(&events, &options).unwrap();
+    let content = &doc.trajectories[0].steps[0].content;
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0].text.as_deref(), Some("before"));
+    assert_eq!(content[1].text.as_deref(), Some("[masked]"));
+
+    let field = &content[1].modified_fields["text"];
+    let original =
+        &events.events[1].event.step.as_ref().unwrap().content[1].modified_fields["text"];
+    assert_eq!(field.redactions, original.redactions);
+    assert_eq!(field.extensions, original.extensions);
+    let blob = field.truncation.as_ref().unwrap().blob.as_ref().unwrap();
+    assert_eq!(blobs.len(), 1);
+    assert_eq!(blobs[0].bytes, b"[masked] work item");
+
+    let mut archive = Vec::new();
+    write_archive_tar_zst(&doc, &blobs, Some(&events), &mut archive).unwrap();
+    let decoded = read_archive_tar_zst(archive.as_slice()).unwrap();
+    assert_eq!(decoded.trajectories, doc);
+    assert_eq!(decoded.events.as_ref(), Some(&events));
+    assert_eq!(decoded.blobs[blob.uri.as_ref().unwrap()], blobs[0].bytes);
+}
+
+#[test]
+fn final_canonical_action_fields_survive_event_updates() {
+    let input = br#"{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events"}}
+{"type":"event","trajectory_id":"t1","event":{"event_id":"e0","timestamp":"2026-10-30T18:00:00Z","trajectory":{"agent":{"name":"fixture"}}}}
+{"type":"event","trajectory_id":"t1","event":{"event_id":"e1","timestamp":"2026-10-30T18:00:01Z","action":{"action_id":"a1","name":"Read","canonical":{"reason":"Check the configuration","mcp":{"server_name":"filesystem","tool_name":"read"},"file_read":{"path":"settings.toml","line_start":1}}}}}
+{"type":"event","trajectory_id":"t1","event":{"event_id":"e2","timestamp":"2026-10-30T18:00:02Z","action":{"action_id":"a1","canonical":{"file_read":{"line_end":10}}}}}
+"#;
+    let events = read_events_jsonl(input.as_slice()).unwrap();
+    let (doc, _) = consolidate_events(&events, &ConsolidateOptions::default()).unwrap();
+    let canonical = &doc.trajectories[0].steps[0].actions[0].canonical;
+    assert_eq!(
+        serde_json::to_value(canonical).unwrap(),
+        json!({
+            "type": "file_read",
+            "reason": "Check the configuration",
+            "mcp": {"server_name": "filesystem", "tool_name": "read"},
+            "file_read": {"path": "settings.toml", "line_start": 1, "line_end": 10}
+        })
+    );
+}
+
+#[test]
+fn incomplete_trajectory_snapshots_can_be_written() {
+    let input = br#"{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events"}}
+{"type":"event","trajectory_id":"t1","event":{"event_id":"e0","timestamp":"2026-10-30T18:00:00Z","action":{"action_id":"a1"}}}
+"#;
+    let events = read_events_jsonl(input.as_slice()).unwrap();
+    let (doc, _) = consolidate_events(&events, &ConsolidateOptions::default()).unwrap();
+    let mut bytes = Vec::new();
+    write_trajectories_jsonl(&doc, &mut bytes).unwrap();
+    assert_eq!(read_trajectories_jsonl(bytes.as_slice()).unwrap(), doc);
 }
 
 fn assert_reference_rollup(doc: &mpx_atif::v2::AtifTrajectoriesDocument) {
@@ -591,7 +710,7 @@ fn consolidates_unkeyed_codex_stream_with_synthesized_action_marker() {
 "#;
 
     // Also verifies lenient protojson string integers, unknown record skipping, and crash-tolerant final line.
-    assert!(mpx_atif::v2::read_events_jsonl_strict(Cursor::new(codex_events)).is_err());
+    assert!(read_events_jsonl_strict(Cursor::new(codex_events)).is_err());
     let events = read_events_jsonl(Cursor::new(codex_events)).unwrap();
     let (doc, _) = consolidate_events(&events, &ConsolidateOptions::default()).unwrap();
     assert_eq!(doc.trajectories.len(), 1);
@@ -793,9 +912,10 @@ fn projects_graph_with_delegation_enrichment_truncation_and_tar_zst_archive() {
     let out_part = &main.steps[1].actions[0].output[0];
     assert_eq!(out_part.text.as_deref().map(str::len), Some(256));
     let trunc = out_part
-        .truncated_fields
+        .modified_fields
         .get("text")
-        .expect("truncated_fields['text']");
+        .and_then(|field| field.truncation.as_ref())
+        .expect("text truncation");
     assert_eq!(trunc.original_bytes, Some(4096));
     let blob_ref = trunc.blob.as_ref().expect("blob reference");
     assert!(
@@ -824,7 +944,7 @@ fn projects_graph_with_delegation_enrichment_truncation_and_tar_zst_archive() {
 
 #[test]
 fn transparent_zstd_and_gzip_ndjson_decompression() {
-    let events = read_events_jsonl(Cursor::new(RFC0004B_SESSION_EVENTS)).unwrap();
+    let events = read_events_jsonl(Cursor::new(REFERENCE_SESSION_EVENTS)).unwrap();
     let (doc, _) = consolidate_events(&events, &ConsolidateOptions::default()).unwrap();
     let mut plain = Vec::new();
     write_trajectories_jsonl(&doc, &mut plain).unwrap();
@@ -872,7 +992,7 @@ fn consolidate_merges_catalogs_compaction_mcp_and_nested_branches() {
 {"type":"event","trajectory_id":"t1","event":{"event_id":"e0","timestamp":"2026-10-30T18:00:00Z","trajectory":{"agent":{"name":"agent","tools":[{"name":"Bash","description":"Run shell"}]},"environments":[{"name":"dev","os":"linux","cwd":"/repo","sandbox":{"type":"docker","network_restricted":true}}]}}}
 {"type":"event","trajectory_id":"t1","event":{"event_id":"e1","timestamp":"2026-10-30T18:00:01Z","trajectory":{"agent":{"tools":[{"name":"Bash","executor":"environment"}]},"environments":[{"name":"dev","sandbox":{"image":"rust:1.88"}}]}}}
 {"type":"event","trajectory_id":"t1","event":{"event_id":"e2","timestamp":"2026-10-30T18:00:05Z","step":{"source":"agent","start_time":"2026-10-30T18:00:02Z","content":[{"action_id":"a1"}],"actions":[{"action_id":"a1","type":"tool","name":"mcp__fs__read","canonical":{"file_read":{"path":"/etc/hosts"}}}]}}}
-{"type":"event","trajectory_id":"t1","event":{"event_id":"e2b","timestamp":"2026-10-30T18:00:06Z","action":{"action_id":"a1","canonical":{"mcp":{"server":"fs","tool":"read"}}}}}
+{"type":"event","trajectory_id":"t1","event":{"event_id":"e2b","timestamp":"2026-10-30T18:00:06Z","action":{"action_id":"a1","canonical":{"mcp":{"server_name":"fs","tool_name":"read"}}}}}
 {"type":"event","trajectory_id":"t1","event":{"event_id":"e3","timestamp":"2026-10-30T18:00:07Z","step":{"source":"system","compaction":{"trigger":"limit","boundary":"replace","event_id_start":"e2","event_id_end":"e2","tokens_before":10000}}}}
 {"type":"event","trajectory_id":"t1","event":{"event_id":"e4","timestamp":"2026-10-30T18:00:08Z","step":{"source":"system","compaction":{"summary":"Compacted summary","tokens_after":500}}}}
 "#;
@@ -880,7 +1000,14 @@ fn consolidate_merges_catalogs_compaction_mcp_and_nested_branches() {
     let (doc, _) = consolidate_events(&events, &ConsolidateOptions::default()).unwrap();
     let traj = &doc.trajectories[0];
 
-    let bash = &traj.trajectory.agent.as_ref().unwrap().tools[0];
+    let bash = &traj
+        .trajectory
+        .agent
+        .as_ref()
+        .unwrap()
+        .tools
+        .as_ref()
+        .unwrap()[0];
     assert_eq!(bash.description.as_deref(), Some("Run shell"));
     assert_eq!(bash.executor.as_deref(), Some("environment"));
     let sandbox = traj.trajectory.environments[0].sandbox.as_ref().unwrap();
@@ -899,7 +1026,10 @@ fn consolidate_merges_catalogs_compaction_mcp_and_nested_branches() {
         Some("/etc/hosts")
     );
     assert_eq!(
-        canonical.mcp.as_ref().and_then(|m| m.server.as_deref()),
+        canonical
+            .mcp
+            .as_ref()
+            .and_then(|m| m.server_name.as_deref()),
         Some("fs")
     );
 
@@ -1098,11 +1228,16 @@ fn project_delta_rollups_multi_session_uniqueness_and_json_truncation() {
         .agent
         .as_ref()
         .unwrap()
-        .subagents[0];
-    assert!(sub.truncated_fields.contains_key("system_instructions"));
+        .subagents
+        .as_ref()
+        .unwrap()[0];
+    assert!(sub.modified_fields.contains_key("system_instructions"));
     let part = &trunc_doc.trajectories[0].steps[0].content[0];
     assert_eq!(
-        part.truncated_fields["data.rows"]
+        part.modified_fields["data.rows"]
+            .truncation
+            .as_ref()
+            .unwrap()
             .blob
             .as_ref()
             .map(|b| b.media_type.as_str()),
@@ -1111,10 +1246,84 @@ fn project_delta_rollups_multi_session_uniqueness_and_json_truncation() {
     assert!(part.data.as_ref().unwrap()["rows"].is_array());
     assert!(
         trunc_doc.trajectories[0].steps[0].actions[0]
-            .truncated_fields
+            .modified_fields
             .contains_key("arguments.payload")
     );
     assert_eq!(blobs.len(), 2);
+}
+
+#[test]
+fn explicit_turn_ids_take_precedence_over_provider_ids() {
+    let input = br#"{"type":"event","trajectory_id":"t","event":{"event_id":"a","timestamp":"2026-10-30T18:00:01Z","response_id":"mpx-turn:1","step":{"source":"agent","content":[{"text":"first"}],"metrics":{"response_id":"mpx-turn:2"}}}}
+{"type":"event","trajectory_id":"t","event":{"event_id":"b","timestamp":"2026-10-30T18:00:02Z","response_id":"mpx-turn:2","step":{"source":"agent","content":[{"text":"second"}]}}}"#;
+    let events = read_events_jsonl_strict(&input[..]).unwrap();
+    let (doc, _) = consolidate_events(&events, &ConsolidateOptions::default()).unwrap();
+    assert_eq!(doc.trajectories[0].steps.len(), 2);
+}
+
+#[test]
+fn projected_turns_stay_distinct_when_provider_ids_repeat_or_are_missing() {
+    for id in ["same", "", "mpx-turn:5"] {
+        let reply = |text: &str| {
+            ModelResponse::builder()
+                .id(id)
+                .model(CLAUDE_MODEL)
+                .content([Block::text(text)])
+                .usage(Usage::builder().input_tokens(10).output_tokens(2).build())
+                .build()
+        };
+        let first = main_call("a", 1, [Message::user("start")], reply("first"));
+        let mut second = main_call("b", 2, [Message::user("continue")], reply("second"));
+        let mut standalone = Vec::new();
+        for call in [&first, &second] {
+            standalone.extend(
+                project_call_record_events(
+                    Some("s"),
+                    "main",
+                    call,
+                    None,
+                    &EventsOptions::default(),
+                )
+                .unwrap(),
+            );
+        }
+        second.request.messages = vec![
+            Message::user("start"),
+            first.outcome.reply().unwrap().into_owned(),
+            Message::user("continue"),
+        ];
+        let graph = MessageGraph::from_calls("s", [first, second]).unwrap();
+        let session = project_session_events(
+            &[SessionInput {
+                graph: &graph,
+                extensions: &[],
+            }],
+            &EventsOptions::default(),
+        )
+        .unwrap();
+        let calls = AtifEventsDocument::builder()
+            .meta(session.meta.clone())
+            .events(standalone)
+            .build();
+        for events in [session, calls] {
+            let (doc, _) = consolidate_events(&events, &ConsolidateOptions::default()).unwrap();
+            let steps = &doc.trajectories[0].steps;
+            assert_eq!(steps.len(), 4);
+            for (step, expected) in [(&steps[1], "first"), (&steps[3], "second")] {
+                assert_eq!(step.content[0].text.as_deref(), Some(expected));
+                if !id.is_empty() {
+                    assert_eq!(
+                        step.metrics.as_ref().unwrap().response_id.as_deref(),
+                        Some(id)
+                    );
+                }
+            }
+            let metrics = doc.sessions[0].session.final_metrics.as_ref().unwrap();
+            assert_eq!(metrics.total_llm_calls, Some(2));
+            assert_eq!(metrics.total_input_tokens, Some(20));
+            assert_eq!(metrics.total_output_tokens, Some(4));
+        }
+    }
 }
 
 #[test]
@@ -1330,11 +1539,14 @@ fn projects_call_record_and_session_events_round_trip_through_consolidation() {
     let trunk = &consolidated.trajectories[0];
     assert_eq!(trunk.trajectory_id, "main");
     assert_eq!(trunk.steps.len(), 3);
-    // The tool ran after the model reply. Only the action has an observed end time.
-    assert!(trunk.steps[1].end_time.is_none());
+    // R2 extends the consolidated step to the tool result.
+    assert_eq!(
+        trunk.steps[1].end_time.as_deref(),
+        Some("1970-01-01T00:00:01.802Z")
+    );
     let action = &trunk.steps[1].actions[0];
     assert_eq!(action.errored, Some(false));
-    assert_eq!(action.metrics.as_ref().unwrap().duration_ms, Some(2.0));
+    assert!(action.metrics.is_none());
     assert_eq!(action.approval.as_ref().unwrap().decision, "approved");
     assert_eq!(action.end_time.as_deref(), Some("1970-01-01T00:00:01.802Z"));
     assert!(trunk.steps[1].extensions.namespace("mpx.turn").is_some());
@@ -1493,7 +1705,7 @@ fn linked_events_export_their_attributes_and_preserve_timing_rollups() {
         serde_json::from_value::<mpx_atif::v2::Step>(wire_step.clone()).unwrap(),
         *agent_step
     );
-    let events = &wire_step["extensions"]["mpx.events"];
+    let events = &wire_step["extensions"]["mpx.events"]["events"];
     assert_eq!(events.as_array().unwrap().len(), 2);
     assert_eq!(
         events[0],
@@ -1535,7 +1747,7 @@ fn linked_events_export_their_attributes_and_preserve_timing_rollups() {
     assert!(step["tool_calls"][0].get("extra").is_none());
     let tool = &step["tool_calls"][1];
     assert_eq!(tool["tool_call_id"], "call_1");
-    let action_events = &wire_step["actions"][1]["extensions"]["mpx.events"];
+    let action_events = &wire_step["actions"][1]["extensions"]["mpx.events"]["events"];
     assert_eq!(&tool["extra"]["mpx.events"], action_events);
     assert_eq!(action_events[0]["name"], "tool.execution");
     assert_eq!(action_events[0]["duration_ms"], 5);
@@ -1543,10 +1755,11 @@ fn linked_events_export_their_attributes_and_preserve_timing_rollups() {
     assert!(action_events[0].get("sequence").is_none());
     assert!(action_events[0].get("trace").is_none());
     assert!(action_events[0].get("source").is_none());
-    let empty = json!({"step_id": 1, "source": "user", "extensions": {"mpx.events": []}});
+    let empty =
+        json!({"step_id": 1, "source": "user", "extensions": {"mpx.events": {"events": []}}});
     let decoded: mpx_atif::v2::Step = serde_json::from_value(empty).unwrap();
     assert_eq!(
-        serde_json::to_value(decoded).unwrap()["extensions"]["mpx.events"],
+        serde_json::to_value(decoded).unwrap()["extensions"]["mpx.events"]["events"],
         json!([])
     );
 
@@ -1554,4 +1767,105 @@ fn linked_events_export_their_attributes_and_preserve_timing_rollups() {
     let fm = traj.trajectory.final_metrics.as_ref().unwrap();
     assert_eq!(fm.total_llm_calls, Some(1));
     assert_eq!(fm.total_cost_usd, Some(0.0125));
+}
+
+#[test]
+fn provider_files_remain_external_and_other_archive_refs_require_bytes() {
+    use mpx_model::{FileBlock, FileStore, MediaSource};
+
+    let project = |media| {
+        let graph = MessageGraph::from_calls(
+            "session",
+            [CallRecord::new(
+                "call",
+                1,
+                ModelRequest::new(
+                    "test",
+                    vec![Message::new(
+                        Role::User,
+                        [Block::from(FileBlock::new(media))],
+                    )],
+                ),
+                ModelResponse::builder()
+                    .model("test")
+                    .content([Block::text("Done")])
+                    .build(),
+            )],
+        )
+        .unwrap();
+        project_sessions(
+            &[SessionInput {
+                graph: &graph,
+                extensions: &[],
+            }],
+            &ProjectOptions::default(),
+        )
+        .unwrap()
+    };
+
+    let (doc, blobs) = project(MediaSource::file(FileStore::OpenAi, "file_1"));
+    let mut archive = Vec::new();
+    write_archive_tar_zst(&doc, &blobs, None, &mut archive).unwrap();
+    let archive = read_archive_tar_zst(archive.as_slice()).unwrap();
+    let blob = &archive.trajectories.trajectories[0].steps[0].content[0]
+        .source
+        .as_ref()
+        .unwrap()
+        .blob;
+    assert_eq!(blob.uri.as_deref(), Some("mpx-file:openai/file%5F1"));
+    assert!(archive.blobs.keys().next().is_none());
+
+    let (doc, blobs) = project(MediaSource::blob(
+        mpx_model::BlobReference::builder()
+            .uri("media/input.pdf")
+            .media_type("application/pdf")
+            .build(),
+    ));
+    let error = write_archive_tar_zst(&doc, &blobs, None, Vec::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("missing archive entry media/input.pdf")
+    );
+}
+
+#[test]
+fn a_tool_internal_llm_with_unknown_cost_makes_the_rollup_partial() {
+    let input = br#"{"type":"meta","meta":{"schema_version":"ATIF-v2.0","document_type":"events"}}
+{"type":"event","trajectory_id":"t","event":{"event_id":"header","timestamp":"2026-10-30T00:00:00Z","trajectory":{"agent":{"name":"agent"}}}}
+{"type":"event","trajectory_id":"t","event":{"event_id":"turn","timestamp":"2026-10-30T00:00:01Z","step":{"source":"agent","content":[{"text":"Computing"}],"metrics":{"cost_usd":0.01},"actions":[{"action_id":"a","name":"internal_model","metrics":{"duration_ms":50}}]}}}
+"#;
+    let events = read_events_jsonl_strict(input.as_slice()).unwrap();
+    let (doc, _) = consolidate_events(&events, &ConsolidateOptions::default()).unwrap();
+    let metrics = doc.trajectories[0]
+        .trajectory
+        .final_metrics
+        .as_ref()
+        .unwrap();
+    assert_eq!(metrics.total_llm_calls, Some(2));
+    assert_eq!(metrics.total_cost_usd, None);
+}
+
+#[test]
+fn future_minor_records_round_trip_with_opaque_payloads() {
+    let header = r#"{"type":"meta","meta":{"schema_version":"ATIF-v2.1","document_type":"events","future_hint":true}}"#;
+    let event = r#"{"type":"event","trajectory_id":"t","event":{"event_id":"e","timestamp":"2026-10-30T00:00:00Z","step":{"source":"agent","content":[{"type":"future","payload":{"value":1}}]}}}"#;
+    let input = format!("{header}\n{{\"type\":\"unknown\"}}\n{event}\n");
+    let mut document = read_events_jsonl_strict(input.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    write_events_jsonl(&document, &mut out).unwrap();
+    let rows: Vec<serde_json::Value> = std::str::from_utf8(&out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            serde_json::from_str::<serde_json::Value>(header).unwrap(),
+            serde_json::from_str(event).unwrap()
+        ]
+    );
+    document.events.clear();
+    assert!(write_events_jsonl(&document, &mut Vec::new()).is_err());
 }

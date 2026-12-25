@@ -85,10 +85,10 @@ struct Run {
 pub(crate) enum ExportFormat {
     /// ATIF v1.8 JSONL.
     V1,
-    /// ATIF v2.0 (RFC 0004) consolidated trajectories NDJSON or .tar.zst archive.
+    /// ATIF v2.0 consolidated trajectories NDJSON or .tar.zst archive.
     #[default]
     V2,
-    /// ATIF v2.0 (RFC 0004) append-only events NDJSON (.atif-e.jsonl).
+    /// ATIF v2.0 append-only events NDJSON (.atif-e.jsonl).
     V2Events,
     /// WARC 1.1 archive of captured gateway and upstream HTTP exchanges.
     Warc,

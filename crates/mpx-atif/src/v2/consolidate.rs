@@ -1,4 +1,4 @@
-//! Normative 3-Phase Stream Consolidation Algorithm (`events` -> `trajectories`) per RFC 0004.
+//! ATIF v2.0 three-phase stream consolidation (`events` to `trajectories`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::Result;
 
 use super::{
-    events::{MPX_EVENT_NAMESPACE, ProjectedBranch},
+    events::ProjectedBranch,
     persistent::{PersistentMap, PersistentSteps},
     project::{
         build_manifest, build_session_record, compute_final_metrics, compute_step_time_bounds,
@@ -96,24 +96,71 @@ impl AtifTrajectoriesDocument {
     }
 }
 
-/// Deterministically consolidates an ATIF v2.0 `events` document into a `trajectories` document.
+/// Recoverable issue detected during ATIF v2.0 consolidation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsolidationFinding {
+    /// An event paired a branch jump with a metadata or action payload.
+    BranchIgnored,
+    /// A later event reused an event ID in the same scope.
+    DuplicateEventId,
+    /// An event had an invalid payload or routing envelope and was skipped.
+    InvalidEventPayload,
+    /// A consolidated action lacks a required name.
+    MissingActionName,
+    /// A consolidated trajectory lacks a required agent name.
+    MissingAgentName,
+    /// A branch references an unknown or ineligible event.
+    UnknownBranchTarget,
+}
+
+impl ConsolidationFinding {
+    /// Upstream ATIF conformance rule identifier.
+    #[must_use]
+    pub const fn rule(self) -> &'static str {
+        match self {
+            Self::BranchIgnored => "consolidation-branch-ignored",
+            Self::DuplicateEventId => "consolidation-duplicate-event-id",
+            Self::InvalidEventPayload => "consolidation-invalid-event-payload",
+            Self::MissingActionName => "consolidation-missing-action-name",
+            Self::MissingAgentName => "consolidation-missing-agent-name",
+            Self::UnknownBranchTarget => "consolidation-unknown-branch-target",
+        }
+    }
+}
+
+/// Consolidates an ATIF v2.0 events document into an in-memory trajectory snapshot.
 ///
-/// Implements RFC 0004 Phases 1–3:
-/// 1. DAG Linearization (winning trunk and off-trunk rewind, retry, or interrupted branches)
-/// 2. 3-State Turn Machine (`IDLE`, `GENERATING`, `OBSERVED`) with `R2`–`R10` folding
-/// 3. Derived fields (`type` discriminators, `step_id`, lineage, status, metrics, truncation, manifest)
+/// Incomplete streams can produce snapshots before supplying all required names.
 ///
 /// # Errors
-/// Returns an error for cycles in trajectory lineage or a trajectory ID
-/// claimed by different sessions, even when the conflicting event ID repeats.
-#[expect(
-    clippy::too_many_lines,
-    reason = "event consolidation coordinates document ordering, lineage checks, and trajectory assembly"
-)]
+/// Returns an error for cycles or conflicting trajectory ownership.
 pub fn consolidate_events(
     events_doc: &AtifEventsDocument,
     options: &ConsolidateOptions,
 ) -> Result<(AtifTrajectoriesDocument, Vec<OffloadedBlob>)> {
+    consolidate_events_with_findings(events_doc, options, |_| {})
+}
+
+/// Consolidates events and reports recoverable findings with their event or
+/// trajectory identifier.
+///
+/// # Errors
+/// Returns an error for cycles, conflicting trajectory ownership, or an opaque
+/// future-minor event stream.
+#[expect(
+    clippy::too_many_lines,
+    reason = "event consolidation coordinates ordering, lineage, and trajectory assembly"
+)]
+pub fn consolidate_events_with_findings(
+    events_doc: &AtifEventsDocument,
+    options: &ConsolidateOptions,
+    mut report: impl FnMut((ConsolidationFinding, &str)),
+) -> Result<(AtifTrajectoriesDocument, Vec<OffloadedBlob>)> {
+    if events_doc.future_rows.is_some() {
+        return Err(crate::Error::Invalid(
+            "cannot consolidate opaque future-minor events".into(),
+        ));
+    }
     let owners = trajectory_owners(Some(events_doc), None)?;
     let mut seen_session_events = HashSet::new();
     let mut seen_traj_events = HashSet::new();
@@ -125,21 +172,49 @@ pub fn consolidate_events(
     for rec in &events_doc.events {
         let ev = &rec.event;
 
-        // Session patch event.
+        let payload_count = [
+            ev.session.is_some(),
+            ev.trajectory.is_some(),
+            ev.step.is_some(),
+            ev.action.is_some(),
+        ]
+        .into_iter()
+        .filter(|present| *present)
+        .count();
+        let session_event = ev.session.is_some();
+        let scope = if session_event && rec.trajectory_id.is_none() {
+            rec.session_id.as_ref()
+        } else if session_event {
+            None
+        } else {
+            rec.trajectory_id.as_ref()
+        };
+        let Some(scope) = scope.filter(|id| !id.is_empty()) else {
+            report((ConsolidationFinding::InvalidEventPayload, &ev.event_id));
+            continue;
+        };
+        if payload_count > 1 || (payload_count == 0 && ev.branch.is_none()) {
+            report((ConsolidationFinding::InvalidEventPayload, &ev.event_id));
+            continue;
+        }
+        if ev.branch.is_some() && (session_event || ev.trajectory.is_some() || ev.action.is_some())
+        {
+            report((ConsolidationFinding::BranchIgnored, &ev.event_id));
+        }
+
         if let Some(sp) = &ev.session {
-            if let Some(sid) = &rec.session_id
-                && seen_session_events.insert((sid, &ev.event_id))
-            {
-                let entry = session_patches.entry(sid.clone()).or_default();
+            if seen_session_events.insert((scope, &ev.event_id)) {
+                let entry = session_patches.entry(scope.clone()).or_default();
                 merge_session_patch(entry, sp);
+            } else {
+                report((ConsolidationFinding::DuplicateEventId, &ev.event_id));
             }
             continue;
         }
 
-        let Some(tid) = rec.trajectory_id.as_ref() else {
-            continue;
-        };
+        let tid = scope;
         if !seen_traj_events.insert((tid, &ev.event_id)) {
+            report((ConsolidationFinding::DuplicateEventId, &ev.event_id));
             continue;
         }
         let idx = if let Some(&idx) = traj_idx_by_id.get(tid) {
@@ -154,7 +229,19 @@ pub fn consolidate_events(
             idx
         };
 
-        traj_states[idx].1.ingest_event(ev);
+        let state = &mut traj_states[idx].1;
+        if ev.action.is_none()
+            && ev.trajectory.is_none()
+            && let Some(target) = ev
+                .branch
+                .as_ref()
+                .and_then(|branch| branch.after_event_id.as_ref())
+            && !state.events.contains_key(target)
+            && !state.branch_aliases.contains_key(target)
+        {
+            report((ConsolidationFinding::UnknownBranchTarget, &ev.event_id));
+        }
+        state.ingest_event(ev);
     }
 
     // Collect all trajectory IDs so extracted branch IDs never collide.
@@ -334,9 +421,8 @@ pub fn consolidate_events(
                 0
             };
             let parent_steps_excluded =
-                (options.delta_mode && prefix_step_count > 0 && unchanged_prefix > 0)
-                    .then_some(true);
-            let emit_start = if parent_steps_excluded.is_some() {
+                (prefix_step_count > 0).then_some(options.delta_mode && unchanged_prefix > 0);
+            let emit_start = if parent_steps_excluded == Some(true) {
                 unchanged_prefix
             } else {
                 0
@@ -454,8 +540,8 @@ pub fn consolidate_events(
             if patch.principal.is_some() {
                 rec.session.principal.clone_from(&patch.principal);
             }
-            if !patch.tags.is_empty() {
-                rec.session.tags.clone_from(&patch.tags);
+            if let Some(tags) = &patch.tags {
+                rec.session.tags.clone_from(tags);
             }
             if patch.final_metrics.is_some() {
                 rec.session.final_metrics.clone_from(&patch.final_metrics);
@@ -482,6 +568,23 @@ pub fn consolidate_events(
         .trajectories(all_trajectories)
         .extensions(events_doc.extensions.clone())
         .build();
+
+    for entry in &doc.trajectories {
+        if entry
+            .trajectory
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.name.as_deref())
+            .is_none_or(str::is_empty)
+        {
+            report((ConsolidationFinding::MissingAgentName, &entry.trajectory_id));
+        }
+        for action in entry.steps.iter().flat_map(|step| &step.actions) {
+            if action.name.as_deref().is_none_or(str::is_empty) {
+                report((ConsolidationFinding::MissingActionName, &action.action_id));
+            }
+        }
+    }
 
     doc.validate_extension_targets()?;
     let blobs = apply_truncation(&mut doc, &options.truncation);
@@ -744,6 +847,7 @@ struct TurnMachine {
     step_events_by_id: PersistentMap<String, usize>,
     actions_by_id: PersistentMap<String, (usize, usize)>,
     steps_by_response_id: PersistentMap<String, usize>,
+    response_ids_by_step: PersistentMap<usize, String>,
 }
 
 impl TurnMachine {
@@ -758,6 +862,7 @@ impl TurnMachine {
             step_events_by_id: PersistentMap::default(),
             actions_by_id: PersistentMap::default(),
             steps_by_response_id: PersistentMap::default(),
+            response_ids_by_step: PersistentMap::default(),
         }
     }
 
@@ -778,6 +883,7 @@ impl TurnMachine {
             self.state = TurnState::Generating;
             if let Some(id) = &ev.response_id {
                 self.steps_by_response_id.insert(id.clone(), index);
+                self.response_ids_by_step.insert(index, id.clone());
             }
         } else {
             self.current_step = None;
@@ -827,45 +933,17 @@ impl TurnMachine {
         reason = "event folding keeps all state-machine transitions in one match"
     )]
     fn fold(&mut self, ev: &TrajectoryEvent) {
-        let complete = |key: &str| {
-            ev.extensions
-                .namespace(MPX_EVENT_NAMESPACE)
-                .is_some_and(|fields| fields.get(key) == Some(&Value::Bool(true)))
-        };
-
-        // Session projection emits whole steps, not deltas. The event
-        // timestamp can be a fallback even when the step has no known time.
-        if let Some(step) = &ev.step
-            && complete("complete_step")
-        {
-            self.push_step(step.clone(), ev);
-            return;
-        }
-
         // R2: `{ action }` for existing `action_id`.
         if let Some(incoming_action) = &ev.action
             && let Some(&(step_idx, act_idx)) = self.actions_by_id.get(&incoming_action.action_id)
         {
-            let complete_result = complete("complete_result");
             self.update_step(step_idx, |step| {
                 let action = &mut step.actions[act_idx];
-                if complete_result {
-                    // Restore the fields split out by emit_step_events. Tool
-                    // completion time is independent of model completion time.
-                    action.event_ids.push(ev.event_id.clone());
-                    action.output.clone_from(&incoming_action.output);
-                    action.errored = incoming_action.errored;
-                    action.error.clone_from(&incoming_action.error);
-                    action.end_time.clone_from(&incoming_action.end_time);
-                } else {
-                    merge_action_in_place(action, incoming_action, &ev.event_id, &ev.timestamp);
-                    let completed_at = (incoming_action.end_time.is_some()
-                        || !incoming_action.output.is_empty())
-                    .then(|| action.end_time.clone())
-                    .flatten();
-                    if let Some(act_end) = completed_at {
-                        advance_end_time(&mut step.end_time, &act_end);
-                    }
+                merge_action_in_place(action, incoming_action, &ev.event_id, &ev.timestamp);
+                if (incoming_action.end_time.is_some() || !incoming_action.output.is_empty())
+                    && let Some(act_end) = &action.end_time
+                {
+                    advance_end_time(&mut step.end_time, act_end);
                 }
             });
             self.record_event(&ev.event_id, step_idx);
@@ -881,7 +959,7 @@ impl TurnMachine {
         {
             self.current_step = None;
             // Coalesce a `system` compaction boundary step with an immediately following
-            // summary-only compaction event (RFC 0004 R3/R4).
+            // summary-only compaction event (R3/R4).
             let last_step = self.steps.len().checked_sub(1);
             let can_coalesce = incoming_step.source == "system"
                 && is_summary_only_compaction(incoming_step)
@@ -924,9 +1002,9 @@ impl TurnMachine {
                             m,
                         );
                     }
-                    prev.truncated_fields.extend(
+                    prev.modified_fields.extend(
                         incoming_step
-                            .truncated_fields
+                            .modified_fields
                             .iter()
                             .map(|(k, v)| (k.clone(), v.clone())),
                     );
@@ -959,9 +1037,8 @@ impl TurnMachine {
             return;
         }
 
-        // R9: An unkeyed metrics or stop update belongs to the open or latest agent step.
-        if ev.response_id.is_none()
-            && let Some(incoming_step) = &ev.step
+        // R9: A late metrics/stop update can introduce another ID for the same turn.
+        if let Some(incoming_step) = &ev.step
             && is_metrics_or_stop_only(incoming_step)
         {
             let target = self
@@ -978,12 +1055,15 @@ impl TurnMachine {
             && let Some(step_idx) = self.current_step
         {
             let current = self.steps.get(step_idx).expect("current step exists");
-            let current_resp_id = current
-                .metrics
-                .as_ref()
-                .and_then(|metrics| metrics.response_id.as_deref());
-            let resp_matches =
-                ev.response_id.is_some() && current_resp_id == ev.response_id.as_deref();
+            // R5 already matched all explicit correlation IDs. Only fall back to
+            // the provider ID in metrics for a turn with no correlation ID.
+            let resp_matches = ev.response_id.is_some()
+                && self.response_ids_by_step.get(&step_idx).is_none()
+                && current
+                    .metrics
+                    .as_ref()
+                    .and_then(|m| m.response_id.as_ref())
+                    == ev.response_id.as_ref();
             let unkeyed_open = ev.response_id.is_none() && current.stop_reason.is_none();
             if resp_matches || unkeyed_open {
                 self.merge_into_step(step_idx, ev);
@@ -996,9 +1076,6 @@ impl TurnMachine {
         let new_step = Step::builder().source("agent").build();
         self.steps.push(new_step, self.owner);
         self.current_step = Some(step_idx);
-        if let Some(resp_id) = &ev.response_id {
-            self.steps_by_response_id.insert(resp_id.clone(), step_idx);
-        }
         self.merge_into_step(step_idx, ev);
         self.state = TurnState::Generating;
     }
@@ -1044,17 +1121,20 @@ impl TurnMachine {
         }
 
         let appended_action = ev.action.as_ref().map(|action| {
-            let mut cloned = action.clone();
-            if cloned.event_ids.is_empty() {
-                cloned.event_ids.push(ev.event_id.clone());
-            }
+            let mut cloned = Action::builder()
+                .action_id(action.action_id.clone())
+                .build();
+            merge_action_in_place(&mut cloned, action, &ev.event_id, &ev.timestamp);
             cloned
         });
         let appended_action_id = appended_action
             .as_ref()
             .map(|action| action.action_id.clone());
         let mut appended_action_index = None;
-        let response_id = ev.response_id.clone();
+        let response_id = ev
+            .response_id
+            .clone()
+            .or_else(|| self.response_ids_by_step.get(&step_idx).cloned());
         let already_in_step = self
             .step_events_by_id
             .get(&ev.event_id)
@@ -1089,9 +1169,15 @@ impl TurnMachine {
             }
 
             if let Some(inc) = &ev.step {
-                if inc.agent_name.is_some() {
-                    step.agent_name.clone_from(&inc.agent_name);
-                }
+                merge_optional(
+                    &mut step.original_trajectory_id,
+                    inc.original_trajectory_id.as_ref(),
+                );
+                merge_optional(
+                    &mut step.original_trajectory_reason,
+                    inc.original_trajectory_reason.as_ref(),
+                );
+                merge_optional(&mut step.agent_name, inc.agent_name.as_ref());
                 if let Some(m) = &inc.model {
                     merge_model_metadata(step.model.get_or_insert_with(ModelMetadata::default), m);
                 }
@@ -1115,8 +1201,8 @@ impl TurnMachine {
                     let target = step.metrics.get_or_insert_with(StepMetrics::default);
                     merge_step_metrics_snapshot(target, metrics);
                 }
-                step.truncated_fields.extend(
-                    inc.truncated_fields
+                step.modified_fields.extend(
+                    inc.modified_fields
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone())),
                 );
@@ -1126,6 +1212,9 @@ impl TurnMachine {
             if let Some(action) = appended_action {
                 let act_idx = step.actions.len();
                 let aid = action.action_id.clone();
+                if let Some(end_time) = &action.end_time {
+                    advance_end_time(&mut step.end_time, end_time);
+                }
                 step.actions.push(action);
                 let has_marker = step
                     .content
@@ -1138,7 +1227,7 @@ impl TurnMachine {
             }
 
             // Propagate `ev.response_id` onto `Step.metrics.response_id` ONLY when `Step.metrics`
-            // is already present and `metrics.response_id` is unset (RFC 0004).
+            // is already present and `metrics.response_id` is unset.
             if let Some(resp_id) = &response_id
                 && let Some(metrics) = step.metrics.as_mut()
                 && metrics.response_id.is_none()
@@ -1162,8 +1251,9 @@ impl TurnMachine {
         if ev.step.is_some() || ev.action.is_some() {
             self.record_event(&ev.event_id, step_idx);
         }
-        if let Some(resp_id) = response_id {
-            self.steps_by_response_id.insert(resp_id, step_idx);
+        if let Some(resp_id) = &ev.response_id {
+            self.steps_by_response_id.insert(resp_id.clone(), step_idx);
+            self.response_ids_by_step.insert(step_idx, resp_id.clone());
         }
     }
 }
@@ -1174,6 +1264,15 @@ fn is_metrics_or_stop_only(step: &Step) -> bool {
         && step.actions.is_empty()
         && step.compaction.is_none()
         && step.error.is_none()
+        && step.citations.is_empty()
+        && step.agent_name.is_none()
+        && step.model.is_none()
+        && step.modified_fields.is_empty()
+        && step.extensions.is_empty()
+        && step.original_trajectory_id.is_none()
+        && step.original_trajectory_reason.is_none()
+        && step.start_time.is_none()
+        && step.end_time.is_none()
         && (step.metrics.is_some() || step.stop_reason.is_some())
 }
 
@@ -1300,9 +1399,9 @@ fn merge_action_in_place(target: &mut Action, incoming: &Action, event_id: &str,
     } else if has_output && !event_ts.is_empty() {
         advance_end_time(&mut target.end_time, event_ts);
     }
-    target.truncated_fields.extend(
+    target.modified_fields.extend(
         incoming
-            .truncated_fields
+            .modified_fields
             .iter()
             .map(|(k, v)| (k.clone(), v.clone())),
     );
@@ -1334,15 +1433,9 @@ fn active_canonical_variant(c: &CanonicalAction) -> Option<&str> {
 fn merge_canonical_action(target: &mut CanonicalAction, incoming: &CanonicalAction) {
     if let Some(mcp) = &incoming.mcp {
         let dst = target.mcp.get_or_insert_with(Default::default);
-        if mcp.server.is_some() {
-            dst.server.clone_from(&mcp.server);
-        }
-        if mcp.tool.is_some() {
-            dst.tool.clone_from(&mcp.tool);
-        }
-        if mcp.server_identifier.is_some() {
-            dst.server_identifier.clone_from(&mcp.server_identifier);
-        }
+        merge_optional(&mut dst.server_name, mcp.server_name.as_ref());
+        merge_optional(&mut dst.tool_name, mcp.tool_name.as_ref());
+        merge_optional(&mut dst.server_identifier, mcp.server_identifier.as_ref());
     }
 
     let target_variant = active_canonical_variant(target);
@@ -1353,13 +1446,13 @@ fn merge_canonical_action(target: &mut CanonicalAction, incoming: &CanonicalActi
 
     if !same_variant {
         // Different semantic variant replaces prior variant so at most one stays populated.
-        let preserved_mcp = target.mcp.clone();
+        let preserved_mcp = target.mcp.take();
+        let reason = incoming.reason.clone().or_else(|| target.reason.take());
         let mut preserved_ext = target.extensions.clone();
         preserved_ext.merge_from(&incoming.extensions);
         *target = incoming.clone();
-        if target.mcp.is_none() {
-            target.mcp = preserved_mcp;
-        }
+        target.mcp = preserved_mcp;
+        target.reason = reason;
         target.extensions = preserved_ext;
         return;
     }
@@ -1367,65 +1460,79 @@ fn merge_canonical_action(target: &mut CanonicalAction, incoming: &CanonicalActi
         // Upgrading from `mcp_tool`-only to a typed semantic variant clears stale `mcp_tool` type.
         target.action_type.clone_from(&incoming.action_type);
     }
+    merge_optional(&mut target.reason, incoming.reason.as_ref());
 
     if let Some(sc) = &incoming.shell_command {
         let dst = target.shell_command.get_or_insert_with(Default::default);
-        if sc.cwd.is_some() {
-            dst.cwd.clone_from(&sc.cwd);
-        }
-        if sc.command.is_some() {
-            dst.command.clone_from(&sc.command);
-        }
-        if sc.exit_code.is_some() {
-            dst.exit_code = sc.exit_code;
-        }
+        merge_optional(&mut dst.task_id, sc.task_id.as_ref());
+        merge_optional(&mut dst.cwd, sc.cwd.as_ref());
+        merge_optional(&mut dst.command, sc.command.as_ref());
+        merge_optional(&mut dst.exit_code, sc.exit_code.as_ref());
+        merge_optional(&mut dst.timeout_sec, sc.timeout_sec.as_ref());
     }
     if let Some(fr) = &incoming.file_read {
         let dst = target.file_read.get_or_insert_with(Default::default);
-        if fr.scope.is_some() {
-            dst.scope.clone_from(&fr.scope);
-        }
-        if fr.path.is_some() {
-            dst.path.clone_from(&fr.path);
-        }
+        merge_optional(&mut dst.scope, fr.scope.as_ref());
+        merge_optional(&mut dst.path, fr.path.as_ref());
+        merge_optional(&mut dst.line_start, fr.line_start.as_ref());
+        merge_optional(&mut dst.line_end, fr.line_end.as_ref());
+        merge_optional(&mut dst.digest, fr.digest.as_ref());
     }
     if let Some(fw) = &incoming.file_write {
         let dst = target.file_write.get_or_insert_with(Default::default);
-        if fw.path.is_some() {
-            dst.path.clone_from(&fw.path);
-        }
+        merge_optional(&mut dst.scope, fw.scope.as_ref());
+        merge_optional(&mut dst.path, fw.path.as_ref());
+        merge_optional(&mut dst.operation, fw.operation.as_ref());
+        merge_optional(&mut dst.diff, fw.diff.as_ref());
+        merge_optional(&mut dst.lines_added, fw.lines_added.as_ref());
+        merge_optional(&mut dst.lines_deleted, fw.lines_deleted.as_ref());
+        merge_optional(&mut dst.before_digest, fw.before_digest.as_ref());
+        merge_optional(&mut dst.after_digest, fw.after_digest.as_ref());
     }
     if let Some(sub) = &incoming.subagent {
         let dst = target.subagent.get_or_insert_with(Default::default);
-        if sub.trajectory_id.is_some() {
-            dst.trajectory_id.clone_from(&sub.trajectory_id);
-        }
-        if sub.uri.is_some() {
-            dst.uri.clone_from(&sub.uri);
-        }
-        if sub.role.is_some() {
-            dst.role.clone_from(&sub.role);
-        }
+        merge_optional(&mut dst.trajectory_id, sub.trajectory_id.as_ref());
+        merge_optional(&mut dst.uri, sub.uri.as_ref());
+        merge_optional(&mut dst.agent_name, sub.agent_name.as_ref());
+        merge_optional(&mut dst.agent_identifier, sub.agent_identifier.as_ref());
+        merge_optional(&mut dst.prompt, sub.prompt.as_ref());
+        merge_optional(&mut dst.usage, sub.usage.as_ref());
     }
     if let Some(ts) = &incoming.task_status {
         let dst = target.task_status.get_or_insert_with(Default::default);
-        if ts.task_id.is_some() {
-            dst.task_id.clone_from(&ts.task_id);
+        merge_optional(&mut dst.task_id, ts.task_id.as_ref());
+        merge_optional(&mut dst.wait, ts.wait.as_ref());
+        merge_optional(&mut dst.wait_timeout_sec, ts.wait_timeout_sec.as_ref());
+    }
+    if let Some(incoming) = &incoming.multi {
+        let dst = target.multi.get_or_insert_with(Default::default);
+        merge_optional(&mut dst.actions, incoming.actions.as_ref());
+    }
+    merge_optional(&mut target.extension, incoming.extension.as_ref());
+    for (key, patch) in &incoming.extra_variants {
+        if let Some(Value::Object(current)) = target.extra_variants.get_mut(key)
+            && let Value::Object(fields) = patch
+        {
+            current.extend(
+                fields
+                    .iter()
+                    .filter(|(_, value)| !value.is_null())
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        } else {
+            target.extra_variants.insert(key.clone(), patch.clone());
         }
-        if ts.status.is_some() {
-            dst.status.clone_from(&ts.status);
-        }
-    }
-    if incoming.multi.is_some() {
-        target.multi.clone_from(&incoming.multi);
-    }
-    if incoming.extension.is_some() {
-        target.extension.clone_from(&incoming.extension);
-    }
-    for (k, v) in &incoming.extra_variants {
-        target.extra_variants.insert(k.clone(), v.clone());
     }
     target.extensions.merge_from(&incoming.extensions);
+}
+
+fn merge_optional<T: Clone>(target: &mut Option<T>, incoming: Option<&T>) {
+    if let Some(value) = incoming {
+        match target {
+            Some(current) => current.clone_from(value),
+            None => *target = Some(value.clone()),
+        }
+    }
 }
 
 fn merge_step_metrics_snapshot(target: &mut StepMetrics, incoming: &StepMetrics) {
@@ -1488,9 +1595,7 @@ fn merge_session_patch(target: &mut SessionPatch, incoming: &SessionPatch) {
     if let Some(p) = &incoming.principal {
         merge_principal(target.principal.get_or_insert_with(Principal::default), p);
     }
-    if !incoming.tags.is_empty() {
-        target.tags.clone_from(&incoming.tags);
-    }
+    merge_optional(&mut target.tags, incoming.tags.as_ref());
     if incoming.final_metrics.is_some() {
         target.final_metrics.clone_from(&incoming.final_metrics);
     }
@@ -1513,18 +1618,16 @@ fn merge_trajectory_base_patch(target: &mut TrajectoryPatch, incoming: &Trajecto
             agent,
         );
     }
-    if !incoming.environments.is_empty() {
-        upsert_environments(&mut target.environments, &incoming.environments);
+    if let Some(environments) = &incoming.environments {
+        upsert_environments(target.environments.get_or_insert_default(), environments);
     }
-    if !incoming.tags.is_empty() {
-        target.tags.clone_from(&incoming.tags);
-    }
+    merge_optional(&mut target.tags, incoming.tags.as_ref());
     if incoming.notes.is_some() {
         target.notes.clone_from(&incoming.notes);
     }
-    target.truncated_fields.extend(
+    target.modified_fields.extend(
         incoming
-            .truncated_fields
+            .modified_fields
             .iter()
             .map(|(k, v)| (k.clone(), v.clone())),
     );
@@ -1583,45 +1686,60 @@ fn merge_agent_metadata(target: &mut AgentMetadata, incoming: &AgentMetadata) {
             .system_instructions
             .clone_from(&incoming.system_instructions);
     }
-    for skill in &incoming.skills {
-        if let Some(existing) = target.skills.iter_mut().find(|s| s.name == skill.name) {
-            merge_skill_definition(existing, skill);
-        } else {
-            target.skills.push(skill.clone());
-        }
-    }
-    for server in &incoming.mcp_servers {
-        if let Some(existing) = target
-            .mcp_servers
-            .iter_mut()
-            .find(|s| s.name == server.name)
-        {
-            merge_mcp_server_definition(existing, server);
-        } else {
-            target.mcp_servers.push(server.clone());
-        }
-    }
-    for sub in &incoming.subagents {
-        if let Some(existing) = target.subagents.iter_mut().find(|s| s.name == sub.name) {
-            merge_subagent_definition(existing, sub);
-        } else {
-            target.subagents.push(sub.clone());
-        }
-    }
-    for tool in &incoming.tools {
-        if let Some(existing) = target.tools.iter_mut().find(|t| t.name == tool.name) {
-            merge_tool_definition(existing, tool);
-        } else {
-            target.tools.push(tool.clone());
-        }
-    }
-    target.truncated_fields.extend(
+    merge_catalog(
+        &mut target.skills,
+        incoming.skills.as_deref(),
+        |item| &item.name,
+        merge_skill_definition,
+    );
+    merge_catalog(
+        &mut target.mcp_servers,
+        incoming.mcp_servers.as_deref(),
+        |item| &item.name,
+        merge_mcp_server_definition,
+    );
+    merge_catalog(
+        &mut target.subagents,
+        incoming.subagents.as_deref(),
+        |item| &item.name,
+        merge_subagent_definition,
+    );
+    merge_catalog(
+        &mut target.tools,
+        incoming.tools.as_deref(),
+        |item| &item.name,
+        merge_tool_definition,
+    );
+    target.modified_fields.extend(
         incoming
-            .truncated_fields
+            .modified_fields
             .iter()
             .map(|(k, v)| (k.clone(), v.clone())),
     );
     target.extensions.merge_from(&incoming.extensions);
+}
+
+fn merge_catalog<T: Clone>(
+    target: &mut Option<Vec<T>>,
+    incoming: Option<&[T]>,
+    name: impl Fn(&T) -> &str,
+    merge: impl Fn(&mut T, &T),
+) {
+    let Some(incoming) = incoming else { return };
+    let target = target.get_or_insert_default();
+    if incoming.is_empty() {
+        target.clear();
+    }
+    for item in incoming {
+        if let Some(current) = target
+            .iter_mut()
+            .find(|current| name(current) == name(item))
+        {
+            merge(current, item);
+        } else {
+            target.push(item.clone());
+        }
+    }
 }
 
 fn merge_model_metadata(target: &mut ModelMetadata, incoming: &ModelMetadata) {
@@ -1828,9 +1946,9 @@ fn merge_subagent_definition(target: &mut SubagentDefinition, incoming: &Subagen
     if incoming.identifier.is_some() {
         target.identifier.clone_from(&incoming.identifier);
     }
-    target.truncated_fields.extend(
+    target.modified_fields.extend(
         incoming
-            .truncated_fields
+            .modified_fields
             .iter()
             .map(|(k, v)| (k.clone(), v.clone())),
     );
@@ -1958,7 +2076,7 @@ fn steps_equal_ignoring_provenance(a: &Step, b: &Step) -> bool {
         && a.error == b.error
         && a.stop_reason == b.stop_reason
         && a.metrics == b.metrics
-        && a.truncated_fields == b.truncated_fields
+        && a.modified_fields == b.modified_fields
         && a.extensions == b.extensions
 }
 
@@ -2117,13 +2235,13 @@ fn build_trajectory_from_patch(
         .maybe_start_time(start_time)
         .maybe_end_time(end_time)
         .maybe_agent(base.agent.clone())
-        .environments(base.environments.clone())
+        .environments(base.environments.clone().unwrap_or_default())
         .step_count(steps.len())
         .maybe_first_step_id(steps.first().and_then(|s| s.step_id))
         .final_metrics(final_metrics)
-        .tags(base.tags.clone())
+        .tags(base.tags.clone().unwrap_or_default())
         .maybe_notes(base.notes.clone())
-        .truncated_fields(base.truncated_fields.clone())
+        .modified_fields(base.modified_fields.clone())
         .extensions(base.extensions.clone())
         .build()
 }
@@ -2149,7 +2267,7 @@ fn resolve_lineage_and_compaction(
         .collect();
 
     // Re-parent external trajectories whose `parent_event_id` or `parent_action_id`
-    // moved onto a displaced branch (RFC 0004 Phase 1 §3).
+    // moved onto a displaced branch during DAG linearization.
     for tws in trajectories.iter_mut() {
         let Some(pid) = tws.trajectory.parent_trajectory_id.clone() else {
             continue;

@@ -2,7 +2,7 @@
 //!
 //! Provides both:
 //! - [`v1`]: **ATIF-v1.8** single-document trajectory projection
-//! - [`v2`]: **RFC 0004 (`ATIF-v2.0`)** NDJSON wire types, graph projection, 3-phase stream
+//! - [`v2`]: **ATIF-v2.0 final** NDJSON wire types, graph projection, 3-phase stream
 //!   consolidation, inline preview truncation, and `.atif.tar.zst` archive packaging
 
 mod error;

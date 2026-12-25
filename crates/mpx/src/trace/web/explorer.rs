@@ -824,7 +824,7 @@ fn row<'a>(
                         "↳ " (&model.branch(child).label) " · " (navigation::count(child))
                     </a>
                 }
-                if !s.truncated_fields.is_empty() {
+                if s.modified_fields.values().any(|field| field.truncation.is_some()) {
                     <span class="pill pill-warning">"Truncated step"</span>
                 }
             </div>
@@ -908,7 +908,7 @@ fn step_content<'a>(
             } else {
                 <pre data-json="true">(pretty(part))</pre>
             }
-            if !part.truncated_fields.is_empty() {
+            if part.modified_fields.values().any(|field| field.truncation.is_some()) {
                 <span class="pill pill-warning">"Truncated content"</span>
             }
         }
@@ -977,7 +977,7 @@ fn tool_card<'a>(cx: &'a Cx, a: &'a v2::Action, href: String) -> impl View + 'a 
                 if is_err {
                     <span class="pill pill-failure">"Failed"</span>
                 }
-                if !a.truncated_fields.is_empty() {
+                if a.modified_fields.values().any(|field| field.truncation.is_some()) {
                     <span class="pill pill-warning">"Truncated"</span>
                 }
             </div>
@@ -996,7 +996,7 @@ fn tool_card<'a>(cx: &'a Cx, a: &'a v2::Action, href: String) -> impl View + 'a 
                                 <span class="x-io-label">"Output"</span>
                                 for p in &a.output {
                                     <pre>if let Some(text) = &p.text { (text) } else { (pretty(p)) }</pre>
-                                    if !p.truncated_fields.is_empty() {
+                                    if p.modified_fields.values().any(|field| field.truncation.is_some()) {
                                         <span class="pill pill-warning">"Truncated output"</span>
                                     }
                                 }

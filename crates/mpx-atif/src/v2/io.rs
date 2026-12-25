@@ -8,6 +8,7 @@ use std::{
 use flate2::read::MultiGzDecoder;
 use mpx_model::BlobReference;
 use serde::{Serialize, Serializer as _, ser::SerializeMap as _};
+use serde_json::{Map, Value};
 
 use crate::{Error, Result};
 
@@ -36,62 +37,79 @@ pub struct ArchiveContents {
 
 /// Writes a consolidated `trajectories` document as ATIF v2.0 NDJSON.
 ///
-/// Emits records in canonical RFC 0004 order:
+/// Emits records in canonical ATIF v2.0 order:
 /// 1. Line 1 `meta` record
 /// 2. `session` records
 /// 3. Each `trajectory` record followed immediately by its ascending `step` records
 /// 4. Pass-through `extension` records
 ///
 /// # Errors
-/// Returns an error for conflicting extension targets, serialization or I/O failures.
+/// Returns an error for unsupported schema versions, edits to opaque future-minor
+/// records, serialization failures, or I/O failures.
 pub fn write_trajectories_jsonl(
     doc: &AtifTrajectoriesDocument,
     writer: &mut impl Write,
 ) -> Result<()> {
-    doc.validate_extension_targets()?;
-    write_record(writer, "meta", None, None, &doc.meta)?;
+    if let Some(rows) = &doc.future_rows {
+        return rows.write(writer, |out| trajectory_records(doc, out));
+    }
+    if future_version(&doc.meta.schema_version)? {
+        return Err(Error::Invalid(
+            "future schema versions require original wire records".into(),
+        ));
+    }
+    trajectory_records(doc, &mut Output::Write(writer))
+}
+
+fn trajectory_records(doc: &AtifTrajectoriesDocument, out: &mut Output<'_>) -> Result<()> {
+    out.record("meta", None, None, &doc.meta)?;
     for session in &doc.sessions {
-        write_record(
-            writer,
-            "session",
-            Some(&session.session_id),
-            None,
-            &session.session,
-        )?;
+        out.record("session", Some(&session.session_id), None, &session.session)?;
     }
     for entry in &doc.trajectories {
         let session = entry.session_id.as_deref();
         let trajectory = Some(entry.trajectory_id.as_str());
-        write_record(writer, "trajectory", session, trajectory, &entry.trajectory)?;
+        out.record("trajectory", session, trajectory, &entry.trajectory)?;
         for step in &entry.steps {
-            write_record(writer, "step", session, trajectory, step)?;
+            out.record("step", session, trajectory, step)?;
         }
     }
-    write_extensions(writer, &doc.extensions)
+    write_extensions(out, &doc.extensions)
 }
 
 /// Writes an `events` document as ATIF v2.0 NDJSON (`.atif-e.jsonl`).
 ///
 /// # Errors
-/// Returns an error if serialization or writing fails.
+/// Returns an error for unsupported schema versions, edits to opaque future-minor
+/// records, serialization failures, or I/O failures.
 pub fn write_events_jsonl(doc: &AtifEventsDocument, writer: &mut impl Write) -> Result<()> {
-    write_record(writer, "meta", None, None, &doc.meta)?;
+    if let Some(rows) = &doc.future_rows {
+        return rows.write(writer, |out| event_records(doc, out));
+    }
+    if future_version(&doc.meta.schema_version)? {
+        return Err(Error::Invalid(
+            "future schema versions require original wire records".into(),
+        ));
+    }
+    event_records(doc, &mut Output::Write(writer))
+}
+
+fn event_records(doc: &AtifEventsDocument, out: &mut Output<'_>) -> Result<()> {
+    out.record("meta", None, None, &doc.meta)?;
     for event in &doc.events {
-        write_record(
-            writer,
+        out.record(
             "event",
             event.session_id.as_deref(),
             event.trajectory_id.as_deref(),
             &event.event,
         )?;
     }
-    write_extensions(writer, &doc.extensions)
+    write_extensions(out, &doc.extensions)
 }
 
-fn write_extensions(writer: &mut impl Write, extensions: &[ExtensionRecord]) -> Result<()> {
+fn write_extensions(out: &mut Output<'_>, extensions: &[ExtensionRecord]) -> Result<()> {
     for ext in extensions {
-        write_record(
-            writer,
+        out.record(
             "extension",
             ext.session_id.as_deref(),
             ext.trajectory_id.as_deref(),
@@ -101,28 +119,131 @@ fn write_extensions(writer: &mut impl Write, extensions: &[ExtensionRecord]) -> 
     Ok(())
 }
 
-// The discriminator doubles as the payload key. Serialize directly from
-// borrowed fields to avoid cloning each step and its potentially large outputs.
-fn write_record(
-    writer: &mut impl Write,
-    kind: &str,
-    session: Option<&str>,
-    trajectory: Option<&str>,
-    payload: &impl Serialize,
-) -> Result<()> {
-    let mut serializer = serde_json::Serializer::new(&mut *writer);
-    let mut record = serializer.serialize_map(None)?;
-    record.serialize_entry("type", kind)?;
-    if let Some(id) = session {
-        record.serialize_entry("session_id", id)?;
+enum Output<'a> {
+    Write(&'a mut dyn Write),
+    Collect(&'a mut Vec<Value>),
+}
+
+impl Output<'_> {
+    fn record(
+        &mut self,
+        kind: &str,
+        session_id: Option<&str>,
+        trajectory_id: Option<&str>,
+        payload: &impl Serialize,
+    ) -> Result<()> {
+        match self {
+            Self::Write(writer) => {
+                let mut serializer = serde_json::Serializer::new(&mut **writer);
+                let mut record = serializer.serialize_map(None)?;
+                record.serialize_entry("type", kind)?;
+                if let Some(id) = session_id {
+                    record.serialize_entry("session_id", id)?;
+                }
+                if let Some(id) = trajectory_id {
+                    record.serialize_entry("trajectory_id", id)?;
+                }
+                record.serialize_entry(kind, payload)?;
+                record.end()?;
+                writer.write_all(b"\n")?;
+            }
+            Self::Collect(rows) => {
+                let mut record = Map::new();
+                record.insert("type".into(), Value::String(kind.into()));
+                if let Some(id) = session_id {
+                    record.insert("session_id".into(), Value::String(id.into()));
+                }
+                if let Some(id) = trajectory_id {
+                    record.insert("trajectory_id".into(), Value::String(id.into()));
+                }
+                record.insert(kind.into(), serde_json::to_value(payload)?);
+                rows.push(Value::Object(record));
+            }
+        }
+        Ok(())
     }
-    if let Some(id) = trajectory {
-        record.serialize_entry("trajectory_id", id)?;
-    }
-    record.serialize_entry(kind, payload)?;
-    record.end()?;
+}
+
+fn write_row(writer: &mut dyn Write, row: &Value) -> Result<()> {
+    serde_json::to_writer(&mut *writer, row)?;
     writer.write_all(b"\n")?;
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct FutureRows {
+    raw: Vec<Value>,
+    view: Vec<Value>,
+}
+
+impl FutureRows {
+    fn keep(raw: Vec<Value>, collect: impl FnOnce(&mut Output<'_>) -> Result<()>) -> Result<Self> {
+        let mut view = Vec::with_capacity(raw.len());
+        collect(&mut Output::Collect(&mut view))?;
+        Ok(Self { raw, view })
+    }
+
+    fn write(
+        &self,
+        writer: &mut dyn Write,
+        collect: impl FnOnce(&mut Output<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let mut view = Vec::with_capacity(self.view.len());
+        collect(&mut Output::Collect(&mut view))?;
+        if self.view != view {
+            return Err(Error::Invalid(
+                "cannot edit opaque future-minor records".into(),
+            ));
+        }
+        for row in &self.raw {
+            write_row(writer, row)?;
+        }
+        Ok(())
+    }
+}
+
+fn future_version(version: &str) -> Result<bool> {
+    let minor = version
+        .strip_prefix("ATIF-v2.")
+        .filter(|minor| {
+            !minor.is_empty()
+                && minor.bytes().all(|byte| byte.is_ascii_digit())
+                && (*minor == "0" || !minor.starts_with('0'))
+        })
+        .ok_or_else(|| Error::Invalid(format!("unsupported ATIF schema_version: {version}")))?;
+    Ok(minor != "0")
+}
+
+fn parse_record(
+    row: Value,
+    future: &mut Option<Vec<Value>>,
+    kind: DocumentType,
+) -> Result<AtifRecord> {
+    if row["type"] == "meta"
+        && future.is_none()
+        && let Some(version) = row["meta"]["schema_version"].as_str()
+        && future_version(version)?
+    {
+        *future = Some(Vec::new());
+    }
+    let forwarded = match kind {
+        DocumentType::Events => {
+            matches!(row["type"].as_str(), Some("meta" | "event" | "extension"))
+        }
+        DocumentType::Trajectories => matches!(
+            row["type"].as_str(),
+            Some("meta" | "session" | "trajectory" | "step" | "extension")
+        ),
+    };
+    if let Some(rows) = future
+        && forwarded
+    {
+        rows.push(row.clone());
+        if row["type"] != "meta" {
+            return Ok(serde_json::from_value(row).unwrap_or(AtifRecord::Unknown));
+        }
+    }
+    Ok(serde_json::from_value(row)?)
 }
 
 /// Reads an ATIF v2.0 `trajectories` NDJSON stream (with transparent `.zst`/`.gz` decompression).
@@ -132,7 +253,7 @@ fn write_record(
 /// malformed records.
 #[expect(
     clippy::too_many_lines,
-    reason = "JSONL decoding keeps record framing, validation, and trajectory assembly in one streaming loop"
+    reason = "trajectory reading assembles grouped and interleaved records in one pass"
 )]
 pub fn read_trajectories_jsonl(reader: impl Read) -> Result<AtifTrajectoriesDocument> {
     let mut buf = BufReader::new(auto_decompress(reader)?);
@@ -142,6 +263,7 @@ pub fn read_trajectories_jsonl(reader: impl Read) -> Result<AtifTrajectoriesDocu
     let mut trajectories = Vec::<TrajectoryWithSteps>::new();
     let mut traj_index = HashMap::<String, usize>::new();
     let mut extensions = Vec::new();
+    let mut future = None;
 
     loop {
         line.clear();
@@ -152,7 +274,8 @@ pub fn read_trajectories_jsonl(reader: impl Read) -> Result<AtifTrajectoriesDocu
         if trimmed.is_empty() {
             continue;
         }
-        match serde_json::from_str(trimmed)? {
+        let row = serde_json::from_str::<Value>(trimmed)?;
+        match parse_record(row, &mut future, DocumentType::Trajectories)? {
             AtifRecord::Unknown => {}
             AtifRecord::Meta { meta: header } => {
                 if meta.is_some() {
@@ -160,7 +283,7 @@ pub fn read_trajectories_jsonl(reader: impl Read) -> Result<AtifTrajectoriesDocu
                         "duplicate meta record in trajectories document".to_owned(),
                     ));
                 }
-                validate_schema_version(&header.schema_version)?;
+                future_version(&header.schema_version)?;
                 if header.document_type != DocumentType::Trajectories {
                     return Err(Error::Invalid(
                         "expected document_type \"trajectories\"".to_owned(),
@@ -244,19 +367,22 @@ pub fn read_trajectories_jsonl(reader: impl Read) -> Result<AtifTrajectoriesDocu
     }
 
     let meta = meta.ok_or_else(|| Error::Invalid("missing line-1 meta record".to_owned()))?;
-    let doc = AtifTrajectoriesDocument::builder()
+    let mut doc = AtifTrajectoriesDocument::builder()
         .meta(meta)
         .sessions(sessions)
         .trajectories(trajectories)
         .extensions(extensions)
         .build();
     doc.validate_extension_targets()?;
+    if let Some(rows) = future {
+        doc.future_rows = Some(FutureRows::keep(rows, |out| trajectory_records(&doc, out))?);
+    }
     Ok(doc)
 }
 
 /// Reads an ATIF v2.0 `events` NDJSON stream (`.atif-e.jsonl`).
 ///
-/// Tolerates partial final lines (crash writes), repeated compatible `meta` lines,
+/// Tolerates partial final lines (crash writes), repeated same-version `meta` lines,
 /// headerless streams, and transparent `.zst`/`.gz` decompression.
 ///
 /// # Errors
@@ -281,49 +407,60 @@ fn read_events(reader: impl Read, recover_final_line: bool) -> Result<AtifEvents
     let mut meta: Option<DocumentMeta> = None;
     let mut events = Vec::new();
     let mut extensions = Vec::new();
-    let mut line = String::new();
+    let mut line = Vec::new();
     let mut peek = String::new();
+    let mut future = None;
 
     loop {
         line.clear();
-        if buf.read_line(&mut line)? == 0 {
+        if buf.read_until(b'\n', &mut line)? == 0 {
             break;
         }
-        let trimmed = line.trim();
+        // A crash can split a UTF-8 code point inside the final JSON string.
+        // Only tolerate an incomplete suffix if the JSON itself is unfinished.
+        let trimmed = match std::str::from_utf8(&line) {
+            Ok(text) => text.trim(),
+            Err(err)
+                if recover_final_line
+                    && err.error_len().is_none()
+                    && serde_json::from_slice::<Value>(&line).is_err_and(|e| e.is_eof()) =>
+            {
+                break;
+            }
+            Err(err) => return Err(io::Error::new(io::ErrorKind::InvalidData, err).into()),
+        };
         if trimmed.is_empty() {
             continue;
         }
-        let parsed = match serde_json::from_str(trimmed) {
+        let row = match serde_json::from_str::<Value>(trimmed) {
             Ok(record) => record,
-            Err(err) if recover_final_line && err.is_eof() => {
-                // A crash can leave an incomplete final JSON value.
-                let mut has_more = false;
-                loop {
-                    peek.clear();
-                    if buf.read_line(&mut peek)? == 0 {
-                        break;
-                    }
-                    if !peek.trim().is_empty() {
-                        has_more = true;
-                        break;
-                    }
-                }
-                if has_more {
-                    return Err(err.into());
-                }
+            Err(err)
+                if recover_final_line && err.is_eof() && only_blank_lines(&mut buf, &mut peek)? =>
+            {
                 break;
             }
             Err(err) => return Err(err.into()),
         };
-        match parsed {
+        match parse_record(row, &mut future, DocumentType::Events)? {
             AtifRecord::Meta { meta: header } => {
-                validate_schema_version(&header.schema_version)?;
+                future_version(&header.schema_version)?;
                 if header.document_type != DocumentType::Events {
                     return Err(Error::Invalid(
                         "expected document_type \"events\"".to_owned(),
                     ));
                 }
-                if meta.is_none() {
+                // Headerless events use the current schema. Starting opaque
+                // forwarding mid-stream would drop all preceding rows on write.
+                if let Some(previous) = &meta {
+                    if header.schema_version != previous.schema_version {
+                        return Err(Error::Invalid("conflicting event schema versions".into()));
+                    }
+                } else {
+                    if future.is_some() && (!events.is_empty() || !extensions.is_empty()) {
+                        return Err(Error::Invalid(
+                            "future schema after headerless events".into(),
+                        ));
+                    }
                     meta = Some(header);
                 }
             }
@@ -363,20 +500,26 @@ fn read_events(reader: impl Read, recover_final_line: bool) -> Result<AtifEvents
             .document_type(DocumentType::Events)
             .build()
     });
-    Ok(AtifEventsDocument::builder()
+    let mut doc = AtifEventsDocument::builder()
         .meta(meta)
         .events(events)
         .extensions(extensions)
-        .build())
+        .build();
+    if let Some(rows) = future {
+        doc.future_rows = Some(FutureRows::keep(rows, |out| event_records(&doc, out))?);
+    }
+    Ok(doc)
 }
 
-fn validate_schema_version(version: &str) -> Result<()> {
-    if version.starts_with("ATIF-v2.") {
-        Ok(())
-    } else {
-        Err(Error::Invalid(format!(
-            "unsupported ATIF schema_version: {version}"
-        )))
+fn only_blank_lines(reader: &mut impl BufRead, line: &mut String) -> io::Result<bool> {
+    loop {
+        line.clear();
+        if reader.read_line(line)? == 0 {
+            return Ok(true);
+        }
+        if !line.trim().is_empty() {
+            return Ok(false);
+        }
     }
 }
 
@@ -470,9 +613,10 @@ pub fn write_archive_tar_zst_with_resolver(
         required.check_size(&digest, blob.bytes.len())?;
         supplied.insert(digest, blob);
     }
+    required.check_relative(|_| None)?;
     let mut archive = tar::Builder::new(zstd::stream::write::Encoder::new(writer, 3)?);
 
-    // Entry 1 (MUST be first per RFC 0004): atif.jsonl
+    // ATIF v2.0 requires atif.jsonl to be the first archive entry.
     let mut atif_bytes = Vec::new();
     write_trajectories_jsonl(doc, &mut atif_bytes)?;
     write_ustar_entry(&mut archive, "atif.jsonl", &atif_bytes)?;
@@ -501,7 +645,7 @@ pub fn write_archive_tar_zst_with_resolver(
 }
 
 /// Reads and validates a `.atif.tar.zst` archive, rejecting unsafe paths, symlinks,
-/// hardlinks, and device nodes per RFC 0004.
+/// hardlinks, and device nodes as required by ATIF v2.0.
 ///
 /// # Errors
 /// Returns an error for malformed entries, inconsistent session IDs,
@@ -551,6 +695,7 @@ pub fn read_archive_tar_zst(reader: impl Read) -> Result<ArchiveContents> {
     let trajectories =
         trajectories.ok_or_else(|| Error::Invalid("archive missing atif.jsonl".to_owned()))?;
     let required = Payloads::collect(&trajectories, events.as_ref())?;
+    required.check_relative(|path| blobs.get(path).map(Vec::as_slice))?;
     for digest in required.digests() {
         let bytes = blobs
             .get(&BlobReference::sha256_path(digest))
@@ -575,6 +720,25 @@ fn write_ustar_entry(
     header.set_size(data.len() as u64);
     archive.append_data(&mut header, path, data)?;
     Ok(())
+}
+
+pub(super) fn archive_relative_path(uri: &str) -> Result<String> {
+    let uri = uri.split(['?', '#']).next().unwrap_or_default();
+    let decoded = percent_encoding::percent_decode_str(uri)
+        .decode_utf8()
+        .map_err(|_| Error::Invalid("invalid UTF-8 in archive-relative URI".into()))?;
+    validate_archive_path(&decoded)?;
+    let path = decoded
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect::<Vec<_>>()
+        .join("/");
+    if path.is_empty() {
+        return Err(Error::Invalid(
+            "archive-relative URI requires a file path".into(),
+        ));
+    }
+    Ok(path)
 }
 
 fn validate_archive_path(path: &str) -> Result<()> {

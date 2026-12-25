@@ -61,6 +61,11 @@ mpx trace serve --path fresh.sqlite3
 Use `mpx trace list` to find the session ID. For a custom database, pass
 its path after the session ID when exporting.
 
+The default export uses the [final ATIF v2.0 specification][atif-v2], released
+on December 18, 2026.
+
+[atif-v2]: https://github.com/harbor-framework/atif/blob/66dfa36c57b2797b57950b589353c360404ecec0/spec/v2.0/SPEC.md
+
 ```sh
 mpx trace export SESSION_ID > session.atif.jsonl
 ```
@@ -73,8 +78,15 @@ mpx trace export SESSION_ID --output session.atif.tar.zst
 
 Exports include interrupted final attempts and any partial reply. The archive
 writer resolves local uploads for the trace owner, verifies the digest and
-size, and fails if a payload is missing. External URLs and provider file IDs
-remain external. See `mpx trace export --help` for available formats.
+size, and fails if a referenced archive entry is missing. Provider file IDs
+are represented by external `mpx-file:` URIs.
+
+Event exports use an MPX correlation ID when a provider response ID is
+missing, repeated, or starts with the reserved `mpx-turn:` prefix. Step
+metrics retain the original provider ID when available. The event timestamp
+uses the last available time, with the Unix epoch as the fallback when
+the trace has no timestamp. See
+`mpx trace export --help` for available formats.
 
 To export the captured gateway and upstream HTTP exchanges as WARC 1.1, use
 `--format warc`. The same downloads are available from **Export** in the trace
